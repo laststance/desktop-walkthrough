@@ -2,17 +2,9 @@ name: desktop-walkthrough
 
 on:
   push:
-    branches: [master]
-    paths:
-      - skills/desktop-walkthrough/**
-      - .github/workflows/desktop-walkthrough.yml
-      - .github/actions/prepare-desktop-walkthrough/**
+    branches: [main]
   pull_request:
-    branches: [master]
-    paths:
-      - skills/desktop-walkthrough/**
-      - .github/workflows/desktop-walkthrough.yml
-      - .github/actions/prepare-desktop-walkthrough/**
+    branches: [main]
 
 permissions:
   contents: read
@@ -20,10 +12,6 @@ permissions:
 concurrency:
   group: desktop-walkthrough-${{ github.ref }}
   cancel-in-progress: true
-
-defaults:
-  run:
-    working-directory: skills/desktop-walkthrough
 
 jobs:
   verify:

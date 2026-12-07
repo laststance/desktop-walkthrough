@@ -1,6 +1,6 @@
 ---
 name: verify-dw-explain-protocol
-description: Model-checks (TLA+) how `dw explain` in skills/desktop-walkthrough numbers, publishes and confirms explainer pages while other dw explain calls, a `dw explain --clear` and the HUD's explainer panel run at the same time. Use when a change touches cmd_explain, explain_build, record_page, record_clear, hold_lock or release_lock in scripts/dw, the `rendered` report in explainer/page.html, or the "rendered" case of hud/Explainer.swift, or when someone asks whether parallel dw explain calls can collide or lose a page.
+description: Model-checks (TLA+) how `dw explain` numbers, publishes and confirms explainer pages while other dw explain calls, a `dw explain --clear` and the HUD's explainer panel run at the same time. Use when a change touches cmd_explain, explain_build, record_page, record_clear, hold_lock or release_lock in scripts/dw, the `rendered` report in explainer/page.html, or the "rendered" case of hud/Explainer.swift, or when someone asks whether parallel dw explain calls can collide or lose a page.
 ---
 
 # Verify the dw explain protocol
@@ -85,7 +85,7 @@ Read every result with the pstack `/statechart` skill. For a violation it shows 
 
 ## Findings in the current code
 
-Reported, not fixed: these are for the owner to decide. Tracked in GitHub issue #67.
+Reported, not fixed: these are for the owner to decide. Tracked in GitHub issue ryota-murakami/dotfiles#67.
 
 **F1: a confirmation removed by another call (`AckSound`, out/ack.out).**
 

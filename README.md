@@ -43,14 +43,14 @@ Runtime state (built HUD, preferences, logs) lives in `~/.local/state/desktop-wa
 
 ## Install or refresh
 
-While the skill is being developed, the install is a link to `~/dotfiles/skills/desktop-walkthrough/`: the folder Claude Code runs and its backup are one folder, so edits are live. Run `scripts/check` after every change.
+While the skill is being developed, the install is a link to `~/repository/desktop-walkthrough/`: the folder Claude Code runs and its backup are one folder, so edits are live. Run `scripts/check` after every change.
 
 ```sh
-rm -rf ~/.agents/skills/desktop-walkthrough   # the copied install, once nothing in it is newer than dotfiles
-ln -s ~/dotfiles/skills/desktop-walkthrough ~/.agents/skills/desktop-walkthrough
+rm -rf ~/.agents/skills/desktop-walkthrough   # the copied install, once nothing in it is newer than the repository
+ln -s ~/repository/desktop-walkthrough ~/.agents/skills/desktop-walkthrough
 ```
 
-`npx skills add ~/dotfiles/skills --skill desktop-walkthrough -g -y` (or `npx skills update`) replaces the link with a copy again. After a change to `hooks/` or `.claude-plugin/`, run `/reload-plugins` in Claude Code (or start a new session). `claude plugin list` shows it as `desktop-walkthrough@skills-dir`.
+`npx skills add ~/repository/desktop-walkthrough --skill desktop-walkthrough -g -y` (or `npx skills update`) replaces the link with a copy again. After a change to `hooks/` or `.claude-plugin/`, run `/reload-plugins` in Claude Code (or start a new session). `claude plugin list` shows it as `desktop-walkthrough@skills-dir`.
 
 ## The mirror
 

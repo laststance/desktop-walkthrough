@@ -3,7 +3,7 @@
 (* A model of how `dw explain` publishes an explainer page while other     *)
 (* `dw explain` calls and the HUD's explainer panel run at the same time.  *)
 (*                                                                         *)
-(* Code it describes (skills/desktop-walkthrough):                         *)
+(* Code it describes (paths from the repository's root):                   *)
 (*   scripts/dw  cmd_explain      the page path (hold_lock .dw-lock 7,     *)
 (*                                numbering, explain_build, record_page,   *)
 (*                                release, the wait for rendered.json) and *)

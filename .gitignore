@@ -4,3 +4,12 @@ coverage/
 *.tsbuildinfo
 # Scratch output of the Claude Code release check: extracted modules never enter the repository
 .claude-code-sync/
+
+# Type declarations Claude Code writes beside a plugin it loads from here (linked skill installs)
+.claude-plugin/types/
+
+# Claude Code: this repo commits its .claude folder (the global gitignore leaves .claude out everywhere
+# else); worktrees and local settings stay out
+!.claude/
+.claude/worktrees/
+.claude/settings.local.json
