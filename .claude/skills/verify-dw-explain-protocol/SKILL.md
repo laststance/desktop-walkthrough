@@ -85,7 +85,7 @@ Read every result with the pstack `/statechart` skill. For a violation it shows 
 
 ## Findings in the current code
 
-Reported, not fixed: these are for the owner to decide. Tracked in GitHub issue ryota-murakami/dotfiles#67.
+Reported, not fixed: these are for the owner to decide. Tracked in GitHub issue #10.
 
 **F1: a confirmation removed by another call (`AckSound`, out/ack.out).**
 
