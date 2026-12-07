@@ -1097,11 +1097,11 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
     expect(scroller().scrollTop).toBeCloseTo(1340, 1)
   })
 
-  // Value: protects=issue 12, decision from round 6 of the review: a selection dragged sideways in the second
+  // Value: protects=issue 12, decision 4 from the pre-landing review: a selection dragged sideways in the second
   // visible row, whose middle lies 2 px under the top band's inner line (28 px inside), and wobbling 2 px across
   // that line and back, scrolls nothing: an edge is armed only 40 px inside, 12 px past where its band begins;
   // fails_when=the edge is armed at the band's own line, so a 2 px wobble arms it and the row then scrolls
-  // 2.6 px a frame, about eight rows a second; why_new=round 5's cases press in the first row or far inside;
+  // 2.6 px a frame, about eight rows a second; why_new=the cases of the first visible row press in that row or far inside;
   // seam=none: the page's own listeners and frames, run by hand; no_claim=what WebKit selects meanwhile
   test('a sideways drag 27 px under the top edge that wobbles to 29 px and back scrolls nothing over 60 frames', () => {
     // Arrange: 200 rows, scrolled 2000 px down; a press 27 px under the top edge of the code (y 33)
@@ -1146,7 +1146,7 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
     expect(scroller().scrollTop).toBe(2000)
   })
 
-  // Value: protects=issue 12, decision from round 6 of the review: the depth that arms the top edge is
+  // Value: protects=issue 12, decision 4 from the pre-landing review: the depth that arms the top edge is
   // 40 px, on both sides: a press 41 px under the edge dragged up into the band scrolls up as an armed edge
   // does, and one 39 px under it does not; fails_when=the edge is armed nearer than 40 px (a press at 39 px
   // scrolls), or farther (a press at 41 px does not); why_new=a mutation read found the top's arming depth
@@ -1197,9 +1197,9 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
     },
   )
 
-  // Value: protects=issue 12, decision from round 6 of the review: a selection along the first pixel row of
+  // Value: protects=issue 12, decision 4 from the pre-landing review: a selection along the first pixel row of
   // the first visible row (the pointer exactly on the code's top edge) scrolls nothing; fails_when=an edge
-  // that is not armed pulls on the edge itself (2 px a frame); why_new=round 5's cases hold the pointer
+  // that is not armed pulls on the edge itself (2 px a frame); why_new=the cases of the first visible row hold the pointer
   // inside the row or well past the edge; seam=as above; no_claim=as above
   test('a drag to the right along the top edge of the code itself scrolls nothing over 60 frames', () => {
     // Arrange: 200 rows, scrolled 2000 px down; a press on the code's top edge (y 6)

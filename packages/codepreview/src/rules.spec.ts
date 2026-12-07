@@ -599,7 +599,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     expect(step).toEqual({ dx: 0, dy: -up })
   })
 
-  // Value: protects=issue 12, decision from round 6 of the review: a pointer exactly on the top edge of
+  // Value: protects=issue 12, decision 4 from the pre-landing review: a pointer exactly on the top edge of
   // the code (the first pixel row of the first visible row) pulls nothing from an edge that is not armed,
   // and one just past it pulls about 2 px a frame; fails_when=the outward band begins on the edge itself,
   // so a selection along the first row's top pixels scrolls 2 px a frame; why_new=the outward band's cases

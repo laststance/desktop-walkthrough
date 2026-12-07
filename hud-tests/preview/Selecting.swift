@@ -581,7 +581,7 @@ extension PreviewCheck {
     }
 
     func selectsInTheSecondRowThatWobbles() {
-        // Value: protects=issue 12, decision from round 6 of the review: a selection dragged to the right along the
+        // Value: protects=issue 12, decision 4 from the pre-landing review: a selection dragged to the right along the
         //   second visible row, whose moves wobble 3 px up and down across the top band's inner line (28 px under the
         //   code's top, 8 px into that row), and held 1 s, scrolls nothing and stays in that row;
         //   fails_when=the top edge is armed at the band's own line, so the wobble arms it and the code scrolls up
