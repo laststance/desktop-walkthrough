@@ -47,8 +47,9 @@ final class PreviewCheck {
         self.wantsCaptures = wantsCaptures
     }
 
-    /// Take the previews' pointer, clock and mouse buttons, move Command-C to keys no app uses, open no
-    /// link, hear no click of the user's, and say nothing to VoiceOver.
+    /// Take the previews' pointer, clock and mouse buttons, move Command-C to keys no app uses, give the
+    /// copy buttons a pasteboard of the check's own, open no link, hear no click of the user's, and say
+    /// nothing to VoiceOver.
     func hold() {
         point = emptyDesktop
         previews.pointer = { [unowned self] in self.readPointer() }
@@ -65,6 +66,15 @@ final class PreviewCheck {
         hud.copyHotKey.setKeys(keyCode: kVK_F19, modifiers: controlKey | optionKey | cmdKey)
         hud.copyClickWatcher.stop()
         hud.copyActivationWatcher.stop()
+        // The copy buttons write a pasteboard of the check's own, never the user's clipboard
+        previews.pasteboard = NSPasteboard.withUniqueName()
+    }
+
+    /// Give back the pasteboard of the check's own ({@link PreviewCheck.hold}): a named pasteboard
+    /// outlives the process until it is released. Called once the cases have run, and when the run
+    /// ends before them.
+    func releasePasteboard() {
+        previews.pasteboard.releaseGlobally()
     }
 
     private func readPointer() -> NSPoint {
@@ -78,6 +88,7 @@ final class PreviewCheck {
     ///
     /// @returns Why assertions were not made, or nil when everything was checked.
     func run() -> String? {
+        defer { releasePasteboard() }
         showsBesideTheExplainer()
         showsTheLinkedRows()
         staysAndGoes()

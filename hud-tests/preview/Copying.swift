@@ -1,7 +1,8 @@
 // The W assertions of the copy button in a code preview's header (issue 13): what a press puts on the
 // clipboard, what the button shows and says, when it has no button, and where it stands. The button
-// is pressed the way the pin and the close button are (`press`, by its label), and the clipboard is
-// read from `NSPasteboard.general`, which the cases put back as they found it.
+// is pressed the way the pin and the close button are (`press`, by its label). The previews write a
+// pasteboard of the check's own in place of the clipboard (`CodePreviews.pasteboard`, set by `hold`),
+// and the cases read that one: the user's clipboard is never written.
 import AppKit
 
 /// Rows 289 to 307 of the fixture's Board.tsx as scripts/hud-preview-check writes them, joined as a press copies them.
@@ -34,8 +35,9 @@ extension PreviewCheck {
     /// The system's clock in seconds: the copy button's 1.2 s are timed on it, not on the check's clock.
     var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    /// The text on the clipboard, or "nothing" when it holds no text.
-    var clipboard: String { NSPasteboard.general.string(forType: .string) ?? "nothing" }
+    /// The text on the pasteboard the previews write to in place of the clipboard ({@link CodePreviews.pasteboard},
+    /// the check's own), or "nothing" when it holds no text.
+    var clipboard: String { previews.pasteboard.string(forType: .string) ?? "nothing" }
 
     /// The copy button's symbol, tooltip and accessibility label, as the reader sees and hears them.
     func looks(of button: IconButton) -> [String] {
@@ -48,14 +50,8 @@ extension PreviewCheck {
         return view.map { $0.convert($0.bounds, to: nil) } ?? .zero
     }
 
-    /// Run the cases of the copy button, with the reader's clipboard kept aside and put back afterwards.
+    /// Run the cases of the copy button.
     func copiesWithItsButton() {
-        // Every item of the clipboard, each type of it, as it was before the cases wrote to it
-        let kept = (NSPasteboard.general.pasteboardItems ?? []).map { item -> NSPasteboardItem in
-            let copy = NSPasteboardItem()
-            for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
-            return copy
-        }
         copiesTheLinkedRows()
         hasNoButtonWithNothingToCopy()
         saysWhenTheClipboardRefuses()
@@ -63,8 +59,6 @@ extension PreviewCheck {
         copiesFromEachPinnedPreview()
         startsAfreshForAnotherLink()
         hasItsSymbols()
-        NSPasteboard.general.clearContents()
-        if !kept.isEmpty { NSPasteboard.general.writeObjects(kept) }
     }
 
     func copiesTheLinkedRows() {
@@ -91,7 +85,7 @@ extension PreviewCheck {
             let before = looks(of: button)
             var said: [String] = []
             hud.speak = { said.append($0) }
-            NSPasteboard.general.clearContents()
+            previews.pasteboard.clearContents()
             // Act: a press, then the 1.2 s
             let pressed = press("L289–307 をコピー", in: panel)
             let firstAt = uptime
@@ -266,7 +260,7 @@ extension PreviewCheck {
             let card = hover(Fixture.card)
             if let card { press("コードをピン留め", in: card) }
             let bothPinned = board?.isPinned == true && card?.isPinned == true
-            NSPasteboard.general.clearContents()
+            previews.pasteboard.clearContents()
             // Act: the copy button of Board.tsx, then that of Card.tsx
             let pressedBoard = board.map { press("L289–307 をコピー", in: $0) } ?? false
             let fromBoard = clipboard

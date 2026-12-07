@@ -619,13 +619,20 @@ final class CodePreviews {
     var buttons: () -> Int = { NSEvent.pressedMouseButtons }
     /// Opens a link in the browser. A property so that a check opens nothing.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
-    /// Puts a text on the clipboard as plain text, and says whether the clipboard took it. Used by the
-    /// copy button of every preview.
+    /// The pasteboard the copy buttons write to: the system's clipboard.
+    ///
+    /// Why it is a property: the preview check passes a pasteboard of its own
+    /// (`NSPasteboard.withUniqueName()`), so its copy cases never write the user's clipboard. Written
+    /// by {@link CodePreviews.copyToClipboard} as the HUD ships it.
+    var pasteboard: NSPasteboard = .general
+    /// Puts a text on {@link CodePreviews.pasteboard} as plain text, and says whether it took it. Used by
+    /// the copy button of every preview.
     ///
     /// Why it is a property: the preview check passes one that fails, to see what a refused write shows.
-    var copyToClipboard: (String) -> Bool = { text in
-        NSPasteboard.general.clearContents()
-        return NSPasteboard.general.setString(text, forType: .string)
+    lazy var copyToClipboard: (String) -> Bool = { [weak self] text in
+        guard let board = self?.pasteboard else { return false }
+        board.clearContents()
+        return board.setString(text, forType: .string)
     }
     /// Says a line to VoiceOver (what a press of a copy button did). Set by the HUD to its own
     /// {@link HUD.announce}; says nothing until then.

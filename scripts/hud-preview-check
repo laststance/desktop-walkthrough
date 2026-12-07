@@ -12,10 +12,11 @@
 # It shows a second status bar, an explainer panel and code previews for about a minute. It never
 # touches the HUD the user is watching: its state folder is a scratch one, it registers no shortcut
 # a person presses (the scratch HUD's Command-C, which a selection the check makes may take, is moved
-# to Control-Option-Command-F19), it opens no link and it says nothing to VoiceOver. The user's own pointer
-# plays no part: moving the mouse or clicking in another app does not change the result (a click on
-# the check's own panels does). references/developing.md, "Checks for the code preview", says what
-# each id covers and what each S and N asks of whoever reads it.
+# to Control-Option-Command-F19), it opens no link, it says nothing to VoiceOver, and its copy cases
+# write a pasteboard of its own, never the clipboard. The user's own pointer plays no part: moving
+# the mouse or clicking in another app does not change the result (a click on the check's own panels
+# does). references/developing.md, "Checks for the code preview", says what each id covers and what
+# each S and N asks of whoever reads it.
 #
 # Usage: scripts/hud-preview-check [--captures] [--keep]
 #          --captures    also save a picture of the previews' windows into the scratch folder, and
