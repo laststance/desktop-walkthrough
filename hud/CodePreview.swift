@@ -612,6 +612,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             // What the page says is data: anything but a true `active` ends the drag
             let wasDragging = isDragging
             isDragging = content != nil && (body["active"] as? Bool) == true
+            // A drag begins: an activation or a click elsewhere from now on keeps Command-C from its release
+            if isDragging, !wasDragging { selection.dragBegan() }
             // Only a release ends a drag the way a reader lets go of a selection; a blur, a redraw or a lost release does not
             guard wasDragging, !isDragging, body["reason"] as? String == "up" else { return }
             // Where the button was let go, on screen; a place no page can hold is none (the HUD then reads the pointer)

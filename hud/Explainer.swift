@@ -155,8 +155,16 @@ final class PageSelection {
     /// When a selection drag was let go outside a code preview with text selected, on
     /// {@link PageSelection.clock}: the selection owns Command-C from then without the pointer on the
     /// panel ({@link ownsCopyAfterRelease}), until a click anywhere, another app coming to the front,
-    /// another page, a copy or 10 s. nil while no such release makes it own Command-C.
+    /// another page, a copy or 10 s; and not at all when one of the first two came since the drag
+    /// began. nil while no such release makes it own Command-C.
     private var releasedAt: TimeInterval?
+    /// When the page last reported the start of a selection drag in a code preview, on
+    /// {@link PageSelection.clock} (set by {@link PageSelection.dragBegan}); nil before any.
+    private var dragBeganAt: TimeInterval?
+    /// When another app last came to the front or a click last landed outside the panel, on
+    /// {@link PageSelection.clock}; nil before either. A release after it takes no Command-C
+    /// ({@link releaseTakesCopy}).
+    private var wentElsewhereAt: TimeInterval?
     /// Called when {@link PageSelection.canCopy} may have changed.
     var onChange: (() -> Void)?
     /// Where the pointer is on screen. A property so that the preview check can say where it is for a
@@ -205,23 +213,36 @@ final class PageSelection {
     func clicked(inside: Bool) {
         isCurrent = inside
         releasedAt = nil
+        // A click elsewhere, also one between a drag's press and its release's message: that release takes no key
+        if !inside { wentElsewhereAt = clock() }
         onChange?()
     }
 
     /// Another app came to the front: the selection's ownership of Command-C after a release ends, and
-    /// the pointer decides again. The selection itself stays what the reader works with. Called by
+    /// the pointer decides again. The selection itself stays what the reader works with. Noted even when
+    /// no release owns the key yet: a release whose message comes after it takes none. Called by
     /// {@link HUD.anotherAppActivated}.
     func anotherAppActivated() {
+        wentElsewhereAt = clock()
         guard releasedAt != nil else { return }
         releasedAt = nil
         onChange?()
     }
 
+    /// The page of a code preview reported the start of a selection drag. Called by
+    /// {@link CodePreviewPanel} at the page's `{type: "drag", active: true}`.
+    func dragBegan() {
+        dragBeganAt = clock()
+    }
+
     /// A selection drag in this page was let go outside the panel with text selected: the selection owns
-    /// Command-C for the next 10 s wherever the pointer is ({@link ownsCopyAfterRelease}). Called by
-    /// {@link CodePreviews} for such a release in a code preview, the one that follows the pointer (which
-    /// the release pins) or a pinned one.
+    /// Command-C for the next 10 s wherever the pointer is ({@link ownsCopyAfterRelease}), unless another
+    /// app came to the front or a click landed elsewhere since the drag began ({@link releaseTakesCopy}).
+    /// Called by {@link CodePreviews} for such a release in a code preview, the one that follows the
+    /// pointer (which the release pins) or a pinned one.
     func ownCopyAfterRelease() {
+        // The reader went elsewhere after the press: Command-C is theirs there, the preview only stays pinned
+        guard releaseTakesCopy(dragBeganAt: dragBeganAt, wentElsewhereAt: wentElsewhereAt) else { return }
         releasedAt = clock()
         onChange?()
     }

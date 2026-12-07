@@ -497,6 +497,33 @@ func dragReleaseLost(buttonUpSince: TimeInterval, now: TimeInterval) -> Bool {
     CodePreviewTiming.milliseconds(from: buttonUpSince, to: now) >= Int(CodePreviewTiming.lostRelease * 1000)
 }
 
+/// Whether a release outside a preview may give its selection Command-C.
+///
+/// Why it exists: another app may come to the front, or a click may land outside the panel, after the
+/// press and before the page's release message reaches the HUD. Such an activation finds no release
+/// to end yet, and the release would then give the preview's selection Command-C in the app the reader
+/// went to, for up to 10 s. A release takes the key only when nothing took the reader elsewhere since
+/// the drag began; the preview is still pinned, the selection stays to be read (issue 12, decision
+/// from the review of the pull request). Called by {@link PageSelection.ownCopyAfterRelease}.
+///
+/// @param dragBeganAt - When the page reported the drag's start, on the previews' clock; nil when the
+///   selection heard of no start.
+/// @param wentElsewhereAt - When another app last came to the front or a click last landed outside the
+///   panel, on the same clock; nil when neither has happened.
+/// @returns True when nothing took the reader elsewhere at or after the drag began.
+///
+/// @example
+/// ```swift
+/// releaseTakesCopy(dragBeganAt: 100.0, wentElsewhereAt: 99.5)  // true
+/// releaseTakesCopy(dragBeganAt: 100.0, wentElsewhereAt: 100.4) // false
+/// ```
+func releaseTakesCopy(dragBeganAt: TimeInterval?, wentElsewhereAt: TimeInterval?) -> Bool {
+    guard let wentElsewhereAt else { return true }
+    // The reader went elsewhere, and no start of a drag tells whether before it: the key stays where they went
+    guard let dragBeganAt else { return false }
+    return wentElsewhereAt < dragBeganAt
+}
+
 /// Whether a selection let go outside its code preview still owns Command-C, with the pointer off the preview.
 ///
 /// Why it exists: a release outside a preview with code selected keeps the selection to be copied

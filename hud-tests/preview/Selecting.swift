@@ -618,6 +618,45 @@ extension PreviewCheck {
         }
     }
 
+    func refusesCommandCWhenAnotherAppCameBetween() {
+        // Value: protects=issue 12, decision from the review of the pull request: another app that comes to the front
+        //   while a selection is dragged out of a preview, before the page's release message reaches the HUD, keeps
+        //   Command-C: the release still pins the preview (the selection stays to be read) but its selection does
+        //   not take the key with the pointer outside;
+        //   fails_when=the activation finds no release to end and is lost, and the release then gives the preview's
+        //   selection Command-C in the other app for up to 10 s;
+        //   why_new=W36 brings another app to the front after the release;
+        //   seam=as W33; the HUD's watcher of apps that come to the front is off in the check, and the case calls
+        //   its handler, HUD.anotherAppActivated, while the button is held;
+        //   no_claim=a click elsewhere in that time, which the HUD weighs the same way (hud-unit U106)
+        report.test("W42", "another app coming to the front during a selection drag out of the preview: the release outside still pins the preview, and Command-C is not taken with the pointer outside") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307; a selection dragged from row 301 to 100 pt left of it, held
+            startOver()
+            guard let panel = hover(Fixture.board), let start = place(row: 301, x: -60, in: panel) else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for row 301", expected: "the preview with row 301 in view")
+                startOver()
+                return
+            }
+            panel.selection.pointer = { [unowned self] in self.point }
+            let outside = NSPoint(x: -100, y: start.y)
+            leave(to: panel.panel.convertPoint(toScreen: start))
+            drag(from: start, to: outside, in: panel)
+            leave(to: panel.panel.convertPoint(toScreen: outside))
+            // Act: another app comes to the front, the button still held; then the release there
+            hud.anotherAppActivated()
+            release(at: outside, in: panel)
+            let pinned = reach { panel.isPinned }
+            // The page's own report of the selection comes 60 ms after its last change: read after it
+            spin(0.3)
+            let afterTheRelease = copyState(of: panel)
+            giveBackThePointer(panel)
+            startOver()
+            // Assert
+            expect.equal(pinned, true, "the preview is pinned within 3 s of the release")
+            expect.equal(afterTheRelease, [false, false], "Command-C copies the selection, and the HUD takes the key, the pointer outside")
+        }
+    }
+
     func selectsInTheFirstRowWithoutScrolling() {
         // Value: protects=issue 12, decision from the pre-landing review: a selection dragged to the right inside the
         //   first visible row of a preview, and held there, scrolls nothing and stays in that row, as on main; taken

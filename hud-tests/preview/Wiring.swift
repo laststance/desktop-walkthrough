@@ -118,6 +118,7 @@ final class PreviewCheck {
         givesCommandCBackWhenAnotherAppComesToTheFront()
         pinsWhenLetGoWhileMoving()
         decidesFromWhereTheButtonWasLetGo()
+        refusesCommandCWhenAnotherAppCameBetween()
         selectsInTheFirstRowWithoutScrolling()
         selectsInTheSecondRowThatWobbles()
         endsADragWhoseReleaseIsLost()

@@ -4,8 +4,9 @@
 // pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
 // selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), when
 // one whose release never reached the page is over (U98 and U99), where a release was let go (U103 and
-// U104), how long a selection let go outside it owns Command-C (U100 and U101), and what the copy button
-// copies (U84 to U90, U96, U97, U102), says it copies (U91 to U93) and shows after a press (U94, U95).
+// U104), whether such a release may take Command-C (U105 and U106), how long a selection let go outside it
+// owns Command-C (U100 and U101), and what the copy button copies (U84 to U90, U96, U97, U102), says it
+// copies (U91 to U93) and shows after a press (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1133,6 +1134,43 @@ func codePreviewReleasePlaceTests(_ report: TestReport) {
         let places = cases.map { codePreviewReleasePlace(x: $0.0, y: $0.1) }
         // Assert
         expect.equal(places, [nil, nil, nil, nil, nil], "the places: no x, a text for y, NaN, infinity, a million and one")
+    }
+}
+
+/// U105 and U106: whether a release outside a preview may give its selection Command-C.
+func codePreviewReleaseTakesCopyTests(_ report: TestReport) {
+    // Value: protects=issue 12, decision from the review of the pull request: a release outside a preview gives its
+    //   selection Command-C when the reader went nowhere else since the drag began, another app's activation or a
+    //   click elsewhere before the press included;
+    //   fails_when=any earlier activation or click elsewhere refuses the key, so Command-C after an ordinary drag out
+    //   of a preview goes to the app in front;
+    //   why_new=the activation that comes after a release ends the ownership (W36); none was weighed before it;
+    //   seam=none, a pure function of two moments on the previews' clock;
+    //   no_claim=that PageSelection records the moments (hud-preview-check W42)
+    report.test("U105", "a release takes Command-C when nothing took the reader elsewhere, or only before the drag began") { expect in
+        // Arrange: the drag began at 100.0; nothing elsewhere, or another app came to the front at 99.5
+        let began: TimeInterval? = 100.0
+        // Act
+        let takes = [releaseTakesCopy(dragBeganAt: began, wentElsewhereAt: nil), releaseTakesCopy(dragBeganAt: began, wentElsewhereAt: 99.5)]
+        // Assert
+        expect.equal(takes, [true, true], "takes Command-C: nothing elsewhere, elsewhere before the drag began")
+    }
+
+    // Value: protects=another app that came to the front, or a click that landed outside the panel, after the press
+    //   and before the page's release message reached the HUD keeps Command-C where the reader went: the preview
+    //   is still pinned, its selection does not take the key;
+    //   fails_when=such an activation is lost (it found no release to end yet), and the release then gives the
+    //   preview's selection Command-C in the other app for up to 10 s;
+    //   why_new=U105 weighs moments before the drag;
+    //   seam=none, a pure function;
+    //   no_claim=as U105
+    report.test("U106", "a release takes no Command-C when the reader went elsewhere at or after the drag's start, or when no start is known") { expect in
+        // Arrange: elsewhere at 100.4 and at 100.0 for a drag begun at 100.0; elsewhere at 99.5 with no start reported
+        let cases: [(TimeInterval?, TimeInterval?)] = [(100.0, 100.4), (100.0, 100.0), (nil, 99.5)]
+        // Act
+        let takes = cases.map { releaseTakesCopy(dragBeganAt: $0.0, wentElsewhereAt: $0.1) }
+        // Assert
+        expect.equal(takes, [false, false, false], "takes Command-C: elsewhere after the start, at the start, with no start known")
     }
 }
 
