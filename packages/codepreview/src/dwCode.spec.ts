@@ -1025,6 +1025,49 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
   )
 })
 
+describe('a frame left over from an earlier drag', () => {
+  // Value: protects=a press that has not moved 4 px scrolls nothing, also when a frame of the drag before it is
+  // still asked for and runs after the new press; fails_when=that frame scrolls for the new press and asks for
+  // more, so a click near an edge right after a drag scrolls the code; why_new=the threshold's other cases
+  // start from a page with no frame waiting; seam=none: the page's own listeners and frames, run by hand
+  // (`page.frames` holds the frames asked for and not run); no_claim=how often a real frame is left over
+  test('a frame left from an earlier drag scrolls nothing for a press moved 3 px, asks for no other, and a move of 5 px then scrolls', () => {
+    // Arrange: 200 rows, the view at the top; drag A, from the middle of the code to 10 px above the lower
+    // edge, released with its frame still asked for
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 100,
+    })
+    mouse(document, 'mousemove', { buttons: 1, clientX: 200, clientY: 752 })
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 200, clientY: 752 })
+    const leftOver = page.frames.length
+    // Press B 2 px above the lower edge, and a move of 3 px down past it
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 300,
+      clientY: 760,
+    })
+    mouse(document, 'mousemove', { buttons: 1, clientX: 300, clientY: 763 })
+
+    // Act: the frame that was left runs; then a move of 5 px from the press, and ten frames
+    page.runFrames(0)
+    const afterTheLeftOver = [scroller().scrollTop, page.frames.length]
+    mouse(document, 'mousemove', { buttons: 1, clientX: 300, clientY: 765 })
+    for (let frame = 1; frame <= 10; frame++) page.runFrames((frame * 1000) / 60)
+
+    // Assert: 10 frames of 2 + 3 x 18 / 28 px once the move counts (the pointer 3 px past the edge)
+    expect(leftOver).toBe(1)
+    expect(afterTheLeftOver).toEqual([0, 0])
+    expect(scroller().scrollTop).toBeCloseTo(39.29, 1)
+  })
+})
+
 describe('a drag that begins inside the band of an edge: the edge pulls only once the drag came from farther inside', () => {
   /**
    * Hand the page a drag the way a hand moves: steps of `step` CSS px from where the pointer is, three

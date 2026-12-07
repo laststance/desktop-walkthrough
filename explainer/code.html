@@ -444,14 +444,16 @@ function dragScrollStep(pointer, area, armed) {
   /**
    * One frame of a selection drag: scroll toward the edge the pointer is near or past, and take the
    * selection along. Called by requestAnimationFrame while a drag runs, from the pointer's first move
-   * of DRAG_START_DISTANCE or more on, until a move says no primary button is held.
+   * of DRAG_START_DISTANCE or more on, until a move says no primary button is held. A frame asked for
+   * by an earlier drag and run after a new press does nothing until that press has moved too.
    *
    * @param now - The frame's time in ms: a step is scaled by the time since the drag's last frame.
    */
   function dragFrame(now) {
     frameAsked = false;
-    // No drag, or one whose button is up: the loop stops here and asks for no further frame
-    if (drag === null || drag.buttonUp) return;
+    // No drag, one whose button is up, or one that has not moved 4 px yet (a frame left from the drag
+    // before it): the loop stops here and asks for no further frame; the first move of 4 px starts it
+    if (drag === null || drag.buttonUp || !drag.moved) return;
     const frames = drag.lastFrame === null ? 1 : Math.min(MOST_FRAMES, (now - drag.lastFrame) / FRAME_MS);
     drag.lastFrame = now;
     const area = codeArea();
