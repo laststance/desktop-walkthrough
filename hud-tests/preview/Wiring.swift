@@ -117,6 +117,7 @@ final class PreviewCheck {
         ownsCommandCAfterAReleaseFromAPinnedPreview()
         givesCommandCBackWhenAnotherAppComesToTheFront()
         pinsWhenLetGoWhileMoving()
+        decidesFromWhereTheButtonWasLetGo()
         selectsInTheFirstRowWithoutScrolling()
         selectsInTheSecondRowThatWobbles()
         endsADragWhoseReleaseIsLost()
@@ -181,6 +182,13 @@ final class PreviewCheck {
         point = NSPoint(x: told.1.midX, y: told.1.midY)
         letTicksRun()
         return true
+    }
+
+    /// Put the held pointer at a place on screen at once, letting nothing of the HUD run: a case that
+    /// must change where the pointer is between an event it handed a page and the page's answer.
+    func movePointerAtOnce(to place: NSPoint) {
+        wanders = false
+        point = place
     }
 
     /// Take the held pointer off the explainer's page.

@@ -4,7 +4,8 @@
   the Explainer. `dw` copies it to <state>/explain/code.html; the HUD's panel loads it once and draws one
   file at a time with `window.dwCode(...)` (described above that function), and takes `{type: 'shown'}`
   messages from it, and `{type: 'drag'}` messages while a selection is dragged in the code (described
-  above `startDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard (a
+  above `startDrag`; a release's end message also says where the button was let go and the text it
+  left, above `endDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard (a
   move with no button held stops its scroll but does not end it: the release may come right after).
   A drag scrolls toward an edge of the code only once it came from farther than 40 px inside that
   edge (the edge is armed, `dragScrollStep`): a selection made inside the first two or last two
@@ -394,17 +395,26 @@ function dragScrollStep(pointer, area, armed) {
    * End the selection drag that runs, and tell the HUD why and whether text is selected.
    *
    * `selected` is read now: the page's own selection report comes 60 ms later, and the HUD decides at
-   * the release whether the preview is pinned.
+   * the release whether the preview is pinned. A release's message also says where the button was let
+   * go (`x`, `y`, in CSS px of the view) and the text it left selected (`text`): the HUD decides
+   * inside or outside from that place, not from where the pointer is when the message arrives, and
+   * gives the selection Command-C with that text at once (issue 12, decision from the review of the
+   * pull request). The other ends carry no place.
    *
    * @param reason - 'up' (the primary button was released), 'blur' (the window lost focus), 'redraw'
    *   (dwCode drew another file) or 'nobutton' (a lost release: the HUD's dwEndDrag, once the button
    *   has been up 0.3 s and no release reached the page).
+   * @param at - For 'up': `{ x, y }`, where the button was let go (the mouseup's place in the view).
    */
-  function endDrag(reason) {
+  function endDrag(reason, at) {
     if (drag === null) return;
     drag = null;
     const selection = getSelection();
-    post({ type: 'drag', active: false, reason, selected: selection !== null && String(selection) !== '' });
+    const text = selection === null ? '' : String(selection);
+    const message = { type: 'drag', active: false, reason, selected: text !== '' };
+    // A release says where it happened and what it left selected; no other end has a place
+    if (at) Object.assign(message, { x: at.x, y: at.y, text });
+    post(message);
   }
 
   /** Ask for the next frame of the drag loop, unless it is asked for already. */
@@ -485,7 +495,7 @@ function dragScrollStep(pointer, area, armed) {
     }
   });
   document.addEventListener('mouseup', event => {
-    if (event.button === 0) endDrag('up');
+    if (event.button === 0) endDrag('up', { x: event.clientX, y: event.clientY });
   });
   window.addEventListener('blur', () => { endDrag('blur'); });
 

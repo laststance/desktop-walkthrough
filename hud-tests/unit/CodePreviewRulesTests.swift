@@ -3,9 +3,9 @@
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
 // pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
 // selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), when
-// one whose release never reached the page is over (U98 and U99), how long a selection let go outside it
-// owns Command-C (U100 and U101), and what the copy button copies (U84 to U90, U96, U97, U102), says it
-// copies (U91 to U93) and shows after a press (U94, U95).
+// one whose release never reached the page is over (U98 and U99), where a release was let go (U103 and
+// U104), how long a selection let go outside it owns Command-C (U100 and U101), and what the copy button
+// copies (U84 to U90, U96, U97, U102), says it copies (U91 to U93) and shows after a press (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1093,6 +1093,46 @@ func codePreviewCopyAfterReleaseTests(_ report: TestReport) {
         let owns = [0.0, 100.0].map { ownsCopyAfterRelease(releasedAt: releasedAt, now: $0) }
         // Assert
         expect.equal(owns, [false, false], "owns Command-C, at two times")
+    }
+}
+
+/// U103 and U104: where a release in a preview's page was let go, as its message says.
+func codePreviewReleasePlaceTests(_ report: TestReport) {
+    // Value: protects=issue 12, decision from the review of the pull request: the HUD decides whether a release
+    //   outside the preview keeps its selection from where the page says the button was let go, in CSS px of the
+    //   view, a place outside the view included;
+    //   fails_when=the place the page sends is dropped or changed, so the HUD falls back to where the pointer is
+    //   when the message arrives (a pointer that crossed the panel's edge meanwhile pins wrongly or not at all);
+    //   why_new=the page's end message carried no place before;
+    //   seam=none, a pure function of what the message holds;
+    //   no_claim=the conversion to a point on screen (the web view's own, as for the code links' boxes:
+    //   hud-preview-check W41)
+    report.test("U103", "a release's place of two numbers, 100 px left of the view and 47 px down, is taken as it is") { expect in
+        // Arrange: what the page's message holds under x and y
+        let x: Any? = NSNumber(value: -100), y: Any? = NSNumber(value: 47.5)
+        // Act
+        let place = codePreviewReleasePlace(x: x, y: y)
+        // Assert
+        expect.equal(place, CGPoint(x: -100, y: 47.5), "the place")
+    }
+
+    // Value: protects=what the page says is data: a place that is missing, not a number, not finite or farther
+    //   than a page can hold is no place, and the HUD falls back to where the pointer is;
+    //   fails_when=such a place reaches the arithmetic of the panel's frame (an infinite point, an exception from
+    //   AppKit) or is read as zero;
+    //   why_new=U103 reads a place a page can hold;
+    //   seam=none, a pure function;
+    //   no_claim=that the HUD then reads the pointer (CodePreviews.released)
+    report.test("U104", "a release's place that is missing, not a number, not finite or a million and one px away is no place") { expect in
+        // Arrange
+        let cases: [(Any?, Any?)] = [
+            (nil, NSNumber(value: 47)), (NSNumber(value: 10), "47"), (NSNumber(value: Double.nan), NSNumber(value: 47)),
+            (NSNumber(value: Double.infinity), NSNumber(value: 47)), (NSNumber(value: 10), NSNumber(value: 1_000_001)),
+        ]
+        // Act
+        let places = cases.map { codePreviewReleasePlace(x: $0.0, y: $0.1) }
+        // Assert
+        expect.equal(places, [nil, nil, nil, nil, nil], "the places: no x, a text for y, NaN, infinity, a million and one")
     }
 }
 

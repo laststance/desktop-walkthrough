@@ -533,6 +533,91 @@ extension PreviewCheck {
         spin(0.05)
     }
 
+    /// Let the button go at a place of a preview's window and hand the web view the release, without
+    /// letting the HUD take the page's answer: the case may change the held pointer before it does.
+    private func releaseUnheard(at place: NSPoint, in panel: CodePreviewPanel) {
+        holdButton(false)
+        guard let web = views(WKWebView.self, in: panel.panel.contentView).first,
+              let event = NSEvent.mouseEvent(with: .leftMouseUp, location: place, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: panel.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0) else { return }
+        web.mouseUp(with: event)
+    }
+
+    func decidesFromWhereTheButtonWasLetGo() {
+        // Value: protects=issue 12, decision from the review of the pull request: whether a release keeps the
+        //   selection is decided from where the button was let go, which the page's message says, not from where the
+        //   pointer is when the HUD handles that message; and the selection takes Command-C with the text the release
+        //   left, without waiting 60 ms for the page's own report of it;
+        //   fails_when=a release outside, with the pointer back on the panel when the message is handled, does not pin
+        //   the preview; a release inside, with the pointer outside by then, pins it; or Command-C right after a
+        //   release outside goes to the app in front until the selection report comes;
+        //   why_new=W24, W33 and W35 hand the HUD the message with the pointer still where the button was let go,
+        //   and the selection report already in;
+        //   seam=as W33; the held pointer is moved between the release handed to the web view and the HUD's turn
+        //   (movePointerAtOnce); the selection is emptied before the release (PageSelection.update), as when the
+        //   page's report has not come;
+        //   no_claim=the real window server's timing between a release and its message
+        report.test("W41", "a release decides from where the button was let go: outside with the pointer back on the panel it pins, inside with the pointer outside it does not, and Command-C copies at once") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307; a selection dragged from row 301 to 100 pt left of it
+            startOver()
+            guard let first = hover(Fixture.board), let start = place(row: 301, x: -60, in: first) else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for row 301", expected: "the preview with row 301 in view")
+                startOver()
+                return
+            }
+            let outside = NSPoint(x: -100, y: start.y)
+            leave(to: first.panel.convertPoint(toScreen: start))
+            drag(from: start, to: outside, in: first)
+            leave(to: first.panel.convertPoint(toScreen: outside))
+            // Act: let go there, and the held pointer onto the panel before the HUD takes the page's answer
+            releaseUnheard(at: outside, in: first)
+            movePointerAtOnce(to: NSPoint(x: first.panel.frame.midX, y: first.panel.frame.midY))
+            let pinnedOutside = reach { first.isPinned }
+            // Arrange: again, a selection dragged from row 301 to row 298 inside the preview
+            startOver()
+            guard let second = hover(Fixture.board), let from = place(row: 301, x: -60, in: second), let inside = place(row: 298, x: 200, in: second) else {
+                expect.isTrue(false, found: "no second preview of Board.tsx#L289-L307, or no place for rows 301 and 298", expected: "the preview")
+                startOver()
+                return
+            }
+            leave(to: second.panel.convertPoint(toScreen: from))
+            drag(from: from, to: inside, in: second)
+            leave(to: second.panel.convertPoint(toScreen: inside))
+            // Act: let go there, and the held pointer 100 pt left of the panel before the HUD takes the answer
+            releaseUnheard(at: inside, in: second)
+            movePointerAtOnce(to: second.panel.convertPoint(toScreen: NSPoint(x: -100, y: inside.y)))
+            letTicksRun()
+            spin(0.3)
+            let pinnedInside = second.isPinned
+            // Arrange: again outside, the selection's report not come yet (it is emptied), Command-C read on the held pointer
+            startOver()
+            guard let third = hover(Fixture.board), let begin = place(row: 301, x: -60, in: third) else {
+                expect.isTrue(false, found: "no third preview of Board.tsx#L289-L307", expected: "the preview")
+                startOver()
+                return
+            }
+            third.selection.pointer = { [unowned self] in self.point }
+            let away = NSPoint(x: -100, y: begin.y)
+            leave(to: third.panel.convertPoint(toScreen: begin))
+            drag(from: begin, to: away, in: third)
+            leave(to: third.panel.convertPoint(toScreen: away))
+            // Let the page's scroll and its selection report settle, then empty the selection as before a report
+            reach(within: 3) { self.scrollLeft(of: third) == "0" }
+            spin(0.2)
+            third.selection.update(text: "")
+            // Act: let go there; Command-C as soon as the HUD has taken the release
+            releaseUnheard(at: away, in: third)
+            let pinnedThird = reach { third.isPinned }
+            let copiesAtOnce = third.selection.canCopy
+            giveBackThePointer(third)
+            startOver()
+            // Assert
+            expect.equal(pinnedOutside, true, "pinned after a release outside, the pointer back on the panel when the message was handled")
+            expect.equal(pinnedInside, false, "pinned after a release inside, the pointer outside when the message was handled")
+            expect.equal([pinnedThird, copiesAtOnce], [true, true], "pinned after a release outside, and Command-C copies the selection as soon as the release was handled")
+        }
+    }
+
     func selectsInTheFirstRowWithoutScrolling() {
         // Value: protects=issue 12, decision from the pre-landing review: a selection dragged to the right inside the
         //   first visible row of a preview, and held there, scrolls nothing and stays in that row, as on main; taken

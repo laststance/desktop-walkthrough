@@ -443,6 +443,32 @@ func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
     !inside && !selectionEmpty
 }
 
+/// Where the button was let go at the release of a selection drag, as the page's end message says it.
+///
+/// Why it exists: the HUD decides whether a release outside a preview keeps its selection from where
+/// the button was let go; the place of the pointer when the message arrives may lie across the
+/// panel's edge from it (issue 12, decision from the review of the pull request). What the page says
+/// is data, as for a code link's box ({@link codeLinkPageBox}). Called by {@link CodePreviewPanel}
+/// for a release's end message (`reason: "up"`).
+///
+/// @param x - What the message holds under `x`: CSS px from the view's left edge.
+/// @param y - The same under `y`, downwards from the view's top edge.
+/// @returns The place in CSS px of the view (it may lie outside the view); nil unless both are
+///   numbers no farther from zero than {@link codeLinkBoxLimit}. The caller then reads the pointer.
+///
+/// @example
+/// ```swift
+/// codePreviewReleasePlace(x: NSNumber(value: -100), y: NSNumber(value: 47)) // (-100, 47)
+/// codePreviewReleasePlace(x: nil, y: NSNumber(value: 47))                   // nil
+/// ```
+func codePreviewReleasePlace(x: Any?, y: Any?) -> CGPoint? {
+    guard let x = x as? NSNumber, let y = y as? NSNumber else { return nil }
+    let place = CGPoint(x: x.doubleValue, y: y.doubleValue)
+    // A value that is not a number fails the comparison too
+    guard abs(place.x) <= codeLinkBoxLimit, abs(place.y) <= codeLinkBoxLimit else { return nil }
+    return place
+}
+
 /// Whether a selection drag that a preview's page still reports is over, its release lost.
 ///
 /// Why it exists: a release the page never hears (the button let go over another app) would leave the

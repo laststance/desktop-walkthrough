@@ -44,6 +44,22 @@ final class ReadingPanel: NSPanel {
 /// Web view whose first click acts even though its panel is never the key window.
 final class ReadingWebView: WKWebView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// A rectangle of the page on screen.
+    ///
+    /// Why it exists: the explainer's code links and a code preview's release give places in CSS px
+    /// of the page's view; the HUD needs them in screen points. One conversion for both. Called by
+    /// Explainer.screenRect and {@link CodePreviewPanel} for a release's place.
+    ///
+    /// @param rect - In CSS px of the page's view, from its top-left corner.
+    /// @returns The rectangle in screen points (bottom-left origin); nil when the view is in no window.
+    func screenRect(ofPage rect: NSRect) -> NSRect? {
+        guard let window else { return nil }
+        // CSS pixels times the zoom are the web view's points, counted from its top-left corner
+        let zoom = pageZoom
+        let inView = NSRect(x: rect.minX * zoom, y: rect.minY * zoom, width: rect.width * zoom, height: rect.height * zoom)
+        return window.convertToScreen(convert(inView, to: nil))
+    }
 }
 
 /// Tells the page of the explainer where the pointer is, for its hover links (explainer/page.html).
@@ -844,11 +860,8 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// @returns The rectangle in screen points (bottom-left origin); nil when the value is no box a
     ///   page can hold ({@link codeLinkPageBox}), or the panel is in no window.
     private func screenRect(pageRect value: Any?) -> NSRect? {
-        guard let v = codeLinkPageBox(value), let window = webView.window else { return nil }
-        // CSS pixels times the zoom are the web view's points, counted from its top-left corner
-        let zoom = webView.pageZoom
-        let inView = NSRect(x: v[0] * zoom, y: v[1] * zoom, width: v[2] * zoom, height: v[3] * zoom)
-        return window.convertToScreen(webView.convert(inView, to: nil))
+        guard let v = codeLinkPageBox(value) else { return nil }
+        return webView.screenRect(ofPage: NSRect(x: v[0], y: v[1], width: v[2], height: v[3]))
     }
 
     /// A page finished loading: the HUD gives it back what is kept for it (see Reading.swift).

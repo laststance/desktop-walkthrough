@@ -607,7 +607,7 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     expect(afterTheSecondary).toEqual([{ type: 'drag', active: true }])
     expect(dragMessages(page)).toEqual([
       { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'up', selected: false },
+      { type: 'drag', active: false, reason: 'up', selected: false, x: 200, y: 50, text: '' },
     ])
   })
 
@@ -685,7 +685,7 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     // Assert
     expect(dragMessages(page)).toEqual([
       { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'up', selected: true },
+      { type: 'drag', active: false, reason: 'up', selected: true, x: 60, y: 50, text: 'three' },
       { type: 'drag', active: true },
       { type: 'drag', active: false, reason: 'blur', selected: false },
     ])
@@ -746,7 +746,54 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     // Assert
     expect(dragMessages(page)).toEqual([
       { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'up', selected: true },
+      { type: 'drag', active: false, reason: 'up', selected: true, x: 200, y: 140, text: 'three' },
+    ])
+  })
+
+  // Value: protects=issue 12, decision from the review of the pull request: the HUD decides whether a
+  // release outside the preview keeps its selection from where the button was let go, not from where the
+  // pointer is when the message arrives, and gives the selection Command-C with the text the release left,
+  // not 60 ms later with the page's own selection report; fails_when=the end of a release lacks its place
+  // (`x`, `y`, the mouseup's) or its text, or another end (blur, redraw, a lost release) carries a place
+  // the HUD would take for a release's; why_new=the cases above read only whether text is selected;
+  // seam=none: the page's own listeners, `dwCode` and `dwEndDrag`; no_claim=what the HUD makes of the
+  // place (hud-unit U103 and U104, hud-preview-check W41)
+  test('the end of a release says where the button was let go and the text it left; a blur, a redraw and a lost release say no place', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+    const press = () =>
+      mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+        button: 0,
+        buttons: 1,
+        clientX: 200,
+        clientY: 50,
+      })
+
+    // Act: a release 100 px left of the view with the code cell's text selected; then a drag ended by a
+    // blur, one ended by another file drawn, and one ended by the HUD as a lost release
+    press()
+    window.getSelection()?.selectAllChildren(find('.row[data-line="3"] .code'))
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: -100, clientY: 47 })
+    window.getSelection()?.removeAllRanges()
+    press()
+    window.dispatchEvent(new Event('blur'))
+    press()
+    page.dwCode(file({ id: 2 }))
+    press()
+    page.dwEndDrag('nobutton')
+
+    // Assert
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'up', selected: true, x: -100, y: 47, text: 'three' },
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'blur', selected: false },
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'redraw', selected: false },
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'nobutton', selected: false },
     ])
   })
 

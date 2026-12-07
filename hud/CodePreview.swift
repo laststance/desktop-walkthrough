@@ -147,6 +147,20 @@ final class CodeHeaderControl: HoverCursorView {
     }
 }
 
+/// A release that ended a selection drag in a preview's page, as the page's end message says it.
+///
+/// Why it exists: the HUD decides from the release itself, not from the pointer and the selection
+/// report when the message arrives (issue 12, decision from the review of the pull request). Made by
+/// {@link CodePreviewPanel} from the message; read by {@link CodePreviews}.
+struct CodePreviewRelease {
+    /// True when text was selected at the release.
+    let selected: Bool
+    /// Where the button was let go, on screen; nil when the message held no place a page can hold.
+    let place: NSPoint?
+    /// The text the release left selected; nil when the message held no text.
+    let text: String?
+}
+
 /// One code preview: a file's code in a small panel, opened at the lines its link names.
 ///
 /// Why it exists: a page of the explainer names code by a link to its lines, and reading those lines
@@ -219,8 +233,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     var onDragged: ((CodePreviewPanel) -> Void)?
     /// The path was pressed: the link to open.
     var onOpen: ((CodeLink) -> Void)?
-    /// A selection drag in the code ended with the release of the button; true when text is selected then.
-    var onRelease: ((CodePreviewPanel, Bool) -> Void)?
+    /// A selection drag in the code ended with the release of the button: what the page says of it.
+    var onRelease: ((CodePreviewPanel, CodePreviewRelease) -> Void)?
     /// The copy button was pressed: puts the text on the clipboard and says whether that worked.
     var onCopy: ((String) -> Bool)?
     /// Says a line to VoiceOver.
@@ -600,7 +614,10 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             isDragging = content != nil && (body["active"] as? Bool) == true
             // Only a release ends a drag the way a reader lets go of a selection; a blur, a redraw or a lost release does not
             guard wasDragging, !isDragging, body["reason"] as? String == "up" else { return }
-            onRelease?(self, (body["selected"] as? Bool) == true)
+            // Where the button was let go, on screen; a place no page can hold is none (the HUD then reads the pointer)
+            let place = codePreviewReleasePlace(x: body["x"], y: body["y"])
+                .flatMap { webView.screenRect(ofPage: NSRect(origin: $0, size: .zero))?.origin }
+            onRelease?(self, CodePreviewRelease(selected: (body["selected"] as? Bool) == true, place: place, text: body["text"] as? String))
         case "shown":
             guard content != nil, (body["id"] as? NSNumber)?.intValue == requestID else { return }
             reveal(requestID)
@@ -898,7 +915,7 @@ final class CodePreviews {
             // Rebuilt from the link's parts: never the text the page handed over
             if let url = URL(string: link.url) { self?.open(url) }
         }
-        panel.onRelease = { [weak self] panel, selected in self?.released(panel, selected: selected) }
+        panel.onRelease = { [weak self] panel, release in self?.released(panel, release) }
         panel.onCopy = { [weak self] text in self?.copyToClipboard(text) ?? false }
         panel.onAnnounce = { [weak self] line in self?.announce(line) }
         panel.selection.onChange = { [weak self] in self?.onSelectionChange?() }
@@ -923,12 +940,18 @@ final class CodePreviews {
     /// with text selected ({@link pinsOnRelease}), the preview that follows the pointer is pinned, and
     /// the selection owns Command-C for 10 s with the pointer where it is, in a pinned preview too
     /// ({@link PageSelection.ownCopyAfterRelease}). A release inside, or with nothing selected, changes nothing.
+    /// Inside or outside is where the button was let go, as the page says, and the text the release
+    /// left is the selection's at once, before the page's own report of it 60 ms later.
     ///
-    /// @param selected - True when the page had text selected at the release.
-    private func released(_ panel: CodePreviewPanel, selected: Bool) {
-        guard pinsOnRelease(inside: panel.panel.frame.contains(pointer()), selectionEmpty: !selected) else { return }
+    /// @param release - What the page's end message says of the release.
+    private func released(_ panel: CodePreviewPanel, _ release: CodePreviewRelease) {
+        // Where the button was let go; the pointer only when the page gave no place it can hold
+        let place = release.place ?? pointer()
+        guard pinsOnRelease(inside: panel.panel.frame.contains(place), selectionEmpty: !release.selected) else { return }
         // The preview that follows the pointer is kept; a pinned one stays as it is
         if unpinned === panel { pin(panel) }
+        // The text the release left: Command-C can copy it before the page's own report of the selection
+        if let text = release.text, !text.isEmpty { panel.selection.update(text: text) }
         // Copying is why the selection is kept: Command-C reaches it before the pointer is back on the preview
         panel.selection.ownCopyAfterRelease()
     }
