@@ -3,7 +3,8 @@
   Page of the Code preview: the code a link on an Explainer page points at, in a panel of its own beside
   the Explainer. `dw` copies it to <state>/explain/code.html; the HUD's panel loads it once and draws one
   file at a time with `window.dwCode(...)` (described above that function), and takes `{type: 'shown'}`
-  messages from it. Libraries come from <state>/explain/vendor, like the pages and the note.
+  messages from it, and `{type: 'drag'}` messages while a selection is dragged in the code (described
+  above `startDrag`). Libraries come from <state>/explain/vendor, like the pages and the note.
 
   The HUD sizes the panel from numbers alone and never measures this page, so its layout is fixed:
   a row is 20 CSS px high, the rows sit between 6 px above and 6 px below them (N rows are N * 20 + 12 px
@@ -221,15 +222,43 @@ function rowsHtml(text, language, hljs) {
   return splitHighlighted(escapeText(source));
 }
 
+/** CSS px of the band along each edge of the code in which a selection drag scrolls the page. */
+const DRAG_BAND = 28;
+/** CSS px a frame where the band begins, at the edge, and at most (from 32 px past the edge on). */
+const DRAG_SLOWEST = 2;
+const DRAG_AT_EDGE = 20;
+const DRAG_FASTEST = 40;
+
 /**
  * How far the page scrolls in one frame while a selection is dragged near or past an edge of the code.
  *
+ * Why it exists: WebKit scrolls a selection drag only while the pointer is outside the view, and the
+ * number cells cover the first 40 px or so of it, so the code under them could not be reached without
+ * leaving the panel (issue 12). The page scrolls itself while the pointer is in a 28 px band along an
+ * edge of the code, and past it. Called by the page's drag loop once a frame.
+ *
+ * On each axis, `d` is how far the pointer is past the inner line of the band along an edge: 0 at
+ * 28 px inside the edge, 28 at the edge, more outside it. The speed toward that edge is
+ * `min(40, 2 + d * 18 / 28)` px a frame.
+ *
  * @param pointer - `{ x, y }`: the pointer, in CSS px of the view (it may lie outside it).
- * @param area - `{ left, top, right, bottom }`: the code in view.
- * @returns `{ dx, dy }`: CSS px to scroll in one frame. Nothing scrolls yet.
+ * @param area - `{ left, top, right, bottom }`: the code in view. `left` is the right edge of the number
+ *   cells, `top` is under the note row (if any) and the 6 px band, `bottom` is over the lower 6 px band.
+ * @returns `{ dx, dy }`: CSS px to scroll in one frame of 16.7 ms; 0 on an axis where the pointer is
+ *   more than 28 px inside both edges.
+ *
+ * @example
+ * dragScrollStep({ x: 380, y: 250 }, { left: 45, top: 6, right: 720, bottom: 500 }) // { dx: 0, dy: 0 }
+ * dragScrollStep({ x: 45, y: 500 }, { left: 45, top: 6, right: 720, bottom: 500 })  // { dx: -20, dy: 20 }
  */
 function dragScrollStep(pointer, area) {
-  return { dx: 0, dy: 0 };
+  /** The speed toward an edge for a pointer `d` px past the inner line of its band; 0 short of the line. */
+  const speed = d => (d < 0 ? 0 : Math.min(DRAG_FASTEST, DRAG_SLOWEST + d * (DRAG_AT_EDGE - DRAG_SLOWEST) / DRAG_BAND));
+  // Each axis is the pull of its far edge less the pull of its near one: only one pulls unless the area is under 56 px
+  return {
+    dx: speed(pointer.x - (area.right - DRAG_BAND)) - speed(area.left + DRAG_BAND - pointer.x),
+    dy: speed(pointer.y - (area.bottom - DRAG_BAND)) - speed(area.top + DRAG_BAND - pointer.y),
+  };
 }
 </script>
 <!-- code preview: rules end -->
@@ -242,6 +271,130 @@ function dragScrollStep(pointer, area) {
   const rows = document.getElementById('rows');
   /** The rows the panel is sized for, as the last call said: the page opens with the first of them at the top. */
   let open = [1, 1];
+  /** CSS px of the empty bands over the first row and under the last row of the view. */
+  const BAND = 6;
+  /** One frame at 60 Hz, in ms: the speeds of dragScrollStep are per such frame. */
+  const FRAME_MS = 1000 / 60;
+  /** The most frames one step of a drag stands for: after a pause in painting the page does not jump. */
+  const MOST_FRAMES = 4;
+  /**
+   * The selection drag that runs, or null: where the pointer is, in CSS px of the view, and the time of
+   * the drag's last frame (null before its first).
+   */
+  let drag = null;
+  /** True while the next frame of the drag loop is asked for: one loop runs at a time. */
+  let frameAsked = false;
+
+  /** The code in view, in CSS px of the view: right of the number cells, between the bands and under the note. */
+  function codeArea() {
+    const num = rows.querySelector('.num');
+    const top = (document.getElementById('note') ? ROW_HEIGHT : 0) + BAND;
+    // The number cells stick to the left, so their right edge is where the code starts in view
+    return { left: num ? num.getBoundingClientRect().right : 0, top, right: innerWidth, bottom: innerHeight - BAND };
+  }
+
+  /**
+   * Start a selection drag where the reader pressed, and tell the HUD.
+   *
+   * Why it exists: while a drag runs the page scrolls toward an edge the pointer is near or past
+   * ({@link dragScrollStep}), and the HUD keeps the preview that follows the pointer on screen while
+   * the button is held (issue 12). The page posts `{type: 'drag', active: true}` on the `dw` channel
+   * here, and `{type: 'drag', active: false, reason, selected}` when the drag ends ({@link endDrag}).
+   * Called for a primary press on a code cell.
+   *
+   * @param x - Where the press was, in CSS px of the view.
+   * @param y - The same, downwards.
+   */
+  function startDrag(x, y) {
+    drag = { x, y, lastFrame: null };
+    post({ type: 'drag', active: true });
+    askFrame();
+  }
+
+  /**
+   * End the selection drag that runs, and tell the HUD why and whether text is selected.
+   *
+   * `selected` is read now: the page's own selection report comes 60 ms later, and the HUD decides at
+   * the release whether the preview is pinned.
+   *
+   * @param reason - 'up' (the primary button was released), 'blur' (the window lost focus), 'redraw'
+   *   (dwCode drew another file) or 'nobutton' (a move with no primary button held: a lost release).
+   */
+  function endDrag(reason) {
+    if (drag === null) return;
+    drag = null;
+    const selection = getSelection();
+    post({ type: 'drag', active: false, reason, selected: selection !== null && String(selection) !== '' });
+  }
+
+  /** Ask for the next frame of the drag loop, unless it is asked for already. */
+  function askFrame() {
+    if (frameAsked || typeof requestAnimationFrame !== 'function') return;
+    frameAsked = true;
+    requestAnimationFrame(dragFrame);
+  }
+
+  /**
+   * Move the focus of the selection to the caret at a place of the view, the place held inside the code in view.
+   *
+   * Why it exists: WebKit extends a selection only as the pointer moves, so a page that scrolls under
+   * a pointer held still would leave the selection where it was. Called by {@link dragFrame} after each scroll.
+   */
+  function extendSelection(x, y, area) {
+    const selection = getSelection();
+    // caretRangeFromPoint is WebKit's; without it, or without a selection, the page leaves the selection as it is
+    if (typeof document.caretRangeFromPoint !== 'function' || selection === null || selection.rangeCount === 0) return;
+    const caret = document.caretRangeFromPoint(
+      Math.min(Math.max(x, area.left + 1), area.right - 1),
+      Math.min(Math.max(y, area.top + 1), area.bottom - 1),
+    );
+    if (caret !== null) selection.extend(caret.startContainer, caret.startOffset);
+  }
+
+  /**
+   * One frame of a selection drag: scroll toward the edge the pointer is near or past, and take the
+   * selection along. Called by requestAnimationFrame while a drag runs.
+   *
+   * @param now - The frame's time in ms: a step is scaled by the time since the drag's last frame.
+   */
+  function dragFrame(now) {
+    frameAsked = false;
+    if (drag === null) return;
+    const frames = drag.lastFrame === null ? 1 : Math.min(MOST_FRAMES, (now - drag.lastFrame) / FRAME_MS);
+    drag.lastFrame = now;
+    const area = codeArea();
+    const step = dragScrollStep({ x: drag.x, y: drag.y }, area);
+    // A frame with no step does nothing: WebKit extends the selection itself as the pointer moves
+    if (step.dx !== 0 || step.dy !== 0) {
+      const scroller = document.scrollingElement || document.documentElement;
+      // The browser clamps both to the scroll range
+      scroller.scrollLeft += step.dx * frames;
+      scroller.scrollTop += step.dy * frames;
+      extendSelection(drag.x, drag.y, area);
+    }
+    askFrame();
+  }
+
+  // A primary press on the code itself starts a selection drag: not one on a row number, the note or a
+  // notice, not one with another button, and not a Control-click (it opens the context menu)
+  document.addEventListener('mousedown', event => {
+    if (event.button !== 0 || event.ctrlKey || !(event.target instanceof Element) || event.target.closest('.code') === null) return;
+    startDrag(event.clientX, event.clientY);
+  });
+  document.addEventListener('mousemove', event => {
+    if (drag === null) return;
+    // No primary button held: its release never reached the page, and the drag is over
+    if ((event.buttons & 1) === 0) {
+      endDrag('nobutton');
+      return;
+    }
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+  });
+  document.addEventListener('mouseup', event => {
+    if (event.button === 0) endDrag('up');
+  });
+  window.addEventListener('blur', () => { endDrag('blur'); });
 
   /** `[a, b]` from two numbers, the smaller first, or null when the value is no such pair. */
   function range(value) {
@@ -311,9 +464,10 @@ function dragScrollStep(pointer, area) {
    * Draw one file (or a notice) in place of what the page showed, and open it at its linked rows.
    *
    * Why it exists: the HUD keeps one web view for each preview panel and reuses it for another link,
-   * so a call replaces everything. Called by the HUD's CodePreviewPanel when it shows a link. The page
-   * then posts `{type: 'shown', id}` on the `dw` channel (after drawing and scrolling), so the HUD
-   * can put the panel on screen. The HUD adds its own script that reports the selection.
+   * so a call replaces everything. Called by the HUD's CodePreviewPanel when it shows a link. A
+   * selection drag that runs ends first ({@link endDrag}, reason 'redraw'). The page then posts
+   * `{type: 'shown', id}` on the `dw` channel (after drawing and scrolling), so the HUD can put the
+   * panel on screen. The HUD adds its own script that reports the selection.
    *
    * @param request.id - Number echoed back in `shown`.
    * @param request.path - The file's path in its repository; its extension picks the grammar.
@@ -329,6 +483,7 @@ function dragScrollStep(pointer, area) {
    */
   window.dwCode = request => {
     const { id, path, text, lines, open: openRows, notice, note } = request || {};
+    endDrag('redraw');
     open = range(openRows) || [1, 1];
     document.title = path == null ? '' : String(path);
     if (Array.isArray(notice)) drawNotice(notice);

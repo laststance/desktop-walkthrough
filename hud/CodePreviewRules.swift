@@ -360,12 +360,19 @@ struct CodePreviewHover {
     /// @param unpinned - The frame and the link of the unpinned preview, when there is one. The frame
     ///   is null while that preview is not on screen yet.
     /// @param pinned - The links of the pinned previews.
-    /// @param held - True while a selection drag that began in the unpinned preview is still down.
-    ///   Not read yet.
+    /// @param held - True while a selection drag that began in the unpinned preview is still down (a
+    ///   primary press on a code cell, which its page reported). Nothing shows and nothing closes
+    ///   meanwhile: the reader drags the pointer out of the preview to make its code scroll (issue 12).
     /// @returns What to do now.
     mutating func step(now: TimeInterval, point: CGPoint, link: (CodeLink, CGRect)?,
                        unpinned: (CGRect, CodeLink)?, pinned: [CodeLink], held: Bool = false) -> CodePreviewStep {
         defer { lastPoint = point }
+        // A held drag: the rest and the link waited on are forgotten, and count again from the release
+        if held {
+            stillSince = nil
+            candidate = nil
+            return .none
+        }
         if let (onLink, anchor) = link {
             // Another link (or the same one again after the pointer left it): its wait starts over
             if candidate != onLink {

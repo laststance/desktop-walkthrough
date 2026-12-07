@@ -191,6 +191,9 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// True once its page has drawn {@link CodePreviewPanel.content}: until then the panel shows its header over an empty page.
     private(set) var isDrawn = false
     private(set) var isPinned = false
+    /// True from the page's `{type: "drag", active: true}` (a primary press on a code cell) to its end.
+    /// {@link CodePreviews.tick} reads it with the mouse buttons, so a lost end cannot hold a preview open.
+    private(set) var isDragging = false
     private var page = PageState.none
     /// Number of the content sent to the page last: the page answers with it, and an answer for an older one is dropped.
     private var requestID = 0
@@ -355,6 +358,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     ///   that follows a link); false to stay where it is among the windows (a notice whose code arrived).
     func present(_ content: CodePreviewContent, at frame: NSRect, forward: Bool) {
         self.content = content
+        // A drag in the file shown before ends with it (the page says so too, for the redraw)
+        isDragging = false
         selection.reset()
         pathControl.text = content.link.path
         pathControl.toolTip = "GitHub で開く：\(content.link.owner)/\(content.link.repo) @ \(content.link.ref.prefix(12))"
@@ -424,6 +429,7 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         // An answer of the page that is still on its way belongs to nothing now
         requestID += 1
         isDrawn = false
+        isDragging = false
         setPinned(false)
         selection.reset()
         panel.orderOut(nil)
@@ -487,6 +493,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// The page's process ended: the page loads again and draws what the panel shows.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         page = .none
+        // The page that reported the drag is gone and will never report its end
+        isDragging = false
         if content != nil { send() }
     }
 
@@ -496,12 +504,16 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         if content != nil { onClose?(self) }
     }
 
-    /// The page reports that it has drawn a file (`{type: "shown", id}`) and what is selected in it.
+    /// The page reports that it has drawn a file (`{type: "shown", id}`), what is selected in it, and
+    /// when a selection drag in its code starts and ends (`{type: "drag", active, …}`).
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "selection":
             selection.update(text: body["text"] as? String ?? "")
+        case "drag":
+            // What the page says is data: anything but a true `active` ends the drag
+            isDragging = content != nil && (body["active"] as? Bool) == true
         case "shown":
             guard content != nil, (body["id"] as? NSNumber)?.intValue == requestID else { return }
             reveal(requestID)
@@ -531,7 +543,7 @@ final class CodePreviews {
     ///
     /// Why it is a property: the preview check replaces it, as it replaces {@link CodePreviews.pointer},
     /// so that a selection drag it hands the web view holds the button without the user's mouse.
-    /// Not read yet.
+    /// Read by {@link CodePreviews.tick} beside the page's own report of a drag.
     var buttons: () -> Int = { NSEvent.pressedMouseButtons }
     /// Opens a link in the browser. A property so that a check opens nothing.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
@@ -593,7 +605,10 @@ final class CodePreviews {
             return
         }
         let following = unpinned.flatMap { panel in panel.link.map { (panel.panel.frame, $0) } }
-        switch hover.step(now: clock(), point: pointer(), link: link, unpinned: following, pinned: pinned.compactMap(\.link)) {
+        // A selection drag in the unpinned preview, as its page reported it, while the primary button is
+        // still down: a lost end of the drag cannot hold the preview open once the button is up
+        let held = unpinned?.isDragging == true && buttons() & 1 == 1
+        switch hover.step(now: clock(), point: pointer(), link: link, unpinned: following, pinned: pinned.compactMap(\.link), held: held) {
         case .none: break
         case let .show(link, anchor): show(link, anchor: anchor)
         case .closeUnpinned: closeUnpinned()
