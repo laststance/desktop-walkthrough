@@ -465,7 +465,8 @@ function dragScrollStep(pointer, area) {
    *
    * Why it exists: the HUD keeps one web view for each preview panel and reuses it for another link,
    * so a call replaces everything. Called by the HUD's CodePreviewPanel when it shows a link. A
-   * selection drag that runs ends first ({@link endDrag}, reason 'redraw'). The page then posts
+   * selection drag that runs ends first ({@link endDrag}, reason 'redraw'), and nothing is selected
+   * in what the call draws. The page then posts
    * `{type: 'shown', id}` on the `dw` channel (after drawing and scrolling), so the HUD can put the
    * panel on screen. The HUD adds its own script that reports the selection.
    *
@@ -489,6 +490,11 @@ function dragScrollStep(pointer, area) {
     if (Array.isArray(notice)) drawNotice(notice);
     else drawCode(path == null ? '' : String(path), text == null ? '' : String(text), range(lines));
     drawNote(note);
+    // Nothing selected in what is now shown. The web view is reused for the next file, and WebKit keeps
+    // a selection whose rows were replaced; the HUD forgets the selection when it shows a file (present),
+    // and a release in the page reads the selection to decide whether the preview is pinned
+    const selection = getSelection();
+    if (selection !== null) selection.removeAllRanges();
     scrollToOpen();
     post({ type: 'shown', id });
     // A web view that is not on screen yet may lay out late: the same scroll once more at the next frame

@@ -343,6 +343,39 @@ describe('a call replaces what the page showed', () => {
   })
 })
 
+describe('a preview shown again starts with nothing selected', () => {
+  // Value: protects=issue 12, design decision 1: the panel's web view is reused for the next file, and a
+  // release in it reads the page's selection to decide whether the preview is pinned; a selection left
+  // from the file shown before would pin a preview whose reader selected nothing (on screen, W25 failed
+  // so); fails_when=dwCode leaves a selection of the earlier file in place, for the same file shown again
+  // or for another one; no_claim=WebKit's own way with a selection whose rows are replaced (it kept the
+  // text selected, seen on screen); jsdom moves a range out of removed nodes as the DOM standard says, so
+  // the spec selects the whole document, as Command-A does, whose ends lie outside the rows. The page
+  // clears the selection with removeAllRanges: no range is left (rangeCount 0)
+  test('text selected in a file is no longer selected once dwCode shows that file again, or another', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+    window.getSelection()?.selectAllChildren(document.body)
+    const selectedBefore = String(window.getSelection())
+
+    // Act: the same file again; then, with text selected once more, another file
+    page.dwCode(file({ id: 2 }))
+    const afterSameFile = [String(window.getSelection()), window.getSelection()?.rangeCount]
+    window.getSelection()?.selectAllChildren(document.body)
+    page.dwCode(file({ id: 3, path: 'lib/Parser.php', text: 'x\ny\n' }))
+    const afterAnotherFile = [String(window.getSelection()), window.getSelection()?.rangeCount]
+
+    // Assert
+    expect(selectedBefore).not.toBe('')
+    expect([afterSameFile, afterAnotherFile]).toEqual([
+      ['', 0],
+      ['', 0],
+    ])
+  })
+})
+
 describe('file content is only ever text', () => {
   /** A file whose lines are markup that would run if it reached the page as HTML. */
   const HOSTILE = '<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n"><svg onload=alert(1)>\n'
