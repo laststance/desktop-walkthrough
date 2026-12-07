@@ -412,6 +412,27 @@ struct CodePreviewHover {
     }
 }
 
+/// Whether the release of a selection drag pins the preview that follows the pointer.
+///
+/// Why it exists: a reader who drags a selection out of the preview to make it scroll lets the button
+/// go outside it. That preview would close 0.4 s later and take the selection with it before
+/// Command-C could copy it, so such a release keeps the preview, as a press on its pin does (issue 12,
+/// design decision 1). Called by {@link CodePreviews} when the page reports that a drag ended with a
+/// release of the button (`reason: "up"`).
+///
+/// @param inside - True when the pointer is on the preview's frame at the release.
+/// @param selectionEmpty - True when nothing is selected in its page at the release.
+/// @returns True to pin: a release outside the preview with text selected.
+///
+/// @example
+/// ```swift
+/// pinsOnRelease(inside: false, selectionEmpty: false) // true
+/// pinsOnRelease(inside: true, selectionEmpty: false)  // false: the reader is still on the preview
+/// ```
+func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
+    !inside && !selectionEmpty
+}
+
 // MARK: rows, size and place
 
 /// The measures of a preview: its header in points, its page in CSS pixels (explainer/code.html).

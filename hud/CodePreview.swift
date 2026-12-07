@@ -210,6 +210,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     var onDragged: ((CodePreviewPanel) -> Void)?
     /// The path was pressed: the link to open.
     var onOpen: ((CodeLink) -> Void)?
+    /// A selection drag in the code ended with the release of the button; true when text is selected then.
+    var onRelease: ((CodePreviewPanel, Bool) -> Void)?
 
     var link: CodeLink? { content?.link }
     /// The header's texts, as the reader sees them.
@@ -513,7 +515,11 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             selection.update(text: body["text"] as? String ?? "")
         case "drag":
             // What the page says is data: anything but a true `active` ends the drag
+            let wasDragging = isDragging
             isDragging = content != nil && (body["active"] as? Bool) == true
+            // Only a release ends a drag the way a reader lets go of a selection; a blur or a redraw does not
+            guard wasDragging, !isDragging, body["reason"] as? String == "up" else { return }
+            onRelease?(self, (body["selected"] as? Bool) == true)
         case "shown":
             guard content != nil, (body["id"] as? NSNumber)?.intValue == requestID else { return }
             reveal(requestID)
@@ -765,6 +771,7 @@ final class CodePreviews {
             // Rebuilt from the link's parts: never the text the page handed over
             if let url = URL(string: link.url) { self?.open(url) }
         }
+        panel.onRelease = { [weak self] panel, selected in self?.released(panel, selected: selected) }
         panel.selection.onChange = { [weak self] in self?.onSelectionChange?() }
         panels.append(panel)
         return panel
@@ -779,6 +786,15 @@ final class CodePreviews {
         panel.setPinned(false)
         unpinned = panel
         hearClicks()
+    }
+
+    /// A selection drag in a preview ended with the release of the button: let go outside the preview
+    /// that follows the pointer with text selected, it is pinned ({@link pinsOnRelease}).
+    ///
+    /// @param selected - True when the page had text selected at the release.
+    private func released(_ panel: CodePreviewPanel, selected: Bool) {
+        guard unpinned === panel, pinsOnRelease(inside: panel.panel.frame.contains(pointer()), selectionEmpty: !selected) else { return }
+        pin(panel)
     }
 
     /// Keep the preview that follows the pointer: it stays until its ✕ is pressed.

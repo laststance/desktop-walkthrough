@@ -1,8 +1,8 @@
 // Unit tests of hud/CodePreviewRules.swift: which link is a code link and what it opens (U26 to U29),
 // what dw kept for it (U30 to U33), when a preview shows and goes (U34 to U45), which rows it opens on
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
-// pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70) and
-// a selection drag held in a preview (U78 to U81).
+// pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
+// selection drag held in a preview (U78 to U81) and whether its release pins the preview (U82 and U83).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1028,5 +1028,35 @@ func codePreviewHoldTests(_ report: TestReport) {
         // Assert
         expect.equal(steps, [.none, .show(boardLink, anchor: CGRect(x: 1100, y: 600, width: 180, height: 18)), .none, .none, .closeUnpinned],
                      "what each tick asked for")
+    }
+}
+
+/// U82 and U83: whether the release of a selection drag pins the preview.
+func codePreviewReleaseTests(_ report: TestReport) {
+    // Value: protects=issue 12, design decision 1: a selection dragged out of the preview and let go there is
+    //   kept: the preview is pinned, so the selection is still there for Command-C;
+    //   fails_when=a release outside with text selected leaves the preview to close 0.4 s later, selection and all;
+    //   no_claim=that the HUD asks the rule at the release only, with the page's `selected` (hud-preview-check W24)
+    report.test("U82", "a selection drag let go outside the preview with code selected pins the preview") { expect in
+        // Arrange: the release 100 pt left of the preview, with text selected
+        let inside = false, selectionEmpty = false
+        // Act
+        let pins = pinsOnRelease(inside: inside, selectionEmpty: selectionEmpty)
+        // Assert
+        expect.equal(pins, true, "the preview is pinned")
+    }
+
+    // Value: protects=issue 12, design decision 1: only that release pins; a release on the preview changes
+    //   nothing, and a press that selected nothing does not keep a preview the reader did not ask to keep;
+    //   fails_when=every release pins (a click in a preview would pin it), or a release outside with nothing
+    //   selected pins;
+    //   no_claim=that the preview then closes 0.4 s after the release (U80, hud-preview-check W25)
+    report.test("U83", "a release on the preview, or outside it with nothing selected, does not pin the preview") { expect in
+        // Arrange: on the preview with text selected, on it with none, and outside it with none
+        let releases = [(inside: true, selectionEmpty: false), (inside: true, selectionEmpty: true), (inside: false, selectionEmpty: true)]
+        // Act
+        let pins = releases.map { pinsOnRelease(inside: $0.inside, selectionEmpty: $0.selectionEmpty) }
+        // Assert
+        expect.equal(pins, [false, false, false], "pinned: on the preview with code selected, on it with none, outside with none")
     }
 }
