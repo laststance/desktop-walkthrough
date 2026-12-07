@@ -1,6 +1,7 @@
 // The W assertions of a selection dragged in a code preview (issue 12): the code scrolls while the
-// selection is dragged toward an edge, the preview stays while the drag is held outside it, and a drag
-// whose release never reached the page ends 0.3 s after the button is up.
+// selection is dragged toward an edge, the preview stays while the drag is held outside it, the
+// selection let go outside it owns Command-C for a while, and a drag whose release never reached the
+// page ends 0.3 s after the button is up.
 // There is no driver of the real pointer: the cases hand the preview's web view mouse events they
 // build, as AppKit hands it the pointer's (mouseDown, mouseDragged, mouseUp), and hold the button
 // for the previews (`CodePreviews.buttons`) and for WebKit (`NSEvent.pressedMouseButtons`, below).
@@ -250,6 +251,93 @@ extension PreviewCheck {
             expect.equal(unpinned, true, "the preview still follows the pointer after the release")
             expect.equal(justBefore, true, "it is on screen 0.39 s after the release")
             expect.equal(gone, true, "it is gone 0.50 s after the release")
+        }
+    }
+
+    /// Show the preview of Board.tsx#L289-L307, drag a selection from row 301 to 100 pt left of the preview
+    /// and let it go there, the pointer left there. Command-C looks for the check's pointer in that
+    /// preview from here on, never the user's: the case gives it back with {@link giveBackThePointer}.
+    ///
+    /// @returns The preview, pinned by the release; nil when it did not show, its page gave no place for
+    ///   row 301, or the release pinned nothing within 3 s.
+    private func dragOutAndLetGo() -> CodePreviewPanel? {
+        guard let panel = hover(Fixture.board), let start = place(row: 301, x: -60, in: panel) else { return nil }
+        panel.selection.pointer = { [unowned self] in self.point }
+        let outside = NSPoint(x: -100, y: start.y)
+        leave(to: panel.panel.convertPoint(toScreen: start))
+        drag(from: start, to: outside, in: panel)
+        leave(to: panel.panel.convertPoint(toScreen: outside))
+        release(at: outside, in: panel)
+        return reach { panel.isPinned } ? panel : nil
+    }
+
+    /// Command-C of a preview looks for the user's pointer again, as the HUD ships.
+    private func giveBackThePointer(_ panel: CodePreviewPanel?) {
+        panel?.selection.pointer = { NSEvent.mouseLocation }
+    }
+
+    /// Whether Command-C copies a preview's selection now, and whether the HUD has taken the key for it,
+    /// once the HUD's fast timer has run.
+    private func copyState(of panel: CodePreviewPanel) -> [Bool] {
+        letTicksRun()
+        return [panel.selection.canCopy, hud.copyHotKey.isEnabled]
+    }
+
+    func ownsCommandCAfterARelease() {
+        // Value: protects=issue 12, design decision 1: copying is why a preview is kept when a selection dragged out of
+        //   it is let go outside it, so right after that release Command-C copies the selection though the pointer is
+        //   not on the preview, and the HUD takes the key for it; a click anywhere, or 10 s, ends that; with the
+        //   pointer back on the preview Command-C copies as before;
+        //   fails_when=Command-C needs the pointer on the preview right after the release (it goes to the app in
+        //   front), the selection keeps Command-C after a click elsewhere or from 10 s on, or the HUD's hot key does
+        //   not follow;
+        //   why_new=W24 pins such a preview but never asks what Command-C does then;
+        //   seam=PageSelection.pointer, the check's held pointer for this preview; PageSelection.clock, the previews'
+        //   clock, held by the check; the HUD's Command-C moved to Control-Option-Command-F19 (hold), so the scratch
+        //   HUD takes no key a person presses;
+        //   no_claim=the key press and the clipboard (PageSelection.copy); that the HUD's watcher hears a real click
+        //   (the case reports one to the selection as the watcher does); that a copy or another file ends the
+        //   ownership
+        report.test("W33", "after a selection drag let go 100 pt left of the preview, Command-C copies it with the pointer still there, until a click elsewhere or 10 s later; with the pointer back on the preview it copies as before") { expect in
+            // Arrange: a selection dragged from row 301 to 100 pt left of the preview, and let go there
+            startOver()
+            guard let first = dragOutAndLetGo() else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307 pinned by the release, or its page gave no place for row 301", expected: "the preview, pinned")
+                startOver()
+                return
+            }
+            // Act: the page reports its selection 60 ms after it last changed; then a click elsewhere, which the
+            // HUD's watcher of clicks reports to every selection
+            let firstSelected = reach { first.selection.canCopy }
+            let afterRelease = copyState(of: first)
+            first.selection.clicked(inside: false)
+            let afterClick = copyState(of: first)
+            giveBackThePointer(first)
+            // Arrange: the same release again
+            startOver()
+            guard let second = dragOutAndLetGo() else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307 pinned by the second release", expected: "the preview, pinned")
+                startOver()
+                return
+            }
+            let secondSelected = reach { second.selection.canCopy }
+            // Act: 9.9 s and 10 s after the release on the previews' clock, the pointer still outside; then the
+            // pointer back on the preview
+            advance(9.9)
+            let before10 = copyState(of: second)
+            advance(0.1)
+            let at10 = copyState(of: second)
+            leave(to: NSPoint(x: second.panel.frame.midX, y: second.panel.frame.midY))
+            let onThePreview = copyState(of: second)
+            giveBackThePointer(second)
+            startOver()
+            // Assert
+            expect.equal([firstSelected, secondSelected], [true, true], "Command-C copies the selection within 3 s of each release, the pointer outside")
+            expect.equal(afterRelease, [true, true], "Command-C copies the selection, and the HUD takes the key, after the first release")
+            expect.equal(afterClick, [false, false], "the same after a click elsewhere")
+            expect.equal(before10, [true, true], "the same 9.9 s after the second release")
+            expect.equal(at10, [false, false], "the same 10 s after it")
+            expect.equal(onThePreview, [true, true], "the same with the pointer back on the preview")
         }
     }
 

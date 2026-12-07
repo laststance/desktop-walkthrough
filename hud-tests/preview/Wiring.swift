@@ -4,6 +4,7 @@
 // the explainer's page and the previews; every amount of time below is a step of the check's clock,
 // taken by the HUD's own fast timer. No capture and no permission.
 import AppKit
+import Carbon.HIToolbox
 import WebKit
 
 /// One run of the preview check: the HUD under test, the pointer and the clock the check holds for it.
@@ -46,7 +47,8 @@ final class PreviewCheck {
         self.wantsCaptures = wantsCaptures
     }
 
-    /// Take the previews' pointer, clock and mouse buttons, open no link, hear no click of the user's, and say nothing to VoiceOver.
+    /// Take the previews' pointer, clock and mouse buttons, move Command-C to keys no app uses, open no
+    /// link, hear no click of the user's, and say nothing to VoiceOver.
     func hold() {
         point = emptyDesktop
         previews.pointer = { [unowned self] in self.readPointer() }
@@ -56,6 +58,11 @@ final class PreviewCheck {
         previews.open = { [unowned self] in self.opened.append($0) }
         previews.hearsClicks = false
         hud.speak = { _ in }
+        // A selection the cases make can take Command-C from every app (HUD.updateCopyHotKey): the scratch HUD
+        // takes Control-Option-Command-F19 in its place, which nobody presses, and a case can still read it.
+        // A click of the user's would end a selection's ownership of it (PageSelection.clicked): not heard either
+        hud.copyHotKey.setKeys(keyCode: kVK_F19, modifiers: controlKey | optionKey | cmdKey)
+        hud.copyClickWatcher.stop()
     }
 
     private func readPointer() -> NSPoint {
@@ -93,6 +100,7 @@ final class PreviewCheck {
         selectsWhileItScrolls()
         staysWhileADragIsHeldOutside()
         closesAfterAReleaseWithNothingSelected()
+        ownsCommandCAfterARelease()
         endsADragWhoseReleaseIsLost()
         copiesWithItsButton()
         // Last: it clears the explainer's pages and writes them back

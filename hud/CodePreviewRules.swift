@@ -318,6 +318,9 @@ enum CodePreviewTiming {
     /// Seconds the primary button is up while a page still reports a selection drag before the HUD ends
     /// that drag: its release never reached the page ({@link dragReleaseLost}).
     static let lostRelease = 0.3
+    /// Seconds after a selection drag let go outside its preview during which that selection owns
+    /// Command-C without the pointer on the preview ({@link ownsCopyAfterRelease}).
+    static let copyAfterRelease = 10.0
 
     /// Whole milliseconds between two readings of the clock.
     ///
@@ -458,6 +461,30 @@ func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
 /// ```
 func dragReleaseLost(buttonUpSince: TimeInterval, now: TimeInterval) -> Bool {
     CodePreviewTiming.milliseconds(from: buttonUpSince, to: now) >= Int(CodePreviewTiming.lostRelease * 1000)
+}
+
+/// Whether a selection let go outside its code preview still owns Command-C, with the pointer off the preview.
+///
+/// Why it exists: a release outside the preview with code selected pins the preview so that the
+/// selection can be copied ({@link pinsOnRelease}), but Command-C goes to the HUD only while the
+/// pointer is on the panel ({@link PageSelection.canCopy}), and right after such a release it is not:
+/// Command-C went to the app in front. For 10 s after the release the selection owns the key wherever
+/// the pointer is; a click anywhere, another file and a copy end that sooner ({@link PageSelection}).
+/// Called by {@link PageSelection.canCopy}, and on the previews' tick to end the ownership.
+///
+/// @param releasedAt - When the release pinned the preview, on the previews' clock; nil when no such
+///   release makes the selection own Command-C (none happened, or something ended that).
+/// @param now - The previews' clock now.
+/// @returns True from the release until 10 s after it.
+///
+/// @example
+/// ```swift
+/// ownsCopyAfterRelease(releasedAt: 100.0, now: 109.99) // true
+/// ownsCopyAfterRelease(releasedAt: 100.0, now: 110.0)  // false
+/// ```
+func ownsCopyAfterRelease(releasedAt: TimeInterval?, now: TimeInterval) -> Bool {
+    guard let releasedAt else { return false }
+    return CodePreviewTiming.milliseconds(from: releasedAt, to: now) < Int(CodePreviewTiming.copyAfterRelease * 1000)
 }
 
 // MARK: copying

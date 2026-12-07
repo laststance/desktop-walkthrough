@@ -3,8 +3,9 @@
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
 // pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
 // selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), when
-// one whose release never reached the page is over (U98 and U99), and what the copy button copies (U84 to
-// U90, U96, U97), says it copies (U91 to U93) and shows after a press (U94, U95).
+// one whose release never reached the page is over (U98 and U99), how long a selection let go outside it
+// owns Command-C (U100 and U101), and what the copy button copies (U84 to U90, U96, U97), says it copies
+// (U91 to U93) and shows after a press (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1060,6 +1061,37 @@ func codePreviewReleaseTests(_ report: TestReport) {
         let pins = releases.map { pinsOnRelease(inside: $0.inside, selectionEmpty: $0.selectionEmpty) }
         // Assert
         expect.equal(pins, [false, false, false], "pinned: on the preview with code selected, on it with none, outside with none")
+    }
+}
+
+/// U100 and U101: how long a selection let go outside its preview owns Command-C.
+func codePreviewCopyAfterReleaseTests(_ report: TestReport) {
+    // Value: protects=issue 12, design decision 1: copying is why a preview is kept when a selection dragged out of
+    //   it is let go outside it, so Command-C copies that selection for 10 s after the release though the pointer
+    //   is not on the preview;
+    //   fails_when=Command-C needs the pointer on the preview right after such a release (it goes to the app in
+    //   front), or the ownership ends before 10 s, or lasts past them;
+    //   no_claim=that a click, another file or a copy ends it sooner (PageSelection, hud-preview-check W33)
+    report.test("U100", "a selection let go outside its preview owns Command-C from the release until 10 seconds later") { expect in
+        // Arrange: the release at 100.0
+        let releasedAt: TimeInterval? = 100.0
+        // Act: at once, 9.99 s later, 10 s later and 60 s later
+        let owns = [100.0, 109.99, 110.0, 160.0].map { ownsCopyAfterRelease(releasedAt: releasedAt, now: $0) }
+        // Assert
+        expect.equal(owns, [true, true, false, false], "owns Command-C: at once, after 9.99 s, after 10 s, after 60 s")
+    }
+
+    // Value: protects=a selection that no release outside kept (one in a preview the pointer is on, one ended by a
+    //   click, a copy or another file) owns Command-C only with the pointer on its panel, as before;
+    //   fails_when=any selection owns Command-C wherever the pointer is, so the key is taken from the app in front;
+    //   no_claim=the pointer's own rule (PageSelection.canCopy)
+    report.test("U101", "a selection that no release outside its preview kept does not own Command-C without the pointer") { expect in
+        // Arrange
+        let releasedAt: TimeInterval? = nil
+        // Act
+        let owns = [0.0, 100.0].map { ownsCopyAfterRelease(releasedAt: releasedAt, now: $0) }
+        // Assert
+        expect.equal(owns, [false, false], "owns Command-C, at two times")
     }
 }
 

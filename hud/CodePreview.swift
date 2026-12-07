@@ -683,8 +683,11 @@ final class CodePreviews {
     }
 
     /// One step of the fast timer: show the code of the link the pointer rests on, close the preview it
-    /// left, and end a selection drag whose release never reached its page.
+    /// left, end a selection drag whose release never reached its page, and end a selection's
+    /// ownership of Command-C 10 s after the release that gave it.
     func tick() {
+        // A selection let go outside its preview owns Command-C for 10 s: the HUD hears when they are over
+        for panel in panels { panel.selection.expireCopyAfterRelease() }
         endLostDrags()
         guard settings.isOn("explain.codePreview") else { return }
         // While the surfaces are out of sight nothing shows and nothing closes; the waits start over afterwards
@@ -875,6 +878,8 @@ final class CodePreviews {
         panel.onCopy = { [weak self] text in self?.copyToClipboard(text) ?? false }
         panel.onAnnounce = { [weak self] line in self?.announce(line) }
         panel.selection.onChange = { [weak self] in self?.onSelectionChange?() }
+        // A selection's ownership of Command-C after a release is timed on the previews' clock, which the check holds
+        panel.selection.clock = { [weak self] in self?.clock() ?? ProcessInfo.processInfo.systemUptime }
         panels.append(panel)
         return panel
     }
@@ -891,12 +896,15 @@ final class CodePreviews {
     }
 
     /// A selection drag in a preview ended with the release of the button: let go outside the preview
-    /// that follows the pointer with text selected, it is pinned ({@link pinsOnRelease}).
+    /// that follows the pointer with text selected, it is pinned ({@link pinsOnRelease}), and its
+    /// selection owns Command-C for 10 s with the pointer where it is ({@link PageSelection.ownCopyAfterRelease}).
     ///
     /// @param selected - True when the page had text selected at the release.
     private func released(_ panel: CodePreviewPanel, selected: Bool) {
         guard unpinned === panel, pinsOnRelease(inside: panel.panel.frame.contains(pointer()), selectionEmpty: !selected) else { return }
         pin(panel)
+        // Copying is why the preview is kept: Command-C reaches its selection before the pointer is back on it
+        panel.selection.ownCopyAfterRelease()
     }
 
     /// Keep the preview that follows the pointer: it stays until its ✕ is pressed.

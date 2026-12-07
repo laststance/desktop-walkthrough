@@ -119,14 +119,15 @@ private let selectionReportScript = """
 })();
 """
 
-/// What is selected in the page of a reading surface (explainer, note), and Command-C for it.
+/// What is selected in the page of a reading surface (explainer, note, code preview), and Command-C for it.
 ///
 /// Why it exists: a reading panel never takes the keyboard ({@link ReadingPanel}), so Command-C goes
 /// to the app in front and never reaches the page; only the page's context menu could copy. The
 /// page reports its selection, and while that selection is what the reader is working with (their
-/// last click was in this panel and the pointer is on it), the HUD takes Command-C as a hot key and
-/// copies here ({@link HUD.updateCopyHotKey}). Created by the surface that owns the web view, which
-/// passes on the page's "selection" messages.
+/// last click was in this panel and the pointer is on it, or, in a code preview, they let a selection
+/// drag go outside it moments ago), the HUD takes Command-C as a hot key and copies here
+/// ({@link HUD.updateCopyHotKey}). Created by the surface that owns the web view, which passes on the
+/// page's "selection" messages.
 final class PageSelection {
     let panel: NSPanel
     private weak var webView: WKWebView?
@@ -135,8 +136,18 @@ final class PageSelection {
     /// False once the reader clicked anywhere else: the selection is still drawn, and Command-C
     /// belongs to the app they went to.
     private var isCurrent = false
+    /// When a selection drag let go outside a code preview pinned it, on {@link PageSelection.clock}: the
+    /// selection owns Command-C from then without the pointer on the panel ({@link ownsCopyAfterRelease}),
+    /// until a click anywhere, another page, a copy or 10 s. nil while no such release makes it own Command-C.
+    private var releasedAt: TimeInterval?
     /// Called when {@link PageSelection.canCopy} may have changed.
     var onChange: (() -> Void)?
+    /// Where the pointer is on screen. A property so that the preview check can say where it is for a
+    /// code preview's selection without the user's pointer (hud-tests/preview, W33).
+    var pointer: () -> NSPoint = { NSEvent.mouseLocation }
+    /// The clock {@link PageSelection.releasedAt} is read on, in seconds. A code preview's selection
+    /// reads the previews' own ({@link CodePreviews.clock}), which the preview check holds.
+    var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     /// Must be created before the web view loads its first page: the report script is added to pages loaded afterwards.
     init(panel: NSPanel, webView: WKWebView) {
@@ -147,10 +158,13 @@ final class PageSelection {
     }
 
     /// True while Command-C should copy from this page: text is selected, the reader's last click was
-    /// here, and the pointer is on the panel (not on a window lying over it).
+    /// here, and the pointer is on the panel (not on a window lying over it), or the selection still
+    /// owns Command-C after a selection drag let go outside the panel ({@link ownsCopyAfterRelease}).
     var canCopy: Bool {
         guard isCurrent, !text.isEmpty, panel.isVisible, panel.alphaValue > 0 else { return false }
-        return NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == panel.windowNumber
+        // Let go outside the panel moments ago: Command-C still means this selection, wherever the pointer is
+        if ownsCopyAfterRelease(releasedAt: releasedAt, now: clock()) { return true }
+        return NSWindow.windowNumber(at: pointer(), belowWindowWithWindowNumber: 0) == panel.windowNumber
     }
 
     /// The page reported its selection. Only the reader changes it, so it is theirs to copy now.
@@ -164,17 +178,43 @@ final class PageSelection {
     func reset() {
         text = ""
         isCurrent = false
+        releasedAt = nil
         onChange?()
     }
 
-    /// A click landed in this panel (the selection is being worked with) or anywhere else (it is left behind).
+    /// A click landed in this panel (the selection is being worked with) or anywhere else (it is left
+    /// behind). Either ends the selection's ownership of Command-C after a release: from here the
+    /// pointer decides.
     func clicked(inside: Bool) {
         isCurrent = inside
+        releasedAt = nil
         onChange?()
     }
 
-    /// Put the selection on the clipboard. Called for Command-C while {@link PageSelection.canCopy}.
+    /// A selection drag in this page was let go outside the panel and the panel was kept for it: the
+    /// selection owns Command-C for the next 10 s wherever the pointer is ({@link ownsCopyAfterRelease}).
+    /// Called by {@link CodePreviews} when such a release pins a code preview.
+    func ownCopyAfterRelease() {
+        releasedAt = clock()
+        onChange?()
+    }
+
+    /// End the selection's ownership of Command-C after a release once its 10 s are over, and say so.
+    /// Called on every tick of the previews ({@link CodePreviews.tick}).
+    func expireCopyAfterRelease() {
+        guard let since = releasedAt, !ownsCopyAfterRelease(releasedAt: since, now: clock()) else { return }
+        releasedAt = nil
+        onChange?()
+    }
+
+    /// Put the selection on the clipboard, and end its ownership of Command-C after a release. Called
+    /// for Command-C while {@link PageSelection.canCopy}.
     func copy() {
+        // A copy ends the ownership of Command-C after a release: the next Command-C goes where the pointer is
+        if releasedAt != nil {
+            releasedAt = nil
+            onChange?()
+        }
         guard !text.isEmpty, let webView else { return }
         let board = NSPasteboard.general
         let before = board.changeCount
@@ -211,8 +251,10 @@ extension HUD {
     /// Take Command-C from the other apps only while it would copy here.
     ///
     /// Why it exists: a registered hot key is swallowed whichever app has the keyboard, so it is on
-    /// only while a reading surface has a selection the reader is working with, under the pointer.
-    /// Called as the pointer moves (every 30 ms) and when a selection or a click changes the answer.
+    /// only while a reading surface has a selection the reader is working with, under the pointer or
+    /// let go outside a code preview moments ago. Called as the pointer moves (every 30 ms) and when a
+    /// selection, a click, or the start or end of a selection's ownership of Command-C after a release
+    /// changes the answer.
     func updateCopyHotKey() {
         copyHotKey.setEnabled(pageSelections.contains { $0.canCopy })
     }

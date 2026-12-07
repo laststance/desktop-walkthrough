@@ -10,8 +10,9 @@
 # the real HUD, whose pointer and clock the check holds. The W assertions read the HUD's own objects
 # and the previews' own pages; they need no permission.
 # It shows a second status bar, an explainer panel and code previews for about 40 s. It never
-# touches the HUD the user is watching: its state folder is a scratch one, it registers no
-# system-wide shortcut, it opens no link and it says nothing to VoiceOver. The user's own pointer
+# touches the HUD the user is watching: its state folder is a scratch one, it registers no shortcut
+# a person presses (the scratch HUD's Command-C, which a selection the check makes may take, is moved
+# to Control-Option-Command-F19), it opens no link and it says nothing to VoiceOver. The user's own pointer
 # plays no part: moving the mouse or clicking in another app does not change the result (a click on
 # the check's own panels does). references/developing.md, "Checks for the code preview", says what
 # each id covers and what each S and N asks of whoever reads it.
