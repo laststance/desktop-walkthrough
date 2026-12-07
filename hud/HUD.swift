@@ -350,7 +350,7 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Control-Option-Command-Period stops the agent: while the agent moves the pointer, aiming at a
     /// button is hard; a key works wherever the pointer is.
     let stopHotKey = HotKey(id: 1, keyCode: kVK_ANSI_Period, modifiers: controlKey | optionKey | cmdKey)
-    /// Command-C over the explainer or the note, registered only while it would copy something there
+    /// Command-C over the explainer, the note or a code preview, registered only while it would copy something there
     /// (see {@link HUD.updateCopyHotKey}).
     let copyHotKey = HotKey(id: 2, keyCode: kVK_ANSI_C, modifiers: cmdKey)
     /// Sees clicks in other apps: a selection left behind in a page is no longer what Command-C means.
