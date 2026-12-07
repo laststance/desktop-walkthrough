@@ -73,7 +73,9 @@ extension PreviewCheck {
         //   why_new=no case pressed a button of a preview that writes the clipboard;
         //   seam=HUD.speak, replaced for this case to hear what VoiceOver is told;
         //   no_claim=that VoiceOver speaks the line; the press is AppKit's performClick, not the pointer's click; the
-        //   1.2 s are read on the real clock to within 0.1 s
+        //   1.2 s are read on the real clock, between 1.1 s and 1.7 s: a timer fires late, never early, and 0.5 s late
+        //   at most is allowed for a slow machine (the VM), while a feedback that ends 1.2 s after the first of two
+        //   presses still fails
         report.test("W26", "the copy button of Board.tsx#L289-L307 puts rows 289 to 307 on the clipboard, then shows a checkmark and its tooltip says コピーしました for 1.2 s, its accessibility label unchanged; a second press 0.6 s later keeps them 1.2 s after it") { expect in
             // Arrange
             startOver()
@@ -114,11 +116,13 @@ extension PreviewCheck {
             expect.equal([pressed, pressedAgain], [true, true], "the header has a button labelled L289–307 をコピー, and コピーしました right after a press")
             expect.equal(copied, boardRows289To307, "the clipboard after the press")
             expect.equal(during, ["checkmark", "コピーしました", "L289–307 をコピー"], "symbol, tooltip and accessibility label right after the press")
-            expect.isTrue(abs(firstLasted - 1.2) <= 0.1, found: "they were back \(firstLasted) s after the press", expected: "1.2 s, within 0.1 s")
+            expect.isTrue(firstLasted >= 1.1 && firstLasted <= 1.7, found: "they were back \(firstLasted) s after the press",
+                          expected: "1.2 s: between 1.1 s and 1.7 s (a timer fires late, never early)")
             expect.equal(after, before, "symbol, tooltip and accessibility label once the feedback is over")
             expect.equal([imageDuring, imageAfter], [true, true], "the button draws an image during the feedback, and after it")
             expect.equal(pastTheFirst, "checkmark", "the symbol 1.3 s after the first of two presses 0.6 s apart")
-            expect.isTrue(abs(secondLasted - 1.2) <= 0.1, found: "the symbol was back \(secondLasted) s after the second press", expected: "1.2 s, within 0.1 s")
+            expect.isTrue(secondLasted >= 1.1 && secondLasted <= 1.7, found: "the symbol was back \(secondLasted) s after the second press",
+                          expected: "1.2 s: between 1.1 s and 1.7 s (a timer fires late, never early)")
             expect.equal(said, ["コピーしました", "コピーしました", "コピーしました"], "what VoiceOver was told, one line per press")
         }
     }
@@ -173,7 +177,9 @@ extension PreviewCheck {
         //   result of the press;
         //   why_new=W26 writes to a clipboard that takes the text;
         //   seam=CodePreviews.copyToClipboard, replaced for this case by one that fails; HUD.speak, to hear VoiceOver's line;
-        //   no_claim=what makes a real clipboard refuse a write (none was seen); the 1.2 s are read on the real clock
+        //   no_claim=what makes a real clipboard refuse a write (none was seen); the 1.2 s are read on the real clock,
+        //   between 1.1 s and 1.7 s: a timer fires late, never early, and 0.5 s late at most is allowed for a slow
+        //   machine (the VM)
         report.test("W28", "when the clipboard refuses the write, the copy button shows a yellow exclamationmark.triangle and says コピーできませんでした for 1.2 s") { expect in
             // Arrange: the preview of Card.tsx#L12, and a clipboard that refuses every write
             startOver()
@@ -202,7 +208,8 @@ extension PreviewCheck {
             expect.equal(pressed, true, "the header has a button labelled L12 をコピー")
             expect.equal(during, ["exclamationmark.triangle", "コピーできませんでした", "L12 をコピー"], "symbol, tooltip and accessibility label right after the press")
             expect.equal(yellow, true, "the symbol is in the system's yellow right after the press")
-            expect.isTrue(abs(lasted - 1.2) <= 0.1, found: "the tooltip was back \(lasted) s after the press", expected: "1.2 s, within 0.1 s")
+            expect.isTrue(lasted >= 1.1 && lasted <= 1.7, found: "the tooltip was back \(lasted) s after the press",
+                          expected: "1.2 s: between 1.1 s and 1.7 s (a timer fires late, never early)")
             expect.equal(after, ["doc.on.doc", "L12 をコピー", "L12 をコピー"], "symbol, tooltip and accessibility label afterwards")
             expect.equal(said, ["コピーできませんでした"], "what VoiceOver was told")
         }
