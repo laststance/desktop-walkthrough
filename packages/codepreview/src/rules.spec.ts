@@ -4,7 +4,7 @@ import { hljs, vendoredHighlightDigest, type Hljs } from './hljs'
 import { DW_SCRIPT, readText } from './pages'
 import { loadRules } from './rules'
 
-const { languageOf, rowsHtml, splitHighlighted } = loadRules()
+const { dragScrollStep, languageOf, rowsHtml, splitHighlighted } = loadRules()
 
 /** The rows of a file as the preview draws them: the grammar its path's extension names, the real highlight.js. */
 const rowsOf = (path: string, text: string) => rowsHtml(text, languageOf(path, hljs), hljs)
@@ -388,6 +388,143 @@ describe('the rows of a file, with the real highlight.js of the vendored release
 
     // Assert
     expect(rows).toEqual(['let a = 1', 'let b = 2'])
+  })
+})
+
+describe('the page scrolls while a selection is dragged near or past an edge of the code', () => {
+  /**
+   * The code in view of a preview 720 CSS px wide and 506 high: right of number cells 45 px wide,
+   * under the 6 px band at the top, above the 6 px band at the bottom.
+   */
+  const AREA = { left: 45, top: 6, right: 720, bottom: 500 }
+
+  // Value: protects=a reader who drags a selection inside the code, away from its edges, sees the
+  // code stand still while the selection grows; fails_when=the band along an edge is wider than 28 px,
+  // or a pointer in the middle scrolls the page; no_claim=that the page calls this function only
+  // while a drag runs (the page's own specs in dwCode.spec.ts)
+  test('a pointer more than 28 px inside every edge of the code scrolls nothing', () => {
+    // Arrange
+    const middle = { x: 380, y: 250 }
+    const nearTopLeft = { x: 74, y: 35 }
+    const nearBottomRight = { x: 691, y: 471 }
+
+    // Act
+    const steps = [middle, nearTopLeft, nearBottomRight].map((pointer) => dragScrollStep(pointer, AREA))
+
+    // Assert
+    expect(steps).toEqual([
+      { dx: 0, dy: 0 },
+      { dx: 0, dy: 0 },
+      { dx: 0, dy: 0 },
+    ])
+  })
+
+  // Value: protects=issue 12, cause 1: a selection dragged toward the number cells, which cover the
+  // first 45 px of the view, scrolls the code to the left while the pointer is still inside the view;
+  // fails_when=nothing scrolls until the pointer leaves the view (WebKit's own autoscroll alone), or
+  // the band starts at the view's edge instead of the number cells' edge; no_claim=that the page then
+  // extends the selection (the on-screen case W23)
+  test('at 28 px right of the number cells the page scrolls left 2 px a frame', () => {
+    // Arrange
+    const pointer = { x: 73, y: 250 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA)
+
+    // Assert
+    expect(step).toEqual({ dx: -2, dy: 0 })
+  })
+
+  // Value: protects=a selection dragged to the right edge of a wide row scrolls the code to the
+  // right at 20 px a frame; fails_when=the speed at the edge differs, or the right edge scrolls left;
+  // no_claim=the browser's clamping at the end of the row (it clamps every scroll)
+  test('at the right edge of the code the page scrolls right 20 px a frame', () => {
+    // Arrange
+    const pointer = { x: 720, y: 250 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA)
+
+    // Assert
+    expect(step).toEqual({ dx: 20, dy: 0 })
+  })
+
+  // Value: protects=a selection dragged up past the top of the code (onto the header, out of the
+  // panel) scrolls up at the most, 40 px a frame; fails_when=the speed above the code is not capped,
+  // or the top band counts from the view's top instead of from under the 6 px band; no_claim=what
+  // WebKit's own autoscroll adds outside the view (checked in a macOS VM, issue 12's engineering decision 2)
+  test('32 px above the top of the code the page scrolls up 40 px a frame', () => {
+    // Arrange
+    const pointer = { x: 380, y: -26 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA)
+
+    // Assert
+    expect(step).toEqual({ dx: 0, dy: -40 })
+  })
+
+  // Value: protects=a selection dragged down into the band over the bottom of the code scrolls down
+  // at a speed that grows with how far into the band it is: 11 px a frame halfway; fails_when=the
+  // speed is a step (all or nothing) or grows another way than from 2 at the band's start to 20 at
+  // the edge; no_claim=the frame rate (the page scales each step by the time since the last frame)
+  test('halfway into the band over the bottom of the code the page scrolls down 11 px a frame', () => {
+    // Arrange
+    const pointer = { x: 380, y: 486 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA)
+
+    // Assert
+    expect(step).toEqual({ dx: 0, dy: 11 })
+  })
+
+  // Value: protects=issue 12, criterion 7: the speed toward an edge is 2 px a frame where the band
+  // begins, 20 at the edge, and 40 from 32 px outside it on; fails_when=one of the three speeds or
+  // the cap changes; no_claim=how far a frame scrolls on screen (the page clamps nothing; the browser does)
+  test.each([
+    { where: 'at 28 px inside the right edge', x: 692, dx: 2 },
+    { where: 'at the right edge', x: 720, dx: 20 },
+    { where: 'at 32 px outside the right edge', x: 752, dx: 40 },
+    { where: 'at 100 px outside the right edge', x: 820, dx: 40 },
+  ])('$where the page scrolls right $dx px a frame', ({ x, dx }) => {
+    // Arrange
+    const pointer = { x, y: 250 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA)
+
+    // Assert
+    expect(step).toEqual({ dx, dy: 0 })
+  })
+
+  // Value: protects=a selection dragged into a corner of the code scrolls both ways at once, each
+  // axis at the speed of its own edge; fails_when=only one axis scrolls, or one edge's speed is used
+  // for both; no_claim=nothing beyond the two numbers
+  test('in the bottom-left corner of the code the page scrolls left and down 20 px a frame each', () => {
+    // Arrange
+    const pointer = { x: 45, y: 500 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA)
+
+    // Assert
+    expect(step).toEqual({ dx: -20, dy: 20 })
+  })
+
+  // Value: protects=issue 12, criterion 3: a pointer held far outside the panel still scrolls, at the
+  // cap of 40 px a frame on each axis, and never faster; fails_when=a pointer far away scrolls faster
+  // than 40 px a frame, or not at all; no_claim=that the preview stays meanwhile (the HUD's rule,
+  // hud-unit U78)
+  test('a pointer 1000 px above and left of the code scrolls up and left 40 px a frame each', () => {
+    // Arrange
+    const pointer = { x: -1000, y: -1000 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA)
+
+    // Assert
+    expect(step).toEqual({ dx: -40, dy: -40 })
   })
 })
 

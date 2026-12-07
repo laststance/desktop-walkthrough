@@ -527,6 +527,12 @@ final class CodePreviews {
     var pointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// The clock of the previews, in seconds.
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// The mouse buttons held down now, as `NSEvent.pressedMouseButtons` counts them (1 is the primary).
+    ///
+    /// Why it is a property: the preview check replaces it, as it replaces {@link CodePreviews.pointer},
+    /// so that a selection drag it hands the web view holds the button without the user's mouse.
+    /// Not read yet.
+    var buttons: () -> Int = { NSEvent.pressedMouseButtons }
     /// Opens a link in the browser. A property so that a check opens nothing.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// False in the preview check, which presses the button itself ({@link CodePreviews.mouseDown}):

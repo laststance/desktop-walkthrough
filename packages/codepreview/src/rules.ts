@@ -9,7 +9,15 @@ export type Rules = {
   splitHighlighted(html: string): string[]
   /** The HTML of every row of a file: highlighted when a language is given, escaped text otherwise. */
   rowsHtml(text: string, language: string | null, hljs: Hljs | undefined): string[]
+  /** CSS px to scroll in one frame while a selection is dragged near or past an edge of the code. */
+  dragScrollStep(pointer: Point, area: Area): { dx: number; dy: number }
 }
+
+/** A place in CSS px of the preview's view, from its top-left corner. */
+export type Point = { x: number; y: number }
+
+/** The part of the preview's view where code shows, in CSS px of the view. */
+export type Area = { left: number; top: number; right: number; bottom: number }
 
 /**
  * The rules of explainer/code.html, run as the web view runs them.
@@ -18,10 +26,12 @@ export type Rules = {
  * the script from between its markers (as packages/handout/hoverLinks.ts does for page.html) and
  * run it in a function of its own, which keeps its declarations out of the global scope.
  *
- * @returns The three functions the script declares.
+ * @returns The four functions the script declares.
  * @throws When code.html holds no script between its markers.
  */
 export function loadRules(): Rules {
   const script = scriptBetween(readText(CODE_PAGE), RULES_BEGIN, RULES_END)
-  return new Function(`${script}\nreturn { languageOf, splitHighlighted, rowsHtml }`)() as Rules
+  return new Function(
+    `${script}\nreturn { languageOf, splitHighlighted, rowsHtml, dragScrollStep }`,
+  )() as Rules
 }

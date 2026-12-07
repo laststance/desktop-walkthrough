@@ -220,6 +220,17 @@ function rowsHtml(text, language, hljs) {
   }
   return splitHighlighted(escapeText(source));
 }
+
+/**
+ * How far the page scrolls in one frame while a selection is dragged near or past an edge of the code.
+ *
+ * @param pointer - `{ x, y }`: the pointer, in CSS px of the view (it may lie outside it).
+ * @param area - `{ left, top, right, bottom }`: the code in view.
+ * @returns `{ dx, dy }`: CSS px to scroll in one frame. Nothing scrolls yet.
+ */
+function dragScrollStep(pointer, area) {
+  return { dx: 0, dy: 0 };
+}
 </script>
 <!-- code preview: rules end -->
 <script>

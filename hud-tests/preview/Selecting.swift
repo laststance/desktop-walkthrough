@@ -1,0 +1,246 @@
+// The W assertions of a selection dragged in a code preview (issue 12): the code scrolls while the
+// selection is dragged toward an edge, and the preview stays while the drag is held outside it.
+// There is no driver of the real pointer: the cases hand the preview's web view mouse events they
+// build, as AppKit hands it the pointer's (mouseDown, mouseDragged, mouseUp), and hold the button
+// for the previews (`CodePreviews.buttons`) and for WebKit (`NSEvent.pressedMouseButtons`, below).
+// Such events do not prove that the window server delivers a release outside the panel to the page.
+import AppKit
+import WebKit
+
+/// The mouse buttons the check holds down (1: the primary): what the previews read while a drag case runs.
+var heldButtons = 0
+
+/// True while `NSEvent.pressedMouseButtons` answers with {@link heldButtons} (see {@link holdButton}).
+private var answersHeldButtons = false
+
+extension NSEvent {
+    /// What `NSEvent.pressedMouseButtons` answers while the check holds the button.
+    ///
+    /// Why it exists: WebKit does not take the buttons of a mouse event from the event itself. It
+    /// asks `NSEvent.pressedMouseButtons` for every event it sends a page (WebEventFactory.mm and
+    /// PlatformEventFactoryMac.mm, read on 2026-12-08), so a drag handed to the web view in process
+    /// would reach the page as a move with no button held, and the page would end the drag at once.
+    @objc class var previewCheckPressedMouseButtons: Int { heldButtons }
+}
+
+/// Hold the primary button down, or let it go: for the previews and for every mouse event WebKit sends a page.
+///
+/// The two answers of `NSEvent.pressedMouseButtons` are swapped while the button is held: WebKit
+/// itself does the same in its own tests (WebKitTestRunner swaps that method). Letting go swaps them back.
+///
+/// @param held - True to hold the primary button down.
+func holdButton(_ held: Bool) {
+    heldButtons = held ? 1 : 0
+    // Swapped once on holding and once on letting go, never twice in a row
+    guard held != answersHeldButtons,
+          let real = class_getClassMethod(NSEvent.self, #selector(getter: NSEvent.pressedMouseButtons)),
+          let check = class_getClassMethod(NSEvent.self, #selector(getter: NSEvent.previewCheckPressedMouseButtons)) else { return }
+    method_exchangeImplementations(real, check)
+    answersHeldButtons = held
+}
+
+extension PreviewCheck {
+    // MARK: mouse events handed to a preview's page
+
+    /// Where a row of a preview's page is, in the panel window's own coordinates.
+    ///
+    /// @param line - The row's number.
+    /// @param x - CSS px from the view's left edge; a negative number counts from its right edge.
+    /// @returns The point at that x, level with the middle of the row; nil when the page has no such
+    ///   row or gave no answer within 3 s.
+    func place(row line: Int, x: CGFloat, in panel: CodePreviewPanel) -> NSPoint? {
+        guard let web = views(WKWebView.self, in: panel.panel.contentView).first else { return nil }
+        let answer = text(panel, "(() => { const row = document.querySelector('.row[data-line=\"\(line)\"]'); if (!row) return ''; const box = row.getBoundingClientRect(); return (box.top + box.height / 2) + ',' + innerWidth; })()")
+        let numbers = answer.split(separator: ",").compactMap { Double($0) }
+        guard numbers.count == 2 else { return nil }
+        let cssX = x >= 0 ? Double(x) : numbers[1] + Double(x)
+        // The page counts CSS pixels from the web view's top-left corner; the zoom makes points of them
+        let box = web.convert(web.bounds, to: nil)
+        return NSPoint(x: box.minX + CGFloat(cssX) * web.pageZoom, y: box.maxY - CGFloat(numbers[0]) * web.pageZoom)
+    }
+
+    /// Hand a preview's web view one mouse event, at a place in its window, as AppKit hands it the pointer's.
+    ///
+    /// @param type - `.leftMouseDown`, `.leftMouseDragged` or `.leftMouseUp`.
+    /// @param place - In the panel window's own coordinates; it may lie outside the window.
+    func send(_ type: NSEvent.EventType, at place: NSPoint, to panel: CodePreviewPanel) {
+        guard let web = views(WKWebView.self, in: panel.panel.contentView).first,
+              let event = NSEvent.mouseEvent(with: type, location: place, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: panel.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                             pressure: type == .leftMouseUp ? 0 : 1) else { return }
+        switch type {
+        case .leftMouseDown: web.mouseDown(with: event)
+        case .leftMouseDragged: web.mouseDragged(with: event)
+        case .leftMouseUp: web.mouseUp(with: event)
+        default: break
+        }
+        // The page takes the event in its own process
+        spin(0.03)
+    }
+
+    /// Press the primary button at one place of a preview and drag to another, as a reader's hand
+    /// does: the press, then five moves on the straight line between, and no release.
+    func drag(from start: NSPoint, to end: NSPoint, in panel: CodePreviewPanel) {
+        holdButton(true)
+        send(.leftMouseDown, at: start, to: panel)
+        for step in 1...5 {
+            let share = CGFloat(step) / 5
+            send(.leftMouseDragged, at: NSPoint(x: start.x + (end.x - start.x) * share, y: start.y + (end.y - start.y) * share), to: panel)
+        }
+    }
+
+    /// Let the primary button go at a place of a preview's window (it may lie outside the window).
+    func release(at place: NSPoint, in panel: CodePreviewPanel) {
+        holdButton(false)
+        send(.leftMouseUp, at: place, to: panel)
+    }
+
+    /// The horizontal scroll of a preview's page, in CSS px ("" when the page gave no answer).
+    func scrollLeft(of panel: CodePreviewPanel) -> String {
+        text(panel, "String(document.scrollingElement.scrollLeft)")
+    }
+
+    // MARK: the cases
+
+    func selectsWhileItScrolls() {
+        // Value: protects=issue 12, cause 1 and criteria 1 and 6: a reader who drags a selection from the code of a
+        //   row scrolled sideways to the number cells at the left (which cover the code under them) sees the code
+        //   scroll back to its left edge while the pointer is still in the panel, and selects up to the first
+        //   character of the row the drag ended on; the selection holds the code of the rows between and no row
+        //   number; a release in the panel pins nothing;
+        //   fails_when=nothing scrolls while the pointer is inside the view (only WebKit's own autoscroll, outside
+        //   it), the scroll stops before the left edge, the selection stops at the first character that was in
+        //   view, a row number is selected, or a release inside pins the preview;
+        //   why_new=no case dragged in a preview before: W1 to W22 read pages without a press;
+        //   seam=CodePreviews.buttons and NSEvent.pressedMouseButtons, held by the check (Selecting.swift);
+        //   no_claim=the real pointer: the events are handed to the web view in process, and the window server
+        //   is not involved; Command-C on the selection (its own path, PageSelection)
+        report.test("W23", "a drag from a code cell to the number cells scrolls the code to its left edge within 2 s and selects from the first character of the row it ended on, with no row number") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307, scrolled 300 px to the right; the pointer on it
+            startOver()
+            guard let panel = hover(Fixture.board), let start = place(row: 301, x: -60, in: panel), let end = place(row: 294, x: 20, in: panel) else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for rows 294 and 301", expected: "the preview with both rows in view")
+                startOver()
+                return
+            }
+            let scrolled = text(panel, "(() => { const s = document.scrollingElement; s.scrollLeft = 300; return String(s.scrollLeft); })()")
+            leave(to: panel.panel.convertPoint(toScreen: start))
+            // Act: a press on row 301, 60 px from the view's right edge, and a drag to the number cell of row 294
+            drag(from: start, to: end, in: panel)
+            leave(to: panel.panel.convertPoint(toScreen: end))
+            let home = reach(within: 2) { self.scrollLeft(of: panel) == "0" }
+            let atHome = scrollLeft(of: panel)
+            let selected = text(panel, "String(getSelection())").components(separatedBy: "\n")
+            picture(panel, "w23-selected")
+            // Act: the release there, inside the preview
+            release(at: end, in: panel)
+            letTicksRun()
+            let pinned = panel.isPinned
+            startOver()
+            // Assert
+            expect.equal(scrolled, "300", "scrollLeft before the drag")
+            expect.equal([String(home), atHome], ["true", "0"], "scrollLeft 0 reached within 2 s, and scrollLeft then")
+            expect.equal(Array(selected.prefix(7)), [
+                "  // row 294: a comment long enough to need a scroll to the right, so that a preview shows how a long row reads when it is cut at its edge",
+                "const label295 = `card ${295} of ${total}`",
+                "export const row296 = (card: Card): string => card.title.slice(0, 296)",
+                "export const row297 = (card: Card): string => card.title.slice(0, 297)",
+                "export const row298 = (card: Card): string => card.title.slice(0, 298)",
+                "export const row299 = (card: Card): string => card.title.slice(0, 299)",
+                "const label300 = `card ${300} of ${total}`",
+            ], "the selected text, rows 294 to 300 (row 294 from its first character)")
+            expect.equal(selected.count, 8, "lines of the selected text (rows 294 to 301)")
+            expect.equal(pinned, false, "the preview is pinned after a release inside it")
+        }
+    }
+
+    func staysWhileADragIsHeldOutside() {
+        // Value: protects=issue 12, cause 2 and criterion 3 with design decision 1: a reader who drags a selection
+        //   out of the preview's left edge and holds still there keeps the preview for 3 s and more, while the code
+        //   scrolls to its left edge and the selection reaches the first character of the row; released there with
+        //   code selected, the preview is pinned (its pin shows pin.fill), so the selection is still there to copy;
+        //   fails_when=the preview closes 0.4 s after the pointer came to rest outside it with the button held, the
+        //   page stops scrolling once the pointer is out of the view, or the release outside leaves the preview to
+        //   close with the selection;
+        //   why_new=W3 and W17 close a preview 0.4 s after the pointer rests elsewhere, with no button held;
+        //   seam=CodePreviews.buttons and NSEvent.pressedMouseButtons, held by the check (Selecting.swift);
+        //   no_claim=the real pointer and the window server: the release outside is handed to the web view in
+        //   process; what WebKit's own autoscroll adds outside the view (both scroll the same way there); the
+        //   fixture's rows reach about 380 px of sideways scroll, so the case starts there, not at 1500
+        report.test("W24", "a drag held still 100 pt left of the preview keeps it for 3 s and scrolls its code to the left edge; released there with code selected, the preview is pinned and stays") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307, scrolled as far right as its rows go; the pointer on it
+            startOver()
+            guard let panel = hover(Fixture.board), let start = place(row: 301, x: -60, in: panel), let row294 = place(row: 294, x: 20, in: panel) else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for rows 294 and 301", expected: "the preview with both rows in view")
+                startOver()
+                return
+            }
+            let scrolled = Double(text(panel, "(() => { const s = document.scrollingElement; s.scrollLeft = 1500; return String(s.scrollLeft); })()")) ?? 0
+            // 100 pt left of the panel's left edge, level with row 294
+            let outside = NSPoint(x: -100, y: row294.y)
+            leave(to: panel.panel.convertPoint(toScreen: start))
+            // Act: a press on row 301 and a drag out of the panel; the pointer then rests there 3 s, the button held
+            drag(from: start, to: outside, in: panel)
+            leave(to: panel.panel.convertPoint(toScreen: outside))
+            for _ in 0..<30 { advance(0.1) }
+            let stayed = previews.unpinned === panel && panel.panel.isVisible && panel.content != nil
+            let home = reach(within: 3) { self.scrollLeft(of: panel) == "0" }
+            let firstLine = text(panel, "String(getSelection())").components(separatedBy: "\n").first ?? ""
+            picture(panel, "w24-held-outside")
+            // Act: the release there, then 3 s at rest
+            release(at: outside, in: panel)
+            let pinned = reach { panel.isPinned }
+            advance(3)
+            let pin = views(IconButton.self, in: panel.panel.contentView).first { $0.toolTip == "ピン留めを外す" }
+            let pinSymbol = pin?.shownSymbol ?? "no pin that unpins"
+            let afterRelease = panel.panel.isVisible && panel.content != nil
+            startOver()
+            // Assert
+            expect.isTrue(scrolled >= 300, found: "scrollLeft \(scrolled) after asking for 1500", expected: "300 or more: some rows of Board.tsx are wider than the preview")
+            expect.equal(stayed, true, "the preview follows the pointer and is on screen after 3 s held outside")
+            expect.equal(home, true, "scrollLeft 0 reached")
+            expect.equal(firstLine, "  // row 294: a comment long enough to need a scroll to the right, so that a preview shows how a long row reads when it is cut at its edge",
+                         "the first line of the selection, row 294 from its first character")
+            expect.equal([pinned, afterRelease], [true, true], "the preview is pinned after the release outside, and on screen 3 s later")
+            expect.equal(pinSymbol, "pin.fill", "the symbol of its pin")
+        }
+    }
+
+    func closesAfterAReleaseWithNothingSelected() {
+        // Value: protects=issue 12, design decision 1, its other half: a press in the code that selects nothing and
+        //   is let go outside the preview does not pin it, and the preview goes 0.4 s after the release as any
+        //   preview the pointer rests away from;
+        //   fails_when=every release outside pins the preview (nothing selected included), or a release leaves the
+        //   preview held for ever;
+        //   why_new=W24 releases with code selected; no other case releases a press of the code;
+        //   seam=CodePreviews.buttons and NSEvent.pressedMouseButtons, held by the check (Selecting.swift);
+        //   no_claim=as W24 for the real pointer and the window server
+        report.test("W25", "a press in the code let go 100 pt left of the preview with nothing selected leaves it unpinned, and it closes between 0.4 s and 0.5 s later") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307; the pointer on row 294's code
+            startOver()
+            guard let panel = hover(Fixture.board), let on = place(row: 294, x: 200, in: panel) else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for row 294", expected: "the preview with row 294 in view")
+                startOver()
+                return
+            }
+            let outside = NSPoint(x: -100, y: on.y)
+            leave(to: panel.panel.convertPoint(toScreen: on))
+            // Act: a press with no move, the pointer taken 100 pt left of the preview, the release there
+            holdButton(true)
+            send(.leftMouseDown, at: on, to: panel)
+            leave(to: panel.panel.convertPoint(toScreen: outside))
+            release(at: outside, in: panel)
+            letTicksRun()
+            let unpinned = !panel.isPinned && previews.unpinned === panel
+            advance(0.39)
+            let justBefore = previews.unpinned === panel && panel.panel.isVisible
+            advance(0.11)
+            let gone = reach { self.previews.unpinned == nil && !panel.panel.isVisible }
+            startOver()
+            // Assert
+            expect.equal(unpinned, true, "the preview still follows the pointer after the release")
+            expect.equal(justBefore, true, "it is on screen 0.39 s after the release")
+            expect.equal(gone, true, "it is gone 0.50 s after the release")
+        }
+    }
+}

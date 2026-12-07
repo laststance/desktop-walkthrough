@@ -1,7 +1,8 @@
 // Unit tests of hud/CodePreviewRules.swift: which link is a code link and what it opens (U26 to U29),
 // what dw kept for it (U30 to U33), when a preview shows and goes (U34 to U45), which rows it opens on
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
-// pointer at rest (U65 to U68) and which box of a link is taken from a page's message (U69 and U70).
+// pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70) and
+// a selection drag held in a preview (U78 to U81).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -941,5 +942,91 @@ func codeLinkBoxTests(_ report: TestReport) {
         // Assert
         expect.equal(taken, [], "values taken as a box")
         expect.equal(atTheLimit, [1_000_000, -1_000_000, 1_000_000, 0], "a box exactly at the limit")
+    }
+}
+
+/// U78 to U81: the unpinned preview while a selection drag that began in it is held.
+func codePreviewHoldTests(_ report: TestReport) {
+    let onParserLink = CGPoint(x: 1180, y: 409)
+    let onEmptyDesktop = CGPoint(x: 120, y: 60)
+    /// 100 pt left of the preview's left edge (x 272), level with its middle.
+    let leftOfThePreview = CGPoint(x: 172, y: 445)
+
+    // Value: protects=issue 12, cause 2 and criterion 3: a reader who drags a selection out of the preview to
+    //   make it scroll, and holds the pointer still there, keeps the preview for as long as the button is down;
+    //   fails_when=the rest of 0.4 s outside the link and the preview is counted while the button is held, so the
+    //   preview and the selection in it close under the drag;
+    //   no_claim=that the HUD hands the rule `held` only for a drag the page reported (hud-preview-check W24),
+    //   nor how the page scrolls meanwhile (packages/codepreview)
+    report.test("U78", "a preview stays while a selection drag that began in it is held, however long the pointer rests outside it") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        var asked: [CodePreviewStep] = []
+        // Act: 3 s at rest 100 pt left of the preview, a tick every 0.03 s, the button held
+        for tick in 0...100 {
+            asked.append(hover.step(now: 100.0 + Double(tick) * 0.03, point: leftOfThePreview, link: nil,
+                                    unpinned: (boardFrame, boardLink), pinned: [], held: true))
+        }
+        // Assert
+        expect.equal(asked.filter { $0 != .none }, [], "what the ticks asked for other than nothing")
+    }
+
+    // Value: protects=issue 12, criterion 4: a drag that crosses or rests on another code link of the explainer
+    //   leaves the preview showing the file and rows the selection is made in;
+    //   fails_when=the dwell of 0.3 s on a link is counted while the button is held, so the code being selected
+    //   is replaced by another file's;
+    //   no_claim=what the explainer's page reports about the pointer during a drag (the page's own spec)
+    report.test("U79", "while a selection drag is held, a rest of 1 second on another code link shows nothing in its place") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        var asked: [CodePreviewStep] = []
+        // Act: 1 s on the link to Parser.php, a tick every 0.03 s, the button held
+        for tick in 0...33 {
+            asked.append(hover.step(now: 100.0 + Double(tick) * 0.03, point: onParserLink, link: (parserLink, parserAnchor),
+                                    unpinned: (boardFrame, boardLink), pinned: [], held: true))
+        }
+        // Assert
+        expect.equal(asked.filter { $0 != .none }, [], "what the ticks asked for other than nothing")
+    }
+
+    // Value: protects=issue 12, criterion 3: once the button is released outside the preview, the rules run as
+    //   before, and the 0.4 s of rest are counted from the release, not from when the pointer came to rest;
+    //   fails_when=the rest counted during the hold is kept, so the preview closes at the release, or the hold
+    //   leaves the rule waiting for a move that never comes, so the preview never closes;
+    //   no_claim=that a release with a selection pins the preview first (pinsOnRelease, U82 and U83)
+    report.test("U80", "after the release, a preview the pointer rests outside of closes 0.4 seconds later, not before") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        // Act: 2 s held at rest outside the preview, released at 102.0
+        let steps = [
+            hover.step(now: 100.0, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: true),
+            hover.step(now: 101.0, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: true),
+            hover.step(now: 102.0, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: true),
+            hover.step(now: 102.03, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 102.4, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 102.43, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+        ]
+        // Assert
+        expect.equal(steps, [.none, .none, .none, .none, .none, .closeUnpinned], "what each tick asked for")
+    }
+
+    // Value: protects=issue 12, criterion 5: without a held press the preview shows after 0.3 s on a link and
+    //   closes 0.4 s after the pointer came to rest elsewhere, as before;
+    //   fails_when=`held: false` changes any answer of the rule;
+    //   no_claim=the other rows of the rule, which call it without `held` and pass unchanged (U34 to U45, U65 to U68)
+    report.test("U81", "without a held press a preview shows after 0.3 seconds on its link and closes 0.4 seconds after the pointer came to rest elsewhere") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        // Act
+        let steps = [
+            hover.step(now: 100.0, point: CGPoint(x: 1190, y: 609), link: (boardLink, boardAnchor), unpinned: nil, pinned: [], held: false),
+            hover.step(now: 100.3, point: CGPoint(x: 1190, y: 609), link: (boardLink, boardAnchor), unpinned: nil, pinned: [], held: false),
+            hover.step(now: 100.33, point: onEmptyDesktop, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 100.7, point: onEmptyDesktop, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 100.73, point: onEmptyDesktop, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+        ]
+        // Assert
+        expect.equal(steps, [.none, .show(boardLink, anchor: CGRect(x: 1100, y: 600, width: 180, height: 18)), .none, .none, .closeUnpinned],
+                     "what each tick asked for")
     }
 }

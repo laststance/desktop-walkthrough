@@ -46,11 +46,13 @@ final class PreviewCheck {
         self.wantsCaptures = wantsCaptures
     }
 
-    /// Take the previews' pointer and clock, open no link, hear no click of the user's, and say nothing to VoiceOver.
+    /// Take the previews' pointer, clock and mouse buttons, open no link, hear no click of the user's, and say nothing to VoiceOver.
     func hold() {
         point = emptyDesktop
         previews.pointer = { [unowned self] in self.readPointer() }
         previews.clock = { [unowned self] in self.clock.now }
+        // No button is down until a case holds one (Selecting.swift)
+        previews.buttons = { heldButtons }
         previews.open = { [unowned self] in self.opened.append($0) }
         previews.hearsClicks = false
         hud.speak = { _ in }
@@ -88,6 +90,9 @@ final class PreviewCheck {
         opensOnTheEdgesOfAFile()
         resizesWithTheTextSize()
         refusesABoxNoPageCanHold()
+        selectsWhileItScrolls()
+        staysWhileADragIsHeldOutside()
+        closesAfterAReleaseWithNothingSelected()
         // Last: it clears the explainer's pages and writes them back
         closesWithTheClearedPages()
         return nil
@@ -190,7 +195,8 @@ final class PreviewCheck {
         return value as? String ?? ""
     }
 
-    private func views<View: NSView>(_ type: View.Type, in view: NSView?) -> [View] {
+    /// Every view of a type under a view, depth first: the controls and the web view of a panel.
+    func views<View: NSView>(_ type: View.Type, in view: NSView?) -> [View] {
         guard let view else { return [] }
         return view.subviews.flatMap { subview in ((subview as? View).map { [$0] } ?? []) + views(type, in: subview) }
     }

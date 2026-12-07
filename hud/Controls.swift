@@ -31,6 +31,11 @@ final class IconButton: NSButton {
     private let symbol: String
     private let help: String
     private let pointSize: CGFloat
+    /// The SF Symbol the button shows now: its own, or `activeSymbol` while it is active.
+    ///
+    /// Why it exists: an image made from a symbol does not say which symbol it is, and the preview
+    /// check (hud-tests/preview) asks which one a button shows. Set by `updateLook`.
+    private(set) var shownSymbol = ""
     /// True while the mouse button is held on it.
     private var isPressed = false { didSet { if oldValue != isPressed { updateLook() } } }
     private var trackingArea: NSTrackingArea?
@@ -115,7 +120,8 @@ final class IconButton: NSButton {
         // "Increase contrast": the button's outline shows, not only its faint fill
         layer?.borderWidth = contrast ? 1 : 0
         layer?.borderColor = white.withAlphaComponent(0.6).cgColor
-        image = NSImage(systemSymbolName: isActive ? (activeSymbol ?? symbol) : symbol, accessibilityDescription: help)?
+        shownSymbol = isActive ? (activeSymbol ?? symbol) : symbol
+        image = NSImage(systemSymbolName: shownSymbol, accessibilityDescription: help)?
             .withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold))
         contentTintColor = !isEnabled ? .tertiaryLabelColor : (isActive ? (activeTint ?? .labelColor) : .labelColor)
     }

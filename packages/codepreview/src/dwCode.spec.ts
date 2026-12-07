@@ -80,6 +80,26 @@ function contrastOf(text: Rgb, background: Rgb): number {
 const drawn = () =>
   findAll('.row').map((row) => [find('.num', row).textContent, find('.code', row).textContent] as const)
 
+/** A file of 200 rows, each wider than any preview: the page has room to scroll both ways. */
+const WIDE_ROWS =
+  Array.from({ length: 200 }, (_, i) => `const row${i + 1} = '${'x'.repeat(260)}'`).join('\n') + '\n'
+
+/**
+ * Hand the page a mouse event as WebKit does for the pointer: on an element, bubbling to the document.
+ *
+ * @param init - Which button changed (`button`), which are held (`buttons`), and the place in CSS px
+ *   of the view (`clientX`, `clientY`).
+ */
+function mouse(target: EventTarget, type: 'mousedown' | 'mousemove' | 'mouseup', init: MouseEventInit): void {
+  target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init }))
+}
+
+/** The `drag` messages the page posted, in order. */
+const dragMessages = (page: MountedCodePage) =>
+  page.posted
+    .map((posted) => posted.message)
+    .filter((message) => (message as { type?: string }).type === 'drag')
+
 let page: MountedCodePage
 
 afterEach(() => {
@@ -479,6 +499,210 @@ describe('when the page tells the HUD and where it opens', () => {
     )
     expect(find('.code').textContent).toBe('const a = 1')
   })
+})
+
+describe('a selection drag in the code: what the page tells the HUD and how it scrolls', () => {
+  // Value: protects=issue 12, cause 2: the HUD hears that a selection drag started in the code, so it
+  // can keep the preview while the button is held; fails_when=a press on the code posts nothing, or
+  // posts something else than `{type: 'drag', active: true}`; no_claim=that WebKit hands the page the
+  // press (the on-screen case W24), and that the HUD reads the message (hud-unit U78 holds its rule)
+  test('a primary press on a code cell tells the HUD a selection drag started', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+
+    // Act
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+
+    // Assert
+    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+  })
+
+  // Value: protects=issue 12: after the release the HUD's rules run as before (the preview closes 0.4 s
+  // after the pointer rests outside), because the page says the drag ended; fails_when=the release
+  // posts nothing (the HUD would wait on the button alone), or the end lacks its reason or whether
+  // text is selected; no_claim=that a release outside the view reaches the page (the on-screen case W25)
+  test('releasing the button tells the HUD the drag ended by a release, with nothing selected', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+
+    // Act
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 200, clientY: 50 })
+
+    // Assert
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'up', selected: false },
+    ])
+  })
+
+  // Value: protects=issue 12, criterion 8: a press that starts no selection of code (on a row number,
+  // on the note row, with the secondary button, or a Control-click, which opens the context menu)
+  // never holds a preview open; fails_when=any of those four posts a `drag` message;
+  // no_claim=presses on the header, which is the HUD's own view and never reaches the page
+  test('a press on a number cell, on the note row, with the secondary button or with Control starts no drag', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file({ note: 'この行はファイルにありません（全 8 行）' }))
+    page.runFrames()
+    const code = find('.row[data-line="3"] .code')
+
+    // Act
+    mouse(find('.row[data-line="3"] .num'), 'mousedown', { button: 0, buttons: 1, clientX: 10, clientY: 70 })
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 10, clientY: 70 })
+    mouse(find('#note'), 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 10 })
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 200, clientY: 10 })
+    mouse(code, 'mousedown', { button: 2, buttons: 2, clientX: 200, clientY: 70 })
+    mouse(document, 'mouseup', { button: 2, buttons: 0, clientX: 200, clientY: 70 })
+    mouse(code, 'mousedown', { button: 0, buttons: 1, ctrlKey: true, clientX: 200, clientY: 70 })
+    mouse(document, 'mouseup', { button: 0, buttons: 0, ctrlKey: true, clientX: 200, clientY: 70 })
+
+    // Assert
+    expect(dragMessages(page)).toEqual([])
+  })
+
+  // Value: protects=a preview that is handed another file while a drag runs (a notice whose code
+  // arrived, the panel reused for another link) leaves no drag running in the page; fails_when=dwCode
+  // leaves the drag on, so the new file scrolls under a pointer that drags nothing, or the HUD never
+  // hears the end; no_claim=that the HUD clears its own record on present (hud/CodePreview.swift)
+  test('drawing another file ends a running drag, and the HUD hears that a redraw ended it', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+
+    // Act
+    page.dwCode(file({ id: 2, path: 'lib/Parser.php', text: 'x\ny\n' }))
+
+    // Assert
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'redraw', selected: false },
+    ])
+  })
+
+  // Value: protects=issue 12, engineering decision 3: the end of a drag tells the HUD whether text is
+  // selected at that moment (the page's own selection report comes 60 ms later) and what ended it, so
+  // the HUD pins a preview only for a release with a selection; fails_when=`selected` is false with
+  // text selected, or a window that lost focus reads as a release; no_claim=what WebKit selects during
+  // a real drag (jsdom selects nothing by itself: the spec selects the cell's text)
+  test('the end of a drag says whether text is selected, and a window that loses focus ends it as a blur', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+    const code = find('.row[data-line="3"] .code')
+
+    // Act: a drag over the code cell's text, released; then a second drag, during which the window loses focus
+    mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 50 })
+    window.getSelection()?.selectAllChildren(code)
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 60, clientY: 50 })
+    window.getSelection()?.removeAllRanges()
+    mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 50 })
+    window.dispatchEvent(new Event('blur'))
+
+    // Assert
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'up', selected: true },
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'blur', selected: false },
+    ])
+  })
+
+  // Value: protects=issue 12, engineering decision 4: a release the page never heard (the button let
+  // go over another app) cannot leave the page scrolling: the next move without the primary button
+  // ends the drag; fails_when=the drag keeps running and every frame scrolls toward the edge where
+  // the pointer is; no_claim=that WebKit reports the buttons of a move (it reads them from AppKit's
+  // NSEvent.pressedMouseButtons for every mouse event)
+  test('a mouse move with no primary button held ends the drag, and the page scrolls no further', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+
+    // Act: the pointer comes to the right edge with no button held; ten frames pass
+    mouse(document, 'mousemove', { buttons: 0, clientX: window.innerWidth - 10, clientY: 50 })
+    for (let frame = 0; frame < 10; frame++) page.runFrames((frame * 1000) / 60)
+
+    // Assert
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'nobutton', selected: false },
+    ])
+    expect(scroller().scrollLeft).toBe(0)
+  })
+
+  // Value: protects=issue 12, criterion 2: with the button held and the pointer still 10 px inside an
+  // edge of the code, the page scrolls 300 px or more in 1 s toward that edge (right, down, up), and
+  // stops within one frame once the pointer is 40 px inside; fails_when=nothing scrolls while the
+  // pointer is inside the view (cause 1), the speed is under 300 px a second there, a frame scrolls
+  // after the pointer left the band, or the frames are not scaled by the time between them;
+  // no_claim=the browser's clamping to the scroll range (jsdom clamps nothing and lays nothing out:
+  // its view is 1024 x 768 CSS px, and its number cells end at 0), and the selection's extension
+  // (jsdom has no caretRangeFromPoint: the on-screen case W23)
+  test.each([
+    { edge: 'right', held: [1014, 300], inside: [984, 300], axis: 'scrollLeft', from: 0, to: 814.29 },
+    { edge: 'bottom', held: [300, 752], inside: [300, 722], axis: 'scrollTop', from: 0, to: 814.29 },
+    { edge: 'top', held: [300, 16], inside: [300, 46], axis: 'scrollTop', from: 2000, to: 1185.71 },
+  ] as const)(
+    'held 10 px inside the $edge edge of the code for 1 s the page scrolls 814 px toward it, and stops within a frame 40 px inside',
+    ({ held, inside, axis, from, to }) => {
+      // Arrange: 200 rows wider than the view, the view at `from`
+      page = mountCodePage()
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.runFrames()
+      scroller()[axis] = from
+      mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+        button: 0,
+        buttons: 1,
+        clientX: 200,
+        clientY: 50,
+      })
+
+      // Act: the pointer still at 10 px inside the edge for 60 frames of 1/60 s
+      mouse(document, 'mousemove', { buttons: 1, clientX: held[0], clientY: held[1] })
+      for (let frame = 0; frame < 60; frame++) page.runFrames((frame * 1000) / 60)
+      const afterOneSecond = scroller()[axis]
+      // Act: the pointer moves to 40 px inside the edge; three more frames
+      mouse(document, 'mousemove', { buttons: 1, clientX: inside[0], clientY: inside[1] })
+      page.runFrames(1000)
+      const nextFrame = scroller()[axis]
+      page.runFrames(1000 + 1000 / 60)
+      page.runFrames(1000 + 2000 / 60)
+      const twoFramesLater = scroller()[axis]
+
+      // Assert: 60 frames of 2 + 18 x 18 / 28 px, at least the 300 px of the criterion
+      expect(afterOneSecond).toBeCloseTo(to, 1)
+      expect([nextFrame, twoFramesLater]).toEqual([afterOneSecond, afterOneSecond])
+    },
+  )
 })
 
 describe('the numbers the HUD sizes the panel by, as the stylesheet states them', () => {
