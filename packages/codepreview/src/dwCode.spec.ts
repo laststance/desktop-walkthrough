@@ -685,13 +685,14 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     ])
   })
 
-  // Value: protects=issue 12, engineering decision 4: a release the page never heard (the button let
-  // go over another app) cannot leave the page scrolling: the next move without the primary button
-  // ends the drag; fails_when=the drag keeps running and every frame scrolls toward the edge where
-  // the pointer is; no_claim=that WebKit reports the buttons of a move (it reads them from AppKit's
-  // NSEvent.pressedMouseButtons for every mouse event)
-  test('a mouse move with no primary button held ends the drag, and the page scrolls no further', () => {
-    // Arrange
+  // Value: protects=issue 12, engineering decision 4: once a move says no primary button is held, the
+  // page scrolls the code no further, toward the edge the pointer was last near or any other;
+  // fails_when=the drag loop keeps scrolling after such a move, or the move ends the drag (the release
+  // that WebKit hands the page right after it would then pin nothing); no_claim=that WebKit reports the
+  // buttons of a move (it reads them from AppKit's NSEvent.pressedMouseButtons when it hands the page
+  // the event, not from the event)
+  test('after a mouse move with no primary button held, ten frames scroll nothing and the drag stays open for its release', () => {
+    // Arrange: 200 rows; a drag held 10 px above the lower edge of the code, for two frames
     page = mountCodePage()
     page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
     page.runFrames()
@@ -701,17 +702,73 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
       clientX: 200,
       clientY: 50,
     })
+    mouse(document, 'mousemove', { buttons: 1, clientX: 300, clientY: 752 })
+    page.runFrames(0)
+    page.runFrames(1000 / 60)
+    const beforeTheMove = scroller().scrollTop
 
-    // Act: the pointer comes to the right edge with no button held; ten frames pass
-    mouse(document, 'mousemove', { buttons: 0, clientX: window.innerWidth - 10, clientY: 50 })
-    for (let frame = 0; frame < 10; frame++) page.runFrames((frame * 1000) / 60)
+    // Act: a move with no button held, still 10 px above the lower edge; ten frames pass
+    mouse(document, 'mousemove', { buttons: 0, clientX: 300, clientY: 752 })
+    for (let frame = 2; frame < 12; frame++) page.runFrames((frame * 1000) / 60)
+
+    // Assert: two frames of 2 + 18 x 18 / 28 px, none after the move, and no end yet
+    expect(beforeTheMove).toBeCloseTo(27.14, 1)
+    expect(scroller().scrollTop).toBe(beforeTheMove)
+    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+  })
+
+  // Value: protects=issue 12, design decision 1, for a real hand: a selection dragged out of the preview
+  // and let go while the pointer still moves pins the preview. WebKit hands the page the last move after
+  // the button is up, so it reads as no button held, and the release follows 0 to 4 ms later;
+  // fails_when=that move ends the drag ('nobutton'), so the release finds none and the preview closes
+  // with the selection (seen in 7 of 9 releases with the real pointer); no_claim=the HUD's pin and
+  // Command-C (hud-preview-check W37)
+  test('a move with no button held, then the release, ends the drag once, as a release with text selected', () => {
+    // Arrange: a drag over the code cell's text
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+    const code = find('.row[data-line="3"] .code')
+    mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 50 })
+    mouse(document, 'mousemove', { buttons: 1, clientX: 200, clientY: 120 })
+    window.getSelection()?.selectAllChildren(code)
+
+    // Act: the last move, read after the button went up, then the release
+    mouse(document, 'mousemove', { buttons: 0, clientX: 200, clientY: 140 })
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 200, clientY: 140 })
+
+    // Assert
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'up', selected: true },
+    ])
+  })
+
+  // Value: protects=a release that never comes after a move with no button held (the button let go over
+  // another app) still ends the drag: the HUD's dwEndDrag does it 0.3 s later; fails_when=the drag waits
+  // for a release for ever after such a move, and the HUD never hears it end; no_claim=when the HUD calls
+  // it (hud-unit U98 and U99, hud-preview-check W34)
+  test('dwEndDrag ends a drag that saw a move with no button held, as a lost release', () => {
+    // Arrange: a drag, then a move with no button held
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+    mouse(document, 'mousemove', { buttons: 0, clientX: 200, clientY: 120 })
+
+    // Act
+    page.dwEndDrag('nobutton')
 
     // Assert
     expect(dragMessages(page)).toEqual([
       { type: 'drag', active: true },
       { type: 'drag', active: false, reason: 'nobutton', selected: false },
     ])
-    expect(scroller().scrollLeft).toBe(0)
   })
 
   // Value: protects=a selection drag whose release never reached the page (the button let go over another

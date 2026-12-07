@@ -4,7 +4,8 @@
   the Explainer. `dw` copies it to <state>/explain/code.html; the HUD's panel loads it once and draws one
   file at a time with `window.dwCode(...)` (described above that function), and takes `{type: 'shown'}`
   messages from it, and `{type: 'drag'}` messages while a selection is dragged in the code (described
-  above `startDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard.
+  above `startDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard (a
+  move with no button held stops its scroll but does not end it: the release may come right after).
   Libraries come from <state>/explain/vendor, like the pages and the note.
 
   The HUD sizes the panel from numbers alone and never measures this page, so its layout is fixed:
@@ -289,7 +290,9 @@ function dragScrollStep(pointer, area) {
   /**
    * The selection drag that runs, or null: where the pointer is and where it was pressed, in CSS px of
    * the view, whether it has moved DRAG_START_DISTANCE from the press yet (the page scrolls from then
-   * on), and the time of the drag's last frame (null before its first).
+   * on), whether a move said no primary button is held (`buttonUp`: the page scrolls no more, and
+   * waits for the release or the HUD's dwEndDrag), and the time of the drag's last frame (null before
+   * its first).
    */
   let drag = null;
   /** True while the next frame of the drag loop is asked for: one loop runs at a time. */
@@ -318,7 +321,7 @@ function dragScrollStep(pointer, area) {
    * @param y - The same, downwards.
    */
   function startDrag(x, y) {
-    drag = { x, y, fromX: x, fromY: y, moved: false, lastFrame: null };
+    drag = { x, y, fromX: x, fromY: y, moved: false, buttonUp: false, lastFrame: null };
     post({ type: 'drag', active: true });
   }
 
@@ -329,8 +332,8 @@ function dragScrollStep(pointer, area) {
    * the release whether the preview is pinned.
    *
    * @param reason - 'up' (the primary button was released), 'blur' (the window lost focus), 'redraw'
-   *   (dwCode drew another file) or 'nobutton' (a lost release: a move with no primary button held,
-   *   or the HUD's dwEndDrag once the button has been up 0.3 s).
+   *   (dwCode drew another file) or 'nobutton' (a lost release: the HUD's dwEndDrag, once the button
+   *   has been up 0.3 s and no release reached the page).
    */
   function endDrag(reason) {
     if (drag === null) return;
@@ -366,13 +369,14 @@ function dragScrollStep(pointer, area) {
   /**
    * One frame of a selection drag: scroll toward the edge the pointer is near or past, and take the
    * selection along. Called by requestAnimationFrame while a drag runs, from the pointer's first move
-   * of DRAG_START_DISTANCE or more on.
+   * of DRAG_START_DISTANCE or more on, until a move says no primary button is held.
    *
    * @param now - The frame's time in ms: a step is scaled by the time since the drag's last frame.
    */
   function dragFrame(now) {
     frameAsked = false;
-    if (drag === null) return;
+    // No drag, or one whose button is up: the loop stops here and asks for no further frame
+    if (drag === null || drag.buttonUp) return;
     const frames = drag.lastFrame === null ? 1 : Math.min(MOST_FRAMES, (now - drag.lastFrame) / FRAME_MS);
     drag.lastFrame = now;
     const area = codeArea();
@@ -397,10 +401,13 @@ function dragScrollStep(pointer, area) {
     startDrag(event.clientX, event.clientY);
   });
   document.addEventListener('mousemove', event => {
-    if (drag === null) return;
-    // No primary button held: its release never reached the page, and the drag is over
+    // No drag, or one whose button was seen up: no move changes it any more
+    if (drag === null || drag.buttonUp) return;
+    // No primary button held. WebKit reads the buttons when it hands the page the event, so a move made
+    // before the release reads so too, and the release follows it. The page scrolls no more, takes no
+    // place from this move, and leaves the end to the mouseup ('up') or the HUD's dwEndDrag ('nobutton')
     if ((event.buttons & 1) === 0) {
-      endDrag('nobutton');
+      drag.buttonUp = true;
       return;
     }
     drag.x = event.clientX;
@@ -527,11 +534,12 @@ function dragScrollStep(pointer, area) {
   /**
    * End the selection drag that runs, for the HUD: its release never reached the page.
    *
-   * Why it exists: a release let go over another app, with no move over the page after it, reaches
-   * the page neither as a mouseup nor as a move with no button held, and the drag loop would scroll on
-   * toward the edge the pointer was last near. The HUD sees the button itself: 0.3 s after it is up
-   * while the page still reports a drag, the HUD's CodePreviewPanel calls this. The page then posts
-   * the end as for any other ({@link endDrag}); only a release ('up') pins the preview.
+   * Why it exists: a release let go over another app reaches the page as no mouseup, and the drag
+   * loop would scroll on toward the edge the pointer was last near; a move with no button held stops
+   * the scroll but does not end the drag, since WebKit hands the page such a move just before a
+   * release too. The HUD sees the button itself: 0.3 s after it is up while the page still reports a
+   * drag, the HUD's CodePreviewPanel calls this. The page then posts the end as for any other
+   * ({@link endDrag}); only a release ('up') pins the preview.
    *
    * @param reason - What the end message says ended the drag: 'nobutton' from the HUD.
    * @returns Nothing; a page with no drag running does nothing.

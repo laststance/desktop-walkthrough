@@ -116,6 +116,7 @@ final class PreviewCheck {
         ownsCommandCAfterARelease()
         ownsCommandCAfterAReleaseFromAPinnedPreview()
         givesCommandCBackWhenAnotherAppComesToTheFront()
+        pinsWhenLetGoWhileMoving()
         endsADragWhoseReleaseIsLost()
         copiesWithItsButton()
         // Last: it clears the explainer's pages and writes them back

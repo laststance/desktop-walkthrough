@@ -445,8 +445,9 @@ func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
 
 /// Whether a selection drag that a preview's page still reports is over, its release lost.
 ///
-/// Why it exists: a release the page never hears (the button let go over another app, with no move
-/// over the page after it) would leave the page scrolling toward the edge the pointer was last near.
+/// Why it exists: a release the page never hears (the button let go over another app) would leave the
+/// page's drag open, scrolling toward the edge the pointer was last near unless a move with no button
+/// held stopped it (such a move comes just before a release too, so it does not end the drag).
 /// The HUD sees the button itself, so once it has been up this long it ends the drag in the page
 /// (`dwEndDrag('nobutton')`), which pins nothing. The wait lets a release that is still on its way
 /// from the page's process end the drag the reader's way. Called by {@link CodePreviews} on every tick

@@ -21,7 +21,7 @@ extension NSEvent {
     /// Why it exists: WebKit does not take the buttons of a mouse event from the event itself. It
     /// asks `NSEvent.pressedMouseButtons` for every event it sends a page (WebEventFactory.mm and
     /// PlatformEventFactoryMac.mm, read on 2026-12-08), so a drag handed to the web view in process
-    /// would reach the page as a move with no button held, and the page would end the drag at once.
+    /// would reach the page as a move with no button held, and the page would stop scrolling at once.
     @objc class var previewCheckPressedMouseButtons: Int { heldButtons }
 }
 
@@ -258,14 +258,22 @@ extension PreviewCheck {
     /// pointer left there. Command-C looks for the check's pointer in that preview from here on, never the
     /// user's: the case gives it back with {@link giveBackThePointer}.
     ///
+    /// @param movingAtTheRelease - True to let the button go while the pointer still moves, as a hand does:
+    ///   the button's answer goes up first, then the web view takes one more mouse-dragged event, which
+    ///   WebKit hands the page as a move with no button held, then the release.
     /// @returns False when the preview's page gave no place for row 301, and nothing was dragged.
-    private func letGoOutside(of panel: CodePreviewPanel) -> Bool {
+    private func letGoOutside(of panel: CodePreviewPanel, movingAtTheRelease: Bool = false) -> Bool {
         guard let start = place(row: 301, x: -60, in: panel) else { return false }
         panel.selection.pointer = { [unowned self] in self.point }
         let outside = NSPoint(x: -100, y: start.y)
         leave(to: panel.panel.convertPoint(toScreen: start))
         drag(from: start, to: outside, in: panel)
         leave(to: panel.panel.convertPoint(toScreen: outside))
+        // The last move reaches the page after the button went up: it reads as no button held
+        if movingAtTheRelease {
+            holdButton(false)
+            send(.leftMouseDragged, at: outside, to: panel)
+        }
         release(at: outside, in: panel)
         return true
     }
@@ -413,6 +421,37 @@ extension PreviewCheck {
             expect.equal(owns, true, "Command-C copies the selection within 3 s of the release, the pointer outside")
             expect.equal(afterTheSwitch, [false, false], "Command-C copies it, and the HUD takes the key, once another app came to the front")
             expect.equal(onThePreview, [true, true], "the same with the pointer on the preview")
+        }
+    }
+
+    func pinsWhenLetGoWhileMoving() {
+        // Value: protects=issue 12, design decision 1, for a real hand: a selection dragged out of the preview and let
+        //   go while the pointer still moves pins the preview, and Command-C copies it with the pointer outside;
+        //   fails_when=the page takes the last move, which WebKit reads after the button went up (no button held),
+        //   for a lost release and ends the drag, so the release that follows pins nothing and the preview closes
+        //   with the selection (7 of 9 releases with the real pointer, cliclick, 2026-12-08);
+        //   why_new=W24 and W33 hand the page their release with the button's answer still held for every move;
+        //   seam=as W33; the button's answer goes up before the last mouse-dragged event (letGoOutside);
+        //   no_claim=the window server's own order of events: the case plays the order the real pointer showed
+        report.test("W37", "a selection dragged 100 pt left of the preview and let go while still moving pins the preview, and Command-C copies it with the pointer still there") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307
+            startOver()
+            guard let panel = hover(Fixture.board) else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307", expected: "its preview")
+                startOver()
+                return
+            }
+            // Act: a selection dragged from row 301 to 100 pt left of the preview, let go with a last move
+            let dragged = letGoOutside(of: panel, movingAtTheRelease: true)
+            let pinned = reach { panel.isPinned }
+            // The page reports its selection 60 ms after it last changed
+            let owns = reach { panel.selection.canCopy }
+            giveBackThePointer(panel)
+            startOver()
+            // Assert
+            expect.equal(dragged, true, "the preview's page gave a place for row 301")
+            expect.equal(pinned, true, "the preview is pinned within 3 s of the release")
+            expect.equal(owns, true, "Command-C copies the selection within 3 s of the release, the pointer outside")
         }
     }
 

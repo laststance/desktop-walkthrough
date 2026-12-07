@@ -1113,8 +1113,9 @@ func codePreviewLostReleaseTests(_ report: TestReport) {
     }
 
     // Value: protects=a selection drag whose release never reached the page (the button let go over another app)
-    //   stops scrolling the code 0.3 s after the button is up, without a move of the pointer over the page;
-    //   fails_when=the page scrolls on toward the edge with no button held, until a move over it or a blur;
+    //   is over 0.3 s after the button is up, whether or not a move with no button held reached the page;
+    //   fails_when=the page's drag stays open with no button held (scrolling toward the edge, unless a move with
+    //   no button held stopped it) until a blur;
     //   no_claim=that ending it this way pins nothing (only a release does: CodePreviewPanel, hud-preview-check W34)
     report.test("U99", "a selection drag the page still reports is over 0.3 seconds after the button was seen up") { expect in
         // Arrange: the button was first seen up at 100.0
