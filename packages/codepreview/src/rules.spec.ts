@@ -449,11 +449,12 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     expect(step).toEqual({ dx: 20, dy: 0 })
   })
 
-  // Value: protects=a selection dragged up past the top of the code (onto the header, out of the
-  // panel) scrolls up at the most, 40 px a frame; fails_when=the speed above the code is not capped,
-  // or the top band counts from the view's top instead of from under the 6 px band; no_claim=what
-  // WebKit's own autoscroll adds outside the view (checked in a macOS VM, issue 12's engineering decision 2)
-  test('32 px above the top of the code the page scrolls up 40 px a frame', () => {
+  // Value: protects=issue 12, engineering decision 2: a selection dragged up past the top of the code
+  // (onto the header, out of the panel) scrolls up at the edge's 20 px a frame, no faster: outside the
+  // view WebKit's own autoscroll adds its speed to the page's; fails_when=the page's speed rises past the
+  // edge's, or the top band counts from the view's top instead of from under the 6 px band;
+  // no_claim=what WebKit's own autoscroll adds there (measured with the real pointer, 2026-12-08)
+  test('32 px above the top of the code the page scrolls up 20 px a frame, as at the edge', () => {
     // Arrange
     const pointer = { x: 380, y: -26 }
 
@@ -461,7 +462,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const step = dragScrollStep(pointer, AREA)
 
     // Assert
-    expect(step).toEqual({ dx: 0, dy: -40 })
+    expect(step).toEqual({ dx: 0, dy: -20 })
   })
 
   // Value: protects=a selection dragged down into the band over the bottom of the code scrolls down
@@ -479,14 +480,16 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     expect(step).toEqual({ dx: 0, dy: 11 })
   })
 
-  // Value: protects=issue 12, criterion 7: the speed toward an edge is 2 px a frame where the band
-  // begins, 20 at the edge, and 40 from 32 px outside it on; fails_when=one of the three speeds or
-  // the cap changes; no_claim=how far a frame scrolls on screen (the page clamps nothing; the browser does)
+  // Value: protects=issue 12, criterion 7 with engineering decision 2: the page's speed toward an edge
+  // is 2 px a frame where the band begins, 20 at the edge, and 20 past it, however far (WebKit's own
+  // autoscroll adds the growth with distance outside the view); fails_when=one of the speeds changes,
+  // or the page's speed rises past the edge; no_claim=how far a frame scrolls on screen (the page
+  // clamps nothing; the browser does)
   test.each([
     { where: 'at 28 px inside the right edge', x: 692, dx: 2 },
     { where: 'at the right edge', x: 720, dx: 20 },
-    { where: 'at 32 px outside the right edge', x: 752, dx: 40 },
-    { where: 'at 100 px outside the right edge', x: 820, dx: 40 },
+    { where: 'at 32 px outside the right edge', x: 752, dx: 20 },
+    { where: 'at 100 px outside the right edge', x: 820, dx: 20 },
   ])('$where the page scrolls right $dx px a frame', ({ x, dx }) => {
     // Arrange
     const pointer = { x, y: 250 }
@@ -513,10 +516,10 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
   })
 
   // Value: protects=issue 12, criterion 3: a pointer held far outside the panel still scrolls, at the
-  // cap of 40 px a frame on each axis, and never faster; fails_when=a pointer far away scrolls faster
-  // than 40 px a frame, or not at all; no_claim=that the preview stays meanwhile (the HUD's rule,
-  // hud-unit U78)
-  test('a pointer 1000 px above and left of the code scrolls up and left 40 px a frame each', () => {
+  // edge's 20 px a frame on each axis, and the page never faster (WebKit's own autoscroll adds its own
+  // there); fails_when=a pointer far away makes the page scroll faster than 20 px a frame, or not at
+  // all; no_claim=that the preview stays meanwhile (the HUD's rule, hud-unit U78)
+  test('a pointer 1000 px above and left of the code scrolls up and left 20 px a frame each', () => {
     // Arrange
     const pointer = { x: -1000, y: -1000 }
 
@@ -524,7 +527,26 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const step = dragScrollStep(pointer, AREA)
 
     // Assert
-    expect(step).toEqual({ dx: -40, dy: -40 })
+    expect(step).toEqual({ dx: -20, dy: -20 })
+  })
+
+  // Value: protects=issue 12, engineering decision 2: the page's speed stops rising at the edge of the
+  // code, so outside the view it adds the edge's speed to WebKit's own autoscroll and no more (both
+  // together measured 3280 px/s at 60 px outside with a page that rose to 40 px a frame);
+  // fails_when=the page's step grows outside the edge; no_claim=WebKit's autoscroll itself
+  test('the step at the bottom edge of the code and 100 px below it is the same', () => {
+    // Arrange
+    const atTheEdge = { x: 380, y: 500 }
+    const farBelow = { x: 380, y: 600 }
+
+    // Act
+    const steps = [atTheEdge, farBelow].map((pointer) => dragScrollStep(pointer, AREA))
+
+    // Assert
+    expect(steps).toEqual([
+      { dx: 0, dy: 20 },
+      { dx: 0, dy: 20 },
+    ])
   })
 })
 

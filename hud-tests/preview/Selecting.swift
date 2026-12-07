@@ -175,7 +175,8 @@ extension PreviewCheck {
         //   why_new=W3 and W17 close a preview 0.4 s after the pointer rests elsewhere, with no button held;
         //   seam=CodePreviews.buttons and NSEvent.pressedMouseButtons, held by the check (Selecting.swift);
         //   no_claim=the real pointer and the window server: the release outside is handed to the web view in
-        //   process; what WebKit's own autoscroll adds outside the view (both scroll the same way there); the
+        //   process; what WebKit's own autoscroll adds outside the view (both scroll the same way there: the page
+        //   adds the edge's 20 px a frame, WebKit about 20 px/s for each px of distance); the
         //   fixture's rows reach about 380 px of sideways scroll, so the case starts there, not at 1500
         report.test("W24", "a drag held still 100 pt left of the preview keeps it for 3 s and scrolls its code to the left edge; released there with code selected, the preview is pinned and stays") { expect in
             // Arrange: the preview of Board.tsx#L289-L307, scrolled as far right as its rows go; the pointer on it
@@ -358,9 +359,10 @@ extension PreviewCheck {
     }
 
     func ownsCommandCAfterAReleaseFromAPinnedPreview() {
-        // Value: protects=a selection dragged out of a preview that is pinned already (the code scrolls fastest from
-        //   32 px outside it) and let go outside it owns Command-C as one let go outside the preview that follows the
-        //   pointer does: Command-C right after the release copies it, with the pointer still outside;
+        // Value: protects=a selection dragged out of a preview that is pinned already (the code scrolls fastest
+        //   outside it, where WebKit's own autoscroll adds to the page's) and let go outside it owns Command-C as one
+        //   let go outside the preview that follows the pointer does: Command-C right after the release copies it,
+        //   with the pointer still outside;
         //   fails_when=only a release that pins a preview gives its selection Command-C, so Command-C after a drag out
         //   of a pinned preview goes to the app in front;
         //   why_new=W33 lets go outside the preview that follows the pointer, whose release pins it;

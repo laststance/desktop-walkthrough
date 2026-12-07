@@ -226,10 +226,9 @@ function rowsHtml(text, language, hljs) {
 
 /** CSS px of the band along each edge of the code in which a selection drag scrolls the page. */
 const DRAG_BAND = 28;
-/** CSS px a frame where the band begins, at the edge, and at most (from 32 px past the edge on). */
+/** CSS px a frame where the band begins, and at the edge and past it (the page never scrolls faster). */
 const DRAG_SLOWEST = 2;
 const DRAG_AT_EDGE = 20;
-const DRAG_FASTEST = 40;
 
 /**
  * How far the page scrolls in one frame while a selection is dragged near or past an edge of the code.
@@ -239,9 +238,17 @@ const DRAG_FASTEST = 40;
  * leaving the panel (issue 12). The page scrolls itself while the pointer is in a 28 px band along an
  * edge of the code, and past it. Called by the page's drag loop once a frame.
  *
+ * Outside the view WebKit's own autoscroll moves the document too, at about 20 px/s for each px of
+ * distance, and the two add up. Measured with the real pointer under the lower edge of a 512 px view
+ * (2026-12-08), WebKit alone: 118 px/s at 5 px outside, 1202 px/s at 60 px; both, with a page that rose
+ * to 40 px a frame: 1697 and 3280 px/s. A page that stopped at the edge (0 outside) would drop from
+ * about 1200 px/s at the edge to 118 px/s just past it. So the page keeps the edge's 20 px a frame
+ * from the edge outward and rises no further: the speed never drops as the pointer moves out, and
+ * WebKit adds the growth with distance (issue 12, engineering decision 2).
+ *
  * On each axis, `d` is how far the pointer is past the inner line of the band along an edge: 0 at
  * 28 px inside the edge, 28 at the edge, more outside it. The speed toward that edge is
- * `min(40, 2 + d * 18 / 28)` px a frame.
+ * `min(20, 2 + d * 18 / 28)` px a frame.
  *
  * @param pointer - `{ x, y }`: the pointer, in CSS px of the view (it may lie outside it).
  * @param area - `{ left, top, right, bottom }`: the code in view. `left` is the right edge of the number
@@ -251,11 +258,11 @@ const DRAG_FASTEST = 40;
  *
  * @example
  * dragScrollStep({ x: 380, y: 250 }, { left: 45, top: 6, right: 720, bottom: 500 }) // { dx: 0, dy: 0 }
- * dragScrollStep({ x: 45, y: 500 }, { left: 45, top: 6, right: 720, bottom: 500 })  // { dx: -20, dy: 20 }
+ * dragScrollStep({ x: 45, y: 600 }, { left: 45, top: 6, right: 720, bottom: 500 })  // { dx: -20, dy: 20 }
  */
 function dragScrollStep(pointer, area) {
-  /** The speed toward an edge for a pointer `d` px past the inner line of its band; 0 short of the line. */
-  const speed = d => (d < 0 ? 0 : Math.min(DRAG_FASTEST, DRAG_SLOWEST + d * (DRAG_AT_EDGE - DRAG_SLOWEST) / DRAG_BAND));
+  /** The speed toward an edge for a pointer `d` px past the inner line of its band; 0 short of the line, the edge's past it. */
+  const speed = d => (d < 0 ? 0 : Math.min(DRAG_AT_EDGE, DRAG_SLOWEST + d * (DRAG_AT_EDGE - DRAG_SLOWEST) / DRAG_BAND));
   // Each axis is the pull of its far edge less the pull of its near one: only one pulls unless the area is under 56 px
   return {
     dx: speed(pointer.x - (area.right - DRAG_BAND)) - speed(area.left + DRAG_BAND - pointer.x),
