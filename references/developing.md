@@ -139,7 +139,7 @@ A line of `scripts/hud-preview-check` reads as a line of the acting check does, 
 | U98, U99 | a selection drag that a page still reports is over 0.3 s after the primary button was first seen up, not before (`dragReleaseLost`) | the same |
 | U84 to U90, U96, U97 | what the copy button of a preview puts on the clipboard: the linked rows that exist, without row numbers or the carriage returns of CRLF, their spaces and blank lines kept, or the whole file; nothing for a notice, an empty file, lines all past the end or one blank row (`copyText`) | the same |
 | U91 to U93 | what the copy button says it copies: `L10–12 をコピー`, the rows that exist for lines cut at the file's end, `ファイル全体をコピー` (`copyLabel`) | the same |
-| U94, U95 | what the copy button shows for 1.2 s after a press: a checkmark and コピーしました, or no checkmark and コピーできませんでした when the clipboard refused the write (`CopyFeedback`) | the same |
+| U94, U95 | what the copy button shows for 1.2 s after a press: a checkmark and コピーしました, or a warning triangle (`exclamationmark.triangle`) and コピーできませんでした when the clipboard refused the write (`CopyFeedback`) | the same |
 | S1, S2 | `swiftc` is installed; the check builds (each printed only when it fails) | as for the acting check |
 | S3 | the state folder is the one the script made for this run, no HUD lives in it, and its settings keep the scratch HUD off the keyboard | run the script, never the program inside a kept folder |
 | S4 | the scratch HUD drew its bar and page 1, holds no system-wide shortcut, its previews read the real pointer and the system's clock and hear clicks, and the page answered where its first code link is | read `preview.log` in the kept folder |
@@ -179,11 +179,11 @@ A line of `scripts/hud-preview-check` reads as a line of the acting check does, 
 | W34 | a selection drag whose release never reaches the page ends 0.3 s after the button is up: the code stops scrolling, and the preview is not pinned |
 | W26 | the copy button puts the linked rows on the clipboard, then shows a checkmark and says コピーしました for 1.2 s, once to VoiceOver; a second press 0.6 s later keeps them until 1.2 s after it |
 | W27 | a link whose lines all lie past the end of its file, and a notice, have no copy button on screen or for VoiceOver, and the grip reaches the pin |
-| W28 | a write the clipboard refuses shows no checkmark, and the button says コピーできませんでした for 1.2 s |
+| W28 | a write the clipboard refuses shows a yellow exclamationmark.triangle, no checkmark, and the button says コピーできませんでした for 1.2 s |
 | W29 | at 360 pt the path and the lines end before the copy button, and the copy, pin and close buttons stand 2 pt apart |
 | W30 | two pinned previews of different files each copy their own rows |
 | W31 | another link shown in the same preview within 1.2 s of a press has its own copy button at once: doc.on.doc and its own label |
-| W32 | the copy button's symbols, doc.on.doc and checkmark, exist on the system |
+| W32 | the copy button's symbols, doc.on.doc, checkmark and exclamationmark.triangle, exist on the system |
 
 ## Things that bit
 

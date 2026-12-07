@@ -1272,15 +1272,16 @@ func copyFeedbackTests(_ report: TestReport) {
     }
 
     // Value: protects=issue 13, criterion 12 and design decision 2: a write to the clipboard that failed shows no
-    //   checkmark, and the button says コピーできませんでした;
-    //   fails_when=a failed copy shows the checkmark, or says nothing of the failure;
-    //   no_claim=that the panel takes the write's own answer (hud-preview-check W28)
-    report.test("U95", "after a copy that failed the button keeps its own symbol and says コピーできませんでした") { expect in
+    //   checkmark but a warning triangle, so the failure can be seen, and the button says コピーできませんでした;
+    //   fails_when=a failed copy shows the checkmark, or keeps the button's own symbol (the press looks as if it did
+    //   nothing), or says nothing of the failure;
+    //   no_claim=the triangle's yellow, and that the panel takes the write's own answer (hud-preview-check W28)
+    report.test("U95", "after a copy that failed the button shows a warning triangle and says コピーできませんでした") { expect in
         // Arrange: the write to the clipboard reported failure
         let wrote = false
         // Act
         let feedback = CopyFeedback(wrote: wrote)
         // Assert
-        expect.equal([feedback.symbol, feedback.label], [nil, "コピーできませんでした"], "symbol and label")
+        expect.equal([feedback.symbol, feedback.label], ["exclamationmark.triangle", "コピーできませんでした"], "symbol and label")
     }
 }

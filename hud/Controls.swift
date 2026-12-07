@@ -37,8 +37,8 @@ final class IconButton: NSButton {
     /// check (hud-tests/preview) asks which one a button shows. Set by `updateLook`.
     private(set) var shownSymbol = ""
     /// What the button shows in place of its own look during a flash ({@link IconButton.flash}): a
-    /// symbol (nil keeps its own), that symbol's colour (nil keeps its own), and the label it reads.
-    private var flashing: (symbol: String?, tint: NSColor?, label: String)?
+    /// symbol, that symbol's colour, and the label it reads.
+    private var flashing: (symbol: String, tint: NSColor, label: String)?
     /// The label the button read before the flash: it reads it again when the flash ends.
     private var labelBeforeFlash: String?
     /// Ends the flash; cancelled by a second flash and by {@link IconButton.endFlash}.
@@ -123,8 +123,8 @@ final class IconButton: NSButton {
     /// of a code block on an explainer page says コピーしました. It is no "on" state, so the fill of
     /// `isActive` is not used. Called by {@link CodePreviewPanel} when its copy button was pressed.
     ///
-    /// @param symbol - SF Symbol shown meanwhile; nil keeps the button's own.
-    /// @param tint - That symbol's colour; nil keeps the button's own.
+    /// @param symbol - SF Symbol shown meanwhile.
+    /// @param tint - That symbol's colour.
     /// @param label - Tooltip and accessibility label meanwhile.
     /// @param seconds - How long it shows. A second flash before then starts the time over.
     ///
@@ -132,7 +132,7 @@ final class IconButton: NSButton {
     /// ```swift
     /// copyButton.flash(symbol: "checkmark", tint: explainAccent, label: "コピーしました", seconds: 1.2)
     /// ```
-    func flash(symbol: String?, tint: NSColor?, label: String, seconds: TimeInterval) {
+    func flash(symbol: String, tint: NSColor, label: String, seconds: TimeInterval) {
         flashTimer?.invalidate()
         // A flash over a flash keeps the label from before the first
         if flashing == nil { labelBeforeFlash = toolTip }

@@ -167,12 +167,14 @@ extension PreviewCheck {
 
     func saysWhenTheClipboardRefuses() {
         // Value: protects=issue 13, criterion 12 and design decision 2: when the clipboard refuses the write, the
-        //   button shows no checkmark and says コピーできませんでした for 1.2 s, once to VoiceOver;
-        //   fails_when=a refused write shows the checkmark (the reader would paste something else), or says nothing;
+        //   button shows a yellow warning triangle, no checkmark, and says コピーできませんでした for 1.2 s, once to
+        //   VoiceOver;
+        //   fails_when=a refused write shows the checkmark (the reader would paste something else), keeps the button's
+        //   own symbol (nothing shows that the press failed), or says nothing;
         //   why_new=W26 writes to a clipboard that takes the text;
         //   seam=CodePreviews.copyToClipboard, replaced for this case by one that fails; HUD.speak, to hear VoiceOver's line;
         //   no_claim=what makes a real clipboard refuse a write (none was seen); the 1.2 s are read on the real clock
-        report.test("W28", "when the clipboard refuses the write, the copy button shows no checkmark and says コピーできませんでした for 1.2 s") { expect in
+        report.test("W28", "when the clipboard refuses the write, the copy button shows a yellow exclamationmark.triangle and says コピーできませんでした for 1.2 s") { expect in
             // Arrange: the preview of Card.tsx#L12, and a clipboard that refuses every write
             startOver()
             guard let panel = hover(Fixture.card) else {
@@ -189,6 +191,7 @@ extension PreviewCheck {
             let pressed = press("L12 をコピー", in: panel)
             let pressedAt = uptime
             let during = looks(of: button)
+            let yellow = button.contentTintColor == NSColor.systemYellow
             reach(within: 3) { button.toolTip == "L12 をコピー" }
             let lasted = uptime - pressedAt
             let after = looks(of: button)
@@ -197,7 +200,8 @@ extension PreviewCheck {
             startOver()
             // Assert
             expect.equal(pressed, true, "the header has a button labelled L12 をコピー")
-            expect.equal(during, ["doc.on.doc", "コピーできませんでした", "コピーできませんでした"], "symbol, tooltip and accessibility label right after the press")
+            expect.equal(during, ["exclamationmark.triangle", "コピーできませんでした", "コピーできませんでした"], "symbol, tooltip and accessibility label right after the press")
+            expect.equal(yellow, true, "the symbol is in the system's yellow right after the press")
             expect.isTrue(abs(lasted - 1.2) <= 0.1, found: "the label was back \(lasted) s after the press", expected: "1.2 s, within 0.1 s")
             expect.equal(after, ["doc.on.doc", "L12 をコピー", "L12 をコピー"], "symbol, tooltip and accessibility label afterwards")
             expect.equal(said, ["コピーできませんでした"], "what VoiceOver was told")
@@ -309,18 +313,18 @@ extension PreviewCheck {
     }
 
     func hasItsSymbols() {
-        // Value: protects=issue 13, engineering decision 2: the two symbols of the copy button exist on this system;
-        //   fails_when=either name is not an SF Symbol here: the button would draw nothing, with no error;
+        // Value: protects=issue 13, engineering decision 2: the three symbols of the copy button exist on this system;
+        //   fails_when=a name is not an SF Symbol here: the button would draw nothing, with no error;
         //   why_new=W26 reads the name the button holds, not that it makes an image;
         //   seam=none;
         //   no_claim=how the symbols look
-        report.test("W32", "the symbols of the copy button, doc.on.doc and checkmark, exist on this system") { expect in
+        report.test("W32", "the symbols of the copy button, doc.on.doc, checkmark and exclamationmark.triangle, exist on this system") { expect in
             // Arrange
-            let names = ["doc.on.doc", "checkmark"]
+            let names = ["doc.on.doc", "checkmark", "exclamationmark.triangle"]
             // Act
             let made = names.map { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil }
             // Assert
-            expect.equal(made, [true, true], "an image made for doc.on.doc, then for checkmark")
+            expect.equal(made, [true, true, true], "an image made for doc.on.doc, checkmark and exclamationmark.triangle")
         }
     }
 }

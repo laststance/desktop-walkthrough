@@ -518,8 +518,9 @@ func copyLabel(lines: ClosedRange<Int>?, fileLines: Int) -> String {
 
 /// What the copy button of a preview shows and says for 1.2 s after a press.
 ///
-/// Why it exists: the reader sees, and VoiceOver says once, whether the code is on the clipboard, and
-/// a checkmark shows only for a copy that happened (issue 13, design decision 2). Made by
+/// Why it exists: the reader sees, and VoiceOver says once, whether the code is on the clipboard: a
+/// checkmark shows only for a copy that happened, and a failed one shows a warning triangle (issue 13,
+/// design decision 2). Made by
 /// {@link CodePreviewPanel} from what the clipboard's write reported; the button shows its symbol and label.
 enum CopyFeedback: Equatable {
     /// The write to the clipboard reported success.
@@ -533,8 +534,9 @@ enum CopyFeedback: Equatable {
     /// @param wrote - True when the write to the clipboard reported success.
     init(wrote: Bool) { self = wrote ? .copied : .failed }
 
-    /// The symbol shown in place of the button's own: a checkmark for a copy; nil keeps the button's own.
-    var symbol: String? { self == .copied ? "checkmark" : nil }
+    /// The symbol shown in place of the button's own: a checkmark for a copy, a warning triangle for a
+    /// write the clipboard refused (the panel draws it in the system's yellow).
+    var symbol: String { self == .copied ? "checkmark" : "exclamationmark.triangle" }
     /// The tooltip and the accessibility label meanwhile, and what VoiceOver is told once.
     var label: String { self == .copied ? "コピーしました" : "コピーできませんでした" }
 }

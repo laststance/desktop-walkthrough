@@ -526,8 +526,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     @objc private func copyTapped() {
         guard let copyable else { return }
         let feedback = CopyFeedback(wrote: onCopy?(copyable) ?? false)
-        // The checkmark in the explainer's accent; a failure keeps the button's own symbol and colour
-        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : nil, label: feedback.label,
+        // The checkmark in the explainer's accent; the triangle of a failure in the system's yellow
+        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : .systemYellow, label: feedback.label,
                          seconds: CopyFeedback.seconds)
         onAnnounce?(feedback.label)
     }
