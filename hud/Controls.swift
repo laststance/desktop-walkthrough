@@ -31,11 +31,18 @@ final class IconButton: NSButton {
     private let symbol: String
     private let help: String
     private let pointSize: CGFloat
-    /// The SF Symbol the button shows now: its own, or `activeSymbol` while it is active.
+    /// The SF Symbol the button shows now: its own, `activeSymbol` while it is active, or the one of a flash.
     ///
     /// Why it exists: an image made from a symbol does not say which symbol it is, and the preview
     /// check (hud-tests/preview) asks which one a button shows. Set by `updateLook`.
     private(set) var shownSymbol = ""
+    /// What the button shows in place of its own look during a flash ({@link IconButton.flash}): a
+    /// symbol (nil keeps its own), that symbol's colour (nil keeps its own), and the label it reads.
+    private var flashing: (symbol: String?, tint: NSColor?, label: String)?
+    /// The label the button read before the flash: it reads it again when the flash ends.
+    private var labelBeforeFlash: String?
+    /// Ends the flash; cancelled by a second flash and by {@link IconButton.endFlash}.
+    private var flashTimer: Timer?
     /// True while the mouse button is held on it.
     private var isPressed = false { didSet { if oldValue != isPressed { updateLook() } } }
     private var trackingArea: NSTrackingArea?
@@ -110,6 +117,44 @@ final class IconButton: NSButton {
         updateLook()
     }
 
+    /// Show another symbol and label for a while, on the button's ordinary background.
+    ///
+    /// Why it exists: a press that did something says so on the button itself, as the コピー button
+    /// of a code block on an explainer page says コピーしました. It is no "on" state, so the fill of
+    /// `isActive` is not used. Called by {@link CodePreviewPanel} when its copy button was pressed.
+    ///
+    /// @param symbol - SF Symbol shown meanwhile; nil keeps the button's own.
+    /// @param tint - That symbol's colour; nil keeps the button's own.
+    /// @param label - Tooltip and accessibility label meanwhile.
+    /// @param seconds - How long it shows. A second flash before then starts the time over.
+    ///
+    /// @example
+    /// ```swift
+    /// copyButton.flash(symbol: "checkmark", tint: explainAccent, label: "コピーしました", seconds: 1.2)
+    /// ```
+    func flash(symbol: String?, tint: NSColor?, label: String, seconds: TimeInterval) {
+        flashTimer?.invalidate()
+        // A flash over a flash keeps the label from before the first
+        if flashing == nil { labelBeforeFlash = toolTip }
+        flashing = (symbol, tint, label)
+        toolTip = label
+        setAccessibilityLabel(label)
+        updateLook()
+        flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.endFlash() }
+    }
+
+    /// End a flash at once: the button shows its own symbol and reads its own label again. Called when
+    /// the flash's time is up, and by {@link CodePreviewPanel} when the panel shows another file or none.
+    func endFlash() {
+        flashTimer?.invalidate()
+        flashTimer = nil
+        guard flashing != nil else { return }
+        flashing = nil
+        toolTip = labelBeforeFlash
+        setAccessibilityLabel(labelBeforeFlash)
+        updateLook()
+    }
+
     private func updateLook() {
         let contrast = DisplayOptions.increaseContrast
         let white = NSColor.white
@@ -120,10 +165,12 @@ final class IconButton: NSButton {
         // "Increase contrast": the button's outline shows, not only its faint fill
         layer?.borderWidth = contrast ? 1 : 0
         layer?.borderColor = white.withAlphaComponent(0.6).cgColor
-        shownSymbol = isActive ? (activeSymbol ?? symbol) : symbol
+        // A flash's symbol over the button's own, which is the active one while it is active
+        shownSymbol = flashing?.symbol ?? (isActive ? (activeSymbol ?? symbol) : symbol)
         image = NSImage(systemSymbolName: shownSymbol, accessibilityDescription: help)?
             .withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold))
-        contentTintColor = !isEnabled ? .tertiaryLabelColor : (isActive ? (activeTint ?? .labelColor) : .labelColor)
+        let ownTint: NSColor = isActive ? (activeTint ?? .labelColor) : .labelColor
+        contentTintColor = !isEnabled ? .tertiaryLabelColor : (flashing?.tint ?? ownTint)
     }
 }
 

@@ -182,12 +182,20 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
                                                  breakMode: .byClipping, yields: false)
     private lazy var pinButton = IconButton(symbol: "pin", label: Self.pinLabel, pointSize: 12, target: self, action: #selector(pinTapped))
     private lazy var closeButton = IconButton(symbol: "xmark", label: "コードを閉じる", pointSize: 12, target: self, action: #selector(closeTapped))
+    /// Copies the code the link points at ({@link copyText}); hidden while there is none to copy. Its
+    /// label says what it copies ({@link copyLabel}); `present` sets it. Read by the preview check.
+    private(set) lazy var copyButton = IconButton(symbol: "doc.on.doc", label: "", pointSize: 12, target: self, action: #selector(copyTapped))
+    /// The grip ends at the copy button, or at the pin while the copy button is hidden: a hidden button leaves no gap.
+    private lazy var gripToCopy = grip.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -2)
+    private lazy var gripToPin = grip.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -2)
     private let webView: ReadingWebView
     /// The code's selection, for Command-C (see {@link PageSelection}).
     private(set) lazy var selection = PageSelection(panel: panel, webView: webView)
 
     /// What the panel shows; nil while it is spare.
     private(set) var content: CodePreviewContent?
+    /// What the copy button puts on the clipboard; nil while there is none to copy.
+    private var copyable: String?
     /// True once its page has drawn {@link CodePreviewPanel.content}: until then the panel shows its header over an empty page.
     private(set) var isDrawn = false
     private(set) var isPinned = false
@@ -212,6 +220,10 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     var onOpen: ((CodeLink) -> Void)?
     /// A selection drag in the code ended with the release of the button; true when text is selected then.
     var onRelease: ((CodePreviewPanel, Bool) -> Void)?
+    /// The copy button was pressed: puts the text on the clipboard and says whether that worked.
+    var onCopy: ((String) -> Bool)?
+    /// Says a line to VoiceOver.
+    var onAnnounce: ((String) -> Void)?
 
     var link: CodeLink? { content?.link }
     /// The header's texts, as the reader sees them.
@@ -268,11 +280,15 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         linesControl.toolTip = "リンクの行に戻る"
         linesControl.onPress = { [weak self] in self?.evaluate("window.dwToLines && dwToLines()") }
         pinButton.activeSymbol = "pin.fill"
-        // Both squares are the size their constraints say, whatever their symbol
+        // The three squares are the size their constraints say, whatever their symbol
         pinButton.hasExactFrame = true
         closeButton.hasExactFrame = true
+        copyButton.hasExactFrame = true
+        // Hidden until a file with code to copy is shown
+        copyButton.isHidden = true
+        copyButton.setAccessibilityElement(false)
 
-        for view in [strip, leadGrip, grip, pathControl, linesControl, webView, pinButton, closeButton] as [NSView] {
+        for view in [strip, leadGrip, grip, pathControl, linesControl, webView, copyButton, pinButton, closeButton] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
         }
@@ -309,12 +325,16 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             grip.topAnchor.constraint(equalTo: root.topAnchor),
             grip.heightAnchor.constraint(equalToConstant: header),
             grip.leadingAnchor.constraint(equalTo: linesControl.trailingAnchor),
-            grip.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -2),
+            gripToPin,
             // Never so narrow that a long path leaves nothing to drag the panel by
             grip.widthAnchor.constraint(greaterThanOrEqualToConstant: 12),
 
             // 26 pt squares, 3 pt inside the header's top and bottom and 4 pt inside the panel's
             // edge: clear of the outline, of its rounded corner and of the rule under the header
+            copyButton.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
+            copyButton.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -2),
+            copyButton.widthAnchor.constraint(equalToConstant: Self.buttonSide),
+            copyButton.heightAnchor.constraint(equalToConstant: Self.buttonSide),
             pinButton.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
             pinButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
             pinButton.widthAnchor.constraint(equalToConstant: Self.buttonSide),
@@ -367,6 +387,13 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         pathControl.toolTip = "GitHub で開く：\(content.link.owner)/\(content.link.repo) @ \(content.link.ref.prefix(12))"
         linesControl.text = codeLinesLabel(content.link.lines)
         linesControl.isHidden = content.link.lines == nil
+        // The copy button: no feedback of the file shown before, what this one copies, and what it says it copies
+        copyButton.endFlash()
+        copyable = copyText(text: content.text, lines: content.link.lines, isNotice: content.notice != nil)
+        let copyName = copyLabel(lines: content.link.lines, fileLines: codeLineCount(content.text))
+        copyButton.toolTip = copyName
+        copyButton.setAccessibilityLabel(copyName)
+        showCopyButton(copyable != nil)
         isDrawn = false
         webView.alphaValue = 0
         place(frame)
@@ -385,6 +412,18 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         panel.setConcealed(exists(mirrorSuspendPath))
         if forward || !panel.isVisible { panel.orderFrontOnActiveSpace() }
         send()
+    }
+
+    /// Show the copy button, or hide it and let the grip reach the pin.
+    ///
+    /// @param shown - False when there is nothing to copy: the button is then neither on screen nor in
+    ///   the accessibility tree.
+    private func showCopyButton(_ shown: Bool) {
+        copyButton.isHidden = !shown
+        copyButton.setAccessibilityElement(shown)
+        // The constraint that goes is let go first: the two together cannot both hold
+        NSLayoutConstraint.deactivate(shown ? [gripToPin] : [gripToCopy])
+        NSLayoutConstraint.activate(shown ? [gripToCopy] : [gripToPin])
     }
 
     /// Move or resize the panel without that counting as a drag by the reader.
@@ -427,6 +466,9 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// Take the panel off the screen and empty it; it is spare from here.
     func dismiss() {
         content = nil
+        copyable = nil
+        // No timer of the copy button outlives what the panel showed
+        copyButton.endFlash()
         request = nil
         // An answer of the page that is still on its way belongs to nothing now
         requestID += 1
@@ -466,6 +508,18 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
 
     @objc private func pinTapped() { onPin?(self) }
     @objc private func closeTapped() { onClose?(self) }
+
+    /// The copy button was pressed: the code goes on the clipboard, and for 1.2 s the button shows and
+    /// says whether it went there ({@link CopyFeedback}); VoiceOver is told once. A second press copies
+    /// again and starts the 1.2 s over.
+    @objc private func copyTapped() {
+        guard let copyable else { return }
+        let feedback = CopyFeedback(wrote: onCopy?(copyable) ?? false)
+        // The checkmark in the explainer's accent; a failure keeps the button's own symbol and colour
+        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : nil, label: feedback.label,
+                         seconds: CopyFeedback.seconds)
+        onAnnounce?(feedback.label)
+    }
 
     // MARK: window and page
 
@@ -553,6 +607,17 @@ final class CodePreviews {
     var buttons: () -> Int = { NSEvent.pressedMouseButtons }
     /// Opens a link in the browser. A property so that a check opens nothing.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Puts a text on the clipboard as plain text, and says whether the clipboard took it. Used by the
+    /// copy button of every preview.
+    ///
+    /// Why it is a property: the preview check passes one that fails, to see what a refused write shows.
+    var copyToClipboard: (String) -> Bool = { text in
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+    /// Says a line to VoiceOver (what a press of a copy button did). Set by the HUD to its own
+    /// {@link HUD.announce}; says nothing until then.
+    var announce: (String) -> Void = { _ in }
     /// False in the preview check, which presses the button itself ({@link CodePreviews.mouseDown}):
     /// a click the user makes in another app while the check runs then closes nothing.
     var hearsClicks = true
@@ -772,6 +837,8 @@ final class CodePreviews {
             if let url = URL(string: link.url) { self?.open(url) }
         }
         panel.onRelease = { [weak self] panel, selected in self?.released(panel, selected: selected) }
+        panel.onCopy = { [weak self] text in self?.copyToClipboard(text) ?? false }
+        panel.onAnnounce = { [weak self] line in self?.announce(line) }
         panel.selection.onChange = { [weak self] in self?.onSelectionChange?() }
         panels.append(panel)
         return panel

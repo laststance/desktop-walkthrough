@@ -93,6 +93,7 @@ final class PreviewCheck {
         selectsWhileItScrolls()
         staysWhileADragIsHeldOutside()
         closesAfterAReleaseWithNothingSelected()
+        copiesWithItsButton()
         // Last: it clears the explainer's pages and writes them back
         closesWithTheClearedPages()
         return nil
