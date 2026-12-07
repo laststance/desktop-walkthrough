@@ -588,7 +588,10 @@ function dragScrollStep(pointer, area, armed) {
    * the scroll but does not end the drag, since WebKit hands the page such a move just before a
    * release too. The HUD sees the button itself: 0.3 s after it is up while the page still reports a
    * drag, the HUD's CodePreviewPanel calls this. The page then posts the end as for any other
-   * ({@link endDrag}); only a release ('up') pins the preview.
+   * ({@link endDrag}); only a release ('up') pins the preview. Right after this call the HUD hands the
+   * web view a release, which ends WebKit's own selection autoscroll (it runs outside the view, and
+   * over the scroll bars' strips when they show always); its mouseup finds no drag here, or ends it
+   * with 'up' when it arrives first, and the HUD, which forgot the drag already, pins nothing.
    *
    * @param reason - What the end message says ended the drag: 'nobutton' from the HUD.
    * @returns Nothing; a page with no drag running does nothing.

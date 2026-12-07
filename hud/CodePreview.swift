@@ -508,13 +508,25 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     }
 
     /// End the selection drag the page reports, whose release never reached the page: the page stops
-    /// its drag loop (`dwEndDrag('nobutton')`) and says so, and the panel forgets the drag at once.
-    /// Pins nothing: only a release ends a drag the way a reader lets go. Called by
-    /// {@link CodePreviews} once the primary button has been up 0.3 s ({@link dragReleaseLost}).
-    func endLostDrag() {
+    /// its drag loop (`dwEndDrag('nobutton')`) and says so, the panel forgets the drag at once, and the
+    /// web view is handed a release at the pointer's place. That release ends WebKit's own selection
+    /// autoscroll, which never got the real one either: it runs while the pointer is outside the view,
+    /// and over the scroll bars' strips when they show always (a Mac with a mouse only, or the setting),
+    /// and would scroll on until the next mouse event. Pins nothing: only a release the page hears while
+    /// the panel still has the drag does. Called by {@link CodePreviews} once the primary button has
+    /// been up 0.3 s ({@link dragReleaseLost}).
+    ///
+    /// @param point - Where the pointer is on screen ({@link CodePreviews.pointer}).
+    func endLostDrag(at point: NSPoint) {
         guard isDragging else { return }
+        // Forgotten before the page can answer: the end it reports for the release below ('up') finds no drag here, and pins nothing
         isDragging = false
         evaluate("window.dwEndDrag && dwEndDrag('nobutton')")
+        // With no press before it, this release clicks nothing and changes no selection; the page's mouseup finds no drag of its own
+        guard let release = NSEvent.mouseEvent(with: .leftMouseUp, location: panel.convertPoint(fromScreen: point), modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                               context: nil, eventNumber: 0, clickCount: 1, pressure: 0) else { return }
+        webView.mouseUp(with: release)
     }
 
     @objc private func pinTapped() { onPin?(self) }
@@ -715,7 +727,9 @@ final class CodePreviews {
 
     /// End the selection drags whose release never reached their page: the primary button has been up
     /// 0.3 s ({@link dragReleaseLost}) while a page still reports a drag, which would scroll on toward
-    /// the edge the pointer was last near. Called on every tick.
+    /// the edge the pointer was last near, the page's loop and WebKit's own autoscroll both. Each panel
+    /// ends its page's drag and hands its web view a release at the pointer's place
+    /// ({@link CodePreviewPanel.endLostDrag}). Called on every tick.
     private func endLostDrags() {
         let dragging = panels.filter(\.isDragging)
         // No drag reported, or the button still down: nothing is lost, and the wait starts over
@@ -728,7 +742,7 @@ final class CodePreviews {
         buttonUpSince = since
         guard dragReleaseLost(buttonUpSince: since, now: now) else { return }
         buttonUpSince = nil
-        for panel in dragging { panel.endLostDrag() }
+        for panel in dragging { panel.endLostDrag(at: pointer()) }
     }
 
     /// Conceal the previews with the other surfaces, and give a notice its code once `dw` has read it.

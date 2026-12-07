@@ -119,6 +119,7 @@ final class PreviewCheck {
         pinsWhenLetGoWhileMoving()
         selectsInTheFirstRowWithoutScrolling()
         endsADragWhoseReleaseIsLost()
+        endsWebKitsAutoscrollWithALostRelease()
         copiesWithItsButton()
         // Last: it clears the explainer's pages and writes them back
         closesWithTheClearedPages()
