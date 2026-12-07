@@ -433,6 +433,81 @@ func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
     !inside && !selectionEmpty
 }
 
+// MARK: copying
+
+/// The text the copy button of a preview puts on the clipboard, or nil when there is none to copy.
+///
+/// Why it exists: a reader takes the code a link points at somewhere else (a chat, an editor, a note)
+/// without dragging over it (issue 13). The button copies what the link names, as plain text with no
+/// row number. Called by {@link CodePreviewPanel.present}, which hides the button for nil, and copies
+/// what it gave when the button is pressed.
+///
+/// @param text - The file's text; "" for a notice.
+/// @param lines - The link's own lines (`CodePreviewContent.link.lines`), not `marked`: `marked` is nil
+///   both for a link without lines and for lines past the file's end, and those two differ here.
+/// @param isNotice - True when the preview shows a notice in place of code.
+/// @returns For lines: those rows of the file that exist, cut as the page cuts them, joined by "\n",
+///   with no line break after the last; a row never carries the "\r" of a CRLF line end. For no lines:
+///   the whole file, byte for byte. nil for a notice, an empty file, or lines that all lie past the
+///   end of the file.
+///
+/// @example
+/// ```swift
+/// copyText(text: "a\nb\nc\n", lines: 2...3, isNotice: false) // "b\nc"
+/// copyText(text: "a\nb\nc\n", lines: 9...12, isNotice: false) // nil
+/// ```
+func copyText(text: String, lines: ClosedRange<Int>?, isNotice: Bool) -> String? {
+    guard !isNotice, !text.isEmpty else { return nil }
+    guard let lines else { return text }
+    // Bytes, as codeLineCount counts: Swift takes a carriage return with its line feed as one character
+    var rows = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
+    // The last line feed ends the last row and starts none
+    if text.utf8.last == 10 { rows.removeLast() }
+    guard lines.lowerBound <= rows.count else { return nil }
+    return rows[(lines.lowerBound - 1)..<min(lines.upperBound, rows.count)]
+        .map { row in String(decoding: row.last == 13 ? row.dropLast() : row, as: UTF8.self) }
+        .joined(separator: "\n")
+}
+
+/// The tooltip and accessibility label of a preview's copy button: what a press copies.
+///
+/// Why it exists: the button says which rows it puts on the clipboard, in the words of the header's
+/// lines (issue 13, design decision 1), so a reader of a link cut at the file's end knows that the
+/// rows past it are not copied. Called by {@link CodePreviewPanel.present}.
+///
+/// @param lines - The link's own lines; nil when it names none.
+/// @param fileLines - The file's number of lines ({@link codeLineCount}).
+/// @returns "L68–83 をコピー" for rows 68 to 83, the rows that exist for lines cut at the file's end
+///   ("L95–100 をコピー" for 95 to 120 in a file of 100), "ファイル全体をコピー" for a link without lines.
+func copyLabel(lines: ClosedRange<Int>?, fileLines: Int) -> String {
+    guard let lines else { return "ファイル全体をコピー" }
+    // Lines that all lie past the end have no button: their own label then stands
+    return codeLinesLabel(codePreviewMarked(lines: lines, fileLines: fileLines) ?? lines) + " をコピー"
+}
+
+/// What the copy button of a preview shows and says for 1.2 s after a press.
+///
+/// Why it exists: the reader sees, and VoiceOver says once, whether the code is on the clipboard, and
+/// a checkmark shows only for a copy that happened (issue 13, design decision 2). Made by
+/// {@link CodePreviewPanel} from what the clipboard's write reported; the button shows its symbol and label.
+enum CopyFeedback: Equatable {
+    /// The write to the clipboard reported success.
+    case copied
+    /// It did not.
+    case failed
+
+    /// Seconds the feedback shows; a second press starts them over.
+    static let seconds = 1.2
+
+    /// @param wrote - True when the write to the clipboard reported success.
+    init(wrote: Bool) { self = wrote ? .copied : .failed }
+
+    /// The symbol shown in place of the button's own: a checkmark for a copy; nil keeps the button's own.
+    var symbol: String? { self == .copied ? "checkmark" : nil }
+    /// The tooltip and the accessibility label meanwhile, and what VoiceOver is told once.
+    var label: String { self == .copied ? "コピーしました" : "コピーできませんでした" }
+}
+
 // MARK: rows, size and place
 
 /// The measures of a preview: its header in points, its page in CSS pixels (explainer/code.html).

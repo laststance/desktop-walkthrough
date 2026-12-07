@@ -2,7 +2,8 @@
 // what dw kept for it (U30 to U33), when a preview shows and goes (U34 to U45), which rows it opens on
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
 // pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
-// selection drag held in a preview (U78 to U81) and whether its release pins the preview (U82 and U83).
+// selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), and
+// what the copy button copies (U84 to U90), says it copies (U91 to U93) and shows after a press (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1058,5 +1059,172 @@ func codePreviewReleaseTests(_ report: TestReport) {
         let pins = releases.map { pinsOnRelease(inside: $0.inside, selectionEmpty: $0.selectionEmpty) }
         // Assert
         expect.equal(pins, [false, false, false], "pinned: on the preview with code selected, on it with none, outside with none")
+    }
+}
+
+/// U84 to U90: what the copy button of a preview puts on the clipboard.
+func copyTextTests(_ report: TestReport) {
+    /// A file of 100 rows, "row 1" to "row 100", with a line break after the last.
+    let hundredRows = (1...100).map { "row \($0)" }.joined(separator: "\n") + "\n"
+
+    // Value: protects=issue 13, criterion 1: a press copies exactly the rows the link names, joined by line breaks,
+    //   with no row number and no line break after the last;
+    //   fails_when=the rows are off by one at either end, a row number or the context rows come along, or a line
+    //   break is left at the end;
+    //   no_claim=that the clipboard receives it (hud-preview-check W26)
+    report.test("U84", "the copy button of a link to rows 10 to 12 of a file of 100 rows copies those three rows and nothing else") { expect in
+        // Arrange: the file above, the link's lines
+        let lines: ClosedRange<Int>? = 10...12
+        // Act
+        let copied = copyText(text: hundredRows, lines: lines, isNotice: false)
+        // Assert
+        expect.equal(copied, "row 10\nrow 11\nrow 12", "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 2: a link that names no lines copies the whole file, byte for byte, its
+    //   line ends and its last line break included;
+    //   fails_when=the file is cut into rows and joined again (a CRLF file loses its carriage returns, the last
+    //   line break is lost), or only the 20 rows the preview opens on are copied;
+    //   no_claim=a file of 1 MiB and more (dw keeps none)
+    report.test("U85", "the copy button of a link without lines copies the whole file as it is") { expect in
+        // Arrange
+        let text = "let a = 1\r\n\tlet b = 2\n\nlet c = 3\n"
+        // Act
+        let copied = copyText(text: text, lines: nil, isNotice: false)
+        // Assert
+        expect.equal(copied, "let a = 1\r\n\tlet b = 2\n\nlet c = 3\n", "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 3: a preview that shows why there is no code has nothing to copy, so it
+    //   has no button;
+    //   fails_when=a notice gets a button that copies an empty text or the notice's own words;
+    //   no_claim=that the button is then hidden and out of the accessibility tree (hud-preview-check W27)
+    report.test("U86", "a preview that shows a notice in place of code has nothing to copy") { expect in
+        // Arrange: a notice's empty text, and a text that a notice would never carry
+        let empty = "", stray = "row 1\n"
+        // Act
+        let copied = [copyText(text: empty, lines: 1...1, isNotice: true), copyText(text: stray, lines: nil, isNotice: true)]
+        // Assert
+        expect.equal(copied, [nil, nil], "the texts copied for a notice")
+    }
+
+    // Value: protects=issue 13, criterion 4, first half: linked rows that run past the file's end copy the rows that
+    //   exist, 95 to 100 of a file of 100 rows;
+    //   fails_when=nothing is copied once the range is longer than the file, or the copy runs out of the file;
+    //   no_claim=what the button says (U92)
+    report.test("U87", "the copy button of a link to rows 95 to 120 of a file of 100 rows copies rows 95 to 100") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = 95...120
+        // Act
+        let copied = copyText(text: hundredRows, lines: lines, isNotice: false)
+        // Assert
+        expect.equal(copied, "row 95\nrow 96\nrow 97\nrow 98\nrow 99\nrow 100", "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 4, second half: a link whose rows all lie past the file's end has nothing
+    //   to copy, so it has no button (the preview shows the file's last rows under a note);
+    //   fails_when=the button copies the rows in view (the file's last 7) or an empty text;
+    //   no_claim=that the button is hidden (hud-preview-check W27)
+    report.test("U88", "a link to rows 200 to 210 of a file of 100 rows has nothing to copy") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = 200...210
+        // Act
+        let copied = copyText(text: hundredRows, lines: lines, isNotice: false)
+        // Assert
+        expect.equal(copied, nil, "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 5: rows of a file with CRLF line ends are copied without their carriage
+    //   returns, the last row too;
+    //   fails_when=a row keeps its "\r" (a paste shows ^M or doubled line ends), or rows are cut at Swift's
+    //   characters, where a carriage return and its line feed are one and no row is found;
+    //   no_claim=a carriage return inside a row, which is no line end and is kept
+    report.test("U89", "rows copied from a file with CRLF line ends carry no carriage return") { expect in
+        // Arrange
+        let text = "let a = 1\r\nlet b = 2\r\nlet c = 3\r\n"
+        // Act
+        let copied = copyText(text: text, lines: 2...3, isNotice: false)
+        // Assert
+        expect.equal(copied, "let b = 2\nlet c = 3", "the text copied")
+    }
+
+    // Value: protects=an empty file has nothing to copy, with or without lines, so its preview has no button;
+    //   fails_when=an empty file gets a button that puts nothing on the clipboard;
+    //   no_claim=how dw treats an empty file (it keeps none: its index says `empty`, a notice)
+    report.test("U90", "an empty file has nothing to copy, with lines or without") { expect in
+        // Arrange
+        let text = ""
+        // Act
+        let copied = [copyText(text: text, lines: 1...3, isNotice: false), copyText(text: text, lines: nil, isNotice: false)]
+        // Assert
+        expect.equal(copied, [nil, nil], "the texts copied, with lines 1 to 3 and without lines")
+    }
+}
+
+/// U91 to U95: what the copy button says it copies, and what it shows after a press.
+func copyFeedbackTests(_ report: TestReport) {
+    // Value: protects=issue 13, design decision 1 and criterion 11: the button names the rows it copies, in the
+    //   words of the header's lines;
+    //   fails_when=the label is a fixed text, lacks the en dash, or names other rows;
+    //   no_claim=that the tooltip and the accessibility label carry it (hud-preview-check W26)
+    report.test("U91", "the copy button of a link to rows 10 to 12 says L10–12 をコピー, and of rows 68 to 83 L68–83 をコピー") { expect in
+        // Arrange
+        let short: ClosedRange<Int>? = 10...12, long: ClosedRange<Int>? = 68...83
+        // Act
+        let labels = [copyLabel(lines: short, fileLines: 100), copyLabel(lines: long, fileLines: 100)]
+        // Assert
+        expect.equal(labels, ["L10–12 をコピー", "L68–83 をコピー"], "labels")
+    }
+
+    // Value: protects=issue 13, criterion 11: a link cut at the file's end names the rows that exist, the ones a
+    //   press copies;
+    //   fails_when=the label names the link's own range (L95–120), which the clipboard will not hold;
+    //   no_claim=what is copied (U87)
+    report.test("U92", "the copy button of a link to rows 95 to 120 of a file of 100 rows says L95–100 をコピー") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = 95...120
+        // Act
+        let label = copyLabel(lines: lines, fileLines: 100)
+        // Assert
+        expect.equal(label, "L95–100 をコピー", "label")
+    }
+
+    // Value: protects=issue 13, criterion 11: a link without lines says that the whole file is copied;
+    //   fails_when=it says " をコピー" with no rows, or names the 20 rows in view;
+    //   no_claim=what is copied (U85)
+    report.test("U93", "the copy button of a link without lines says ファイル全体をコピー") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = nil
+        // Act
+        let label = copyLabel(lines: lines, fileLines: 100)
+        // Assert
+        expect.equal(label, "ファイル全体をコピー", "label")
+    }
+
+    // Value: protects=issue 13, criterion 6 and design decision 2: after a copy that happened, the button shows a
+    //   checkmark and says コピーしました for 1.2 s;
+    //   fails_when=the symbol, the words or the time change;
+    //   no_claim=that the button shows them and comes back after 1.2 s (IconButton.flash: hud-preview-check W26)
+    report.test("U94", "after a copy the button shows a checkmark and says コピーしました for 1.2 seconds") { expect in
+        // Arrange: the write to the clipboard reported success
+        let wrote = true
+        // Act
+        let feedback = CopyFeedback(wrote: wrote)
+        // Assert
+        expect.equal([feedback.symbol, feedback.label], ["checkmark", "コピーしました"], "symbol and label")
+        expect.equal(CopyFeedback.seconds, 1.2, "seconds it shows")
+    }
+
+    // Value: protects=issue 13, criterion 12 and design decision 2: a write to the clipboard that failed shows no
+    //   checkmark, and the button says コピーできませんでした;
+    //   fails_when=a failed copy shows the checkmark, or says nothing of the failure;
+    //   no_claim=that the panel takes the write's own answer (hud-preview-check W28)
+    report.test("U95", "after a copy that failed the button keeps its own symbol and says コピーできませんでした") { expect in
+        // Arrange: the write to the clipboard reported failure
+        let wrote = false
+        // Act
+        let feedback = CopyFeedback(wrote: wrote)
+        // Assert
+        expect.equal([feedback.symbol, feedback.label], [nil, "コピーできませんでした"], "symbol and label")
     }
 }
