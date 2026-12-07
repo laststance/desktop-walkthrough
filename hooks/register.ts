@@ -231,8 +231,13 @@ export function showsToolOnBar(tool: string, isGuiCommand: boolean, questionPend
 /** What a tool call is, for the state the bar shows at its trailing end. */
 export type ToolClass = 'skill' | 'waiting' | 'other'
 
-/** Files of this skill: its source, wherever it is installed or checked out, and its private notes. */
-const SKILL_FILE = /skills\/desktop-walkthrough\/|\.config\/desktop-walkthrough\/notes\.md/
+/**
+ * Files of this skill: its source, in an install (a `skills/` folder) or in the checkout of its
+ * repository (`~/repository/desktop-walkthrough`), and its private notes. The parent folder is
+ * named because other folders share the skill's name without holding its source
+ * (`~/.local/state/desktop-walkthrough`, `~/.config/Product Inspiration/desktop-walkthrough`).
+ */
+const SKILL_FILE = /(skills|repository)\/desktop-walkthrough\/|\.config\/desktop-walkthrough\/notes\.md/
 /**
  * A Bash command that works on the skill rather than with it: it names a source folder of the
  * skill or one of its checks (`scripts/check`, `scripts/hud-unit`, `scripts/hud-acting-check`),
@@ -240,7 +245,7 @@ const SKILL_FILE = /skills\/desktop-walkthrough\/|\.config\/desktop-walkthrough\
  * Merely calling `…/desktop-walkthrough/scripts/dw` is using the skill and does not match.
  */
 const SKILL_COMMAND =
-  /desktop-walkthrough\/(hud|hooks|explainer|references|\.claude-plugin|SKILL\.md|README\.md|scripts\/(check|hud-unit|hud-acting-check))|cd\s+\S*skills\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/
+  /desktop-walkthrough\/(hud|hooks|explainer|references|\.claude-plugin|SKILL\.md|README\.md|scripts\/(check|hud-unit|hud-acting-check))|cd\s+\S*(skills|repository)\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/
 /** A Bash command that blocks until the user answers on the HUD. */
 const WAIT_COMMAND = /(^|[\s;&|(/])dw["']?\s+(wait-user|ask)\b|\$\{?DW\}?["']?\s+(wait-user|ask)\b/
 /** Tools that exist to wait: for the user, for a timer, for a background task. */
@@ -259,7 +264,7 @@ const WAITING_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Monitor'
  *   the class of the call before it stays.
  *
  * @example
- * classifyTool('Edit', { file_path: '/x/skills/desktop-walkthrough/hud/Bar.swift' }) // 'skill'
+ * classifyTool('Edit', { file_path: '/x/repository/desktop-walkthrough/hud/Bar.swift' }) // 'skill'
  * classifyTool('Bash', { command: '$DW wait-user "読んでください"' })                  // 'waiting'
  * classifyTool('Bash', { command: 'git status' })                                    // 'other'
  */

@@ -144,7 +144,7 @@ test('the bar shows a command the agent runs without narrating', () => {
 
 test('the bar says the skill is being updated while a HUD source file is edited', () => {
   // Arrange
-  const input = { file_path: '/Users/someone/dotfiles/skills/desktop-walkthrough/hud/Bar.swift' }
+  const input = { file_path: '/Users/someone/repository/desktop-walkthrough/hud/Bar.swift' }
 
   // Act
   const toolClass = classifyTool('Edit', input)
@@ -153,9 +153,53 @@ test('the bar says the skill is being updated while a HUD source file is edited'
   expect(toolClass).toBe('skill')
 })
 
+test('the bar says the skill is being updated while a file of the installed skill is edited', () => {
+  // Arrange
+  const input = { file_path: '/Users/someone/.claude/skills/desktop-walkthrough/SKILL.md' }
+
+  // Act
+  const toolClass = classifyTool('Edit', input)
+
+  // Assert
+  expect(toolClass).toBe('skill')
+})
+
+test('editing a file in another folder that shares the name of the skill is not taken for updating the skill', () => {
+  // Arrange
+  const input = { file_path: '/Users/someone/.config/Product Inspiration/desktop-walkthrough/report.md' }
+
+  // Act
+  const toolClass = classifyTool('Edit', input)
+
+  // Assert
+  expect(toolClass).toBe('other')
+})
+
 test('the bar says the skill is being updated while the HUD is built', () => {
   // Arrange
-  const input = { command: 'cd ~/dotfiles/skills/desktop-walkthrough && swiftc hud/*.swift -o /tmp/x/StatusHUD' }
+  const input = { command: 'cd ~/repository/desktop-walkthrough && swiftc hud/*.swift -o /tmp/x/StatusHUD' }
+
+  // Act
+  const toolClass = classifyTool('Bash', input)
+
+  // Assert
+  expect(toolClass).toBe('skill')
+})
+
+test('the bar says the skill is being updated while the checks of its workspace run in its repository', () => {
+  // Arrange
+  const input = { command: 'cd ~/repository/desktop-walkthrough && pnpm verify' }
+
+  // Act
+  const toolClass = classifyTool('Bash', input)
+
+  // Assert
+  expect(toolClass).toBe('skill')
+})
+
+test('the bar says the skill is being updated while a command runs in the installed skill folder', () => {
+  // Arrange
+  const input = { command: 'cd ~/.claude/skills/desktop-walkthrough && pnpm verify' }
 
   // Act
   const toolClass = classifyTool('Bash', input)
@@ -177,7 +221,7 @@ test('the bar says the skill is being updated while the acting check runs by its
 
 test('the bar says the skill is being updated while the unit tests of the HUD run by their path', () => {
   // Arrange
-  const input = { command: '/Users/someone/dotfiles/skills/desktop-walkthrough/scripts/hud-unit' }
+  const input = { command: '/Users/someone/repository/desktop-walkthrough/scripts/hud-unit' }
 
   // Act
   const toolClass = classifyTool('Bash', input)
