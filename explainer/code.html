@@ -4,7 +4,8 @@
   the Explainer. `dw` copies it to <state>/explain/code.html; the HUD's panel loads it once and draws one
   file at a time with `window.dwCode(...)` (described above that function), and takes `{type: 'shown'}`
   messages from it, and `{type: 'drag'}` messages while a selection is dragged in the code (described
-  above `startDrag`). Libraries come from <state>/explain/vendor, like the pages and the note.
+  above `startDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard.
+  Libraries come from <state>/explain/vendor, like the pages and the note.
 
   The HUD sizes the panel from numbers alone and never measures this page, so its layout is fixed:
   a row is 20 CSS px high, the rows sit between 6 px above and 6 px below them (N rows are N * 20 + 12 px
@@ -328,7 +329,8 @@ function dragScrollStep(pointer, area) {
    * the release whether the preview is pinned.
    *
    * @param reason - 'up' (the primary button was released), 'blur' (the window lost focus), 'redraw'
-   *   (dwCode drew another file) or 'nobutton' (a move with no primary button held: a lost release).
+   *   (dwCode drew another file) or 'nobutton' (a lost release: a move with no primary button held,
+   *   or the HUD's dwEndDrag once the button has been up 0.3 s).
    */
   function endDrag(reason) {
     if (drag === null) return;
@@ -521,6 +523,23 @@ function dragScrollStep(pointer, area) {
 
   /** Scroll back to where the page opened: row `open[0]` at the top, and the view at the left. Called by the header's "L…" control. */
   window.dwToLines = () => { scrollToOpen(); };
+
+  /**
+   * End the selection drag that runs, for the HUD: its release never reached the page.
+   *
+   * Why it exists: a release let go over another app, with no move over the page after it, reaches
+   * the page neither as a mouseup nor as a move with no button held, and the drag loop would scroll on
+   * toward the edge the pointer was last near. The HUD sees the button itself: 0.3 s after it is up
+   * while the page still reports a drag, the HUD's CodePreviewPanel calls this. The page then posts
+   * the end as for any other ({@link endDrag}); only a release ('up') pins the preview.
+   *
+   * @param reason - What the end message says ended the drag: 'nobutton' from the HUD.
+   * @returns Nothing; a page with no drag running does nothing.
+   *
+   * @example
+   * dwEndDrag('nobutton');
+   */
+  window.dwEndDrag = reason => { endDrag(String(reason)); };
 })();
 </script>
 </body>

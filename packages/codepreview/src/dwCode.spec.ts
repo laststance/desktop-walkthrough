@@ -714,6 +714,39 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     expect(scroller().scrollLeft).toBe(0)
   })
 
+  // Value: protects=a selection drag whose release never reached the page (the button let go over another
+  // app, with no move over the page after it) stops scrolling once the HUD ends it; fails_when=the page
+  // has no dwEndDrag, posts no end with the HUD's reason, or its drag loop scrolls on; no_claim=when the
+  // HUD calls it (hud-unit U98 and U99, hud-preview-check W34)
+  test('dwEndDrag ends a running drag: the HUD hears why, and the page scrolls no further', () => {
+    // Arrange: 200 rows; a drag held 10 px above the lower edge of the code, for two frames
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+    mouse(document, 'mousemove', { buttons: 1, clientX: 300, clientY: 752 })
+    page.runFrames(0)
+    page.runFrames(1000 / 60)
+    const beforeTheEnd = scroller().scrollTop
+
+    // Act: the HUD ends the drag; ten more frames
+    page.dwEndDrag('nobutton')
+    for (let frame = 2; frame < 12; frame++) page.runFrames((frame * 1000) / 60)
+
+    // Assert: two frames of 2 + 18 x 18 / 28 px, and none after the end
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', active: true },
+      { type: 'drag', active: false, reason: 'nobutton', selected: false },
+    ])
+    expect(beforeTheEnd).toBeCloseTo(27.14, 1)
+    expect(scroller().scrollTop).toBe(beforeTheEnd)
+  })
+
   // Value: protects=issue 12, criterion 2: with the button held and the pointer still 10 px inside an
   // edge of the code, the page scrolls 300 px or more in 1 s toward that edge (right, down, up), and
   // stops within one frame once the pointer is 40 px inside; fails_when=nothing scrolls while the

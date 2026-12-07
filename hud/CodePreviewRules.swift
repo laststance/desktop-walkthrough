@@ -315,6 +315,17 @@ enum CodePreviewTiming {
     static let stillDistance = 1.0
     /// The most previews that stay pinned: pinning one more closes the oldest.
     static let pinLimit = 4
+    /// Seconds the primary button is up while a page still reports a selection drag before the HUD ends
+    /// that drag: its release never reached the page ({@link dragReleaseLost}).
+    static let lostRelease = 0.3
+
+    /// Whole milliseconds between two readings of the clock.
+    ///
+    /// Why it exists: in floating point 100.3 − 100 is just under 0.3, so a rule written in seconds
+    /// showed a preview one tick late. The rules count in these whole numbers.
+    static func milliseconds(from start: TimeInterval, to end: TimeInterval) -> Int {
+        Int(((end - start) * 1000).rounded())
+    }
 }
 
 /// What one tick of the pointer asks of the previews.
@@ -343,14 +354,6 @@ struct CodePreviewHover {
     private var lastPoint: CGPoint?
     /// Since when the pointer has been still outside the link and the preview (nil: it is on one of them).
     private var stillSince: TimeInterval?
-
-    /// Whole milliseconds between two readings of the clock.
-    ///
-    /// Why it exists: in floating point 100.3 − 100 is just under 0.3, so a rule written in seconds
-    /// showed a preview one tick late. The rules count in these whole numbers.
-    private static func milliseconds(from start: TimeInterval, to end: TimeInterval) -> Int {
-        Int(((end - start) * 1000).rounded())
-    }
 
     /// One tick.
     ///
@@ -383,7 +386,7 @@ struct CodePreviewHover {
             }
             // A preview that shows this file with these lines is there already: no second copy
             let isShown = unpinned?.1 == onLink || pinned.contains(onLink)
-            if !hasShown, !isShown, Self.milliseconds(from: candidateSince, to: now) >= Int(CodePreviewTiming.dwell * 1000) {
+            if !hasShown, !isShown, CodePreviewTiming.milliseconds(from: candidateSince, to: now) >= Int(CodePreviewTiming.dwell * 1000) {
                 hasShown = true
                 stillSince = nil
                 return .show(onLink, anchor: anchor)
@@ -407,7 +410,7 @@ struct CodePreviewHover {
             stillSince = now
             return .none
         }
-        guard Self.milliseconds(from: since, to: now) >= Int(CodePreviewTiming.rest * 1000) else { return .none }
+        guard CodePreviewTiming.milliseconds(from: since, to: now) >= Int(CodePreviewTiming.rest * 1000) else { return .none }
         stillSince = nil
         return .closeUnpinned
     }
@@ -432,6 +435,29 @@ struct CodePreviewHover {
 /// ```
 func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
     !inside && !selectionEmpty
+}
+
+/// Whether a selection drag that a preview's page still reports is over, its release lost.
+///
+/// Why it exists: a release the page never hears (the button let go over another app, with no move
+/// over the page after it) would leave the page scrolling toward the edge the pointer was last near.
+/// The HUD sees the button itself, so once it has been up this long it ends the drag in the page
+/// (`dwEndDrag('nobutton')`), which pins nothing. The wait lets a release that is still on its way
+/// from the page's process end the drag the reader's way. Called by {@link CodePreviews} on every tick
+/// while a page reports a drag and the primary button is up.
+///
+/// @param buttonUpSince - When the HUD first saw the primary button up during the drag, on the
+///   previews' clock.
+/// @param now - The previews' clock now.
+/// @returns True from 0.3 s after the button was first seen up.
+///
+/// @example
+/// ```swift
+/// dragReleaseLost(buttonUpSince: 100.0, now: 100.29) // false
+/// dragReleaseLost(buttonUpSince: 100.0, now: 100.3)  // true
+/// ```
+func dragReleaseLost(buttonUpSince: TimeInterval, now: TimeInterval) -> Bool {
+    CodePreviewTiming.milliseconds(from: buttonUpSince, to: now) >= Int(CodePreviewTiming.lostRelease * 1000)
 }
 
 // MARK: copying

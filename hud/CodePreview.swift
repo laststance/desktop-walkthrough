@@ -200,7 +200,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     private(set) var isDrawn = false
     private(set) var isPinned = false
     /// True from the page's `{type: "drag", active: true}` (a primary press on a row, right of its number) to its end.
-    /// {@link CodePreviews.tick} reads it with the mouse buttons, so a lost end cannot hold a preview open.
+    /// {@link CodePreviews.tick} reads it with the mouse buttons, so a lost end cannot hold a preview open,
+    /// and ends it in the page once the button has been up 0.3 s ({@link CodePreviewPanel.endLostDrag}).
     private(set) var isDragging = false
     private var page = PageState.none
     /// Number of the content sent to the page last: the page answers with it, and an answer for an older one is dropped.
@@ -506,6 +507,16 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         webView.evaluateJavaScript(script) { value, _ in completion?(value) }
     }
 
+    /// End the selection drag the page reports, whose release never reached the page: the page stops
+    /// its drag loop (`dwEndDrag('nobutton')`) and says so, and the panel forgets the drag at once.
+    /// Pins nothing: only a release ends a drag the way a reader lets go. Called by
+    /// {@link CodePreviews} once the primary button has been up 0.3 s ({@link dragReleaseLost}).
+    func endLostDrag() {
+        guard isDragging else { return }
+        isDragging = false
+        evaluate("window.dwEndDrag && dwEndDrag('nobutton')")
+    }
+
     @objc private func pinTapped() { onPin?(self) }
     @objc private func closeTapped() { onClose?(self) }
 
@@ -571,7 +582,7 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             // What the page says is data: anything but a true `active` ends the drag
             let wasDragging = isDragging
             isDragging = content != nil && (body["active"] as? Bool) == true
-            // Only a release ends a drag the way a reader lets go of a selection; a blur or a redraw does not
+            // Only a release ends a drag the way a reader lets go of a selection; a blur, a redraw or a lost release does not
             guard wasDragging, !isDragging, body["reason"] as? String == "up" else { return }
             onRelease?(self, (body["selected"] as? Bool) == true)
         case "shown":
@@ -641,6 +652,9 @@ final class CodePreviews {
     /// The explainer's page and whether its panel was wanted, at the last change it reported.
     private var lastPage = 0
     private var wasWanted = false
+    /// When the primary button was first seen up while a preview's page still reported a selection
+    /// drag, on {@link CodePreviews.clock}; nil while it is down or no page reports a drag.
+    private var buttonUpSince: TimeInterval?
 
     /// The selections of the previews, for Command-C.
     var selections: [PageSelection] { panels.map(\.selection) }
@@ -667,8 +681,10 @@ final class CodePreviews {
         link = (parsed, rect)
     }
 
-    /// One step of the fast timer: show the code of the link the pointer rests on, close the preview it left.
+    /// One step of the fast timer: show the code of the link the pointer rests on, close the preview it
+    /// left, and end a selection drag whose release never reached its page.
     func tick() {
+        endLostDrags()
         guard settings.isOn("explain.codePreview") else { return }
         // While the surfaces are out of sight nothing shows and nothing closes; the waits start over afterwards
         guard !isConcealed else {
@@ -684,6 +700,24 @@ final class CodePreviews {
         case let .show(link, anchor): show(link, anchor: anchor)
         case .closeUnpinned: closeUnpinned()
         }
+    }
+
+    /// End the selection drags whose release never reached their page: the primary button has been up
+    /// 0.3 s ({@link dragReleaseLost}) while a page still reports a drag, which would scroll on toward
+    /// the edge the pointer was last near. Called on every tick.
+    private func endLostDrags() {
+        let dragging = panels.filter(\.isDragging)
+        // No drag reported, or the button still down: nothing is lost, and the wait starts over
+        guard !dragging.isEmpty, buttons() & 1 == 0 else {
+            buttonUpSince = nil
+            return
+        }
+        let now = clock()
+        let since = buttonUpSince ?? now
+        buttonUpSince = since
+        guard dragReleaseLost(buttonUpSince: since, now: now) else { return }
+        buttonUpSince = nil
+        for panel in dragging { panel.endLostDrag() }
     }
 
     /// Conceal the previews with the other surfaces, and give a notice its code once `dw` has read it.

@@ -2,9 +2,9 @@
 // what dw kept for it (U30 to U33), when a preview shows and goes (U34 to U45), which rows it opens on
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
 // pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
-// selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), and
-// what the copy button copies (U84 to U90, U96, U97), says it copies (U91 to U93) and shows after a press
-// (U94, U95).
+// selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), when
+// one whose release never reached the page is over (U98 and U99), and what the copy button copies (U84 to
+// U90, U96, U97), says it copies (U91 to U93) and shows after a press (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1060,6 +1060,36 @@ func codePreviewReleaseTests(_ report: TestReport) {
         let pins = releases.map { pinsOnRelease(inside: $0.inside, selectionEmpty: $0.selectionEmpty) }
         // Assert
         expect.equal(pins, [false, false, false], "pinned: on the preview with code selected, on it with none, outside with none")
+    }
+}
+
+/// U98 and U99: when a selection drag whose release never reached its page is over.
+func codePreviewLostReleaseTests(_ report: TestReport) {
+    // Value: protects=a release that reaches the page a moment after the HUD sees the button up (its message on the
+    //   way from the page's process) ends the drag the reader's way: it may pin the preview;
+    //   fails_when=the HUD ends the drag itself as soon as it sees the button up, or before 0.3 s, so a release
+    //   outside with code selected no longer pins the preview;
+    //   no_claim=that the HUD then calls the page's dwEndDrag (hud-preview-check W34)
+    report.test("U98", "a selection drag the page still reports runs on for 0.29 seconds after the button was seen up") { expect in
+        // Arrange: the button was first seen up at 100.0
+        let upSince: TimeInterval = 100.0
+        // Act: at once, and 0.29 s later
+        let lost = [dragReleaseLost(buttonUpSince: upSince, now: 100.0), dragReleaseLost(buttonUpSince: upSince, now: 100.29)]
+        // Assert
+        expect.equal(lost, [false, false], "the release is lost: at once, after 0.29 s")
+    }
+
+    // Value: protects=a selection drag whose release never reached the page (the button let go over another app)
+    //   stops scrolling the code 0.3 s after the button is up, without a move of the pointer over the page;
+    //   fails_when=the page scrolls on toward the edge with no button held, until a move over it or a blur;
+    //   no_claim=that ending it this way pins nothing (only a release does: CodePreviewPanel, hud-preview-check W34)
+    report.test("U99", "a selection drag the page still reports is over 0.3 seconds after the button was seen up") { expect in
+        // Arrange: the button was first seen up at 100.0
+        let upSince: TimeInterval = 100.0
+        // Act: 0.3 s later, and 5 s later
+        let lost = [dragReleaseLost(buttonUpSince: upSince, now: 100.3), dragReleaseLost(buttonUpSince: upSince, now: 105.0)]
+        // Assert
+        expect.equal(lost, [true, true], "the release is lost: after 0.3 s, after 5 s")
     }
 }
 

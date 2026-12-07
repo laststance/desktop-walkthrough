@@ -23,6 +23,8 @@ export type MountedCodePage = {
   dwCode(request: CodeRequest): void
   /** `window.dwToLines`, as the page defines it. */
   dwToLines(): void
+  /** `window.dwEndDrag`, as the page defines it: the HUD ends a drag whose release never reached the page. */
+  dwEndDrag(reason: string): void
   /** Everything the page posted on the `dw` channel, in order. */
   posted: Posted[]
   /** The animation frames the page asked for and that have not run. */
@@ -63,8 +65,9 @@ export function scroller(): Element {
  * @param options.hljs - highlight.js as the page sees it: the real build by default, `null` for a
  *   page whose library did not load.
  * @param options.hud - `false`: no `window.webkit`, as in a plain browser.
- * @returns The page's two entry points and what it posted.
- * @throws When code.html does not hold exactly the two inline scripts.
+ * @returns The page's three entry points and what it posted.
+ * @throws When code.html does not hold exactly the two inline scripts, or they define no
+ *   `window.dwCode`, `window.dwToLines` and `window.dwEndDrag`.
  */
 export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {}): MountedCodePage {
   const page = readText(CODE_PAGE)
@@ -105,12 +108,14 @@ export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {
 
   const dwCode = Reflect.get(globalThis, 'dwCode') as MountedCodePage['dwCode']
   const dwToLines = Reflect.get(globalThis, 'dwToLines') as MountedCodePage['dwToLines']
-  if (typeof dwCode !== 'function' || typeof dwToLines !== 'function') {
-    throw new Error('the page defines no window.dwCode and window.dwToLines')
+  const dwEndDrag = Reflect.get(globalThis, 'dwEndDrag') as MountedCodePage['dwEndDrag']
+  if (typeof dwCode !== 'function' || typeof dwToLines !== 'function' || typeof dwEndDrag !== 'function') {
+    throw new Error('the page defines no window.dwCode, window.dwToLines and window.dwEndDrag')
   }
   return {
     dwCode,
     dwToLines,
+    dwEndDrag,
     posted,
     frames,
     runFrames: (now = 0) => {
@@ -127,6 +132,7 @@ export function unmountCodePage(): void {
   vi.unstubAllGlobals()
   Reflect.deleteProperty(globalThis, 'dwCode')
   Reflect.deleteProperty(globalThis, 'dwToLines')
+  Reflect.deleteProperty(globalThis, 'dwEndDrag')
   document.head.innerHTML = ''
   document.body.innerHTML = ''
   document.title = ''

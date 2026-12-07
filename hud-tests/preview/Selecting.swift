@@ -1,5 +1,6 @@
 // The W assertions of a selection dragged in a code preview (issue 12): the code scrolls while the
-// selection is dragged toward an edge, and the preview stays while the drag is held outside it.
+// selection is dragged toward an edge, the preview stays while the drag is held outside it, and a drag
+// whose release never reached the page ends 0.3 s after the button is up.
 // There is no driver of the real pointer: the cases hand the preview's web view mouse events they
 // build, as AppKit hands it the pointer's (mouseDown, mouseDragged, mouseUp), and hold the button
 // for the previews (`CodePreviews.buttons`) and for WebKit (`NSEvent.pressedMouseButtons`, below).
@@ -98,6 +99,14 @@ extension PreviewCheck {
     /// The horizontal scroll of a preview's page, in CSS px ("" when the page gave no answer).
     func scrollLeft(of panel: CodePreviewPanel) -> String {
         text(panel, "String(document.scrollingElement.scrollLeft)")
+    }
+
+    /// The vertical scroll of a preview's page and the most it can scroll down, in CSS px (0 and 0 when
+    /// the page gave no answer).
+    func scrollTop(of panel: CodePreviewPanel) -> (top: Double, most: Double) {
+        let answer = text(panel, "(() => { const s = document.scrollingElement; return s.scrollTop + ',' + (s.scrollHeight - s.clientHeight); })()")
+        let numbers = answer.split(separator: ",").compactMap { Double($0) }
+        return numbers.count == 2 ? (numbers[0], numbers[1]) : (0, 0)
     }
 
     // MARK: the cases
@@ -241,6 +250,58 @@ extension PreviewCheck {
             expect.equal(unpinned, true, "the preview still follows the pointer after the release")
             expect.equal(justBefore, true, "it is on screen 0.39 s after the release")
             expect.equal(gone, true, "it is gone 0.50 s after the release")
+        }
+    }
+
+    func endsADragWhoseReleaseIsLost() {
+        // Value: protects=a selection drag whose release never reached the page (the button let go over another app,
+        //   with no move over the preview after it) stops scrolling the code 0.3 s after the button is up, and pins
+        //   nothing;
+        //   fails_when=the page scrolls on toward the edge with no button held, the panel keeps the drag, it ends
+        //   before 0.3 s, or such an end pins the preview;
+        //   why_new=W23 to W25 hand the page their release;
+        //   seam=CodePreviews.buttons and NSEvent.pressedMouseButtons, held by the check (Selecting.swift): the button
+        //   is let go there, and no release is handed to the web view;
+        //   no_claim=how a real release gets lost; WebKit's own autoscroll, which runs on while the pointer is outside
+        //   the view and WebKit saw no release (the case holds the pointer inside the view, where only the page
+        //   scrolls); the 0.3 s are steps of the check's clock, the scroll is read on the real one
+        report.test("W34", "a drag whose release never reaches the page ends 0.3 s after the button is up: the code stops scrolling and the preview is not pinned") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307; a selection dragged from row 290 to 10 px above the lower
+            // edge of the code and held there, so the page scrolls the code down
+            startOver()
+            guard let panel = hover(Fixture.board), let start = place(row: 290, x: 200, in: panel),
+                  let web = views(WKWebView.self, in: panel.panel.contentView).first else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for row 290", expected: "the preview with row 290 in view")
+                startOver()
+                return
+            }
+            // The code ends 6 CSS px above the view's lower edge: 10 px above that, in the window's own coordinates
+            let inTheBand = NSPoint(x: start.x, y: web.convert(web.bounds, to: nil).minY + 16 * web.pageZoom)
+            let opened = scrollTop(of: panel).top
+            leave(to: panel.panel.convertPoint(toScreen: start))
+            drag(from: start, to: inTheBand, in: panel)
+            leave(to: panel.panel.convertPoint(toScreen: inTheBand))
+            let scrolling = reach { self.scrollTop(of: panel).top > opened + 100 }
+            // Act: the button goes up and no release reaches the page; 0.29 s, then 0.01 s more on the previews' clock
+            holdButton(false)
+            letTicksRun()
+            advance(0.29)
+            let draggingAt029 = panel.isDragging
+            advance(0.01)
+            let draggingAt030 = panel.isDragging
+            // The page takes the end in its own process; then two readings 0.3 s apart on the real clock
+            spin(0.1)
+            let first = scrollTop(of: panel)
+            spin(0.3)
+            let second = scrollTop(of: panel)
+            let pinned = panel.isPinned
+            startOver()
+            // Assert
+            expect.equal(scrolling, true, "the code scrolled down 100 px or more while the button was held")
+            expect.equal([draggingAt029, draggingAt030], [true, false], "the panel's drag 0.29 s and 0.3 s after the button went up")
+            expect.isTrue(first.top < first.most, found: "scrollTop \(first.top) of \(first.most)", expected: "short of the end: the drag ended while there was more to scroll")
+            expect.equal(second.top, first.top, "scrollTop 0.3 s after the first reading")
+            expect.equal(pinned, false, "the preview is pinned")
         }
     }
 }
