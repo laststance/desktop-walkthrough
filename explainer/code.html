@@ -275,8 +275,11 @@ function dragScrollStep(pointer, area) {
   const BAND = 6;
   /** One frame at 60 Hz, in ms: the speeds of dragScrollStep are per such frame. */
   const FRAME_MS = 1000 / 60;
-  /** The most frames one step of a drag stands for: after a pause in painting the page does not jump. */
-  const MOST_FRAMES = 4;
+  /**
+   * The most frames one step of a drag stands for: after a pause in painting the page moves on by two
+   * frames' worth at most, and does not jump.
+   */
+  const MOST_FRAMES = 2;
   /**
    * CSS px the pointer moves from the press before a drag scrolls: a click on a row near an edge of the
    * view, or on the first characters of a line, is a press that does not move, and scrolls nothing.

@@ -759,6 +759,34 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     },
   )
 
+  // Value: protects=after a pause in painting (a busy machine, a panel that was covered) the code moves on
+  // by at most two frames' worth in one frame, and does not jump; fails_when=a frame scrolls by more than
+  // two frames' worth, or the frames are not scaled by the time between them; no_claim=how often WebKit
+  // paints a panel that is covered
+  test('a frame that comes 1 s after the one before scrolls two frames’ worth, not more', () => {
+    // Arrange: 200 rows, the view at the top, a drag held 10 px above the lower edge of the code
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+    mouse(document, 'mousemove', { buttons: 1, clientX: 300, clientY: 752 })
+
+    // Act: a first frame, then the next one 1 s later
+    page.runFrames(0)
+    const afterFirstFrame = scroller().scrollTop
+    page.runFrames(1000)
+    const afterThePause = scroller().scrollTop
+
+    // Assert: 2 + 18 x 18 / 28 px a frame; one frame, then two frames' worth
+    expect(afterFirstFrame).toBeCloseTo(13.57, 1)
+    expect(afterThePause).toBeCloseTo(40.71, 1)
+  })
+
   // Value: protects=a click on a row near the top or bottom of the view, or on the first characters of a
   // line, leaves the code where it is: a press that does not move is no drag toward an edge;
   // fails_when=the page scrolls from the press on, before the pointer has moved, or the HUD hears of the
