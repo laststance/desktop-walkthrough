@@ -138,8 +138,8 @@ final class PageSelection {
     private var isCurrent = false
     /// When a selection drag was let go outside a code preview with text selected, on
     /// {@link PageSelection.clock}: the selection owns Command-C from then without the pointer on the
-    /// panel ({@link ownsCopyAfterRelease}), until a click anywhere, another page, a copy or 10 s. nil
-    /// while no such release makes it own Command-C.
+    /// panel ({@link ownsCopyAfterRelease}), until a click anywhere, another app coming to the front,
+    /// another page, a copy or 10 s. nil while no such release makes it own Command-C.
     private var releasedAt: TimeInterval?
     /// Called when {@link PageSelection.canCopy} may have changed.
     var onChange: (() -> Void)?
@@ -188,6 +188,15 @@ final class PageSelection {
     /// pointer decides.
     func clicked(inside: Bool) {
         isCurrent = inside
+        releasedAt = nil
+        onChange?()
+    }
+
+    /// Another app came to the front: the selection's ownership of Command-C after a release ends, and
+    /// the pointer decides again. The selection itself stays what the reader works with. Called by
+    /// {@link HUD.anotherAppActivated}.
+    func anotherAppActivated() {
+        guard releasedAt != nil else { return }
         releasedAt = nil
         onChange?()
     }
@@ -248,6 +257,15 @@ extension HUD {
             let clicked = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
             for selection in self.pageSelections { selection.clicked(inside: selection.panel.windowNumber == clicked) }
         })
+        // Another app coming to the front: Command-C is that app's, whatever a release outside a preview gave
+        copyActivationWatcher.start { [weak self] in self?.anotherAppActivated() }
+    }
+
+    /// Another app came to the front: no selection owns Command-C after a release any more, and the
+    /// pointer decides again. Called by {@link HUD.copyActivationWatcher}; the preview check calls it
+    /// itself (W36).
+    func anotherAppActivated() {
+        for selection in pageSelections { selection.anotherAppActivated() }
     }
 
     /// Take Command-C from the other apps only while it would copy here.
@@ -256,7 +274,8 @@ extension HUD {
     /// only while a reading surface has a selection the reader is working with, under the pointer or
     /// let go outside a code preview moments ago. Called as the pointer moves (every 30 ms) and when a
     /// selection, a click, or the start or end of a selection's ownership of Command-C after a release
-    /// changes the answer.
+    /// changes the answer (that ownership ends at a click anywhere, another app coming to the front,
+    /// another file, a copy or 10 s).
     func updateCopyHotKey() {
         copyHotKey.setEnabled(pageSelections.contains { $0.canCopy })
     }

@@ -661,6 +661,34 @@ final class OutsideClickWatcher {
     }
 }
 
+/// Hear another application coming to the front.
+///
+/// Why it exists: a selection let go outside its code preview owns Command-C for a while wherever the
+/// pointer is ({@link PageSelection}). A reader who then goes to another app (Command-Tab, the Dock)
+/// means that app's Command-C, and no click tells the HUD so. Owned by {@link HUD} as
+/// `copyActivationWatcher`, started by {@link HUD.startCopyShortcut}; the preview check stops it, as it
+/// stops `copyClickWatcher`.
+final class AppActivationWatcher {
+    private var observer: NSObjectProtocol?
+
+    /// @param onActivate - Called on the main thread when an application other than the HUD becomes active.
+    func start(onActivate: @escaping () -> Void) {
+        stop()
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
+            // The HUD itself coming to the front (a shortcut being recorded) is no other app
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            onActivate()
+        }
+    }
+
+    func stop() {
+        if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        observer = nil
+    }
+}
+
 /// A view whose content starts at the top, for use as a scroll view's document.
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }

@@ -1071,7 +1071,8 @@ func codePreviewCopyAfterReleaseTests(_ report: TestReport) {
     //   is not on the preview;
     //   fails_when=Command-C needs the pointer on the preview right after such a release (it goes to the app in
     //   front), or the ownership ends before 10 s, or lasts past them;
-    //   no_claim=that a click, another file or a copy ends it sooner (PageSelection, hud-preview-check W33)
+    //   no_claim=that a click, another app coming to the front, another file or a copy ends it sooner (PageSelection,
+    //   hud-preview-check W33 and W36)
     report.test("U100", "a selection let go outside its preview owns Command-C from the release until 10 seconds later") { expect in
         // Arrange: the release at 100.0
         let releasedAt: TimeInterval? = 100.0

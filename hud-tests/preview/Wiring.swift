@@ -60,9 +60,11 @@ final class PreviewCheck {
         hud.speak = { _ in }
         // A selection the cases make can take Command-C from every app (HUD.updateCopyHotKey): the scratch HUD
         // takes Control-Option-Command-F19 in its place, which nobody presses, and a case can still read it.
-        // A click of the user's would end a selection's ownership of it (PageSelection.clicked): not heard either
+        // A click of the user's, or another app the user brings to the front, would end a selection's ownership
+        // of it (PageSelection.clicked, HUD.anotherAppActivated): neither is heard
         hud.copyHotKey.setKeys(keyCode: kVK_F19, modifiers: controlKey | optionKey | cmdKey)
         hud.copyClickWatcher.stop()
+        hud.copyActivationWatcher.stop()
     }
 
     private func readPointer() -> NSPoint {
@@ -102,6 +104,7 @@ final class PreviewCheck {
         closesAfterAReleaseWithNothingSelected()
         ownsCommandCAfterARelease()
         ownsCommandCAfterAReleaseFromAPinnedPreview()
+        givesCommandCBackWhenAnotherAppComesToTheFront()
         endsADragWhoseReleaseIsLost()
         copiesWithItsButton()
         // Last: it clears the explainer's pages and writes them back

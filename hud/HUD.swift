@@ -355,6 +355,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     let copyHotKey = HotKey(id: 2, keyCode: kVK_ANSI_C, modifiers: cmdKey)
     /// Sees clicks in other apps: a selection left behind in a page is no longer what Command-C means.
     let copyClickWatcher = OutsideClickWatcher()
+    /// Sees another app coming to the front: Command-C there is that app's, whatever a release outside a
+    /// code preview gave its selection (see {@link HUD.anotherAppActivated}).
+    let copyActivationWatcher = AppActivationWatcher()
     /// Hide and show the whole HUD with the keys of the "hud.toggleKey" setting: the chord while the
     /// setting is modifier keys alone, the hot key while it is a key with modifiers (see {@link HUD.applyToggleKey}).
     let toggleChord = ModifierChord()

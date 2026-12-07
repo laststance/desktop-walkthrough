@@ -382,6 +382,40 @@ extension PreviewCheck {
         }
     }
 
+    func givesCommandCBackWhenAnotherAppComesToTheFront() {
+        // Value: protects=a reader who lets a selection go outside a preview and then goes to another app (Command-Tab)
+        //   gets that app's Command-C there, not the preview's selection, within the 10 s after the release too; back
+        //   on the preview, Command-C copies the selection as before;
+        //   fails_when=the selection keeps Command-C after another app came to the front, so Command-C in that app puts
+        //   the preview's code on the clipboard; or the selection itself is forgotten (no copy with the pointer on it);
+        //   why_new=W33 ends the ownership with a click and with time only;
+        //   seam=as W33; the HUD's watcher of apps that come to the front is off in the check (hold), and the case calls
+        //   its handler, HUD.anotherAppActivated, as the watcher does;
+        //   no_claim=that NSWorkspace posts didActivateApplicationNotification for Command-Tab (AppKit's own)
+        report.test("W36", "after a selection drag let go 100 pt left of the preview, another app coming to the front takes Command-C back; with the pointer on the preview it copies as before") { expect in
+            // Arrange: a selection dragged from row 301 to 100 pt left of the preview and let go there
+            startOver()
+            guard let panel = dragOutAndLetGo() else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307 pinned by the release, or its page gave no place for row 301", expected: "the preview, pinned")
+                startOver()
+                return
+            }
+            // The page reports its selection 60 ms after it last changed
+            let owns = reach { panel.selection.canCopy }
+            // Act: another app comes to the front, the pointer still outside; then the pointer on the preview
+            hud.anotherAppActivated()
+            let afterTheSwitch = copyState(of: panel)
+            leave(to: NSPoint(x: panel.panel.frame.midX, y: panel.panel.frame.midY))
+            let onThePreview = copyState(of: panel)
+            giveBackThePointer(panel)
+            startOver()
+            // Assert
+            expect.equal(owns, true, "Command-C copies the selection within 3 s of the release, the pointer outside")
+            expect.equal(afterTheSwitch, [false, false], "Command-C copies it, and the HUD takes the key, once another app came to the front")
+            expect.equal(onThePreview, [true, true], "the same with the pointer on the preview")
+        }
+    }
+
     func endsADragWhoseReleaseIsLost() {
         // Value: protects=a selection drag whose release never reached the page (the button let go over another app,
         //   with no move over the preview after it) stops scrolling the code 0.3 s after the button is up, and pins

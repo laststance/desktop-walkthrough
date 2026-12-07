@@ -472,9 +472,9 @@ func dragReleaseLost(buttonUpSince: TimeInterval, now: TimeInterval) -> Bool {
 /// (it pins a preview that follows the pointer: {@link pinsOnRelease}), but Command-C goes to the HUD
 /// only while the pointer is on the panel ({@link PageSelection.canCopy}), and right after such a
 /// release it is not: Command-C went to the app in front. For 10 s after the release the selection
-/// owns the key wherever the pointer is; a click anywhere, another file and a copy end that sooner
-/// ({@link PageSelection}). Called by {@link PageSelection.canCopy}, and on the previews' tick to end
-/// the ownership.
+/// owns the key wherever the pointer is; a click anywhere, another app coming to the front, another
+/// file and a copy end that sooner ({@link PageSelection}). Called by {@link PageSelection.canCopy},
+/// and on the previews' tick to end the ownership.
 ///
 /// @param releasedAt - When the selection was let go outside its preview, on the previews' clock; nil
 ///   when no such release makes the selection own Command-C (none happened, or something ended that).
