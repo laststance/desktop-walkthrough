@@ -38,7 +38,7 @@ A short explanation shown beside the thing it explains.
 _Avoid_: popup, tooltip
 
 **Code preview**:
-The code a link on an Explainer page points at, in a panel of its own beside the Explainer: shown while the pointer rests on the link, kept once pinned.
+The code a link on an Explainer page points at, in a panel of its own beside the Explainer: shown while the pointer rests on the link, kept once pinned. A button in its header copies that code.
 _Avoid_: popup, tooltip, peek, hover card
 
 **Prompt card**:
