@@ -278,8 +278,14 @@ function dragScrollStep(pointer, area) {
   /** The most frames one step of a drag stands for: after a pause in painting the page does not jump. */
   const MOST_FRAMES = 4;
   /**
-   * The selection drag that runs, or null: where the pointer is, in CSS px of the view, and the time of
-   * the drag's last frame (null before its first).
+   * CSS px the pointer moves from the press before a drag scrolls: a click on a row near an edge of the
+   * view, or on the first characters of a line, is a press that does not move, and scrolls nothing.
+   */
+  const DRAG_START_DISTANCE = 4;
+  /**
+   * The selection drag that runs, or null: where the pointer is and where it was pressed, in CSS px of
+   * the view, whether it has moved DRAG_START_DISTANCE from the press yet (the page scrolls from then
+   * on), and the time of the drag's last frame (null before its first).
    */
   let drag = null;
   /** True while the next frame of the drag loop is asked for: one loop runs at a time. */
@@ -299,16 +305,16 @@ function dragScrollStep(pointer, area) {
    * Why it exists: while a drag runs the page scrolls toward an edge the pointer is near or past
    * ({@link dragScrollStep}), and the HUD keeps the preview that follows the pointer on screen while
    * the button is held (issue 12). The page posts `{type: 'drag', active: true}` on the `dw` channel
-   * here, and `{type: 'drag', active: false, reason, selected}` when the drag ends ({@link endDrag}).
-   * Called for a primary press on a code cell.
+   * here, at the press, and `{type: 'drag', active: false, reason, selected}` when the drag ends
+   * ({@link endDrag}). The page scrolls only once the pointer has moved DRAG_START_DISTANCE from the
+   * press (the mousemove listener starts the drag loop). Called for a primary press on a code cell.
    *
    * @param x - Where the press was, in CSS px of the view.
    * @param y - The same, downwards.
    */
   function startDrag(x, y) {
-    drag = { x, y, lastFrame: null };
+    drag = { x, y, fromX: x, fromY: y, moved: false, lastFrame: null };
     post({ type: 'drag', active: true });
-    askFrame();
   }
 
   /**
@@ -353,7 +359,8 @@ function dragScrollStep(pointer, area) {
 
   /**
    * One frame of a selection drag: scroll toward the edge the pointer is near or past, and take the
-   * selection along. Called by requestAnimationFrame while a drag runs.
+   * selection along. Called by requestAnimationFrame while a drag runs, from the pointer's first move
+   * of DRAG_START_DISTANCE or more on.
    *
    * @param now - The frame's time in ms: a step is scaled by the time since the drag's last frame.
    */
@@ -390,6 +397,11 @@ function dragScrollStep(pointer, area) {
     }
     drag.x = event.clientX;
     drag.y = event.clientY;
+    // The first move of 4 px or more from the press starts the scroll: a press held still scrolls nothing
+    if (!drag.moved && Math.hypot(drag.x - drag.fromX, drag.y - drag.fromY) >= DRAG_START_DISTANCE) {
+      drag.moved = true;
+      askFrame();
+    }
   });
   document.addEventListener('mouseup', event => {
     if (event.button === 0) endDrag('up');

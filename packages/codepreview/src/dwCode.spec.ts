@@ -736,6 +736,60 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
       expect([nextFrame, twoFramesLater]).toEqual([afterOneSecond, afterOneSecond])
     },
   )
+
+  // Value: protects=a click on a row near the top or bottom of the view, or on the first characters of a
+  // line, leaves the code where it is: a press that does not move is no drag toward an edge;
+  // fails_when=the page scrolls from the press on, before the pointer has moved, or the HUD hears of the
+  // drag only once the pointer moves (the preview would not be held from the press); no_claim=WebKit's own
+  // selection of a word or a line on a click
+  test('a press 10 px above the lower edge of the code with no move scrolls nothing over 10 frames, and the HUD hears of the drag at once', () => {
+    // Arrange: 200 rows, the view at the top
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+
+    // Act: a press on row 3's code cell, 10 px above the lower edge of the code; ten frames, no move
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 300,
+      clientY: 752,
+    })
+    for (let frame = 0; frame < 10; frame++) page.runFrames((frame * 1000) / 60)
+
+    // Assert
+    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+    expect(scroller().scrollTop).toBe(0)
+  })
+
+  // Value: protects=a press that wobbles by a pixel or three scrolls nothing, and a drag scrolls once the
+  // pointer has moved 4 px from the press; fails_when=a move under 4 px starts the scroll, or a move of
+  // 4 px or more does not; no_claim=what WebKit selects meanwhile (jsdom selects nothing)
+  test.each([
+    { moved: 3, to: [303, 752], scrollTop: 0 },
+    { moved: 5, to: [305, 752], scrollTop: 135.71 },
+  ] as const)(
+    'a press 10 px above the lower edge of the code moved $moved px sideways scrolls $scrollTop px down over 10 frames',
+    ({ to, scrollTop }) => {
+      // Arrange: 200 rows, the view at the top, a press 10 px above the lower edge of the code
+      page = mountCodePage()
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.runFrames()
+      mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+        button: 0,
+        buttons: 1,
+        clientX: 300,
+        clientY: 752,
+      })
+
+      // Act: the move, still 10 px above the edge; ten frames of 1/60 s
+      mouse(document, 'mousemove', { buttons: 1, clientX: to[0], clientY: to[1] })
+      for (let frame = 0; frame < 10; frame++) page.runFrames((frame * 1000) / 60)
+
+      // Assert: 10 frames of 2 + 18 x 18 / 28 px once the move counts
+      expect(scroller().scrollTop).toBeCloseTo(scrollTop, 1)
+    },
+  )
 })
 
 describe('the numbers the HUD sizes the panel by, as the stylesheet states them', () => {
