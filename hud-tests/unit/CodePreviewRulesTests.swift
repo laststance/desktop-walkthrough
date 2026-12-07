@@ -3,7 +3,8 @@
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
 // pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
 // selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), and
-// what the copy button copies (U84 to U90), says it copies (U91 to U93) and shows after a press (U94, U95).
+// what the copy button copies (U84 to U90, U96, U97), says it copies (U91 to U93) and shows after a press
+// (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1062,7 +1063,7 @@ func codePreviewReleaseTests(_ report: TestReport) {
     }
 }
 
-/// U84 to U90: what the copy button of a preview puts on the clipboard.
+/// U84 to U90, U96 and U97: what the copy button of a preview puts on the clipboard.
 func copyTextTests(_ report: TestReport) {
     /// A file of 100 rows, "row 1" to "row 100", with a line break after the last.
     let hundredRows = (1...100).map { "row \($0)" }.joined(separator: "\n") + "\n"
@@ -1158,6 +1159,31 @@ func copyTextTests(_ report: TestReport) {
         let copied = [copyText(text: text, lines: 1...3, isNotice: false), copyText(text: text, lines: nil, isNotice: false)]
         // Assert
         expect.equal(copied, [nil, nil], "the texts copied, with lines 1 to 3 and without lines")
+    }
+
+    // Value: protects=a link to one blank row has nothing to copy, so its preview has no button: a press would
+    //   put an empty text on the clipboard and say コピーしました;
+    //   fails_when=the empty text of a blank row is copied, with LF or CRLF line ends;
+    //   no_claim=that the button is then hidden (CodePreviewPanel.present hides it for nil, as for U86 and U88)
+    report.test("U96", "a link to one blank row has nothing to copy, with LF or CRLF line ends") { expect in
+        // Arrange: row 2 is blank in both files
+        let lf = "let a = 1\n\nlet b = 2\n", crlf = "let a = 1\r\n\r\nlet b = 2\r\n"
+        // Act
+        let copied = [copyText(text: lf, lines: 2...2, isNotice: false), copyText(text: crlf, lines: 2...2, isNotice: false)]
+        // Assert
+        expect.equal(copied, [nil, nil], "the texts copied for row 2, LF then CRLF")
+    }
+
+    // Value: protects=linked rows that hold only spaces or blank lines, but are not empty, are copied as they are;
+    //   fails_when=the copy is trimmed, or rows of spaces or two blank rows count as nothing to copy;
+    //   no_claim=whether a reader wants such a copy (the link names those rows)
+    report.test("U97", "two blank rows copy one line break, and a row of spaces copies its spaces") { expect in
+        // Arrange: rows 2 and 3 are blank in the first file; row 2 holds two spaces in the second
+        let blankRows = "let a = 1\n\n\nlet b = 2\n", spaces = "let a = 1\n  \nlet b = 2\n"
+        // Act
+        let copied = [copyText(text: blankRows, lines: 2...3, isNotice: false), copyText(text: spaces, lines: 2...2, isNotice: false)]
+        // Assert
+        expect.equal(copied, ["\n", "  "], "the texts copied: rows 2 and 3 of the first file, row 2 of the second")
     }
 }
 

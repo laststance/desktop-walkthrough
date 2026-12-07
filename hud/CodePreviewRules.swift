@@ -448,14 +448,16 @@ func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
 ///   both for a link without lines and for lines past the file's end, and those two differ here.
 /// @param isNotice - True when the preview shows a notice in place of code.
 /// @returns For lines: those rows of the file that exist, cut as the page cuts them, joined by "\n",
-///   with no line break after the last; a row never carries the "\r" of a CRLF line end. For no lines:
-///   the whole file, byte for byte. nil for a notice, an empty file, or lines that all lie past the
-///   end of the file.
+///   with no line break after the last; a row never carries the "\r" of a CRLF line end. Spaces and
+///   line breaks in it stay as they are. For no lines: the whole file, byte for byte. nil for a
+///   notice, an empty file, lines that all lie past the end of the file, and rows whose text is empty
+///   (a link to one blank row).
 ///
 /// @example
 /// ```swift
 /// copyText(text: "a\nb\nc\n", lines: 2...3, isNotice: false) // "b\nc"
 /// copyText(text: "a\nb\nc\n", lines: 9...12, isNotice: false) // nil
+/// copyText(text: "a\n\nc\n", lines: 2...2, isNotice: false)  // nil
 /// ```
 func copyText(text: String, lines: ClosedRange<Int>?, isNotice: Bool) -> String? {
     guard !isNotice, !text.isEmpty else { return nil }
@@ -465,9 +467,11 @@ func copyText(text: String, lines: ClosedRange<Int>?, isNotice: Bool) -> String?
     // The last line feed ends the last row and starts none
     if text.utf8.last == 10 { rows.removeLast() }
     guard lines.lowerBound <= rows.count else { return nil }
-    return rows[(lines.lowerBound - 1)..<min(lines.upperBound, rows.count)]
+    let copied = rows[(lines.lowerBound - 1)..<min(lines.upperBound, rows.count)]
         .map { row in String(decoding: row.last == 13 ? row.dropLast() : row, as: UTF8.self) }
         .joined(separator: "\n")
+    // One blank row: a press would put nothing on the clipboard and still say it copied
+    return copied.isEmpty ? nil : copied
 }
 
 /// The tooltip and accessibility label of a preview's copy button: what a press copies.
