@@ -896,14 +896,16 @@ final class CodePreviews {
     }
 
     /// A selection drag in a preview ended with the release of the button: let go outside the preview
-    /// that follows the pointer with text selected, it is pinned ({@link pinsOnRelease}), and its
-    /// selection owns Command-C for 10 s with the pointer where it is ({@link PageSelection.ownCopyAfterRelease}).
+    /// with text selected ({@link pinsOnRelease}), the preview that follows the pointer is pinned, and
+    /// the selection owns Command-C for 10 s with the pointer where it is, in a pinned preview too
+    /// ({@link PageSelection.ownCopyAfterRelease}). A release inside, or with nothing selected, changes nothing.
     ///
     /// @param selected - True when the page had text selected at the release.
     private func released(_ panel: CodePreviewPanel, selected: Bool) {
-        guard unpinned === panel, pinsOnRelease(inside: panel.panel.frame.contains(pointer()), selectionEmpty: !selected) else { return }
-        pin(panel)
-        // Copying is why the preview is kept: Command-C reaches its selection before the pointer is back on it
+        guard pinsOnRelease(inside: panel.panel.frame.contains(pointer()), selectionEmpty: !selected) else { return }
+        // The preview that follows the pointer is kept; a pinned one stays as it is
+        if unpinned === panel { pin(panel) }
+        // Copying is why the selection is kept: Command-C reaches it before the pointer is back on the preview
         panel.selection.ownCopyAfterRelease()
     }
 

@@ -254,20 +254,28 @@ extension PreviewCheck {
         }
     }
 
-    /// Show the preview of Board.tsx#L289-L307, drag a selection from row 301 to 100 pt left of the preview
-    /// and let it go there, the pointer left there. Command-C looks for the check's pointer in that
-    /// preview from here on, never the user's: the case gives it back with {@link giveBackThePointer}.
+    /// Drag a selection in a preview from row 301 to 100 pt left of the preview and let it go there, the
+    /// pointer left there. Command-C looks for the check's pointer in that preview from here on, never the
+    /// user's: the case gives it back with {@link giveBackThePointer}.
     ///
-    /// @returns The preview, pinned by the release; nil when it did not show, its page gave no place for
-    ///   row 301, or the release pinned nothing within 3 s.
-    private func dragOutAndLetGo() -> CodePreviewPanel? {
-        guard let panel = hover(Fixture.board), let start = place(row: 301, x: -60, in: panel) else { return nil }
+    /// @returns False when the preview's page gave no place for row 301, and nothing was dragged.
+    private func letGoOutside(of panel: CodePreviewPanel) -> Bool {
+        guard let start = place(row: 301, x: -60, in: panel) else { return false }
         panel.selection.pointer = { [unowned self] in self.point }
         let outside = NSPoint(x: -100, y: start.y)
         leave(to: panel.panel.convertPoint(toScreen: start))
         drag(from: start, to: outside, in: panel)
         leave(to: panel.panel.convertPoint(toScreen: outside))
         release(at: outside, in: panel)
+        return true
+    }
+
+    /// Show the preview of Board.tsx#L289-L307 and let a selection dragged out of it go outside it ({@link letGoOutside}).
+    ///
+    /// @returns The preview, pinned by the release; nil when it did not show, its page gave no place for
+    ///   row 301, or the release pinned nothing within 3 s.
+    private func dragOutAndLetGo() -> CodePreviewPanel? {
+        guard let panel = hover(Fixture.board), letGoOutside(of: panel) else { return nil }
         return reach { panel.isPinned } ? panel : nil
     }
 
@@ -338,6 +346,39 @@ extension PreviewCheck {
             expect.equal(before10, [true, true], "the same 9.9 s after the second release")
             expect.equal(at10, [false, false], "the same 10 s after it")
             expect.equal(onThePreview, [true, true], "the same with the pointer back on the preview")
+        }
+    }
+
+    func ownsCommandCAfterAReleaseFromAPinnedPreview() {
+        // Value: protects=a selection dragged out of a preview that is pinned already (the code scrolls fastest from
+        //   32 px outside it) and let go outside it owns Command-C as one let go outside the preview that follows the
+        //   pointer does: Command-C right after the release copies it, with the pointer still outside;
+        //   fails_when=only a release that pins a preview gives its selection Command-C, so Command-C after a drag out
+        //   of a pinned preview goes to the app in front;
+        //   why_new=W33 lets go outside the preview that follows the pointer, whose release pins it;
+        //   seam=as W33;
+        //   no_claim=as W33; what ends the ownership (W33, W36)
+        report.test("W35", "a selection dragged out of a pinned preview and let go 100 pt left of it: Command-C copies it with the pointer still there") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307, pinned with its pin
+            startOver()
+            guard let panel = hover(Fixture.board), press("コードをピン留め", in: panel), panel.isPinned else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its pin did not pin it", expected: "the preview, pinned")
+                startOver()
+                return
+            }
+            // Act: a selection dragged from row 301 to 100 pt left of the preview, let go there
+            let dragged = letGoOutside(of: panel)
+            // The page reports its selection 60 ms after it last changed
+            let owns = reach { panel.selection.canCopy }
+            let state = copyState(of: panel)
+            let stillPinned = panel.isPinned
+            giveBackThePointer(panel)
+            startOver()
+            // Assert
+            expect.equal(dragged, true, "the pinned preview's page gave a place for row 301")
+            expect.equal(owns, true, "Command-C copies the selection within 3 s of the release, the pointer outside")
+            expect.equal(state, [true, true], "Command-C copies it, and the HUD takes the key")
+            expect.equal(stillPinned, true, "the preview is pinned after the release")
         }
     }
 

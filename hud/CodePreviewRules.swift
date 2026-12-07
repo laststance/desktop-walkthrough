@@ -419,17 +419,20 @@ struct CodePreviewHover {
     }
 }
 
-/// Whether the release of a selection drag pins the preview that follows the pointer.
+/// Whether the release of a selection drag keeps the selection for Command-C: it pins the preview
+/// when that preview follows the pointer, and the selection owns Command-C for a while
+/// ({@link ownsCopyAfterRelease}), in a preview pinned before as well.
 ///
-/// Why it exists: a reader who drags a selection out of the preview to make it scroll lets the button
-/// go outside it. That preview would close 0.4 s later and take the selection with it before
-/// Command-C could copy it, so such a release keeps the preview, as a press on its pin does (issue 12,
-/// design decision 1). Called by {@link CodePreviews} when the page reports that a drag ended with a
-/// release of the button (`reason: "up"`).
+/// Why it exists: a reader who drags a selection out of a preview to make it scroll lets the button
+/// go outside it. A preview that follows the pointer would close 0.4 s later and take the selection
+/// with it before Command-C could copy it, so such a release keeps the preview, as a press on its pin
+/// does (issue 12, design decision 1); and Command-C, which needs the pointer on the panel, would go to
+/// the app in front of any preview. Called by {@link CodePreviews} when the page reports that a drag
+/// ended with a release of the button (`reason: "up"`).
 ///
 /// @param inside - True when the pointer is on the preview's frame at the release.
 /// @param selectionEmpty - True when nothing is selected in its page at the release.
-/// @returns True to pin: a release outside the preview with text selected.
+/// @returns True to keep the selection: a release outside the preview with text selected.
 ///
 /// @example
 /// ```swift
@@ -465,15 +468,16 @@ func dragReleaseLost(buttonUpSince: TimeInterval, now: TimeInterval) -> Bool {
 
 /// Whether a selection let go outside its code preview still owns Command-C, with the pointer off the preview.
 ///
-/// Why it exists: a release outside the preview with code selected pins the preview so that the
-/// selection can be copied ({@link pinsOnRelease}), but Command-C goes to the HUD only while the
-/// pointer is on the panel ({@link PageSelection.canCopy}), and right after such a release it is not:
-/// Command-C went to the app in front. For 10 s after the release the selection owns the key wherever
-/// the pointer is; a click anywhere, another file and a copy end that sooner ({@link PageSelection}).
-/// Called by {@link PageSelection.canCopy}, and on the previews' tick to end the ownership.
+/// Why it exists: a release outside a preview with code selected keeps the selection to be copied
+/// (it pins a preview that follows the pointer: {@link pinsOnRelease}), but Command-C goes to the HUD
+/// only while the pointer is on the panel ({@link PageSelection.canCopy}), and right after such a
+/// release it is not: Command-C went to the app in front. For 10 s after the release the selection
+/// owns the key wherever the pointer is; a click anywhere, another file and a copy end that sooner
+/// ({@link PageSelection}). Called by {@link PageSelection.canCopy}, and on the previews' tick to end
+/// the ownership.
 ///
-/// @param releasedAt - When the release pinned the preview, on the previews' clock; nil when no such
-///   release makes the selection own Command-C (none happened, or something ended that).
+/// @param releasedAt - When the selection was let go outside its preview, on the previews' clock; nil
+///   when no such release makes the selection own Command-C (none happened, or something ended that).
 /// @param now - The previews' clock now.
 /// @returns True from the release until 10 s after it.
 ///

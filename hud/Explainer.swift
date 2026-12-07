@@ -136,9 +136,10 @@ final class PageSelection {
     /// False once the reader clicked anywhere else: the selection is still drawn, and Command-C
     /// belongs to the app they went to.
     private var isCurrent = false
-    /// When a selection drag let go outside a code preview pinned it, on {@link PageSelection.clock}: the
-    /// selection owns Command-C from then without the pointer on the panel ({@link ownsCopyAfterRelease}),
-    /// until a click anywhere, another page, a copy or 10 s. nil while no such release makes it own Command-C.
+    /// When a selection drag was let go outside a code preview with text selected, on
+    /// {@link PageSelection.clock}: the selection owns Command-C from then without the pointer on the
+    /// panel ({@link ownsCopyAfterRelease}), until a click anywhere, another page, a copy or 10 s. nil
+    /// while no such release makes it own Command-C.
     private var releasedAt: TimeInterval?
     /// Called when {@link PageSelection.canCopy} may have changed.
     var onChange: (() -> Void)?
@@ -191,9 +192,10 @@ final class PageSelection {
         onChange?()
     }
 
-    /// A selection drag in this page was let go outside the panel and the panel was kept for it: the
-    /// selection owns Command-C for the next 10 s wherever the pointer is ({@link ownsCopyAfterRelease}).
-    /// Called by {@link CodePreviews} when such a release pins a code preview.
+    /// A selection drag in this page was let go outside the panel with text selected: the selection owns
+    /// Command-C for the next 10 s wherever the pointer is ({@link ownsCopyAfterRelease}). Called by
+    /// {@link CodePreviews} for such a release in a code preview, the one that follows the pointer (which
+    /// the release pins) or a pinned one.
     func ownCopyAfterRelease() {
         releasedAt = clock()
         onChange?()
