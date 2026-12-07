@@ -557,6 +557,28 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
   })
 
+  // Value: protects=a selection drag starts anywhere on a row right of its number, the empty part of a
+  // short row too (its code cell ends 24 px after the line's text); fails_when=only a press on the code
+  // cell starts a drag, so a drag begun right of a short line neither holds the preview nor scrolls;
+  // no_claim=what WebKit selects from such a press (on screen it selects from the end of the line)
+  test('a primary press on a row outside its code cell tells the HUD a selection drag started', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(file())
+    page.runFrames()
+
+    // Act: on the row itself, right of the end of its code cell
+    mouse(find('.row[data-line="3"]'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 600,
+      clientY: 50,
+    })
+
+    // Assert
+    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+  })
+
   // Value: protects=issue 12: after the release the HUD's rules run as before (the preview closes 0.4 s
   // after the pointer rests outside), because the page says the drag ended; fails_when=the release
   // posts nothing (the HUD would wait on the button alone), or the end lacks its reason or whether

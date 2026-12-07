@@ -307,7 +307,8 @@ function dragScrollStep(pointer, area) {
    * the button is held (issue 12). The page posts `{type: 'drag', active: true}` on the `dw` channel
    * here, at the press, and `{type: 'drag', active: false, reason, selected}` when the drag ends
    * ({@link endDrag}). The page scrolls only once the pointer has moved DRAG_START_DISTANCE from the
-   * press (the mousemove listener starts the drag loop). Called for a primary press on a code cell.
+   * press (the mousemove listener starts the drag loop). Called for a primary press on a row, right
+   * of its number cell.
    *
    * @param x - Where the press was, in CSS px of the view.
    * @param y - The same, downwards.
@@ -382,10 +383,12 @@ function dragScrollStep(pointer, area) {
     askFrame();
   }
 
-  // A primary press on the code itself starts a selection drag: not one on a row number, the note or a
-  // notice, not one with another button, and not a Control-click (it opens the context menu)
+  // A primary press on a row, right of its number, starts a selection drag: the empty part of a short row
+  // too, which its code cell does not reach. Not one on a row number, the note or a notice, not one with
+  // another button, and not a Control-click (it opens the context menu)
   document.addEventListener('mousedown', event => {
-    if (event.button !== 0 || event.ctrlKey || !(event.target instanceof Element) || event.target.closest('.code') === null) return;
+    if (event.button !== 0 || event.ctrlKey || !(event.target instanceof Element)) return;
+    if (event.target.closest('.row') === null || event.target.closest('.num') !== null) return;
     startDrag(event.clientX, event.clientY);
   });
   document.addEventListener('mousemove', event => {

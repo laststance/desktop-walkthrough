@@ -199,7 +199,7 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// True once its page has drawn {@link CodePreviewPanel.content}: until then the panel shows its header over an empty page.
     private(set) var isDrawn = false
     private(set) var isPinned = false
-    /// True from the page's `{type: "drag", active: true}` (a primary press on a code cell) to its end.
+    /// True from the page's `{type: "drag", active: true}` (a primary press on a row, right of its number) to its end.
     /// {@link CodePreviews.tick} reads it with the mouse buttons, so a lost end cannot hold a preview open.
     private(set) var isDragging = false
     private var page = PageState.none
