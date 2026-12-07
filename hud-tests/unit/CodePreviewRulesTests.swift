@@ -1216,7 +1216,7 @@ func copyTextTests(_ report: TestReport) {
     // Value: protects=the last row of a file with no line break after it is copied, with no line break added;
     //   fails_when=the last row is dropped (taken for the empty row after a final line break) or a line break is
     //   added after it;
-    //   why_new=every other copyText test's file ends in a line break;
+    //   why_new=every other copyText test's file ends in a line break; seam=none;
     //   no_claim=a file with no line break at all copied without lines (U85 copies the whole file as it is)
     report.test("U102", "the copy button of a link to the last rows of a file with no final line break copies them, with no line break added") { expect in
         // Arrange: three rows, no line break after the last

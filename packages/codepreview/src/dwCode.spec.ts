@@ -583,7 +583,9 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
   // after the pointer rests outside), because the page says the drag ended; a release of another button
   // meanwhile ends nothing; fails_when=the release posts nothing (the HUD would wait on the button
   // alone), the end lacks its reason or whether text is selected, or the release of the secondary button
-  // ends the drag; no_claim=that a release outside the view reaches the page (the on-screen case W25)
+  // ends the drag; why_new=every other release in this file is the primary button's; seam=none;
+  // no_claim=that a release outside the view reaches the page (the on-screen case W25), and what WebKit
+  // sends for a context menu
   test('releasing the secondary button ends nothing, and releasing the primary one tells the HUD the drag ended by a release, with nothing selected', () => {
     // Arrange
     page = mountCodePage()
@@ -814,6 +816,7 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
   // pointer is 40 px inside; fails_when=nothing scrolls while the pointer is inside the view (cause 1),
   // the speed is under 300 px a second there, a frame scrolls after the pointer left the band, the frames
   // are not scaled by the time between them, or the note row's 20 px are left out of the code's top;
+  // why_new=no other case drags in a file shown under a note row; seam=none;
   // no_claim=the browser's clamping to the scroll range (jsdom clamps nothing and lays nothing out:
   // its view is 1024 x 768 CSS px, and its number cells end at 0), and the selection's extension
   // (jsdom has no caretRangeFromPoint: the on-screen case W23)
