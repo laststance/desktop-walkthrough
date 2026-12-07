@@ -580,10 +580,11 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
   })
 
   // Value: protects=issue 12: after the release the HUD's rules run as before (the preview closes 0.4 s
-  // after the pointer rests outside), because the page says the drag ended; fails_when=the release
-  // posts nothing (the HUD would wait on the button alone), or the end lacks its reason or whether
-  // text is selected; no_claim=that a release outside the view reaches the page (the on-screen case W25)
-  test('releasing the button tells the HUD the drag ended by a release, with nothing selected', () => {
+  // after the pointer rests outside), because the page says the drag ended; a release of another button
+  // meanwhile ends nothing; fails_when=the release posts nothing (the HUD would wait on the button
+  // alone), the end lacks its reason or whether text is selected, or the release of the secondary button
+  // ends the drag; no_claim=that a release outside the view reaches the page (the on-screen case W25)
+  test('releasing the secondary button ends nothing, and releasing the primary one tells the HUD the drag ended by a release, with nothing selected', () => {
     // Arrange
     page = mountCodePage()
     page.dwCode(file())
@@ -595,10 +596,13 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
       clientY: 50,
     })
 
-    // Act
+    // Act: the secondary button let go, then the primary one
+    mouse(document, 'mouseup', { button: 2, buttons: 1, clientX: 200, clientY: 50 })
+    const afterTheSecondary = dragMessages(page)
     mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 200, clientY: 50 })
 
     // Assert
+    expect(afterTheSecondary).toEqual([{ type: 'drag', active: true }])
     expect(dragMessages(page)).toEqual([
       { type: 'drag', active: true },
       { type: 'drag', active: false, reason: 'up', selected: false },
@@ -805,23 +809,57 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
   })
 
   // Value: protects=issue 12, criterion 2: with the button held and the pointer still 10 px inside an
-  // edge of the code, the page scrolls 300 px or more in 1 s toward that edge (right, down, up), and
-  // stops within one frame once the pointer is 40 px inside; fails_when=nothing scrolls while the
-  // pointer is inside the view (cause 1), the speed is under 300 px a second there, a frame scrolls
-  // after the pointer left the band, or the frames are not scaled by the time between them;
+  // edge of the code, the page scrolls 300 px or more in 1 s toward that edge (right, down, up, and up
+  // under a note row, whose 20 px the code's top starts below), and stops within one frame once the
+  // pointer is 40 px inside; fails_when=nothing scrolls while the pointer is inside the view (cause 1),
+  // the speed is under 300 px a second there, a frame scrolls after the pointer left the band, the frames
+  // are not scaled by the time between them, or the note row's 20 px are left out of the code's top;
   // no_claim=the browser's clamping to the scroll range (jsdom clamps nothing and lays nothing out:
   // its view is 1024 x 768 CSS px, and its number cells end at 0), and the selection's extension
   // (jsdom has no caretRangeFromPoint: the on-screen case W23)
   test.each([
-    { edge: 'right', held: [1014, 300], inside: [984, 300], axis: 'scrollLeft', from: 0, to: 814.29 },
-    { edge: 'bottom', held: [300, 752], inside: [300, 722], axis: 'scrollTop', from: 0, to: 814.29 },
-    { edge: 'top', held: [300, 16], inside: [300, 46], axis: 'scrollTop', from: 2000, to: 1185.71 },
+    {
+      edge: 'right',
+      note: null,
+      held: [1014, 300],
+      inside: [984, 300],
+      axis: 'scrollLeft',
+      from: 0,
+      to: 814.29,
+    },
+    {
+      edge: 'bottom',
+      note: null,
+      held: [300, 752],
+      inside: [300, 722],
+      axis: 'scrollTop',
+      from: 0,
+      to: 814.29,
+    },
+    {
+      edge: 'top',
+      note: null,
+      held: [300, 16],
+      inside: [300, 46],
+      axis: 'scrollTop',
+      from: 2000,
+      to: 1185.71,
+    },
+    {
+      edge: 'top, under a note,',
+      note: 'この行はファイルにありません（全 200 行）',
+      held: [300, 36],
+      inside: [300, 66],
+      axis: 'scrollTop',
+      from: 2000,
+      to: 1185.71,
+    },
   ] as const)(
     'held 10 px inside the $edge edge of the code for 1 s the page scrolls 814 px toward it, and stops within a frame 40 px inside',
-    ({ held, inside, axis, from, to }) => {
-      // Arrange: 200 rows wider than the view, the view at `from`
+    ({ note, held, inside, axis, from, to }) => {
+      // Arrange: 200 rows wider than the view, the view at `from`; the note row, when there is one, over the code
       page = mountCodePage()
-      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25], note }))
       page.runFrames()
       scroller()[axis] = from
       mouse(find('.row[data-line="3"] .code'), 'mousedown', {

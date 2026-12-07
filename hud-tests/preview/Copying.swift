@@ -67,8 +67,9 @@ extension PreviewCheck {
         //   tooltip says コピーしました for 1.2 s, once to VoiceOver, while its accessibility label still names what a
         //   press copies; a second press 0.6 s later copies again and keeps the checkmark until 1.2 s after it;
         //   fails_when=the button copies other rows, row numbers or a last line break, shows no feedback, keeps it, ends
-        //   it 1.2 s after the first of two presses, tells VoiceOver nothing or twice, or its name for assistive tools
-        //   becomes the result of the press;
+        //   it 1.2 s after the first of two presses, tells VoiceOver nothing or twice, its name for assistive tools
+        //   becomes the result of the press, or it draws no image during or after the feedback (W32 checks only that
+        //   the symbols' names exist);
         //   why_new=no case pressed a button of a preview that writes the clipboard;
         //   seam=HUD.speak, replaced for this case to hear what VoiceOver is told;
         //   no_claim=that VoiceOver speaks the line; the press is AppKit's performClick, not the pointer's click; the
@@ -91,9 +92,11 @@ extension PreviewCheck {
             let firstAt = uptime
             let copied = clipboard
             let during = looks(of: button)
+            let imageDuring = button.image != nil
             reach(within: 3) { button.shownSymbol == "doc.on.doc" }
             let firstLasted = uptime - firstAt
             let after = looks(of: button)
+            let imageAfter = button.image != nil
             // Act: two presses 0.6 s apart, and a look 1.3 s after the first of them
             press("L289–307 をコピー", in: panel)
             let pairAt = uptime
@@ -113,6 +116,7 @@ extension PreviewCheck {
             expect.equal(during, ["checkmark", "コピーしました", "L289–307 をコピー"], "symbol, tooltip and accessibility label right after the press")
             expect.isTrue(abs(firstLasted - 1.2) <= 0.1, found: "they were back \(firstLasted) s after the press", expected: "1.2 s, within 0.1 s")
             expect.equal(after, before, "symbol, tooltip and accessibility label once the feedback is over")
+            expect.equal([imageDuring, imageAfter], [true, true], "the button draws an image during the feedback, and after it")
             expect.equal(pastTheFirst, "checkmark", "the symbol 1.3 s after the first of two presses 0.6 s apart")
             expect.isTrue(abs(secondLasted - 1.2) <= 0.1, found: "the symbol was back \(secondLasted) s after the second press", expected: "1.2 s, within 0.1 s")
             expect.equal(said, ["コピーしました", "コピーしました", "コピーしました"], "what VoiceOver was told, one line per press")

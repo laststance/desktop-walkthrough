@@ -395,14 +395,18 @@ extension PreviewCheck {
     func givesCommandCBackWhenAnotherAppComesToTheFront() {
         // Value: protects=a reader who lets a selection go outside a preview and then goes to another app (Command-Tab)
         //   gets that app's Command-C there, not the preview's selection, within the 10 s after the release too; back
-        //   on the preview, Command-C copies the selection as before;
+        //   on the preview, Command-C copies the selection as before; the notification of another app coming to the
+        //   front reaches the handler through an AppActivationWatcher, and the HUD's own activation does not;
         //   fails_when=the selection keeps Command-C after another app came to the front, so Command-C in that app puts
         //   the preview's code on the clipboard; or the selection itself is forgotten (no copy with the pointer on it);
-        //   why_new=W33 ends the ownership with a click and with time only;
+        //   or the watcher misses another app's activation, or takes the HUD's own for another app's;
+        //   why_new=W33 ends the ownership with a click and with time only; the HUD's watcher is off in the check;
         //   seam=as W33; the HUD's watcher of apps that come to the front is off in the check (hold), and the case calls
-        //   its handler, HUD.anotherAppActivated, as the watcher does;
+        //   its handler, HUD.anotherAppActivated, as the watcher does; a watcher of the case's own hears the
+        //   notification the case posts (the scratch HUD's mirror hears it too, and takes Finder for the app the
+        //   user was in: nothing of the check reads that);
         //   no_claim=that NSWorkspace posts didActivateApplicationNotification for Command-Tab (AppKit's own)
-        report.test("W36", "after a selection drag let go 100 pt left of the preview, another app coming to the front takes Command-C back; with the pointer on the preview it copies as before") { expect in
+        report.test("W36", "after a selection drag let go 100 pt left of the preview, another app coming to the front takes Command-C back; with the pointer on the preview it copies as before; the watcher hears Finder come to the front, not the HUD itself") { expect in
             // Arrange: a selection dragged from row 301 to 100 pt left of the preview and let go there
             startOver()
             guard let panel = dragOutAndLetGo() else {
@@ -419,10 +423,25 @@ extension PreviewCheck {
             let onThePreview = copyState(of: panel)
             giveBackThePointer(panel)
             startOver()
+            // Act: the notification NSWorkspace posts when an app comes to the front, for Finder and then for this
+            // process, heard by a watcher of the case's own
+            var heard = 0
+            let watcher = AppActivationWatcher()
+            watcher.start { heard += 1 }
+            let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+            if let finder { postActivation(of: finder) }
+            let heardForFinder = heard
+            postActivation(of: NSRunningApplication.current)
+            let heardForItself = heard - heardForFinder
+            watcher.stop()
             // Assert
             expect.equal(owns, true, "Command-C copies the selection within 3 s of the release, the pointer outside")
             expect.equal(afterTheSwitch, [false, false], "Command-C copies it, and the HUD takes the key, once another app came to the front")
             expect.equal(onThePreview, [true, true], "the same with the pointer on the preview")
+            // Without Finder there is no other app to post for: only the half for this process is asserted
+            if finder == nil { log("W36: Finder is not running; the activation of another app was not posted") }
+            expect.equal(finder == nil ? 1 : heardForFinder, 1, "the watcher's handler calls for Finder coming to the front")
+            expect.equal(heardForItself, 0, "the watcher's handler calls for this process coming to the front")
         }
     }
 
@@ -455,6 +474,14 @@ extension PreviewCheck {
             expect.equal(pinned, true, "the preview is pinned within 3 s of the release")
             expect.equal(owns, true, "Command-C copies the selection within 3 s of the release, the pointer outside")
         }
+    }
+
+    /// Post the notification NSWorkspace posts when an application comes to the front, and let the main
+    /// queue take it.
+    private func postActivation(of app: NSRunningApplication) {
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: NSWorkspace.shared,
+                                                   userInfo: [NSWorkspace.applicationUserInfoKey: app])
+        spin(0.05)
     }
 
     func endsADragWhoseReleaseIsLost() {

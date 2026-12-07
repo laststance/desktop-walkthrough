@@ -4,8 +4,8 @@
 // pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
 // selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), when
 // one whose release never reached the page is over (U98 and U99), how long a selection let go outside it
-// owns Command-C (U100 and U101), and what the copy button copies (U84 to U90, U96, U97), says it copies
-// (U91 to U93) and shows after a press (U94, U95).
+// owns Command-C (U100 and U101), and what the copy button copies (U84 to U90, U96, U97, U102), says it
+// copies (U91 to U93) and shows after a press (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -1127,7 +1127,7 @@ func codePreviewLostReleaseTests(_ report: TestReport) {
     }
 }
 
-/// U84 to U90, U96 and U97: what the copy button of a preview puts on the clipboard.
+/// U84 to U90, U96, U97 and U102: what the copy button of a preview puts on the clipboard.
 func copyTextTests(_ report: TestReport) {
     /// A file of 100 rows, "row 1" to "row 100", with a line break after the last.
     let hundredRows = (1...100).map { "row \($0)" }.joined(separator: "\n") + "\n"
@@ -1211,6 +1211,20 @@ func copyTextTests(_ report: TestReport) {
         let copied = copyText(text: text, lines: 2...3, isNotice: false)
         // Assert
         expect.equal(copied, "let b = 2\nlet c = 3", "the text copied")
+    }
+
+    // Value: protects=the last row of a file with no line break after it is copied, with no line break added;
+    //   fails_when=the last row is dropped (taken for the empty row after a final line break) or a line break is
+    //   added after it;
+    //   why_new=every other copyText test's file ends in a line break;
+    //   no_claim=a file with no line break at all copied without lines (U85 copies the whole file as it is)
+    report.test("U102", "the copy button of a link to the last rows of a file with no final line break copies them, with no line break added") { expect in
+        // Arrange: three rows, no line break after the last
+        let text = "let a = 1\nlet b = 2\nlet c = 3"
+        // Act
+        let copied = [copyText(text: text, lines: 3...3, isNotice: false), copyText(text: text, lines: 2...3, isNotice: false)]
+        // Assert
+        expect.equal(copied, ["let c = 3", "let b = 2\nlet c = 3"], "the texts copied for row 3, and for rows 2 and 3")
     }
 
     // Value: protects=an empty file has nothing to copy, with or without lines, so its preview has no button;
