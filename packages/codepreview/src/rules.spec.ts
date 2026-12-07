@@ -397,7 +397,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
    * under the 6 px band at the top, above the 6 px band at the bottom.
    */
   const AREA = { left: 45, top: 6, right: 720, bottom: 500 }
-  /** Every edge armed: the drag has been farther than 28 px inside from each, as one begun in the middle of the code. */
+  /** Every edge armed: the drag has been farther than 40 px inside from each, as one begun in the middle of the code. */
   const ALL_ARMED = { left: true, top: true, right: true, bottom: true }
   /** The top edge not armed (the drag began in the first visible row and never left its band), the others armed. */
   const TOP_NOT_ARMED = { left: true, top: false, right: true, bottom: true }
@@ -579,13 +579,12 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
   })
 
   // Value: protects=issue 12, decision from the pre-landing review: a drag begun in the first visible
-  // row still scrolls up once the pointer goes above the code, from 2 px a frame at the edge to 20 px a
-  // frame 28 px past it, and no faster beyond; fails_when=a top edge that is not armed pulls as an armed
-  // one (20 px a frame at the edge already), or not at all, or faster than 20 px a frame far past it;
-  // why_new=the outward band exists only for an edge that is not armed; seam=none, a pure function;
-  // no_claim=what WebKit's own autoscroll adds outside the view
+  // row still scrolls up once the pointer goes past the top edge of the code, from 2 px a frame just
+  // past it to 20 px a frame 28 px past it, and no faster beyond; fails_when=a top edge that is not
+  // armed pulls as an armed one (20 px a frame at the edge already), or not at all, or faster than 20 px
+  // a frame far past it; why_new=the outward band exists only for an edge that is not armed; seam=none,
+  // a pure function; no_claim=what WebKit's own autoscroll adds outside the view
   test.each([
-    { where: 'at the top edge', y: 6, up: 2 },
     { where: '14 px above the top edge', y: -8, up: 11 },
     { where: '28 px above the top edge', y: -22, up: 20 },
     { where: '100 px above the top edge', y: -94, up: 20 },
@@ -598,6 +597,27 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
 
     // Assert
     expect(step).toEqual({ dx: 0, dy: -up })
+  })
+
+  // Value: protects=issue 12, decision from round 6 of the review: a pointer exactly on the top edge of
+  // the code (the first pixel row of the first visible row) pulls nothing from an edge that is not armed,
+  // and one just past it pulls about 2 px a frame; fails_when=the outward band begins on the edge itself,
+  // so a selection along the first row's top pixels scrolls 2 px a frame; why_new=the outward band's cases
+  // above all lie well past the edge; seam=none, a pure function; no_claim=how often a real pointer rests
+  // on that one pixel row
+  test('on the top edge a top edge that is not armed pulls nothing, and 1 px past it about 2.6 px a frame', () => {
+    // Arrange
+    const onTheEdge = { x: 380, y: 6 }
+    const justPast = { x: 380, y: 5 }
+
+    // Act
+    const onTheEdgeStep = dragScrollStep(onTheEdge, AREA, TOP_NOT_ARMED)
+    const justPastStep = dragScrollStep(justPast, AREA, TOP_NOT_ARMED)
+
+    // Assert: 2 + 1 x 18 / 28 px just past the edge
+    expect(onTheEdgeStep).toEqual({ dx: 0, dy: 0 })
+    expect(justPastStep.dx).toBe(0)
+    expect(justPastStep.dy).toBeCloseTo(-2.643, 3)
   })
 
   // Value: protects=each edge is armed on its own: a drag begun in the first row and taken to the right

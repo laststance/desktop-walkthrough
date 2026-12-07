@@ -946,16 +946,18 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
 
   // Value: protects=a press that wobbles by a pixel or three scrolls nothing, and a drag scrolls once the
   // pointer has moved 4 px from the press; fails_when=a move under 4 px starts the scroll, or a move of
-  // 4 px or more does not; no_claim=what WebKit selects meanwhile (jsdom selects nothing). The press lies
-  // 29 px above the lower edge, just out of its band, so that edge is armed and the move takes the
-  // pointer into the band: only the 4 px decide
+  // 4 px or more does not; why_new=the case above holds the pointer still; seam=none: the page's own
+  // listeners and frames, run by hand; no_claim=what WebKit selects meanwhile (jsdom selects nothing).
+  // The press lies 2 px above the lower edge, so that edge is not armed (an armed edge needs a press
+  // 40 px inside, out of reach of a 4 px move) and the move takes the pointer past the edge, where such
+  // an edge pulls: only the 4 px decide
   test.each([
-    { moved: 3, to: [300, 736], scrollTop: 0 },
-    { moved: 5, to: [300, 738], scrollTop: 45.71 },
+    { moved: 3, to: [300, 763], scrollTop: 0 },
+    { moved: 5, to: [300, 765], scrollTop: 39.29 },
   ] as const)(
-    'a press 29 px above the lower edge of the code moved $moved px down into its band scrolls $scrollTop px down over 10 frames',
+    'a press 2 px above the lower edge of the code moved $moved px down past it scrolls $scrollTop px down over 10 frames',
     ({ to, scrollTop }) => {
-      // Arrange: 200 rows, the view at the top, a press 29 px above the lower edge of the code
+      // Arrange: 200 rows, the view at the top, a press 2 px above the lower edge of the code
       page = mountCodePage()
       page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
       page.runFrames()
@@ -963,14 +965,14 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
         button: 0,
         buttons: 1,
         clientX: 300,
-        clientY: 733,
+        clientY: 760,
       })
 
-      // Act: the move down into the band; ten frames of 1/60 s
+      // Act: the move down past the edge; ten frames of 1/60 s
       mouse(document, 'mousemove', { buttons: 1, clientX: to[0], clientY: to[1] })
       for (let frame = 0; frame < 10; frame++) page.runFrames((frame * 1000) / 60)
 
-      // Assert: 10 frames of 2 + 4 x 18 / 28 px once the move counts (the pointer 4 px into the band)
+      // Assert: 10 frames of 2 + 3 x 18 / 28 px once the move counts (the pointer 3 px past the edge)
       expect(scroller().scrollTop).toBeCloseTo(scrollTop, 1)
     },
   )
@@ -1050,7 +1052,7 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
 
   // Value: protects=a drag begun in the first visible row that goes down into the code and comes back up
   // into that row scrolls up as any drag toward the top does: the top edge is armed once the pointer was
-  // farther than 28 px under it; fails_when=the row scrolls before the pointer left it, or an edge once
+  // farther than 40 px under it (it goes to 94 px); fails_when=the row scrolls before the pointer left it, or an edge once
   // armed does not pull; why_new=the cases above never leave the band; seam=as above; no_claim=as above
   test('a drag from the first visible row down out of its band and back into it scrolls up, and not before', () => {
     // Arrange: 200 rows, scrolled 2000 px down; a press in the first visible row, dragged 50 px right in it
@@ -1075,7 +1077,7 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
 
   // Value: protects=a drag begun in the first visible row that goes on above the code (onto the 6 px strip,
   // the note, the header, out of the panel) still scrolls up, gently near the edge: the band of an edge that
-  // is not armed begins at the edge, 2 px a frame there, 20 at 28 px past it; fails_when=the top edge that is
+  // is not armed begins past the edge, 2 px a frame just past it, 20 at 28 px past it; fails_when=the top edge that is
   // not armed pulls nothing past it, or pulls as an armed one (20 px a frame at the edge already);
   // why_new=the cases above stay inside the code; seam=as above; no_claim=what WebKit's own autoscroll adds
   // outside the view (jsdom has none)
@@ -1093,6 +1095,212 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
 
     // Assert: 60 frames of 2 + 14 x 18 / 28 px
     expect(scroller().scrollTop).toBeCloseTo(1340, 1)
+  })
+
+  // Value: protects=issue 12, decision from round 6 of the review: a selection dragged sideways in the second
+  // visible row, whose middle lies 2 px under the top band's inner line (28 px inside), and wobbling 2 px across
+  // that line and back, scrolls nothing: an edge is armed only 40 px inside, 12 px past where its band begins;
+  // fails_when=the edge is armed at the band's own line, so a 2 px wobble arms it and the row then scrolls
+  // 2.6 px a frame, about eight rows a second; why_new=round 5's cases press in the first row or far inside;
+  // seam=none: the page's own listeners and frames, run by hand; no_claim=what WebKit selects meanwhile
+  test('a sideways drag 27 px under the top edge that wobbles to 29 px and back scrolls nothing over 60 frames', () => {
+    // Arrange: 200 rows, scrolled 2000 px down; a press 27 px under the top edge of the code (y 33)
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    scroller().scrollTop = 2000
+    press(200, 33)
+
+    // Act: to 29 px under the edge, 5 px right, and back to 27 px, 5 px further; 60 frames
+    mouse(document, 'mousemove', { buttons: 1, clientX: 205, clientY: 35 })
+    page.runFrames(0)
+    mouse(document, 'mousemove', { buttons: 1, clientX: 210, clientY: 33 })
+    for (let frame = 1; frame <= 60; frame++) page.runFrames((frame * 1000) / 60)
+
+    // Assert
+    expect(scroller().scrollTop).toBe(2000)
+  })
+
+  // Value: protects=the same for a hand: a selection dragged to the right along the middle of the second
+  // visible row, each step 3 px up or down, scrolls nothing; fails_when=as above, the wobble arms the top edge;
+  // why_new=the case above wobbles once; seam=as above; no_claim=as above
+  test('a drag to the right along the second visible row whose steps wobble 3 px up and down scrolls nothing', () => {
+    // Arrange: 200 rows, scrolled 2000 px down; a press in the middle of the second visible row (y 36)
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    scroller().scrollTop = 2000
+    press(200, 36)
+
+    // Act: twenty steps of 5 px to the right, at 39 and 33 px down by turns (the last at 33, in the band); 60 frames
+    let now = 0
+    for (let n = 1; n <= 20; n++) {
+      mouse(document, 'mousemove', { buttons: 1, clientX: 200 + 5 * n, clientY: n % 2 === 1 ? 39 : 33 })
+      for (let frame = 0; frame < 3; frame++) {
+        page.runFrames(now)
+        now += 1000 / 60
+      }
+    }
+
+    // Assert
+    expect(scroller().scrollTop).toBe(2000)
+  })
+
+  // Value: protects=issue 12, decision from round 6 of the review: the depth that arms the top edge is
+  // 40 px, on both sides: a press 41 px under the edge dragged up into the band scrolls up as an armed edge
+  // does, and one 39 px under it does not; fails_when=the edge is armed nearer than 40 px (a press at 39 px
+  // scrolls), or farther (a press at 41 px does not); why_new=a mutation read found the top's arming depth
+  // unpinned (14, 26 and 30 px survived); seam=as above; no_claim=as above
+  test.each([
+    { inside: 41, y: 47, scrollTop: 1185.71 },
+    { inside: 39, y: 45, scrollTop: 2000 },
+  ])(
+    'a press $inside px under the top edge dragged up into the band leaves scrollTop at $scrollTop after 60 frames',
+    ({ y, scrollTop }) => {
+      // Arrange: 200 rows, scrolled 2000 px down; the press
+      page = mountCodePage()
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.runFrames()
+      scroller().scrollTop = 2000
+      press(200, y)
+
+      // Act: up to 10 px under the top edge, 18 px into the band; 60 frames
+      mouse(document, 'mousemove', { buttons: 1, clientX: 200, clientY: 16 })
+      for (let frame = 0; frame < 60; frame++) page.runFrames((frame * 1000) / 60)
+
+      // Assert: an armed edge pulls 2 + 18 x 18 / 28 px a frame there; one that is not, nothing
+      expect(scroller().scrollTop).toBeCloseTo(scrollTop, 1)
+    },
+  )
+
+  // Value: protects=the same depth for the bottom edge: a press 41 px above it dragged down into the band
+  // scrolls down, one 39 px above it does not; fails_when=as above, for the bottom; why_new=only the bottom's
+  // 29 px was pinned before; seam=as above; no_claim=as above
+  test.each([
+    { inside: 41, y: 721, scrollTop: 814.29 },
+    { inside: 39, y: 723, scrollTop: 0 },
+  ])(
+    'a press $inside px above the lower edge dragged down into the band leaves scrollTop at $scrollTop after 60 frames',
+    ({ y, scrollTop }) => {
+      // Arrange: 200 rows, the view at the top; the press
+      page = mountCodePage()
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.runFrames()
+      press(200, y)
+
+      // Act: down to 10 px above the lower edge, 18 px into the band; 60 frames
+      mouse(document, 'mousemove', { buttons: 1, clientX: 200, clientY: 752 })
+      for (let frame = 0; frame < 60; frame++) page.runFrames((frame * 1000) / 60)
+
+      // Assert
+      expect(scroller().scrollTop).toBeCloseTo(scrollTop, 1)
+    },
+  )
+
+  // Value: protects=issue 12, decision from round 6 of the review: a selection along the first pixel row of
+  // the first visible row (the pointer exactly on the code's top edge) scrolls nothing; fails_when=an edge
+  // that is not armed pulls on the edge itself (2 px a frame); why_new=round 5's cases hold the pointer
+  // inside the row or well past the edge; seam=as above; no_claim=as above
+  test('a drag to the right along the top edge of the code itself scrolls nothing over 60 frames', () => {
+    // Arrange: 200 rows, scrolled 2000 px down; a press on the code's top edge (y 6)
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    scroller().scrollTop = 2000
+    press(200, 6)
+
+    // Act: twenty steps of 5 px to the right, on the edge
+    dragInSteps([200, 6], [5, 0], 20, 0)
+
+    // Assert
+    expect(scroller().scrollTop).toBe(2000)
+  })
+
+  // Value: protects=the wobble across the band's inner line arms no edge at the bottom and at the left either:
+  // a drag along the row before the last, and one down the first characters in view, each wobbling 2 px across
+  // the line 28 px inside, scroll nothing; fails_when=the bottom or the left edge is armed at its band's own
+  // line; why_new=the cases above wobble at the top; seam=as above; no_claim=as above (jsdom's number cells
+  // end at 0: the code's left edge is the view's)
+  test.each([
+    {
+      edge: 'bottom',
+      at: [200, 735],
+      steps: [
+        [205, 733],
+        [210, 735],
+      ],
+      axis: 'scrollTop',
+      from: 0,
+    },
+    {
+      edge: 'left',
+      at: [27, 300],
+      steps: [
+        [29, 305],
+        [27, 310],
+      ],
+      axis: 'scrollLeft',
+      from: 300,
+    },
+  ] as const)(
+    'a drag 27 px inside the $edge edge that wobbles to 29 px and back scrolls nothing over 60 frames',
+    ({ at, steps, axis, from }) => {
+      // Arrange: 200 rows wider than the view, at `from`; the press 27 px inside the edge
+      page = mountCodePage()
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.runFrames()
+      scroller()[axis] = from
+      press(at[0], at[1])
+
+      // Act: to 29 px inside and back to 27 px, 5 px along the edge each time; 60 frames
+      mouse(document, 'mousemove', { buttons: 1, clientX: steps[0][0], clientY: steps[0][1] })
+      page.runFrames(0)
+      mouse(document, 'mousemove', { buttons: 1, clientX: steps[1][0], clientY: steps[1][1] })
+      for (let frame = 1; frame <= 60; frame++) page.runFrames((frame * 1000) / 60)
+
+      // Assert
+      expect(scroller()[axis]).toBe(from)
+    },
+  )
+
+  // Value: protects=the left edge is armed by a press in the middle of the code, so a selection dragged from
+  // there to the code's left edge scrolls left at the band's speed; fails_when=the left edge is never armed
+  // (the drag would scroll left only past the number cells); why_new=only the left edge's side that is not
+  // armed had a case, and W23 passes either way (it drags onto the number cells); seam=as above; no_claim=as
+  // above
+  test('a drag from the middle of the code to 10 px right of its left edge scrolls left 814 px in 60 frames', () => {
+    // Arrange: 200 rows wider than the view, scrolled 2000 px right; a press in the middle of the code
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    scroller().scrollLeft = 2000
+    press(500, 300)
+
+    // Act: to 10 px right of the left edge, 18 px into the band; 60 frames
+    mouse(document, 'mousemove', { buttons: 1, clientX: 10, clientY: 300 })
+    for (let frame = 0; frame < 60; frame++) page.runFrames((frame * 1000) / 60)
+
+    // Assert: 60 frames of 2 + 18 x 18 / 28 px
+    expect(scroller().scrollLeft).toBeCloseTo(1185.71, 1)
+  })
+
+  // Value: protects=the right edge stays unarmed for a press in its band: a selection dragged to the left from
+  // the last characters in view leaves the view where it is; fails_when=the right edge pulls though the drag
+  // never came from farther inside (dragScrollStep ignoring `armed.right` failed no case before);
+  // why_new=only the right edge's armed side had a case; seam=as above; no_claim=as above
+  test('a drag to the left from 10 px inside the right edge of the code keeps scrollLeft', () => {
+    // Arrange: 200 rows wider than the view, scrolled 300 px right; a press 10 px inside the right edge
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    scroller().scrollLeft = 300
+    press(1014, 300)
+
+    // Act: twenty steps of 5 px to the left, in the same row
+    dragInSteps([1014, 300], [-5, 0], 20, 0)
+
+    // Assert
+    expect(scroller().scrollLeft).toBe(300)
   })
 
   // Value: protects=a selection dragged to the right from the first characters of a line in a view scrolled

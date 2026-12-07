@@ -451,10 +451,11 @@ func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
 /// WebKit's own selection autoscroll, which runs outside the view (and over the scroll bars' strips
 /// when they show always), never got the release either and would scroll on as well. The HUD sees the
 /// button itself, so once it has been up this long it ends the drag in the page
-/// (`dwEndDrag('nobutton')`) and hands the web view a release, which ends WebKit's; neither pins
-/// anything. The wait lets a release that is still on its way from the page's process end the drag
-/// the reader's way. Called by {@link CodePreviews} on every tick while a page reports a drag and the
-/// primary button is up.
+/// (`dwEndDrag('nobutton')`) and hands the web view a release, which ends the press WebKit still holds
+/// as the reader's own release would have (the selection stays as dragged); neither pins anything.
+/// The wait lets a release that is still on its way from the page's process end the drag the reader's
+/// way. Called by {@link CodePreviews} on every tick while a page reports a drag and the primary
+/// button is up.
 ///
 /// @param buttonUpSince - When the HUD first saw the primary button up during the drag, on the
 ///   previews' clock.

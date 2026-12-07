@@ -15,7 +15,8 @@ export type Rules = {
 
 /**
  * Which edges of the code in view a selection drag has armed: true once the pointer has been farther
- * than 28 CSS px inside from that edge during the drag. An edge that is not armed pulls only past it.
+ * than 40 CSS px inside from that edge during the drag (the 28 px band and a 12 px margin). An edge
+ * that is not armed pulls only past it, and nothing on it.
  */
 export type Edges = { left: boolean; top: boolean; right: boolean; bottom: boolean }
 

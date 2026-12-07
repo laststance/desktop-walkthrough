@@ -509,12 +509,14 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
 
     /// End the selection drag the page reports, whose release never reached the page: the page stops
     /// its drag loop (`dwEndDrag('nobutton')`) and says so, the panel forgets the drag at once, and the
-    /// web view is handed a release at the pointer's place. That release ends WebKit's own selection
-    /// autoscroll, which never got the real one either: it runs while the pointer is outside the view,
-    /// and over the scroll bars' strips when they show always (a Mac with a mouse only, or the setting),
-    /// and would scroll on until the next mouse event. Pins nothing: only a release the page hears while
-    /// the panel still has the drag does. Called by {@link CodePreviews} once the primary button has
-    /// been up 0.3 s ({@link dragReleaseLost}).
+    /// web view is handed a release at the pointer's place. WebKit still holds the reader's press, whose
+    /// release it never got either: that release ends it as the reader's own would have. Its selection
+    /// drag ends and the selection stays as dragged (in the VM on 2026-12-08 the selection had the same
+    /// length at the release, right after it and 0.4 s later), and its selection autoscroll ends, which
+    /// runs while the pointer is outside the view, and over the scroll bars' strips when they show
+    /// always (a Mac with a mouse only, or the setting), and would scroll on until the next mouse event.
+    /// Pins nothing: only a release the page hears while the panel still has the drag does. Called by
+    /// {@link CodePreviews} once the primary button has been up 0.3 s ({@link dragReleaseLost}).
     ///
     /// @param point - Where the pointer is on screen ({@link CodePreviews.pointer}).
     func endLostDrag(at point: NSPoint) {
@@ -522,7 +524,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         // Forgotten before the page can answer: the end it reports for the release below ('up') finds no drag here, and pins nothing
         isDragging = false
         evaluate("window.dwEndDrag && dwEndDrag('nobutton')")
-        // With no press before it, this release clicks nothing and changes no selection; the page's mouseup finds no drag of its own
+        // It ends the press WebKit still holds, as the reader's release would have; a click WebKit may send for it
+        // does nothing, because the page listens for none, and the page's mouseup finds no drag of its own
         guard let release = NSEvent.mouseEvent(with: .leftMouseUp, location: panel.convertPoint(fromScreen: point), modifierFlags: [],
                                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
                                                context: nil, eventNumber: 0, clickCount: 1, pressure: 0) else { return }

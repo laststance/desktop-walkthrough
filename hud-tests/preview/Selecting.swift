@@ -580,6 +580,52 @@ extension PreviewCheck {
         }
     }
 
+    func selectsInTheSecondRowThatWobbles() {
+        // Value: protects=issue 12, decision from round 6 of the review: a selection dragged to the right along the
+        //   second visible row, whose moves wobble 3 px up and down across the top band's inner line (28 px under the
+        //   code's top, 8 px into that row), and held 1 s, scrolls nothing and stays in that row;
+        //   fails_when=the top edge is armed at the band's own line, so the wobble arms it and the code scrolls up
+        //   about eight rows a second while the pointer is above the line;
+        //   why_new=W38 holds the first visible row, which lies wholly inside the band, and does not wobble;
+        //   seam=CodePreviews.buttons and NSEvent.pressedMouseButtons, held by the check (Selecting.swift); the 1 s is
+        //   held on the check's clock (the preview's hold) and on the real one (the page's frames);
+        //   no_claim=the real pointer
+        report.test("W40", "a selection dragged 100 px to the right along the second visible row of Board.tsx#L289-L307, each move 3 px up or down across the band's inner line, and held 1 s scrolls nothing and stays in that row") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307, which opens with row 286 first; the pointer on row 287
+            startOver()
+            guard let panel = hover(Fixture.board), let start = place(row: 287, x: 100, in: panel) else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for row 287", expected: "the preview with row 287 in view")
+                startOver()
+                return
+            }
+            let firstRows = rowsInView(panel)
+            let opened = scrollTop(of: panel).top
+            leave(to: panel.panel.convertPoint(toScreen: start))
+            // Act: a press in the middle of row 287 (36 px under the code's top), ten moves of 10 pt to the right, at
+            // 39 and 33 px under the top by turns (the window counts upward); the last at 33, above the band's line
+            holdButton(true)
+            send(.leftMouseDown, at: start, to: panel)
+            var last = start
+            for n in 1...10 {
+                last = NSPoint(x: start.x + CGFloat(10 * n), y: start.y + (n % 2 == 1 ? -3 : 3))
+                send(.leftMouseDragged, at: last, to: panel)
+            }
+            leave(to: panel.panel.convertPoint(toScreen: last))
+            let heldFrom = ProcessInfo.processInfo.systemUptime
+            for _ in 0..<10 { advance(0.1) }
+            spin(max(0, heldFrom + 1 - ProcessInfo.processInfo.systemUptime))
+            let afterTheHold = scrollTop(of: panel).top
+            let selected = text(panel, "String(getSelection())")
+            release(at: last, in: panel)
+            startOver()
+            // Assert
+            expect.isTrue(firstRows.hasPrefix("286-"), found: "rows \(firstRows) in view", expected: "row 286 first, row 287 second")
+            expect.equal(afterTheHold, opened, "scrollTop after 1 s held along the second row")
+            expect.isTrue(!selected.isEmpty && !selected.contains("\n"), found: "the selection \(selected.debugDescription)",
+                          expected: "some text of row 287 and no line break: one row")
+        }
+    }
+
     func endsADragWhoseReleaseIsLost() {
         // Value: protects=a selection drag whose release never reached the page (the button let go over another app,
         //   with no move over the preview after it) stops scrolling the code 0.3 s after the button is up, and pins

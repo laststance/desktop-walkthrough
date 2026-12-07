@@ -6,9 +6,10 @@
   messages from it, and `{type: 'drag'}` messages while a selection is dragged in the code (described
   above `startDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard (a
   move with no button held stops its scroll but does not end it: the release may come right after).
-  A drag scrolls toward an edge of the code only once it came from farther than 28 px inside that
-  edge (the edge is armed, `dragScrollStep`): a selection made inside the first or last visible row,
-  or among the first characters in view, scrolls nothing until the pointer goes past the edge.
+  A drag scrolls toward an edge of the code only once it came from farther than 40 px inside that
+  edge (the edge is armed, `dragScrollStep`): a selection made inside the first two or last two
+  visible rows, or among the first characters in view, scrolls nothing until the pointer goes past
+  the edge, and nothing with the pointer on the edge itself.
   Libraries come from <state>/explain/vendor, like the pages and the note.
 
   The HUD sizes the panel from numbers alone and never measures this page, so its layout is fixed:
@@ -227,9 +228,16 @@ function rowsHtml(text, language, hljs) {
   return splitHighlighted(escapeText(source));
 }
 
-/** CSS px of the band along each edge of the code in which a selection drag scrolls the page, and how far
- *  inside an edge a drag must have been for that edge to be armed. */
+/** CSS px of the band along each edge of the code in which a selection drag scrolls the page. */
 const DRAG_BAND = 28;
+/**
+ * CSS px beyond the band's inner line that a drag must have been inside an edge for that edge to be
+ * armed (40 px inside in all). Arming at the band's own line let a selection in the second visible
+ * row, which that line crosses 8 px down, arm the top edge by wobbling 2 px across it. A drag that arms
+ * an edge has then travelled 12 px or more toward it before it reaches the band, which no wobble does.
+ * Read by the page's armEdges.
+ */
+const DRAG_ARM_MARGIN = 12;
 /** CSS px a frame where the band begins, and at the edge and past it (the page never scrolls faster). */
 const DRAG_SLOWEST = 2;
 const DRAG_AT_EDGE = 20;
@@ -254,14 +262,15 @@ const DRAG_AT_EDGE = 20;
  * 28 px inside the edge, 28 at the edge, more outside it. The speed toward that edge is
  * `min(20, 2 + d * 18 / 28)` px a frame.
  *
- * An edge pulls that way only once it is armed: the drag has been farther than 28 px inside from it,
- * at the press or at a move since (the page's own script keeps that per drag). The first and the
- * last visible row lie wholly inside the top and bottom bands, and the first characters in view
- * inside the left one: a drag begun there and kept there is a selection, not a drag toward the edge
- * (with the real pointer, a drag sideways in the first row of a preview scrolled it from row 286 to
- * 207 in about 1.4 s; issue 12, decision from the pre-landing review). An edge that is not armed has
- * its band moved out by 28 px: it begins at the edge (2 px a frame there) and reaches 20 px a frame
- * 28 px past it, so such a drag still scrolls, gently, once the pointer goes past the edge.
+ * An edge pulls that way only once it is armed: the drag has been farther than 40 px inside from it
+ * (DRAG_BAND + DRAG_ARM_MARGIN), at the press or at a move since (the page's own script keeps that
+ * per drag). The first and the last visible row lie wholly inside the top and bottom bands, and the
+ * first characters in view inside the left one: a drag begun there and kept there is a selection, not
+ * a drag toward the edge (with the real pointer, a drag sideways in the first row of a preview
+ * scrolled it from row 286 to 207 in about 1.4 s; issue 12, decision from the pre-landing review). An
+ * edge that is not armed has its band moved out past the edge: nothing on the edge itself, 2 px a
+ * frame just past it, 20 px a frame from 28 px past it on, so such a drag still scrolls, gently, once
+ * the pointer goes past the edge.
  *
  * @param pointer - `{ x, y }`: the pointer, in CSS px of the view (it may lie outside it).
  * @param area - `{ left, top, right, bottom }`: the code in view. `left` is the right edge of the number
@@ -279,13 +288,18 @@ const DRAG_AT_EDGE = 20;
  * // A drag begun in the first visible row: the top edge is not armed
  * const topNot = { left: true, top: false, right: true, bottom: true };
  * dragScrollStep({ x: 380, y: 16 }, area, topNot) // { dx: 0, dy: 0 }: inside the code, no pull
+ * dragScrollStep({ x: 380, y: 6 }, area, topNot)  // { dx: 0, dy: 0 }: on the edge, no pull
  * dragScrollStep({ x: 380, y: -8 }, area, topNot) // { dx: 0, dy: -11 }: 14 px above the edge
  */
 function dragScrollStep(pointer, area, armed) {
   /** The speed toward an edge for a pointer `d` px past the inner line of its band; 0 short of the line, the edge's past it. */
   const speed = d => (d < 0 ? 0 : Math.min(DRAG_AT_EDGE, DRAG_SLOWEST + d * (DRAG_AT_EDGE - DRAG_SLOWEST) / DRAG_BAND));
-  /** The pull of one edge: an edge that is not armed has its band begin at the edge, 28 px further out. */
-  const pull = (d, isArmed) => speed(isArmed ? d : d - DRAG_BAND);
+  /** The pull of one edge. One that is not armed pulls only past the edge: its band begins there, 28 px further out. */
+  const pull = (d, isArmed) => {
+    if (isArmed) return speed(d);
+    // Past the edge only: a pointer on the edge itself (the first pixel row of the first row) pulls nothing
+    return d - DRAG_BAND > 0 ? speed(d - DRAG_BAND) : 0;
+  };
   // Each axis is the pull of its far edge less the pull of its near one: only one pulls unless the area is under 56 px
   return {
     dx: pull(pointer.x - (area.right - DRAG_BAND), armed.right) - pull(area.left + DRAG_BAND - pointer.x, armed.left),
@@ -320,8 +334,9 @@ function dragScrollStep(pointer, area, armed) {
   /**
    * The selection drag that runs, or null: where the pointer is and where it was pressed, in CSS px of
    * the view, whether it has moved DRAG_START_DISTANCE from the press yet (the page scrolls from then
-   * on), which edges of the code the drag has armed (`armed`: it has been farther than DRAG_BAND
-   * inside from them, at the press or at a move with the button held; see {@link dragScrollStep}),
+   * on), which edges of the code the drag has armed (`armed`: it has been farther than DRAG_BAND +
+   * DRAG_ARM_MARGIN, 40 px, inside from them, at the press or at a move with the button held; see
+   * {@link dragScrollStep}),
    * whether a move said no primary button is held (`buttonUp`: the page scrolls no more, and waits
    * for the release or the HUD's dwEndDrag), and the time of the drag's last frame (null before its
    * first).
@@ -362,15 +377,17 @@ function dragScrollStep(pointer, area, armed) {
   }
 
   /**
-   * Arm each edge of the code the drag's pointer is now farther than DRAG_BAND inside from. An edge
-   * stays armed until the drag ends. Called at the press and at each move with the button held.
+   * Arm each edge of the code the drag's pointer is now farther than 40 px inside from: the band and
+   * its margin, so a wobble across the band's inner line arms nothing. An edge stays armed until the
+   * drag ends. Called at the press and at each move with the button held.
    */
   function armEdges() {
     const area = codeArea();
-    if (drag.x > area.left + DRAG_BAND) drag.armed.left = true;
-    if (drag.y > area.top + DRAG_BAND) drag.armed.top = true;
-    if (drag.x < area.right - DRAG_BAND) drag.armed.right = true;
-    if (drag.y < area.bottom - DRAG_BAND) drag.armed.bottom = true;
+    const depth = DRAG_BAND + DRAG_ARM_MARGIN;
+    if (drag.x > area.left + depth) drag.armed.left = true;
+    if (drag.y > area.top + depth) drag.armed.top = true;
+    if (drag.x < area.right - depth) drag.armed.right = true;
+    if (drag.y < area.bottom - depth) drag.armed.bottom = true;
   }
 
   /**
@@ -589,9 +606,11 @@ function dragScrollStep(pointer, area, armed) {
    * release too. The HUD sees the button itself: 0.3 s after it is up while the page still reports a
    * drag, the HUD's CodePreviewPanel calls this. The page then posts the end as for any other
    * ({@link endDrag}); only a release ('up') pins the preview. Right after this call the HUD hands the
-   * web view a release, which ends WebKit's own selection autoscroll (it runs outside the view, and
-   * over the scroll bars' strips when they show always); its mouseup finds no drag here, or ends it
-   * with 'up' when it arrives first, and the HUD, which forgot the drag already, pins nothing.
+   * web view a release, which ends the press WebKit still holds as the reader's own release would
+   * have: WebKit's selection drag ends with the selection as dragged, and its selection autoscroll
+   * (it runs outside the view, and over the scroll bars' strips when they show always) ends too. Its
+   * mouseup finds no drag here, or ends it with 'up' when it arrives first, and the HUD, which forgot
+   * the drag already, pins nothing.
    *
    * @param reason - What the end message says ended the drag: 'nobutton' from the HUD.
    * @returns Nothing; a page with no drag running does nothing.

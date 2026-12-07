@@ -118,6 +118,7 @@ final class PreviewCheck {
         givesCommandCBackWhenAnotherAppComesToTheFront()
         pinsWhenLetGoWhileMoving()
         selectsInTheFirstRowWithoutScrolling()
+        selectsInTheSecondRowThatWobbles()
         endsADragWhoseReleaseIsLost()
         endsWebKitsAutoscrollWithALostRelease()
         copiesWithItsButton()
