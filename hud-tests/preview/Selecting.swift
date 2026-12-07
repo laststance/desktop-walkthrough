@@ -484,6 +484,53 @@ extension PreviewCheck {
         spin(0.05)
     }
 
+    func selectsInTheFirstRowWithoutScrolling() {
+        // Value: protects=issue 12, decision from the pre-landing review: a selection dragged to the right inside the
+        //   first visible row of a preview, and held there, scrolls nothing and stays in that row, as on main; taken
+        //   above the code, the drag scrolls up;
+        //   fails_when=the top edge pulls while the drag never left its band (the first row lies wholly inside it), so
+        //   the code scrolls up under a selection of one row (286 to 207 in about 1.4 s with the real pointer); or a
+        //   drag begun there can no longer scroll up past the edge;
+        //   why_new=W23 and W24 press in the middle of the code, out of every band;
+        //   seam=CodePreviews.buttons and NSEvent.pressedMouseButtons, held by the check (Selecting.swift); the 1 s is
+        //   held on the check's clock (the preview's hold) and on the real one (the page's frames);
+        //   no_claim=the real pointer; what WebKit's own autoscroll adds above the view
+        report.test("W38", "a selection dragged 100 px to the right inside the first visible row of Board.tsx#L289-L307 and held 1 s scrolls nothing and stays in that row; taken above the code, it scrolls up") { expect in
+            // Arrange: the preview of Board.tsx#L289-L307, which opens with row 286 first; the pointer on that row
+            startOver()
+            guard let panel = hover(Fixture.board), let start = place(row: 286, x: 100, in: panel), let end = place(row: 286, x: 200, in: panel),
+                  let web = views(WKWebView.self, in: panel.panel.contentView).first else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307, or its page gave no place for row 286", expected: "the preview with row 286 in view")
+                startOver()
+                return
+            }
+            let firstRows = rowsInView(panel)
+            let opened = scrollTop(of: panel).top
+            leave(to: panel.panel.convertPoint(toScreen: start))
+            // Act: a press on row 286 and a drag 100 px to the right in it, then held 1 s on both clocks
+            drag(from: start, to: end, in: panel)
+            leave(to: panel.panel.convertPoint(toScreen: end))
+            let heldFrom = ProcessInfo.processInfo.systemUptime
+            for _ in 0..<10 { advance(0.1) }
+            spin(max(0, heldFrom + 1 - ProcessInfo.processInfo.systemUptime))
+            let afterTheHold = scrollTop(of: panel).top
+            let selected = text(panel, "String(getSelection())")
+            // Act: the pointer onto the header, 10 pt above the code's view, the button still held
+            let above = NSPoint(x: end.x, y: web.convert(web.bounds, to: nil).maxY + 10)
+            send(.leftMouseDragged, at: above, to: panel)
+            leave(to: panel.panel.convertPoint(toScreen: above))
+            let scrolledUp = reach(within: 2) { self.scrollTop(of: panel).top < afterTheHold - 20 }
+            release(at: above, in: panel)
+            startOver()
+            // Assert
+            expect.isTrue(firstRows.hasPrefix("286-"), found: "rows \(firstRows) in view", expected: "row 286 first")
+            expect.equal(afterTheHold, opened, "scrollTop after 1 s held 100 px right in the first row")
+            expect.isTrue(!selected.isEmpty && !selected.contains("\n"), found: "the selection \(selected.debugDescription)",
+                          expected: "some text of row 286 and no line break: one row")
+            expect.equal(scrolledUp, true, "the code scrolled up 20 px or more within 2 s of the pointer going above it")
+        }
+    }
+
     func endsADragWhoseReleaseIsLost() {
         // Value: protects=a selection drag whose release never reached the page (the button let go over another app,
         //   with no move over the preview after it) stops scrolling the code 0.3 s after the button is up, and pins

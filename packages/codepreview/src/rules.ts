@@ -10,8 +10,14 @@ export type Rules = {
   /** The HTML of every row of a file: highlighted when a language is given, escaped text otherwise. */
   rowsHtml(text: string, language: string | null, hljs: Hljs | undefined): string[]
   /** CSS px to scroll in one frame while a selection is dragged near or past an edge of the code. */
-  dragScrollStep(pointer: Point, area: Area): { dx: number; dy: number }
+  dragScrollStep(pointer: Point, area: Area, armed: Edges): { dx: number; dy: number }
 }
+
+/**
+ * Which edges of the code in view a selection drag has armed: true once the pointer has been farther
+ * than 28 CSS px inside from that edge during the drag. An edge that is not armed pulls only past it.
+ */
+export type Edges = { left: boolean; top: boolean; right: boolean; bottom: boolean }
 
 /** A place in CSS px of the preview's view, from its top-left corner. */
 export type Point = { x: number; y: number }

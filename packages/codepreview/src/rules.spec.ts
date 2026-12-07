@@ -397,6 +397,10 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
    * under the 6 px band at the top, above the 6 px band at the bottom.
    */
   const AREA = { left: 45, top: 6, right: 720, bottom: 500 }
+  /** Every edge armed: the drag has been farther than 28 px inside from each, as one begun in the middle of the code. */
+  const ALL_ARMED = { left: true, top: true, right: true, bottom: true }
+  /** The top edge not armed (the drag began in the first visible row and never left its band), the others armed. */
+  const TOP_NOT_ARMED = { left: true, top: false, right: true, bottom: true }
 
   // Value: protects=a reader who drags a selection inside the code, away from its edges, sees the
   // code stand still while the selection grows; fails_when=the band along an edge is wider than 28 px,
@@ -409,7 +413,9 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const nearBottomRight = { x: 691, y: 471 }
 
     // Act
-    const steps = [middle, nearTopLeft, nearBottomRight].map((pointer) => dragScrollStep(pointer, AREA))
+    const steps = [middle, nearTopLeft, nearBottomRight].map((pointer) =>
+      dragScrollStep(pointer, AREA, ALL_ARMED),
+    )
 
     // Assert
     expect(steps).toEqual([
@@ -429,7 +435,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const pointer = { x: 73, y: 250 }
 
     // Act
-    const step = dragScrollStep(pointer, AREA)
+    const step = dragScrollStep(pointer, AREA, ALL_ARMED)
 
     // Assert
     expect(step).toEqual({ dx: -2, dy: 0 })
@@ -443,7 +449,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const pointer = { x: 720, y: 250 }
 
     // Act
-    const step = dragScrollStep(pointer, AREA)
+    const step = dragScrollStep(pointer, AREA, ALL_ARMED)
 
     // Assert
     expect(step).toEqual({ dx: 20, dy: 0 })
@@ -459,7 +465,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const pointer = { x: 380, y: -26 }
 
     // Act
-    const step = dragScrollStep(pointer, AREA)
+    const step = dragScrollStep(pointer, AREA, ALL_ARMED)
 
     // Assert
     expect(step).toEqual({ dx: 0, dy: -20 })
@@ -474,7 +480,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const pointer = { x: 380, y: 486 }
 
     // Act
-    const step = dragScrollStep(pointer, AREA)
+    const step = dragScrollStep(pointer, AREA, ALL_ARMED)
 
     // Assert
     expect(step).toEqual({ dx: 0, dy: 11 })
@@ -495,7 +501,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const pointer = { x, y: 250 }
 
     // Act
-    const step = dragScrollStep(pointer, AREA)
+    const step = dragScrollStep(pointer, AREA, ALL_ARMED)
 
     // Assert
     expect(step).toEqual({ dx, dy: 0 })
@@ -509,7 +515,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const pointer = { x: 45, y: 500 }
 
     // Act
-    const step = dragScrollStep(pointer, AREA)
+    const step = dragScrollStep(pointer, AREA, ALL_ARMED)
 
     // Assert
     expect(step).toEqual({ dx: -20, dy: 20 })
@@ -524,7 +530,7 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     const pointer = { x: -1000, y: -1000 }
 
     // Act
-    const step = dragScrollStep(pointer, AREA)
+    const step = dragScrollStep(pointer, AREA, ALL_ARMED)
 
     // Assert
     expect(step).toEqual({ dx: -20, dy: -20 })
@@ -533,20 +539,80 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
   // Value: protects=issue 12, engineering decision 2: the page's speed stops rising at the edge of the
   // code, so outside the view it adds the edge's speed to WebKit's own autoscroll and no more (both
   // together measured 3280 px/s at 60 px outside with a page that rose to 40 px a frame);
-  // fails_when=the page's step grows outside the edge; no_claim=WebKit's autoscroll itself
+  // fails_when=the page's step grows outside the edge; why_new=the other cases read single speeds, none
+  // compares the edge with a point far past it; seam=none, the rule is a pure function of the pointer,
+  // the area and the armed edges; no_claim=WebKit's autoscroll itself
   test('the step at the bottom edge of the code and 100 px below it is the same', () => {
     // Arrange
     const atTheEdge = { x: 380, y: 500 }
     const farBelow = { x: 380, y: 600 }
 
     // Act
-    const steps = [atTheEdge, farBelow].map((pointer) => dragScrollStep(pointer, AREA))
+    const steps = [atTheEdge, farBelow].map((pointer) => dragScrollStep(pointer, AREA, ALL_ARMED))
 
     // Assert
     expect(steps).toEqual([
       { dx: 0, dy: 20 },
       { dx: 0, dy: 20 },
     ])
+  })
+
+  // Value: protects=issue 12, decision from the pre-landing review: a selection dragged sideways inside
+  // the first visible row (which lies wholly inside the top band) scrolls nothing, as on main; fails_when=an
+  // edge pulls while the pointer is in its band though the drag never came from farther inside, so the
+  // first row's selection scrolls the code up (286 to 207 in about 1.4 s with the real pointer);
+  // why_new=every other case of the rule has all four edges armed; seam=none, the rule is a pure function
+  // of the pointer, the area and the armed edges; no_claim=when the page arms an edge (dwCode.spec.ts)
+  test.each([
+    { where: 'where the top band begins, 28 px under the edge', y: 34 },
+    { where: 'in the middle of the first row', y: 16 },
+    { where: '1 px under the top edge', y: 7 },
+  ])('$where, a top edge that is not armed pulls nothing', ({ y }) => {
+    // Arrange
+    const pointer = { x: 380, y }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA, TOP_NOT_ARMED)
+
+    // Assert
+    expect(step).toEqual({ dx: 0, dy: 0 })
+  })
+
+  // Value: protects=issue 12, decision from the pre-landing review: a drag begun in the first visible
+  // row still scrolls up once the pointer goes above the code, from 2 px a frame at the edge to 20 px a
+  // frame 28 px past it, and no faster beyond; fails_when=a top edge that is not armed pulls as an armed
+  // one (20 px a frame at the edge already), or not at all, or faster than 20 px a frame far past it;
+  // why_new=the outward band exists only for an edge that is not armed; seam=none, a pure function;
+  // no_claim=what WebKit's own autoscroll adds outside the view
+  test.each([
+    { where: 'at the top edge', y: 6, up: 2 },
+    { where: '14 px above the top edge', y: -8, up: 11 },
+    { where: '28 px above the top edge', y: -22, up: 20 },
+    { where: '100 px above the top edge', y: -94, up: 20 },
+  ])('$where, a top edge that is not armed pulls up $up px a frame', ({ y, up }) => {
+    // Arrange
+    const pointer = { x: 380, y }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA, TOP_NOT_ARMED)
+
+    // Assert
+    expect(step).toEqual({ dx: 0, dy: -up })
+  })
+
+  // Value: protects=each edge is armed on its own: a drag begun in the first row and taken to the right
+  // edge of the code scrolls right as before, and still not up; fails_when=one flag arms or disarms both
+  // axes, or the right edge loses its pull because the top is not armed; why_new=the cases above move
+  // the pointer on one axis only; seam=none, a pure function; no_claim=the page's arming of each edge
+  test('at the right edge of the first row, with only the top edge not armed, the page scrolls right 20 px a frame and not up', () => {
+    // Arrange
+    const pointer = { x: 720, y: 16 }
+
+    // Act
+    const step = dragScrollStep(pointer, AREA, TOP_NOT_ARMED)
+
+    // Assert
+    expect(step).toEqual({ dx: 20, dy: 0 })
   })
 })
 

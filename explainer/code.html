@@ -6,6 +6,9 @@
   messages from it, and `{type: 'drag'}` messages while a selection is dragged in the code (described
   above `startDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard (a
   move with no button held stops its scroll but does not end it: the release may come right after).
+  A drag scrolls toward an edge of the code only once it came from farther than 28 px inside that
+  edge (the edge is armed, `dragScrollStep`): a selection made inside the first or last visible row,
+  or among the first characters in view, scrolls nothing until the pointer goes past the edge.
   Libraries come from <state>/explain/vendor, like the pages and the note.
 
   The HUD sizes the panel from numbers alone and never measures this page, so its layout is fixed:
@@ -224,7 +227,8 @@ function rowsHtml(text, language, hljs) {
   return splitHighlighted(escapeText(source));
 }
 
-/** CSS px of the band along each edge of the code in which a selection drag scrolls the page. */
+/** CSS px of the band along each edge of the code in which a selection drag scrolls the page, and how far
+ *  inside an edge a drag must have been for that edge to be armed. */
 const DRAG_BAND = 28;
 /** CSS px a frame where the band begins, and at the edge and past it (the page never scrolls faster). */
 const DRAG_SLOWEST = 2;
@@ -250,23 +254,42 @@ const DRAG_AT_EDGE = 20;
  * 28 px inside the edge, 28 at the edge, more outside it. The speed toward that edge is
  * `min(20, 2 + d * 18 / 28)` px a frame.
  *
+ * An edge pulls that way only once it is armed: the drag has been farther than 28 px inside from it,
+ * at the press or at a move since (the page's own script keeps that per drag). The first and the
+ * last visible row lie wholly inside the top and bottom bands, and the first characters in view
+ * inside the left one: a drag begun there and kept there is a selection, not a drag toward the edge
+ * (with the real pointer, a drag sideways in the first row of a preview scrolled it from row 286 to
+ * 207 in about 1.4 s; issue 12, decision from the pre-landing review). An edge that is not armed has
+ * its band moved out by 28 px: it begins at the edge (2 px a frame there) and reaches 20 px a frame
+ * 28 px past it, so such a drag still scrolls, gently, once the pointer goes past the edge.
+ *
  * @param pointer - `{ x, y }`: the pointer, in CSS px of the view (it may lie outside it).
  * @param area - `{ left, top, right, bottom }`: the code in view. `left` is the right edge of the number
  *   cells, `top` is under the note row (if any) and the 6 px band, `bottom` is over the lower 6 px band.
+ * @param armed - `{ left, top, right, bottom }`: true for each edge the drag has armed. Every caller
+ *   passes all four; there is no default.
  * @returns `{ dx, dy }`: CSS px to scroll in one frame of 16.7 ms; 0 on an axis where the pointer is
- *   more than 28 px inside both edges.
+ *   short of the band of both its edges.
  *
  * @example
- * dragScrollStep({ x: 380, y: 250 }, { left: 45, top: 6, right: 720, bottom: 500 }) // { dx: 0, dy: 0 }
- * dragScrollStep({ x: 45, y: 600 }, { left: 45, top: 6, right: 720, bottom: 500 })  // { dx: -20, dy: 20 }
+ * const area = { left: 45, top: 6, right: 720, bottom: 500 };
+ * const all = { left: true, top: true, right: true, bottom: true };
+ * dragScrollStep({ x: 380, y: 250 }, area, all) // { dx: 0, dy: 0 }
+ * dragScrollStep({ x: 45, y: 600 }, area, all)  // { dx: -20, dy: 20 }
+ * // A drag begun in the first visible row: the top edge is not armed
+ * const topNot = { left: true, top: false, right: true, bottom: true };
+ * dragScrollStep({ x: 380, y: 16 }, area, topNot) // { dx: 0, dy: 0 }: inside the code, no pull
+ * dragScrollStep({ x: 380, y: -8 }, area, topNot) // { dx: 0, dy: -11 }: 14 px above the edge
  */
-function dragScrollStep(pointer, area) {
+function dragScrollStep(pointer, area, armed) {
   /** The speed toward an edge for a pointer `d` px past the inner line of its band; 0 short of the line, the edge's past it. */
   const speed = d => (d < 0 ? 0 : Math.min(DRAG_AT_EDGE, DRAG_SLOWEST + d * (DRAG_AT_EDGE - DRAG_SLOWEST) / DRAG_BAND));
+  /** The pull of one edge: an edge that is not armed has its band begin at the edge, 28 px further out. */
+  const pull = (d, isArmed) => speed(isArmed ? d : d - DRAG_BAND);
   // Each axis is the pull of its far edge less the pull of its near one: only one pulls unless the area is under 56 px
   return {
-    dx: speed(pointer.x - (area.right - DRAG_BAND)) - speed(area.left + DRAG_BAND - pointer.x),
-    dy: speed(pointer.y - (area.bottom - DRAG_BAND)) - speed(area.top + DRAG_BAND - pointer.y),
+    dx: pull(pointer.x - (area.right - DRAG_BAND), armed.right) - pull(area.left + DRAG_BAND - pointer.x, armed.left),
+    dy: pull(pointer.y - (area.bottom - DRAG_BAND), armed.bottom) - pull(area.top + DRAG_BAND - pointer.y, armed.top),
   };
 }
 </script>
@@ -297,9 +320,11 @@ function dragScrollStep(pointer, area) {
   /**
    * The selection drag that runs, or null: where the pointer is and where it was pressed, in CSS px of
    * the view, whether it has moved DRAG_START_DISTANCE from the press yet (the page scrolls from then
-   * on), whether a move said no primary button is held (`buttonUp`: the page scrolls no more, and
-   * waits for the release or the HUD's dwEndDrag), and the time of the drag's last frame (null before
-   * its first).
+   * on), which edges of the code the drag has armed (`armed`: it has been farther than DRAG_BAND
+   * inside from them, at the press or at a move with the button held; see {@link dragScrollStep}),
+   * whether a move said no primary button is held (`buttonUp`: the page scrolls no more, and waits
+   * for the release or the HUD's dwEndDrag), and the time of the drag's last frame (null before its
+   * first).
    */
   let drag = null;
   /** True while the next frame of the drag loop is asked for: one loop runs at a time. */
@@ -328,8 +353,24 @@ function dragScrollStep(pointer, area) {
    * @param y - The same, downwards.
    */
   function startDrag(x, y) {
-    drag = { x, y, fromX: x, fromY: y, moved: false, buttonUp: false, lastFrame: null };
+    drag = {
+      x, y, fromX: x, fromY: y, moved: false, buttonUp: false, lastFrame: null,
+      armed: { left: false, top: false, right: false, bottom: false },
+    };
+    armEdges();
     post({ type: 'drag', active: true });
+  }
+
+  /**
+   * Arm each edge of the code the drag's pointer is now farther than DRAG_BAND inside from. An edge
+   * stays armed until the drag ends. Called at the press and at each move with the button held.
+   */
+  function armEdges() {
+    const area = codeArea();
+    if (drag.x > area.left + DRAG_BAND) drag.armed.left = true;
+    if (drag.y > area.top + DRAG_BAND) drag.armed.top = true;
+    if (drag.x < area.right - DRAG_BAND) drag.armed.right = true;
+    if (drag.y < area.bottom - DRAG_BAND) drag.armed.bottom = true;
   }
 
   /**
@@ -387,7 +428,7 @@ function dragScrollStep(pointer, area) {
     const frames = drag.lastFrame === null ? 1 : Math.min(MOST_FRAMES, (now - drag.lastFrame) / FRAME_MS);
     drag.lastFrame = now;
     const area = codeArea();
-    const step = dragScrollStep({ x: drag.x, y: drag.y }, area);
+    const step = dragScrollStep({ x: drag.x, y: drag.y }, area, drag.armed);
     // A frame with no step does nothing: WebKit extends the selection itself as the pointer moves
     if (step.dx !== 0 || step.dy !== 0) {
       const scroller = document.scrollingElement || document.documentElement;
@@ -419,6 +460,7 @@ function dragScrollStep(pointer, area) {
     }
     drag.x = event.clientX;
     drag.y = event.clientY;
+    armEdges();
     // The first move of 4 px or more from the press starts the scroll: a press held still scrolls nothing
     if (!drag.moved && Math.hypot(drag.x - drag.fromX, drag.y - drag.fromY) >= DRAG_START_DISTANCE) {
       drag.moved = true;
