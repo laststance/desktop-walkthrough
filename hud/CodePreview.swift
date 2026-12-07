@@ -520,14 +520,15 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     @objc private func pinTapped() { onPin?(self) }
     @objc private func closeTapped() { onClose?(self) }
 
-    /// The copy button was pressed: the code goes on the clipboard, and for 1.2 s the button shows and
-    /// says whether it went there ({@link CopyFeedback}); VoiceOver is told once. A second press copies
-    /// again and starts the 1.2 s over.
+    /// The copy button was pressed: the code goes on the clipboard, and for 1.2 s the button shows, and
+    /// its tooltip says, whether it went there ({@link CopyFeedback}). Its accessibility label still names
+    /// what a press copies, and VoiceOver is told the result once. A second press copies again and
+    /// starts the 1.2 s over.
     @objc private func copyTapped() {
         guard let copyable else { return }
         let feedback = CopyFeedback(wrote: onCopy?(copyable) ?? false)
         // The checkmark in the explainer's accent; the triangle of a failure in the system's yellow
-        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : .systemYellow, label: feedback.label,
+        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : .systemYellow, toolTip: feedback.label,
                          seconds: CopyFeedback.seconds)
         onAnnounce?(feedback.label)
     }

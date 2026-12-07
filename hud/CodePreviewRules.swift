@@ -500,7 +500,8 @@ func copyText(text: String, lines: ClosedRange<Int>?, isNotice: Bool) -> String?
     return copied.isEmpty ? nil : copied
 }
 
-/// The tooltip and accessibility label of a preview's copy button: what a press copies.
+/// The tooltip and accessibility label of a preview's copy button: what a press copies. The label
+/// stays during a press's feedback, which shows in the tooltip only ({@link CopyFeedback}).
 ///
 /// Why it exists: the button says which rows it puts on the clipboard, in the words of the header's
 /// lines (issue 13, design decision 1), so a reader of a link cut at the file's end knows that the
@@ -520,8 +521,8 @@ func copyLabel(lines: ClosedRange<Int>?, fileLines: Int) -> String {
 ///
 /// Why it exists: the reader sees, and VoiceOver says once, whether the code is on the clipboard: a
 /// checkmark shows only for a copy that happened, and a failed one shows a warning triangle (issue 13,
-/// design decision 2). Made by
-/// {@link CodePreviewPanel} from what the clipboard's write reported; the button shows its symbol and label.
+/// design decision 2). Made by {@link CodePreviewPanel} from what the clipboard's write reported; the
+/// button shows its symbol and tooltip.
 enum CopyFeedback: Equatable {
     /// The write to the clipboard reported success.
     case copied
@@ -537,7 +538,8 @@ enum CopyFeedback: Equatable {
     /// The symbol shown in place of the button's own: a checkmark for a copy, a warning triangle for a
     /// write the clipboard refused (the panel draws it in the system's yellow).
     var symbol: String { self == .copied ? "checkmark" : "exclamationmark.triangle" }
-    /// The tooltip and the accessibility label meanwhile, and what VoiceOver is told once.
+    /// The tooltip meanwhile, and what VoiceOver is told once. The accessibility label stays what a
+    /// press does ({@link copyLabel}).
     var label: String { self == .copied ? "コピーしました" : "コピーできませんでした" }
 }
 

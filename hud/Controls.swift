@@ -37,10 +37,10 @@ final class IconButton: NSButton {
     /// check (hud-tests/preview) asks which one a button shows. Set by `updateLook`.
     private(set) var shownSymbol = ""
     /// What the button shows in place of its own look during a flash ({@link IconButton.flash}): a
-    /// symbol, that symbol's colour, and the label it reads.
-    private var flashing: (symbol: String, tint: NSColor, label: String)?
-    /// The label the button read before the flash: it reads it again when the flash ends.
-    private var labelBeforeFlash: String?
+    /// symbol and that symbol's colour.
+    private var flashing: (symbol: String, tint: NSColor)?
+    /// The tooltip the button had before the flash: it has it again when the flash ends.
+    private var toolTipBeforeFlash: String?
     /// Ends the flash; cancelled by a second flash and by {@link IconButton.endFlash}.
     private var flashTimer: Timer?
     /// True while the mouse button is held on it.
@@ -117,41 +117,41 @@ final class IconButton: NSButton {
         updateLook()
     }
 
-    /// Show another symbol and label for a while, on the button's ordinary background.
+    /// Show another symbol and tooltip for a while, on the button's ordinary background.
     ///
     /// Why it exists: a press that did something says so on the button itself, as the コピー button
     /// of a code block on an explainer page says コピーしました. It is no "on" state, so the fill of
-    /// `isActive` is not used. Called by {@link CodePreviewPanel} when its copy button was pressed.
+    /// `isActive` is not used. The accessibility label stays: it is the button's name for assistive
+    /// tools and names what a press does, and the caller tells VoiceOver the result once. Called by
+    /// {@link CodePreviewPanel} when its copy button was pressed.
     ///
     /// @param symbol - SF Symbol shown meanwhile.
     /// @param tint - That symbol's colour.
-    /// @param label - Tooltip and accessibility label meanwhile.
+    /// @param text - Tooltip meanwhile: what the press did.
     /// @param seconds - How long it shows. A second flash before then starts the time over.
     ///
     /// @example
     /// ```swift
-    /// copyButton.flash(symbol: "checkmark", tint: explainAccent, label: "コピーしました", seconds: 1.2)
+    /// copyButton.flash(symbol: "checkmark", tint: explainAccent, toolTip: "コピーしました", seconds: 1.2)
     /// ```
-    func flash(symbol: String, tint: NSColor, label: String, seconds: TimeInterval) {
+    func flash(symbol: String, tint: NSColor, toolTip text: String, seconds: TimeInterval) {
         flashTimer?.invalidate()
-        // A flash over a flash keeps the label from before the first
-        if flashing == nil { labelBeforeFlash = toolTip }
-        flashing = (symbol, tint, label)
-        toolTip = label
-        setAccessibilityLabel(label)
+        // A flash over a flash keeps the tooltip from before the first
+        if flashing == nil { toolTipBeforeFlash = toolTip }
+        flashing = (symbol, tint)
+        toolTip = text
         updateLook()
         flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.endFlash() }
     }
 
-    /// End a flash at once: the button shows its own symbol and reads its own label again. Called when
-    /// the flash's time is up, and by {@link CodePreviewPanel} when the panel shows another file or none.
+    /// End a flash at once: the button shows its own symbol and tooltip again. Called when the flash's
+    /// time is up, and by {@link CodePreviewPanel} when the panel shows another file or none.
     func endFlash() {
         flashTimer?.invalidate()
         flashTimer = nil
         guard flashing != nil else { return }
         flashing = nil
-        toolTip = labelBeforeFlash
-        setAccessibilityLabel(labelBeforeFlash)
+        toolTip = toolTipBeforeFlash
         updateLook()
     }
 

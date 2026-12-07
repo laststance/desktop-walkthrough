@@ -69,16 +69,17 @@ extension PreviewCheck {
 
     func copiesTheLinkedRows() {
         // Value: protects=issue 13, criteria 1, 6 and 11: the copy button of a link to rows 289 to 307 says what it
-        //   copies, a press puts exactly those rows on the clipboard, and the button then shows a checkmark and says
-        //   コピーしました for 1.2 s, once to VoiceOver; a second press 0.6 s later copies again and keeps the
-        //   checkmark until 1.2 s after it;
+        //   copies, a press puts exactly those rows on the clipboard, and the button then shows a checkmark and its
+        //   tooltip says コピーしました for 1.2 s, once to VoiceOver, while its accessibility label still names what a
+        //   press copies; a second press 0.6 s later copies again and keeps the checkmark until 1.2 s after it;
         //   fails_when=the button copies other rows, row numbers or a last line break, shows no feedback, keeps it, ends
-        //   it 1.2 s after the first of two presses, or tells VoiceOver nothing or twice;
+        //   it 1.2 s after the first of two presses, tells VoiceOver nothing or twice, or its name for assistive tools
+        //   becomes the result of the press;
         //   why_new=no case pressed a button of a preview that writes the clipboard;
         //   seam=HUD.speak, replaced for this case to hear what VoiceOver is told;
         //   no_claim=that VoiceOver speaks the line; the press is AppKit's performClick, not the pointer's click; the
         //   1.2 s are read on the real clock to within 0.1 s
-        report.test("W26", "the copy button of Board.tsx#L289-L307 puts rows 289 to 307 on the clipboard, then shows a checkmark and says コピーしました for 1.2 s; a second press 0.6 s later keeps them 1.2 s after it") { expect in
+        report.test("W26", "the copy button of Board.tsx#L289-L307 puts rows 289 to 307 on the clipboard, then shows a checkmark and its tooltip says コピーしました for 1.2 s, its accessibility label unchanged; a second press 0.6 s later keeps them 1.2 s after it") { expect in
             // Arrange
             startOver()
             guard let panel = hover(Fixture.board) else {
@@ -115,7 +116,7 @@ extension PreviewCheck {
             expect.equal(before, ["doc.on.doc", "L289–307 をコピー", "L289–307 をコピー"], "symbol, tooltip and accessibility label before a press")
             expect.equal([pressed, pressedAgain], [true, true], "the header has a button labelled L289–307 をコピー, and コピーしました right after a press")
             expect.equal(copied, boardRows289To307, "the clipboard after the press")
-            expect.equal(during, ["checkmark", "コピーしました", "コピーしました"], "symbol, tooltip and accessibility label right after the press")
+            expect.equal(during, ["checkmark", "コピーしました", "L289–307 をコピー"], "symbol, tooltip and accessibility label right after the press")
             expect.isTrue(abs(firstLasted - 1.2) <= 0.1, found: "they were back \(firstLasted) s after the press", expected: "1.2 s, within 0.1 s")
             expect.equal(after, before, "symbol, tooltip and accessibility label once the feedback is over")
             expect.equal(pastTheFirst, "checkmark", "the symbol 1.3 s after the first of two presses 0.6 s apart")
@@ -167,10 +168,11 @@ extension PreviewCheck {
 
     func saysWhenTheClipboardRefuses() {
         // Value: protects=issue 13, criterion 12 and design decision 2: when the clipboard refuses the write, the
-        //   button shows a yellow warning triangle, no checkmark, and says コピーできませんでした for 1.2 s, once to
-        //   VoiceOver;
+        //   button shows a yellow warning triangle, no checkmark, and its tooltip says コピーできませんでした for 1.2 s,
+        //   once to VoiceOver, while its accessibility label still names what a press copies;
         //   fails_when=a refused write shows the checkmark (the reader would paste something else), keeps the button's
-        //   own symbol (nothing shows that the press failed), or says nothing;
+        //   own symbol (nothing shows that the press failed), says nothing, or its name for assistive tools becomes the
+        //   result of the press;
         //   why_new=W26 writes to a clipboard that takes the text;
         //   seam=CodePreviews.copyToClipboard, replaced for this case by one that fails; HUD.speak, to hear VoiceOver's line;
         //   no_claim=what makes a real clipboard refuse a write (none was seen); the 1.2 s are read on the real clock
@@ -200,9 +202,9 @@ extension PreviewCheck {
             startOver()
             // Assert
             expect.equal(pressed, true, "the header has a button labelled L12 をコピー")
-            expect.equal(during, ["exclamationmark.triangle", "コピーできませんでした", "コピーできませんでした"], "symbol, tooltip and accessibility label right after the press")
+            expect.equal(during, ["exclamationmark.triangle", "コピーできませんでした", "L12 をコピー"], "symbol, tooltip and accessibility label right after the press")
             expect.equal(yellow, true, "the symbol is in the system's yellow right after the press")
-            expect.isTrue(abs(lasted - 1.2) <= 0.1, found: "the label was back \(lasted) s after the press", expected: "1.2 s, within 0.1 s")
+            expect.isTrue(abs(lasted - 1.2) <= 0.1, found: "the tooltip was back \(lasted) s after the press", expected: "1.2 s, within 0.1 s")
             expect.equal(after, ["doc.on.doc", "L12 をコピー", "L12 をコピー"], "symbol, tooltip and accessibility label afterwards")
             expect.equal(said, ["コピーできませんでした"], "what VoiceOver was told")
         }
@@ -281,7 +283,8 @@ extension PreviewCheck {
 
     func startsAfreshForAnotherLink() {
         // Value: protects=issue 13, criterion 13 and engineering decision 3: a press, then another link's code shown in
-        //   the same preview within 1.2 s: the button of that code shows doc.on.doc and its own label at once;
+        //   the same preview within 1.2 s: the button of that code shows doc.on.doc and its own tooltip and label at
+        //   once (during the press's feedback its accessibility label was still the first file's action);
         //   fails_when=the checkmark or コピーしました of the first file stays over the second file's button, or the
         //   label of the first file stays;
         //   why_new=W26 keeps one file in the preview;
@@ -297,7 +300,7 @@ extension PreviewCheck {
             }
             press("L289–307 をコピー", in: panel)
             let pressedAt = uptime
-            let during = panel.copyButton.shownSymbol
+            let during = looks(of: panel.copyButton)
             // Act: a rest of 0.3 s on Card.tsx#L12 puts its code in the same preview
             rest(on: Fixture.card)
             advance(0.3)
@@ -306,7 +309,8 @@ extension PreviewCheck {
             let after = looks(of: panel.copyButton)
             startOver()
             // Assert
-            expect.equal([during == "checkmark", swapped], [true, true], "a checkmark after the press, and Card.tsx#L12 in the same preview")
+            expect.equal(during, ["checkmark", "コピーしました", "L289–307 をコピー"], "symbol, tooltip and accessibility label after the press")
+            expect.equal(swapped, true, "Card.tsx#L12 in the same preview")
             expect.isTrue(shownAfter < 1.2, found: "Card.tsx#L12 showed \(shownAfter) s after the press", expected: "within 1.2 s, while the feedback would still show")
             expect.equal(after, ["doc.on.doc", "L12 をコピー", "L12 をコピー"], "symbol, tooltip and accessibility label once Card.tsx#L12 shows")
         }

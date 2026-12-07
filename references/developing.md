@@ -177,12 +177,12 @@ A line of `scripts/hud-preview-check` reads as a line of the acting check does, 
 | W24 | a selection drag held still 100 pt outside the preview keeps it for 3 s while its code scrolls to the edge; let go there with code selected, the preview is pinned |
 | W25 | a press in the code let go outside the preview with nothing selected leaves it unpinned, and it closes 0.4 s after the release |
 | W34 | a selection drag whose release never reaches the page ends 0.3 s after the button is up: the code stops scrolling, and the preview is not pinned |
-| W26 | the copy button puts the linked rows on the clipboard, then shows a checkmark and says コピーしました for 1.2 s, once to VoiceOver; a second press 0.6 s later keeps them until 1.2 s after it |
+| W26 | the copy button puts the linked rows on the clipboard, then shows a checkmark and its tooltip says コピーしました for 1.2 s, once to VoiceOver, while its accessibility label still names what a press copies; a second press 0.6 s later keeps them until 1.2 s after it |
 | W27 | a link whose lines all lie past the end of its file, and a notice, have no copy button on screen or for VoiceOver, and the grip reaches the pin |
-| W28 | a write the clipboard refuses shows a yellow exclamationmark.triangle, no checkmark, and the button says コピーできませんでした for 1.2 s |
+| W28 | a write the clipboard refuses shows a yellow exclamationmark.triangle, no checkmark, and the button's tooltip says コピーできませんでした for 1.2 s; its accessibility label still names what a press copies |
 | W29 | at 360 pt the path and the lines end before the copy button, and the copy, pin and close buttons stand 2 pt apart |
 | W30 | two pinned previews of different files each copy their own rows |
-| W31 | another link shown in the same preview within 1.2 s of a press has its own copy button at once: doc.on.doc and its own label |
+| W31 | another link shown in the same preview within 1.2 s of a press has its own copy button at once: doc.on.doc and its own tooltip and label |
 | W32 | the copy button's symbols, doc.on.doc, checkmark and exclamationmark.triangle, exist on the system |
 
 ## Things that bit
