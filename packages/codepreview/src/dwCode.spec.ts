@@ -1,6 +1,6 @@
 // A document with elements, a stylesheet and a scroll position, as the preview's web view has them
 // @vitest-environment jsdom
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import {
   find,
@@ -103,6 +103,7 @@ const dragMessages = (page: MountedCodePage) =>
 let page: MountedCodePage
 
 afterEach(() => {
+  vi.restoreAllMocks()
   unmountCodePage()
 })
 
@@ -1414,6 +1415,155 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
   })
 })
 
+describe('a selection drag follows the visible edges (clientWidth and clientHeight), not behind scroll bars', () => {
+  /** Stand in for a 15 px vertical and 15 px horizontal scroll bar inside jsdom’s 1024 x 768 view. */
+  function withScrollBars(clientWidth: number, clientHeight: number): void {
+    const view = scroller()
+    vi.spyOn(view, 'clientWidth', 'get').mockReturnValue(clientWidth)
+    vi.spyOn(view, 'clientHeight', 'get').mockReturnValue(clientHeight)
+  }
+
+  // Value: protects=issue 18 comment: the right and lower drag-scroll bands measure from the document's
+  // clientWidth and clientHeight rather than innerWidth and innerHeight, so a drag held inside the
+  // visible edge scrolls even where innerWidth/innerHeight would place the pointer outside the 28 px band;
+  // fails_when=codeArea reads innerWidth or innerHeight (a pointer 24 px inside clientWidth/clientHeight is
+  // 39 px inside innerWidth/innerHeight and would scroll 0 px instead of 274.29 px);
+  // why_new=jsdom leaves clientWidth and clientHeight at 0, so earlier cases fell back to innerWidth/innerHeight;
+  // seam=vi.spyOn on scroller()'s clientWidth and clientHeight getters;
+  // no_claim=whether a browser renders scroll bars when the stylesheet hides them
+  test.each([
+    {
+      edge: 'right',
+      held: [985, 300],
+      inside: [969, 300],
+      axis: 'scrollLeft',
+    },
+    {
+      edge: 'bottom',
+      held: [300, 723],
+      inside: [300, 707],
+      axis: 'scrollTop',
+    },
+  ] as const)(
+    'with 15 px scroll bars (1009 x 753 in 1024 x 768), held 24 px inside the visible $edge edge scrolls 274 px in 1 s and stops 40 px inside',
+    ({ held, inside, axis }) => {
+      // Arrange: 200 wide rows; 15 px scroll bars shrink the visible edges to right 1009 and bottom 747
+      page = mountCodePage()
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.runFrames()
+      withScrollBars(1009, 753)
+      mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+        button: 0,
+        buttons: 1,
+        clientX: 200,
+        clientY: 100,
+      })
+
+      // Act: hold 24 px inside the visible edge (4 px into its 28 px band, 39 px inside innerWidth/innerHeight) for 60 frames
+      mouse(document, 'mousemove', { buttons: 1, clientX: held[0], clientY: held[1] })
+      for (let frame = 0; frame < 60; frame++) page.runFrames((frame * 1000) / 60)
+      const afterOneSecond = scroller()[axis]
+      // Act: move to 40 px inside the visible edge; two more frames
+      mouse(document, 'mousemove', { buttons: 1, clientX: inside[0], clientY: inside[1] })
+      page.runFrames(1000)
+      const nextFrame = scroller()[axis]
+      page.runFrames(1000 + 1000 / 60)
+      const frameAfter = scroller()[axis]
+
+      // Assert: 60 frames of 2 + 4 x 18 / 28 px = 274.29 px, then stopped
+      expect(afterOneSecond).toBeCloseTo(274.29, 1)
+      expect([nextFrame, frameAfter]).toEqual([afterOneSecond, afterOneSecond])
+    },
+  )
+
+  // Value: protects=issue 18 comment: arming depth (40 px inside) for the right and bottom edges also
+  // counts from clientWidth and clientHeight, so a selection begun 39 px inside the visible edge stays
+  // unarmed while one 41 px inside arms it; fails_when=armEdges reads innerWidth or innerHeight (a press
+  // 39 px inside clientWidth/clientHeight is 54 px inside innerWidth/innerHeight and would wrongly arm);
+  // why_new=earlier arming cases ran with clientWidth/clientHeight at 0;
+  // seam=vi.spyOn on scroller()'s clientWidth and clientHeight getters;
+  // no_claim=real browser scrollbar layout
+  test.each([
+    {
+      edge: 'right',
+      inside: 41,
+      pressAt: [968, 300],
+      dragTo: [999, 300],
+      axis: 'scrollLeft',
+      expected: 814.29,
+    },
+    { edge: 'right', inside: 39, pressAt: [970, 300], dragTo: [999, 300], axis: 'scrollLeft', expected: 0 },
+    {
+      edge: 'bottom',
+      inside: 41,
+      pressAt: [300, 706],
+      dragTo: [300, 737],
+      axis: 'scrollTop',
+      expected: 814.29,
+    },
+    { edge: 'bottom', inside: 39, pressAt: [300, 708], dragTo: [300, 737], axis: 'scrollTop', expected: 0 },
+  ] as const)(
+    'with 15 px scroll bars, a press $inside px inside the visible $edge edge dragged to 10 px inside scrolls $expected px in 60 frames',
+    ({ pressAt, dragTo, axis, expected }) => {
+      // Arrange: 200 wide rows; 15 px scroll bars give visible right 1009 (arms < 969) and bottom 747 (arms < 707)
+      page = mountCodePage()
+      page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+      page.runFrames()
+      withScrollBars(1009, 753)
+      mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+        button: 0,
+        buttons: 1,
+        clientX: pressAt[0],
+        clientY: pressAt[1],
+      })
+
+      // Act: drag to 10 px inside the visible edge (18 px into its band); 60 frames
+      mouse(document, 'mousemove', { buttons: 1, clientX: dragTo[0], clientY: dragTo[1] })
+      for (let frame = 0; frame < 60; frame++) page.runFrames((frame * 1000) / 60)
+
+      // Assert
+      expect(scroller()[axis]).toBeCloseTo(expected, 1)
+    },
+  )
+
+  // Value: protects=issue 18 comment: while extending a selection during a scroll past the bottom-right
+  // corner, caretRangeFromPoint is clamped inside clientWidth and clientHeight (not innerWidth/innerHeight),
+  // so it never queries a point behind a scroll bar; fails_when=extendSelection receives area.right/bottom
+  // from innerWidth/innerHeight (passing 1023, 761 instead of 1008, 746);
+  // why_new=jsdom lacks caretRangeFromPoint so earlier cases skipped extendSelection;
+  // seam=vi.spyOn on scroller()'s clientWidth/clientHeight and a stub document.caretRangeFromPoint;
+  // no_claim=WebKit's own caret hit-testing
+  test('a drag scrolled past the bottom-right corner clamps caretRangeFromPoint to clientWidth - 1 and clientHeight - 7', () => {
+    // Arrange: 200 wide rows, a selection present, 15 px scroll bars (1009 x 753), and a caretRangeFromPoint spy
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    withScrollBars(1009, 753)
+    const code = find('.row[data-line="3"] .code')
+    window.getSelection()?.selectAllChildren(code)
+    const caretCalls: [number, number][] = []
+    Object.defineProperty(document, 'caretRangeFromPoint', {
+      configurable: true,
+      value: (x: number, y: number) => {
+        caretCalls.push([x, y])
+        return null
+      },
+    })
+
+    try {
+      // Act: start a drag in the middle and drag far past the bottom-right corner for one frame
+      mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 100 })
+      mouse(document, 'mousemove', { buttons: 1, clientX: 1100, clientY: 850 })
+      page.runFrames(0)
+
+      // Assert: clamped inside visible area (right = 1009 -> 1008, bottom = 753 - 6 = 747 -> 746)
+      expect(caretCalls).toEqual([[1008, 746]])
+    } finally {
+      Reflect.deleteProperty(document, 'caretRangeFromPoint')
+    }
+  })
+})
+
 describe('the numbers the HUD sizes the panel by, as the stylesheet states them', () => {
   const css = styleOf(readText(CODE_PAGE))
 
@@ -1615,6 +1765,25 @@ describe('the numbers the HUD sizes the panel by, as the stylesheet states them'
     expect(row['white-space']).toBe('pre')
     expect(rows['width']).toBe('max-content')
     expect(rows['min-width']).toBe('100%')
+  })
+
+  // Value: protects=issue 18: on a Mac with "Show scroll bars: Always" (or a mouse without a trackpad),
+  // hiding the document scroll bars keeps the HUD's N x 20 + 12 CSS px sizing intact so the horizontal
+  // scroll bar never covers the lower half of the last visible row and the vertical one never covers the
+  // right edge of the code; both standard scrollbar-width: none (Safari 18.2+) and ::-webkit-scrollbar
+  // (older WebKit) are declared; fails_when=either declaration is removed;
+  // why_new=no stylesheet check covered scrollbar visibility before; seam=none;
+  // no_claim=how a given WebKit build renders the hidden scroll bar
+  test('the document hides its scroll bars with both scrollbar-width and ::-webkit-scrollbar', () => {
+    // Arrange: the page's stylesheet
+
+    // Act
+    const pageStyle = declarationsOf(css, 'html, body')
+    const webkitScrollbar = declarationsOf(css, 'html::-webkit-scrollbar, body::-webkit-scrollbar')
+
+    // Assert
+    expect(pageStyle['scrollbar-width']).toBe('none')
+    expect(webkitScrollbar['display']).toBe('none')
   })
 })
 

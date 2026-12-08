@@ -26,7 +26,11 @@
 <link rel="stylesheet" href="vendor/highlight.css">
 <style>
   :root { color-scheme: dark; --val-fg: #b1bac4; --val-bg: rgba(110, 118, 129, .22); --val-border: rgba(240, 246, 252, .22); }
-  html, body { margin: 0; background: #0d1117; }
+  /* Hide the document's scroll bars: the HUD sizes a preview from N * 20 + 12 CSS px alone, so
+     always-shown macOS scroll bars would cover the lower half of the last visible row and the
+     right edge of the code (issue 18). Wheel, trackpad and selection drag still scroll both ways */
+  html, body { margin: 0; background: #0d1117; scrollbar-width: none; }
+  html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
   /* The document itself scrolls, both ways. Nothing wraps: a row is one line */
   body {
     color: #c9d1d9; font: 12.5px/20px "SF Mono", Menlo, monospace;
@@ -361,12 +365,22 @@ function dragScrollStep(pointer, area, armed) {
   /** True while the next frame of the drag loop is asked for: one loop runs at a time. */
   let frameAsked = false;
 
-  /** The code in view, in CSS px of the view: right of the number cells, between the bands and under the note. */
+  /**
+   * The code in view, in CSS px of the view: right of the number cells, between the bands and under the note.
+   *
+   * Measures the visible right and lower edges from `clientWidth` and `clientHeight` (not
+   * `innerWidth` / `innerHeight`, which include any scroll bar's strip; issue 18), falling back to
+   * `innerWidth` / `innerHeight` when layout metrics are 0 (as in jsdom).
+   */
   function codeArea() {
     const num = rows.querySelector('.num');
     const top = (document.getElementById('note') ? ROW_HEIGHT : 0) + BAND;
+    const view = document.scrollingElement || document.documentElement;
+    // Follow the visible edge (excluding any classic scroll bars); fall back when unlaid out (0 in jsdom)
+    const right = view && view.clientWidth > 0 ? view.clientWidth : innerWidth;
+    const height = view && view.clientHeight > 0 ? view.clientHeight : innerHeight;
     // The number cells stick to the left, so their right edge is where the code starts in view
-    return { left: num ? num.getBoundingClientRect().right : 0, top, right: innerWidth, bottom: innerHeight - BAND };
+    return { left: num ? num.getBoundingClientRect().right : 0, top, right, bottom: height - BAND };
   }
 
   /**
