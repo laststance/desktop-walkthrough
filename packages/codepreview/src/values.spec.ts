@@ -570,4 +570,23 @@ describe('explainer/page.html value stylesheet contracts', () => {
     expect(root.querySelector('.val-block')).toBeNull()
     expect(root.querySelector('code.language-values')).toBeNull()
   })
+
+  // Value: protects=GitHub blob permalinks carrying ?plain=1 (as in fixtures/code-links/links.tsv) validate as @ targets and normalize to the base blob URL;
+  //   fails_when=parseValues strips only #fragment so ?plain=1 fails GITHUB_BLOB_URL validation;
+  //   no_claim=non-GitHub hosts
+  test('accepts GitHub blob URLs with query parameters such as ?plain=1 on @ headers', () => {
+    // Arrange
+    const raw = `@ ${CHECKOUT_ADDRESS}?plain=1#L110-L115\nsource: test\n112: cart.items.length = 3\n`
+
+    // Act
+    const parsed = parseValues(raw)
+
+    // Assert
+    expect(parsed).toEqual({
+      target: CHECKOUT_ADDRESS,
+      source: 'test',
+      entries: [[112, 'cart.items.length = 3']],
+      errors: [],
+    })
+  })
 })

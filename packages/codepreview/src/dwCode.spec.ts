@@ -1833,4 +1833,41 @@ describe('debugger-style values in explainer/code.html', () => {
     expect(dragEnd?.text).toBe('const a = 1;\nconst b = 2;')
     expect(dragEnd?.text).not.toContain('値：')
   })
+
+  // Value: protects=whole-document selection spanning #note and #rows drops #note, .num, and .val and preserves line breaks between rows;
+  //   fails_when=selectionText queries only :scope > .row or fails to remove #note, concatenating lines or leaking the source label;
+  //   no_claim=native WebKit Select All shortcut wiring
+  test('whole-body selection spanning #note and #rows strips #note and .val while preserving row newlines', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(
+      file({
+        text: 'const a = 1;\nconst b = 2;\n',
+        lines: [1, 2],
+        open: [1, 2],
+        values: [
+          [1, 'a = 1'],
+          [2, 'b = 2'],
+        ],
+        source: 'test',
+      }),
+    )
+    const range = document.createRange()
+    range.selectNodeContents(document.body)
+    const sel = window.getSelection()!
+    sel.removeAllRanges()
+    sel.addRange(range)
+
+    // Act
+    mouse(find('.row[data-line="1"] .code'), 'mousedown', { button: 0, buttons: 1, clientX: 20, clientY: 25 })
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 80, clientY: 45 })
+    const dragEnd = dragMessages(page).find(
+      (m): m is { type: 'drag'; active: false; reason: string; text?: string } =>
+        typeof m === 'object' && m !== null && 'active' in m && m.active === false,
+    )
+
+    // Assert
+    expect(dragEnd?.text).toBe('const a = 1;\nconst b = 2;')
+    expect(dragEnd?.text).not.toContain('値：')
+  })
 })

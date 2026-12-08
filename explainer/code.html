@@ -421,17 +421,39 @@ function dragScrollStep(pointer, area, armed) {
    *   has been up 0.3 s and no release reached the page).
    * @param at - For 'up': `{ x, y }`, where the button was let go (the mouseup's place in the view).
    */
-  /** Serialize the current selection without `.val` chips or `.num` cells so fallback copy never leaks values. */
+  /** Serialize the current selection without `.val` chips, `#note`, or `.num` cells so fallback copy never leaks values. */
   function selectionText() {
     const selection = getSelection();
     if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return '';
-    if (!document.querySelector('.val')) return String(selection);
+    const SKIP = '.val, .num, #note';
+    const touchesSkip = (range) => {
+      const anc = range.commonAncestorContainer;
+      const el = anc && anc.nodeType === 1 ? anc : anc && anc.parentElement;
+      if (el && el.closest && el.closest(SKIP)) return true;
+      const nodes = (el || document).querySelectorAll('.val');
+      for (let j = 0; j < nodes.length; j++) {
+        if (range.intersectsNode(nodes[j])) return true;
+      }
+      return false;
+    };
+    let needsClean = false;
+    for (let i = 0; i < selection.rangeCount; i++) {
+      if (touchesSkip(selection.getRangeAt(i))) {
+        needsClean = true;
+        break;
+      }
+    }
+    if (!needsClean) return String(selection);
     let out = '';
     for (let i = 0; i < selection.rangeCount; i++) {
+      const range = selection.getRangeAt(i);
+      const anc = range.commonAncestorContainer;
+      const el = anc && anc.nodeType === 1 ? anc : anc && anc.parentElement;
+      if (el && el.closest && el.closest(SKIP)) continue;
       const box = document.createElement('div');
-      box.appendChild(selection.getRangeAt(i).cloneContents());
-      box.querySelectorAll('.val, .num').forEach(el => el.remove());
-      const rows = box.querySelectorAll(':scope > .row');
+      box.appendChild(range.cloneContents());
+      box.querySelectorAll(SKIP).forEach(el => el.remove());
+      const rows = box.querySelectorAll('.row');
       out += rows.length > 0 ? Array.from(rows, row => row.textContent || '').join('\n') : (box.textContent || '');
     }
     return out;

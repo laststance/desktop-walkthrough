@@ -128,16 +128,35 @@ final class PagePointer: NSResponder {
 private let selectionReportScript = """
 (() => {
   let timer = 0;
+  const SKIP = '.val, .val-source, .num, #note, .copy, .rd-mark, #rd-go';
+  const touchesValues = (range) => {
+    const anc = range.commonAncestorContainer;
+    const el = anc && anc.nodeType === 1 ? anc : anc && anc.parentElement;
+    if (el && el.closest && el.closest(SKIP)) return true;
+    const nodes = (el || document).querySelectorAll('.val, .val-source');
+    for (let j = 0; j < nodes.length; j++) {
+      if (range.intersectsNode(nodes[j])) return true;
+    }
+    return false;
+  };
   const cleanText = () => {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return '';
-    if (!document.querySelector('.val, .val-source')) return String(sel);
+    let needsClean = false;
+    for (let i = 0; i < sel.rangeCount; i++) {
+      if (touchesValues(sel.getRangeAt(i))) { needsClean = true; break; }
+    }
+    if (!needsClean) return String(sel);
     let out = '';
     for (let i = 0; i < sel.rangeCount; i++) {
+      const range = sel.getRangeAt(i);
+      const anc = range.commonAncestorContainer;
+      const el = anc && anc.nodeType === 1 ? anc : anc && anc.parentElement;
+      if (el && el.closest && el.closest(SKIP)) continue;
       const box = document.createElement('div');
-      box.appendChild(sel.getRangeAt(i).cloneContents());
-      box.querySelectorAll('.val, .val-source, .num').forEach(el => el.remove());
-      const rows = box.querySelectorAll(':scope > .row');
+      box.appendChild(range.cloneContents());
+      box.querySelectorAll(SKIP).forEach(node => node.remove());
+      const rows = box.querySelectorAll('.row');
       out += rows.length > 0 ? Array.from(rows, row => row.textContent || '').join('\\n') : (box.textContent || '');
     }
     return out;

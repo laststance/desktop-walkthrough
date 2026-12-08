@@ -281,6 +281,7 @@ final class PreviewCheck {
     /// Show page `n` as `dw explain` does: the index names it as the current page.
     @discardableResult
     func showPage(_ n: Int) -> Bool {
+        if explainer.shown == n { return true }
         guard let data = FileManager.default.contents(atPath: explainIndexPath),
               var index = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
         index["current"] = n

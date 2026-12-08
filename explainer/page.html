@@ -823,7 +823,7 @@ function parseValues(source) {
     if (!seenNonEmpty) {
       const targetMatch = /^@\s+(\S.*)$/.exec(trimmed);
       if (targetMatch) {
-        const stripped = targetMatch[1].trim().replace(/#.*$/, '');
+        const stripped = targetMatch[1].trim().replace(/[?#].*$/, '');
         if (GITHUB_BLOB_URL.test(stripped)) {
           target = stripped;
         } else {
