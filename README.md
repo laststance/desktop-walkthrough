@@ -73,7 +73,7 @@ rm -f hud-position hud-width hud-height explain-frame mirror-frame ask-position
 cp -p layout-before/* .
 ```
 
-A surface whose frame you did not have before then starts at its own first place, and the bar where the version before layouts put it. The layout is not applied again by itself: choose it in the settings when you want it. (`scripts/hud-acting-check` runs these three lines as they are written here.)
+A surface whose frame you did not have before then starts at its own first place. The bar starts where you had dragged it; a bar you never moved starts at the top, under the menu bar: in Default Layout, or at the size you had given it. The layout is not applied again by itself: choose it in the settings when you want it. (`scripts/hud-acting-check` runs these three lines as they are written here.)
 
 ## Requirements
 
