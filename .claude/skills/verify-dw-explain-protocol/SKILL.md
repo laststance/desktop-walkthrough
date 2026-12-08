@@ -15,10 +15,10 @@ TLA+ fits because the question is about the order of steps across processes, not
 |---|---|---|---|
 | `NoNumberCollision` | A new page never takes a number the panel already lists. | Two pages share a number: one overwrites the other in the panel and in the record. | holds |
 | `RecordMatchesPanel` | Whenever no dw explain holds lock 7, the record holds exactly the pages the panel lists. | The Handout built from the record misses pages the reader saw, or shows ones they did not. | holds |
-| `AckSound` | dw explain says "the panel did not confirm it rendered" (exit 3) only when the panel has not reported its page by then. | A false "HUD closed?" alarm, and the page's diagram errors are never printed. | **finding F1** |
-| `AckFresh` | The report dw explain takes as its page's confirmation is of the version it built. | Diagram errors are printed for another version of the page: a broken page passes as fine. | **finding F2** |
+| `AckSound` | dw explain says "the panel did not confirm it rendered" (exit 3) only when the panel has not reported its page by then. | A false "HUD closed?" alarm, and the page's diagram errors are never printed. | holds |
+| `AckFresh` | The report dw explain takes as its page's confirmation is of the version it built. | Diagram errors are printed for another version of the page: a broken page passes as fine. | holds |
 
-Each holding property was seen failing on a broken copy of the protocol (`Variant = "unlock-early"`: lock 7 let go right after the page number is taken). check.sh reruns those two broken copies every time, so a property that can no longer fail shows up as UNEXPECTED.
+Each holding property was seen failing on a broken copy of the protocol (`Variant = "unlock-early"`: lock 7 let go right after the page number is taken; `Variant = "shared-rendered"`: pre-#10 single shared `rendered.json` without `buildId`). check.sh reruns those broken copies every time, so a property that can no longer fail shows up as UNEXPECTED.
 
 ## Run it
 
@@ -51,12 +51,12 @@ Read every result with the pstack `/statechart` skill. For a violation it shows 
 
 | Covered unit | What the model takes from it |
 |---|---|
-| scripts/dw `cmd_explain` | The page path from `hold_lock "$EXPLAIN/.dw-lock" 7` to the wait for rendered.json, and the `--clear` path |
-| scripts/dw `explain_build` | index.json rewritten through jq and mv: the page is listed, `.current` is set |
+| scripts/dw `cmd_explain` | The page path from `hold_lock "$EXPLAIN/.dw-lock" 7` to the wait for `(page, buildId)` in `rendered/<buildId>.json` (or `rendered.json`) and own-file cleanup, and the `--clear` path |
+| scripts/dw `explain_build` | `buildId` embedded in `pages/NNN.html` `DW_DATA`; `index.json` rewritten through jq and mv: the page is listed, `.current` is set |
 | scripts/dw `record_page`, `record_clear` | The record's pages (lock 8, always taken inside lock 7 on these paths) |
 | scripts/dw `hold_lock`, `release_lock` | flock on a descriptor: one holder at a time |
-| explainer/page.html `type: 'rendered'` | A loaded page reports `{type: 'rendered', page: data.n}` |
-| hud/Explainer.swift `case "rendered":` | Every report is written to rendered.json, over the one before |
+| explainer/page.html `type: 'rendered'` | A loaded page reports `{type: 'rendered', page: data.n, buildId: data.buildId, ...}` |
+| hud/Explainer.swift `case "rendered":` | Writes `rendered/<buildId>.json` atomically (when `buildId` is valid) and `rendered.json` |
 
 ## When the covered code changed
 
@@ -72,40 +72,37 @@ Read every result with the pstack `/statechart` skill. For a violation it shows 
 |---|---|
 | `TakeLock`, `LockBusy` | `hold_lock "$EXPLAIN/.dw-lock" 7`, which gives up after `DW_LOCK_WAIT` ("being changed by another dw: nothing changed") |
 | `Number` | `n=$(jq -r '.current // 0' ...)`, then max + 1 for a new page. `--page N` takes N or dies with "there is no page N" |
-| `RmRendered` | `rm -f "$EXPLAIN/rendered.json"` before explain_build |
-| `Build` | `explain_build`: pages gains N; `.current` becomes N, or the shown page for a `--page` rewrite |
+| `RmRendered` | Pre-#10 mutant only (`Variant = "shared-rendered"`): `rm -f "$EXPLAIN/rendered.json"` before explain_build |
+| `Build` | `explain_build`: unique `buildId` embedded in `pages/NNN.html`; pages gains N; `.current` becomes N, or the shown page for a `--page` rewrite |
 | `Record` | `record_page "$n" ...` |
 | `Unlock` | `release_lock 7` after record_page |
-| `CodeRead` | `explain_code_held` (time passes). A `--page` rewrite of a page the reader is not on returns 0 here |
-| `Confirmed`, `TimedOut` | The loop of 20 × 0.5 s on `.page` of rendered.json, then exit 0, or exit 3 with "the panel did not confirm it rendered" |
-| `ClearRecord`, `ClearIndex`, `ClearRendered` | `--clear`: `record_clear`, the pages moved aside and the empty index renamed into place, then `rm -f rendered.json`, `explain_code_clear` and `release_lock 7` |
-| `PanelLoads`, `PanelReports` | The panel loads any listed page; page.html posts `rendered`; Explainer.swift writes rendered.json |
+| `CodeRead` | `explain_code_held` (time passes). A `--page` rewrite of a page the reader is not on returns 0 here and cleans its own report file |
+| `Confirmed`, `TimedOut` | The loop of 20 × 0.5 s matching `(page, buildId)` in `rendered/<buildId>.json` (or `rendered.json`), cleaning only its own report file, then exit 0, or exit 3 with "the panel did not confirm it rendered" |
+| `ClearRecord`, `ClearIndex`, `ClearRendered` | `--clear`: `record_clear`, the pages moved aside and the empty index renamed into place, then `rm -f rendered.json` (leaving per-build files in `rendered/` for in-flight waiters), `explain_code_clear` and `release_lock 7` |
+| `PanelLoads`, `PanelReports` | The panel loads any listed page; page.html posts `rendered` with `buildId`; Explainer.swift writes `rendered/<buildId>.json` and `rendered.json` |
 
 `MC.tla` holds the scenario: two new pages (`a`, `b`), one `--page` rewrite (`r`, which also stands for `--replace`, since both rewrite the shown page) and one `--clear` (`z`). Each `.cfg` file is one check.
 
 ## Findings in the current code
 
-Reported, not fixed: these are for the owner to decide. Tracked in GitHub issue #10.
-
-**F1: a confirmation removed by another call (`AckSound`, out/ack.out).**
-
-1. `dw explain a.md` builds page 1, lets go of lock 7, reads the code of its links, and starts waiting for rendered.json to name page 1.
-2. The panel renders page 1, and Explainer.swift writes `{"page": 1, ...}` to rendered.json.
-3. Before the wait's next look (every 0.5 s), `dw explain b.md` takes lock 7 and runs `rm -f "$EXPLAIN/rendered.json"`.
-4. rendered.json never names page 1 again. After 10 seconds the first call prints "page 1 written, but the panel did not confirm it rendered (HUD closed?)" and exits 3. Page 1's diagram errors are never printed.
-
-**F2: another version's report taken as the confirmation (`AckFresh`, out/ack-fresh.out).**
-
-1. `dw explain a.md` builds page 1 and starts waiting.
-2. Before the panel reports it, `dw explain c.md --page 1` (or `--replace`) takes lock 7 and rewrites page 1.
-3. The panel renders the new version, and rendered.json names page 1.
-4. The first call takes that report as its own and prints the diagram count and errors of the other version.
-
-The reverse order breaks it the same way: a panel still rendering the old version reports after the rewrite's `rm -f rendered.json`, and the rewriting call prints the old version's errors. rendered.json carries the page number only, not which build of that page was rendered.
+None.
 
 ## Fixed findings
 
-None yet.
+Fixed in GitHub issue #10: each `cmd_explain` build gets a unique `buildId` embedded in `DW_DATA` by `explain_build`, echoed in the `rendered` postMessage by `explainer/page.html`, and written atomically to `$EXPLAIN/rendered/<buildId>.json` (plus backwards-compatible `rendered.json`) by `hud/Explainer.swift`. `cmd_explain` no longer removes `rendered.json` before building, `--clear` removes only `rendered.json`, and the wait matches both `page` and `buildId` before removing only its own per-build file on exit.
+
+**F1: a confirmation removed by another call (`AckSound`).**
+
+1. `dw explain a.md` builds page 1, lets go of lock 7, reads the code of its links, and starts waiting for rendered.json to name page 1.
+2. The panel renders page 1, and Explainer.swift writes `{"page": 1, ...}` to rendered.json.
+3. Before the wait's next look (every 0.5 s), `dw explain b.md` took lock 7 and ran `rm -f "$EXPLAIN/rendered.json"`.
+4. rendered.json never named page 1 again, so the first call printed "page 1 written, but the panel did not confirm it rendered (HUD closed?)" and exited 3.
+
+**F2: another version's report taken as the confirmation (`AckFresh`).**
+
+1. `dw explain a.md` builds page 1 and starts waiting.
+2. Before the panel reported it, `dw explain c.md --page 1` (or `--replace`) rewrote page 1.
+3. Without `buildId`, either call could accept the other version's `{"page": 1, ...}` report and print diagram counts and errors for the wrong version.
 
 ## Scope
 
