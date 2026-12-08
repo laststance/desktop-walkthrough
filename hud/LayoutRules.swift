@@ -190,20 +190,21 @@ enum LayoutRule {
         return CGRect(x: Double(layout.minX), y: Double(layout.maxY) - h, width: width ?? Double(layout.width), height: h)
     }
 
-    /// Whether the bar's frame is on one of the connected screens: one screen holds it from its top
-    /// edge to its bottom edge (within 1 pt, for rounding), and the bar overlaps that screen across.
+    /// Whether the bar's frame is on one of the connected screens: its top edge lies on one screen (within
+    /// 1 pt over its top edge, for rounding) at least 24 pt above that screen's bottom edge (the bar's
+    /// height when it is thinner), and the bar overlaps that screen across.
     ///
     /// Why it exists: the bar's saved frame is restored as it was saved, and Default Layout saves the
     /// top strip of the screen it was chosen on. A frame saved on a display that is gone, or on one
     /// taller than those connected now (an external display, another scaling), would leave the bar
-    /// and its stop button above or beside the screen, where nothing can be pressed. A bar the user
-    /// dragged partly past a side edge stays theirs. Called by `HUD.placeStatusBar` at launch, which
-    /// shows a bar that is not on a screen in Default Layout instead.
+    /// and its stop button above, below or beside the screen, where nothing can be pressed. A bar the
+    /// user dragged partly past a side or the bottom edge stays theirs. Called by `HUD.placeStatusBar`
+    /// at launch, which shows a bar that is not on a screen in Default Layout instead.
     ///
     /// @param frame - The bar's frame from its saved files ({@link LayoutRule.launchFrame}).
     /// @param screens - The frames of the connected screens.
-    /// @returns True when one screen spans the bar's whole height (its frame grown by 1 pt up and
-    ///   down) and some of the bar's width lies on that screen.
+    /// @returns True when one screen holds the bar's top edge with min(24, bar height) pt of the bar
+    ///   above its bottom edge, and some of the bar's width lies on that screen.
     ///
     /// @example
     /// ```swift
@@ -211,7 +212,8 @@ enum LayoutRule {
     /// ```
     static func isOnScreen(_ frame: CGRect, screens: [CGRect]) -> Bool {
         screens.contains { screen in
-            screen.minY - 1 <= frame.minY && frame.maxY <= screen.maxY + 1 && frame.minX < screen.maxX && screen.minX < frame.maxX
+            screen.minY + min(24, frame.height) <= frame.maxY && frame.maxY <= screen.maxY + 1
+                && frame.minX < screen.maxX && screen.minX < frame.maxX
         }
     }
 

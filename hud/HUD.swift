@@ -280,6 +280,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var lastText = ""
     var lastMode = ""
     var positioned = false
+    /// True while the bar is shown in Default Layout because its saved frame is off every screen
+    /// (`placeStatusBar`) and nothing has saved it since: its files still hold that frame.
+    var barShownForSavedFrameOffScreen = false
     /// What the last `layout.json` said, with whether the bar was in the layout then: a difference
     /// means the file is written again ({@link HUD.writeLayoutFile}).
     var layoutWritten: LayoutRecord?
@@ -606,6 +609,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     func windowDidMove(_ notification: Notification) {
         if (notification.object as? NSPanel) === mirror { saveMirrorFrame(); return }
         guard (notification.object as? NSPanel) === panel else { return }
+        // The first drag of a bar shown in Default Layout for a frame off every screen keeps all three files:
+        // hud-position alone would go with the width and height of the display that is gone
+        if barShownForSavedFrameOffScreen { saveBarFrame(); return }
         let o = panel.frame.origin
         try? "\(o.x),\(o.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
     }

@@ -404,6 +404,7 @@ extension HUD {
             panel.delegate = nil
             panel.setFrame(defaultBarFrame(on: screen), display: true)
             panel.delegate = delegate
+            barShownForSavedFrameOffScreen = true
         }
         layoutBarForHeight()
         // A bar the HUD placed by itself (no saved place: a new state folder, or the reset) is kept as a chosen
@@ -421,6 +422,7 @@ extension HUD {
     /// whole. Called by {@link HUD.placeStatusBar} for a bar with no saved place, and once a chosen
     /// layout has moved the bar ({@link HUD.applyLayout}).
     func saveBarFrame() {
+        barShownForSavedFrameOffScreen = false
         let frame = panel.frame
         try? "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
         try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
