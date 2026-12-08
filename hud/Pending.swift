@@ -6,6 +6,8 @@ import QuartzCore
 
 /// Written by the bridge mod after it handed a HUD message or a stop to the session: `{"kind", "at"}`.
 let bridgeAckPath = "\(bridgeDir)/ack"
+/// Active harness written by `scripts/dw start` (`"claude"` or `"antigravity"`).
+let bridgeHarnessPath = "\(bridgeDir)/harness"
 /// Rewritten by the bridge mod at every tool call of the owning session: the agent is doing something.
 let toolAtPath = "\(bridgeDir)/tool-at"
 
@@ -61,7 +63,7 @@ extension HUD {
     func pendingStatus() -> (symbol: String?, tint: NSColor, text: String)? {
         guard let pending = pendingInput, pending.done == nil, pending.route != .stop else { return nil }
         if pending.delivered != nil {
-            return ("tray.and.arrow.down.fill", .labelColor, "「\(pending.label)」が Claude Code に届きました。応答を待っています…")
+            return ("tray.and.arrow.down.fill", .labelColor, "「\(pending.label)」が \(agentIdentity.app) に届きました。応答を待っています…")
         }
         // Long on its way: the session is probably busy with something that cannot be interrupted
         if Date().timeIntervalSince(pending.at) > 20 {
@@ -81,13 +83,37 @@ extension HUD {
         let stageBefore = (pending.delivered != nil, pending.done != nil)
 
         if pending.delivered == nil {
+            let harness = (try? String(contentsOfFile: bridgeHarnessPath, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isAntigravity = harness == "antigravity"
             let taken: Bool
             switch pending.route {
             // The waiting process deletes the answer file when it has read it
             case .answer: taken = !exists(askAnswerPath)
-            // The bridge acknowledges; one loaded before that existed still rewrites the feed for each HUD message
-            case .message: taken = written(bridgeAckPath) || written(feedPath)
-            case .stop: taken = written(bridgeAckPath) || written(feedPath) || modBusy == false
+            // Under Antigravity, transcript sync rewrites feed.jsonl on every tool call, so only a matching
+            // bridge/ack proves delivery; Claude Code keeps the legacy feedPath fallback.
+            case .message:
+                if isAntigravity {
+                    taken = BridgeAckRule.matches(
+                        ackData: FileManager.default.contents(atPath: bridgeAckPath),
+                        ackMtime: mtime(bridgeAckPath),
+                        since: pending.at,
+                        expectedKind: BridgeAckRule.expectedAckKind(isStop: false)
+                    )
+                } else {
+                    taken = written(bridgeAckPath) || written(feedPath)
+                }
+            case .stop:
+                if isAntigravity {
+                    taken = BridgeAckRule.matches(
+                        ackData: FileManager.default.contents(atPath: bridgeAckPath),
+                        ackMtime: mtime(bridgeAckPath),
+                        since: pending.at,
+                        expectedKind: BridgeAckRule.expectedAckKind(isStop: true)
+                    ) || modBusy == false
+                } else {
+                    taken = written(bridgeAckPath) || written(feedPath) || modBusy == false
+                }
             }
             if taken { pending.delivered = now }
         }

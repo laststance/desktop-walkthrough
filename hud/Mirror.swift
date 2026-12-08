@@ -427,7 +427,7 @@ extension HUD {
             let (tag, tagColor, bodyColor, bodyFont): (String, NSColor, NSColor, NSFont) = {
                 switch role {
                 case "you": return ("あなた ", NSColor.systemGreen, NSColor.labelColor, NSFont.systemFont(ofSize: size, weight: .semibold))
-                case "agent": return ("Claude ", accent, NSColor.labelColor, NSFont.systemFont(ofSize: size))
+                case "agent": return ("\(agentIdentity.label) ", accent, NSColor.labelColor, NSFont.systemFont(ofSize: size))
                 case "tool": return ("  ▸ ", NSColor.systemGray, NSColor.systemGray, NSFont.monospacedSystemFont(ofSize: size * 0.85, weight: .regular))
                 default: return ("HUD ", NSColor.systemOrange, NSColor.systemOrange, NSFont.systemFont(ofSize: size, weight: .semibold))
                 }

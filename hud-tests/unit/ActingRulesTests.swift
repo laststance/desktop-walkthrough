@@ -299,4 +299,89 @@ func activityRuleTests(_ report: TestReport) {
         expect.equal(shows, [true, false, false, false, false],
                      "plate while preparing with room, on a narrow bar, under the notch; at rest; at rest on a narrow bar under the notch")
     }
+
+    // Value: protects=AgentIdentity reads DW_AGENT_LABEL and DW_AGENT_APP, trims whitespace, and preserves Claude / Claude Code defaults when unset or blank;
+    //   fails_when=unset env stops defaulting to Claude / Claude Code or Antigravity env is ignored;
+    //   no_claim=process environment propagation from scripts/dw (verified in scripts/dw-check)
+    report.test("U138", "AgentIdentity resolves Antigravity env vars and falls back to Claude / Claude Code when unset or blank") { expect in
+        // Arrange & Act
+        let fallback = AgentIdentity.fromEnvironment([:])
+        let blank = AgentIdentity.fromEnvironment(["DW_AGENT_LABEL": "  \n ", "DW_AGENT_APP": ""])
+        let antigravity = AgentIdentity.fromEnvironment(["DW_AGENT_LABEL": " Antigravity ", "DW_AGENT_APP": "Antigravity"])
+        // Assert
+        expect.equal(fallback, AgentIdentity(label: "Claude", app: "Claude Code"), "unset env falls back to Claude defaults")
+        expect.equal(blank, AgentIdentity(label: "Claude", app: "Claude Code"), "blank env falls back to Claude defaults")
+        expect.equal(antigravity.label, "Antigravity", "trimmed Antigravity label")
+        expect.equal(antigravity.app, "Antigravity", "trimmed Antigravity app")
+    }
+
+    // Value: protects=ActingTiming and ActingRule format Antigravity bar words and VoiceOver announcements without changing default Claude strings;
+    //   fails_when=Antigravity strings still say Claude or default strings stop saying Claude;
+    //   no_claim=real VoiceOver speech output
+    report.test("U139", "ActingTiming and ActingRule format Antigravity words and VoiceOver lines while preserving Claude defaults") { expect in
+        // Arrange & Act
+        let agyActing = ActingTiming.words(for: "Antigravity")
+        let agyPreparing = ActingTiming.preparingWords(for: "Antigravity")
+        let agyTakes = ActingRule.spokenLine(before: false, after: true, modeLine: "Safari を開きます", agent: "Antigravity")
+        let agyGivesBack = ActingRule.spokenLine(before: true, after: false, modeLine: nil, agent: "Antigravity")
+        let defaultTakes = ActingRule.spokenLine(before: false, after: true, modeLine: nil)
+        // Assert
+        expect.equal(agyActing, "Antigravity using Mac", "Antigravity acting words")
+        expect.equal(agyPreparing, "Antigravity preparing", "Antigravity preparing words")
+        expect.equal(agyTakes, "Antigravity が Mac を操作します。Safari を開きます", "Antigravity VoiceOver takeover + mode line")
+        expect.equal(agyGivesBack, "Antigravity の操作が終わりました", "Antigravity VoiceOver hand-back line")
+        expect.equal(defaultTakes, "Claude が Mac を操作します", "default VoiceOver takeover stays Claude")
+    }
+
+    // Value: protects=TrailingSlot.labelFits enforces the exact 758 vs 759 pt width boundary for the 170 pt Antigravity plate (266 pt slot);
+    //   fails_when=a bar of 758 pt shows the Antigravity plate and squeezes status under 200 pt, or 759 pt hides it;
+    //   no_claim=system font metric drift (V14 checks actual AppKit plateWidth)
+    report.test("U140", "TrailingSlot fits the 170 pt Antigravity plate at 759 pt bar width and hides it at 758 pt") { expect in
+        // Arrange: 170 pt plate -> slot = 170 + 8 + 88 = 266 pt; fixedChrome (293) + 266 + minimumStatusWidth (200) = 759 pt
+        let agyPlate = 170.0
+        // Act
+        let slot = TrailingSlot.width(plateWidth: agyPlate, labelFits: true)
+        let fitsAt758 = TrailingSlot.labelFits(barWidth: 758, plateWidth: agyPlate)
+        let fitsAt759 = TrailingSlot.labelFits(barWidth: 759, plateWidth: agyPlate)
+        // Assert
+        expect.equal(slot, 266.0, "slot width for 170 pt Antigravity plate")
+        expect.equal(fitsAt758, false, "758 pt bar cannot keep 200 pt status width")
+        expect.equal(fitsAt759, true, "759 pt bar keeps exactly 200 pt status width")
+    }
+
+    // Value: protects=BridgeAckRule requires a matching bridge/ack kind written strictly after the press so Antigravity feed rewrites never trigger false delivery;
+    //   fails_when=stale ack, mismatched kind (control vs inbox), or malformed JSON counts as delivered;
+    //   no_claim=Claude Code legacy feedPath fallback (unchanged in Pending.swift)
+    report.test("U141", "BridgeAckRule accepts only a newer bridge/ack whose kind matches the pending route") { expect in
+        // Arrange
+        let pressedAt = Date(timeIntervalSinceReferenceDate: 100)
+        let afterPress = Date(timeIntervalSinceReferenceDate: 101)
+        let beforePress = Date(timeIntervalSinceReferenceDate: 99)
+        let inboxAck = "{\"kind\":\"inbox\",\"at\":101000}".data(using: .utf8)
+        let controlAck = "{\"kind\":\"control\",\"at\":101000}".data(using: .utf8)
+        let corruptAck = "not-json".data(using: .utf8)
+        // Act & Assert
+        expect.equal(BridgeAckRule.matches(ackData: inboxAck, ackMtime: afterPress, since: pressedAt, expectedKind: "inbox"), true, "newer inbox ack matches message")
+        expect.equal(BridgeAckRule.matches(ackData: controlAck, ackMtime: afterPress, since: pressedAt, expectedKind: "inbox"), false, "control ack must not satisfy message")
+        expect.equal(BridgeAckRule.matches(ackData: controlAck, ackMtime: afterPress, since: pressedAt, expectedKind: "control"), true, "newer control ack matches stop")
+        expect.equal(BridgeAckRule.matches(ackData: inboxAck, ackMtime: beforePress, since: pressedAt, expectedKind: "inbox"), false, "stale ack before press must be rejected")
+        expect.equal(BridgeAckRule.matches(ackData: corruptAck, ackMtime: afterPress, since: pressedAt, expectedKind: "inbox"), false, "malformed ack JSON must be rejected")
+    }
+
+    // Value: protects=MirrorPage extracts sessionId from the first 512 bytes of mirror-transcript.json even when a multi-byte UTF-8 character straddles byte 512;
+    //   fails_when=strict UTF-8 decoding returns nil on a split trailing character and causes MirrorPage to hide the web view;
+    //   no_claim=WKWebView rendering of the transcript document (verified in Cua VM visual QA)
+    report.test("U142", "MirrorTranscriptHeader extracts sessionId even when byte 512 splits a multi-byte UTF-8 character") { expect in
+        // Arrange: pad ASCII to 511 bytes so the 3-byte UTF-8 checkmark (E2 9C 93) starts at byte 511
+        let prefix = "{\"v\":1,\"sessionId\":\"conv-utf8-split\",\"text\":\""
+        let padCount = 511 - prefix.utf8.count
+        let json = prefix + String(repeating: "a", count: padCount) + "✓日本語\"}"
+        let first512 = Data(json.utf8.prefix(512))
+        // Act
+        let strictDecode = String(data: first512, encoding: .utf8)
+        let extracted = MirrorTranscriptHeader.sessionId(from: first512)
+        // Assert
+        expect.isTrue(strictDecode == nil, found: "strictDecode=\(String(describing: strictDecode))", expected: "nil (proving byte 512 splits UTF-8)")
+        expect.equal(extracted ?? "", "conv-utf8-split", "extracted sessionId from split-UTF8 512-byte prefix")
+    }
 }

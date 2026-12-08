@@ -86,9 +86,7 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private static func sessionOfTranscript() -> String? {
         guard let handle = FileHandle(forReadingAtPath: mirrorTranscriptPath) else { return nil }
         defer { try? handle.close() }
-        guard let head = String(data: handle.readData(ofLength: 512), encoding: .utf8),
-              let match = head.range(of: #""sessionId":"[^"]+""#, options: .regularExpression) else { return nil }
-        return String(head[match].dropFirst(13).dropLast())
+        return MirrorTranscriptHeader.sessionId(from: handle.readData(ofLength: 512))
     }
 
     /// Wire the web view. Called once by the HUD while it builds the Mirror.

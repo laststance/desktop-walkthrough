@@ -1,0 +1,21 @@
+{
+  "name": "@dw/agy-bridge",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The Antigravity bridge: handles Antigravity lifecycle hooks, transcript-to-Mirror conversion, and locked HUD inbox delivery as one committed Node ESM bundle",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@dw/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1"
+  }
+}

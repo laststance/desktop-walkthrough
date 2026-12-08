@@ -32,10 +32,10 @@ jobs:
       - name: Types, tests and build
         run: pnpm exec turbo run typecheck test build
 
-      # The Mirror's page and the Handout's builder are committed, so the skill runs on a Mac without
-      # Node: they must be the build of the sources beside them
+      # The Mirror's page, the Handout's builder, and the Antigravity bridge are committed so the skill runs
+      # without node_modules: they must match the build of the sources beside them
       - name: The committed builds are the build of their sources
-        run: git diff --exit-code -- packages/mirror/dist packages/handout/dist && test -z "$(git status --porcelain -- packages/*/dist)"
+        run: git diff --exit-code -- packages/mirror/dist packages/handout/dist packages/agy-bridge/dist && test -z "$(git status --porcelain -- packages/*/dist)"
 
   shell:
     name: Shell scripts
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: shellcheck
-        run: shellcheck -S warning scripts/dw scripts/check scripts/typecheck-hooks scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check
+        run: shellcheck -S warning scripts/dw scripts/agy-hook scripts/check scripts/typecheck-hooks scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check
 
   hud:
     name: HUD (Swift) and bash 3.2
@@ -84,7 +84,7 @@ jobs:
 
       # macOS ships bash 3.2: the scripts must parse there
       - name: The scripts parse under /bin/bash
-        run: for script in dw dw-check check typecheck-hooks hud-golden handout-check hud-unit hud-acting-check hud-preview-check; do /bin/bash -n "scripts/$script" || exit 1; done
+        run: for script in dw agy-hook dw-check check typecheck-hooks hud-golden handout-check hud-unit hud-acting-check hud-preview-check; do /bin/bash -n "scripts/$script" || exit 1; done
 
       # The real HUD in the runner's screen session, made to act and read from inside its own
       # process (the W assertions). The captures (the R assertions) are left out here. It is the

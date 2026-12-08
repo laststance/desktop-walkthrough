@@ -32,14 +32,14 @@ final class ActingLabel: NSView {
     /// without a rim the plate's shape is gone; the reference's pill has one too.
     static let rim: (plain: CGFloat, increaseContrast: CGFloat) = (0.14, 0.6)
 
-    /// The label of the acting state: "Claude using Mac", read as "状態：Claude が Mac を操作中".
-    static func acting() -> ActingLabel {
-        ActingLabel(words: ActingTiming.words, spokenName: "状態：Claude が Mac を操作中")
+    /// The label of the acting state: `"<Agent> using Mac"`, read as `"状態：<Agent> が Mac を操作中"`.
+    static func acting(agentLabel: String = AgentIdentity.defaultLabel) -> ActingLabel {
+        ActingLabel(words: ActingTiming.words(for: agentLabel), spokenName: ActingTiming.spokenActingName(for: agentLabel))
     }
 
-    /// The label of the preparing state: "Claude preparing", read as "状態：Claude が次の操作を準備中".
-    static func preparing() -> ActingLabel {
-        ActingLabel(words: ActingTiming.preparingWords, spokenName: "状態：Claude が次の操作を準備中")
+    /// The label of the preparing state: `"<Agent> preparing"`, read as `"状態：<Agent> が次の操作を準備中"`.
+    static func preparing(agentLabel: String = AgentIdentity.defaultLabel) -> ActingLabel {
+        ActingLabel(words: ActingTiming.preparingWords(for: agentLabel), spokenName: ActingTiming.spokenPreparingName(for: agentLabel))
     }
 
     /// The words the label draws; its dots follow them without a space.

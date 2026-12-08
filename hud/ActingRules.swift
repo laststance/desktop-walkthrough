@@ -4,6 +4,71 @@
 // Foundation only: scripts/hud-unit compiles this file without the rest of the HUD (hud-tests/unit).
 import Foundation
 
+/// Identity of the agent harness driving the walkthrough (`Claude` / `Claude Code` by default, or
+/// `Antigravity` / `Antigravity` when `DW_AGENT_LABEL` / `DW_AGENT_APP` are passed by `scripts/dw`).
+///
+/// Why it exists: the Status bar plates, VoiceOver handoff lines, Mirror header, and delivery status
+/// reflect the active harness while keeping byte-for-byte Claude defaults when env vars are unset.
+struct AgentIdentity: Equatable {
+    static let defaultLabel = "Claude"
+    static let defaultApp = "Claude Code"
+
+    let label: String
+    let app: String
+
+    init(label: String? = nil, app: String? = nil) {
+        let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedApp = app?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.label = trimmedLabel.isEmpty ? Self.defaultLabel : trimmedLabel
+        self.app = trimmedApp.isEmpty ? Self.defaultApp : trimmedApp
+    }
+
+    /// Resolve agent identity from an environment dictionary (defaults to `ProcessInfo.processInfo.environment`).
+    static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> AgentIdentity {
+        AgentIdentity(label: env["DW_AGENT_LABEL"], app: env["DW_AGENT_APP"])
+    }
+
+    /// Active identity for this HUD process.
+    static let current = AgentIdentity.fromEnvironment()
+}
+
+/// Rules for validating delivery acknowledgement (`bridge/ack`) across harnesses.
+///
+/// Why it exists: under Antigravity, transcript sync rewrites `feed.jsonl` on every tool call, so
+/// `feed.jsonl` mtime cannot prove an inbox prompt or stop was delivered. Antigravity requires
+/// `bridge/ack` written after the press with a matching `kind` (`"inbox"` or `"control"`).
+enum BridgeAckRule {
+    /// Expected `kind` value inside `bridge/ack` for a pending message vs stop.
+    static func expectedAckKind(isStop: Bool) -> String {
+        isStop ? "control" : "inbox"
+    }
+
+    /// True when `ackData` written at `ackMtime` (strictly after `since`) matches `expectedKind`.
+    static func matches(ackData: Data?, ackMtime: Date?, since: Date, expectedKind: String) -> Bool {
+        guard let ackMtime, ackMtime > since else { return false }
+        guard let ackData,
+              let obj = try? JSONSerialization.jsonObject(with: ackData) as? [String: Any],
+              let kind = obj["kind"] as? String else { return false }
+        return kind == expectedKind
+    }
+}
+
+/// Header parsing for `bridge/mirror-transcript.json` from a fixed prefix of raw bytes.
+///
+/// Why it exists: `MirrorPage.sessionOfTranscript()` reads the first 512 bytes of the transcript
+/// file to check `sessionId` without loading hundreds of kilobytes. A multi-byte UTF-8 character
+/// (such as Japanese text or `✓`) straddling byte 512 makes `String(data:encoding: .utf8)` return
+/// `nil`, which silently hides the Mirror web view. Decoding lossily (`String(decoding:as:)`) keeps
+/// the ASCII `sessionId` prefix intact regardless of where the 512-byte slice cuts.
+enum MirrorTranscriptHeader {
+    /// Extract `"sessionId":"..."` from the leading byte prefix of `mirror-transcript.json`.
+    static func sessionId(from prefix: Data) -> String? {
+        let head = String(decoding: prefix, as: UTF8.self)
+        guard let match = head.range(of: #""sessionId":"[^"]+""#, options: .regularExpression) else { return nil }
+        return String(head[match].dropFirst(13).dropLast())
+    }
+}
+
 /// What the session is doing, as the bar shows it at its trailing end.
 ///
 /// Here, with Foundation only, so the unit tests can replay a sequence of states through
@@ -87,6 +152,14 @@ enum ActingTiming {
     static let words = "Claude using Mac"
     /// The words of the preparing label, which runs the same way between two stretches of a walkthrough.
     static let preparingWords = "Claude preparing"
+    /// Acting plate words for the given agent label (e.g. `"Antigravity using Mac"`).
+    static func words(for agentLabel: String) -> String { "\(agentLabel) using Mac" }
+    /// Preparing plate words for the given agent label (e.g. `"Antigravity preparing"`).
+    static func preparingWords(for agentLabel: String) -> String { "\(agentLabel) preparing" }
+    /// VoiceOver label for the acting plate.
+    static func spokenActingName(for agentLabel: String) -> String { "状態：\(agentLabel) が Mac を操作中" }
+    /// VoiceOver label for the preparing plate.
+    static func spokenPreparingName(for agentLabel: String) -> String { "状態：\(agentLabel) が次の操作を準備中" }
     /// Seconds from the start of one pass of the band to the start of the next.
     static let period = 2.2
     /// Seconds the band takes to cross the label; nothing is lit for the rest of the period.
@@ -184,6 +257,10 @@ enum ActingRule {
     static let takesLine = "Claude が Mac を操作します"
     /// What VoiceOver hears when the agent gives the Mac back.
     static let givesBackLine = "Claude の操作が終わりました"
+    /// What VoiceOver hears when `agentLabel` takes the Mac.
+    static func takesLine(for agentLabel: String) -> String { "\(agentLabel) が Mac を操作します" }
+    /// What VoiceOver hears when `agentLabel` gives the Mac back.
+    static func givesBackLine(for agentLabel: String) -> String { "\(agentLabel) の操作が終わりました" }
     /// Points kept clear on either side of the display notch (the status line's hole uses it too).
     static let notchMargin = 10.0
 
@@ -275,15 +352,17 @@ enum ActingRule {
     /// ActingRule.spokenLine(before: false, after: true, modeLine: "Safari を開きます")
     /// // "Claude が Mac を操作します。Safari を開きます"
     /// ```
-    static func spokenLine(before: Bool, after: Bool, modeLine: String?) -> String? {
+    static func spokenLine(before: Bool, after: Bool, modeLine: String?, agent: String = AgentIdentity.defaultLabel) -> String? {
         let takes = !before && after
+        let takesText = takesLine(for: agent)
+        let givesBackText = givesBackLine(for: agent)
         // The mode did not change: only a change of hands is said
         guard let modeLine else {
-            if takes { return takesLine }
-            return before && !after ? givesBackLine : nil
+            if takes { return takesText }
+            return before && !after ? givesBackText : nil
         }
         // The mode changed and the agent takes the Mac: the takeover first, then the mode's line
-        if takes { return modeLine.isEmpty ? takesLine : takesLine + "。" + modeLine }
+        if takes { return modeLine.isEmpty ? takesText : takesText + "。" + modeLine }
         // The mode changed otherwise: its own line says what happened
         return modeLine.isEmpty ? nil : modeLine
     }

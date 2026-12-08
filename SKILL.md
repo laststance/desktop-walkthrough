@@ -11,7 +11,7 @@ argument-hint: "[task, tutorial URL or app to demonstrate | clear]"
 
 The user watches the screen, not the chat. Every action is visible, announced before it happens, and checked after. GUI primitives come from the `agent-desktop` skill (load it and its platform guide first); this skill adds the HUD, the safety checks and the rhythm.
 
-`DW=~/.claude/skills/desktop-walkthrough/scripts/dw` (run `$DW` with no arguments for the command list). macOS only. State lives in `~/.local/state/desktop-walkthrough/` and survives a reboot.
+Resolve `DW` once (Claude Code or Antigravity): `for p in ~/.gemini/config/plugins/desktop-walkthrough/scripts/dw ~/.agents/skills/desktop-walkthrough/scripts/dw ~/.claude/skills/desktop-walkthrough/scripts/dw; do [ -x "$p" ] && { DW="$p"; break; }; done` (run `$DW` with no arguments for commands). macOS only. State lives in `~/.local/state/desktop-walkthrough/` and survives a reboot. On Antigravity, read `AskUserQuestion` as `ask_question`, `Bash` as `run_command`, and see `references/antigravity.md`.
 
 Argument `clear`: run `$DW clear` (closes the HUD, the agent-desktop session and the idle terminals it opened), report what it printed, and stop.
 
@@ -29,33 +29,22 @@ Each surface has one job. Put each thing on the surface that fits it.
 | Prompt card | a question, its two answers and feedback buttons | `$DW ask`, `$DW wait-user` | answer, give feedback, park it at a screen edge, send it behind the explainer with a click in the explainer, show or hide it and call it to another desktop with the hand button |
 | Delivery line | that a press is on its way, then that it arrived | nothing: your first action after a press completes it | |
 | Key display | the keys you send, large at the bottom-left corner of the screen for a few seconds (⌘V, ⇧↓ ×3) | `$DW press`; `$DW keycast` for a key sent another way | switch it off in the settings |
-| Mirror | the conversation, drawn the way Claude Code's terminal draws it, with its input box | nothing: the bridge fills it | write to you; Esc in the empty box stops your turn |
+| Mirror | the conversation with its input box (Claude Code TUI redraw, or Antigravity step transcript) | nothing: the bridge fills it | write to you; Esc in the empty box stops your turn |
 
-**Which desktop a surface is on.** Only the status bar and the screen border show on every desktop (Space). Every other surface stays on the desktop where it was shown, so the desktops the user moves to meanwhile stay clear of the walkthrough. A new page or note appears on the desktop the user is looking at when the command runs, and the book and chat buttons on the bar bring their surface (explainer, mirror) to the current desktop. The prompt card goes where the open note or page is and shows only there. The hand button on the bar is lit while the card is before the user, like the book and chat buttons; it carries a dot instead while the question waits out of sight (on another desktop, behind the explainer, or put away with the button), and pressing it then calls the card. A question asked while no note or page is open appears where the user is looking. So show a page or note in the same call as `$DW front <window> &&`: it lands on the app's desktop, beside what it explains, and its question follows it.
+**Spaces & visibility.** Only the status bar and screen border show on every Space; other surfaces stay on the Space where they opened. Book/chat bar buttons summon explainer/mirror here. The prompt card follows the open note or page (or current Space if none); the hand button lights while the card is visible and shows a dot while it waits out of sight (another Space, behind the explainer, or put away). Chain `$DW front <window> &&` with `$DW explain` / `$DW note` so they land on the app's Space.
 
-**Whose turn the Mac is.** While a `dw` command narrates or acts, the end of the bar reads `Claude using Mac` beside the red stop button and a glowing blue border surrounds the screen: the Mac is yours and the user keeps their hands off. In every other state the end of the bar is a label and the Mac is the user's, who will read mail or answer messages meanwhile: `Claude preparing` (other work after a `dw` action in this turn, once the six seconds below have passed: you prepare the next stretch), 待機中 (the turn ended, or a foreground `$DW ask` / `$DW wait-user` blocks), スキル更新中 (a tool call works on this skill's files), その他作業中 (anything else). The state follows your tool calls and holds for six seconds past your last action; a wait or a stop ends the `Claude preparing` stretch. So:
+**Whose turn the Mac is.** While `dw` narrates or acts, the bar shows `<Agent> using Mac` (`Claude` or `Antigravity`) beside the stop button and a blue screen border: the Mac is yours. Otherwise the Mac is the user's: `<Agent> preparing` (other work >6 s after a `dw` action in the same turn), 待機中 (turn ended or foreground `$DW ask`/`$DW wait-user`), スキル更新中 (editing this skill), その他作業中 (other work). Acting holds 6 s past the last action; a wait or stop ends preparing. Keep walkthrough actions, skill edits and checks in separate tool calls; act in tight stretches; after any user turn, begin with `$DW say` then `$DW front <window>` (if `dw press`/`dw click-xy` refuses focus twice, ask on the HUD).
 
-- Keep walkthrough actions, skill edits and other checks in separate tool calls: each is shown as what it is.
-- Perform in tight stretches: announce, act, check, with the thinking done before the stretch starts.
-- After any stretch that was the user's, assume they are in another app. Begin with `$DW say` (the border comes up), then bring the window forward with `$DW front <window>` as an announced step. A `dw press` or `dw click-xy` that refuses because focus is elsewhere means the user took the Mac back: bring the window forward once more, and if that is refused too, ask on the HUD.
+**Reading marks.** Each block has a 読んだ ▼ button and notes have 理解した (HUD plays sounds, updates `✓ 4/9`, shows achievements and clear banners). Read `$DW explain --progress` (and `wait-user`'s `📖 page N: x/y` line) before asking what was read or when 質問・中断 arrives; never require marks to proceed.
 
-**How far the reader is.** Every block of a page (a paragraph, a list, a table, a code block, a diagram) has a mark, and a frame rests on the block being read: its button 読んだ ▼ marks the block and moves the frame on. A note has 理解した, which puts the note away. The HUD answers by itself: a sound, the count in the explainer's header (✓ 4/9), an achievement under the bar at a milestone, and, when the user presses the first answer of a `wait-user`, a banner across the page it was about (a smaller one across a note). What you get from it:
-
-- `$DW explain --progress` lists what was marked on every page, the notes understood and the achievements. The line `wait-user` prints on the first answer carries the count of the page on screen (`📖 page 13: 7/9 blocks marked as read`).
-- Read that before asking whether something was read, and when 質問・中断 arrives: the frame tells which block the question is about.
-- Marking is the reader's choice: a page nobody marked may well have been read. Never make a mark a condition for going on.
-- A mark is worth what its block is: one point per paragraph, so that 読んだ means one thing.
-
-Stop (the red button, or Control-Option-Command-Period), the mirror, its input box and closing the HUD belong to the user. A HUD the user closed stays closed: `say` and `ad` reopen one that vanished for another reason (the agent restarted under the same session), and print a note when the user quit it; then say in chat that it is closed.
-
-Hiding belongs to the user too: a shortcut (right Command and right Option pressed together and let go, or the keys they recorded in the settings) takes every surface off the screen and brings it back. A hidden HUD keeps running and every `dw` command works; `dw explain`, `dw note`, `dw ask` and `dw wait-user` print a note when what they show is out of sight. Leave it hidden, and say in the chat what is waiting when it cannot wait.
+Stop (red button or ⌃⌥⌘.), mirror, input box, closing, and hiding (right ⌘+⌥ or configured shortcut) belong to the user. A user-closed HUD stays closed (say in chat); a hidden HUD keeps running and `dw` notes when output is out of sight — leave it hidden and mention urgent prompts in chat.
 
 ## Start
 
 1. `$DW doctor`, then fix what it reports before working around it. A broken tool is repaired from its own docs and issue tracker first; a workaround comes only after that fails.
 2. Ask in the chat with AskUserQuestion whether this walkthrough needs explainer pages, before anything appears on the HUD. Two answers: **with pages** (pages and notes carry the reasoning; for something to understand, such as a codebase, a design or a framework) and **bar only** (narration on the bar; for a one-off procedure, such as installing or setting something up). Mark the one that fits the request as recommended. With bar only, show no pages or notes for the whole run and skip `$DW stage`; the user can ask for pages later. Skip the question on `$DW resume`, and when the request already says which one.
 3. `$DW start --name <name>` launches the HUD, names the walkthrough's record and prints the environment: chat window (never send input there), input method, focused window, bridge state. To take up a paused walkthrough, `$DW resume <name>` instead: see `references/records.md`.
-4. The session bridge (mirror, input box, stop, the state at the end of the bar) is this plugin's hooks module and loads with the plugin. If `$DW start` prints `bridge: not loaded in this session`, ask the user to run `/reload-plugins` (or restart the session) and carry on: the status bar and its settings work without it, the mirror stays empty and stop only acts at the next `dw` call.
+4. The session bridge (mirror, input box, stop, bar state) loads via this plugin's hooks (`hooks/register.ts` on Claude Code, root `hooks.json` on Antigravity). If `$DW start` prints `bridge: not loaded in this session`, ask the user to run `/reload-plugins` (Claude Code) or enable `desktop-walkthrough` in Plugins Manager and start a new conversation (Antigravity), then carry on: the status bar and settings still work, while mirror/inbox/mid-command stop do not.
 5. Discover, never assume: `$DW windows` for window ids (they change on every relaunch), the app's own keymap or menu bar for shortcuts, the tutorial's real text for what to type. Read the screen before asking the user for a fact it already shows (a verified domain, an account name), and move through an app's own navigation instead of guessed URLs.
 6. Put everything the user must watch on one desktop: create new windows there instead of chasing windows on other desktops. When code runs behind a UI step, show both: `$DW layout <editor> <app>`. When the walkthrough teaches why and not only how (a codebase, a design, a framework), `$DW stage <app window>` puts the app on the left, the explainer on the right and the bar in a strip under the app. While the status bar is in Default Layout (under the menu bar: its line ends with `status bar under the menu bar`) it stays there, and the app and the explainer start under it and reach down to the Dock; `$DW layout` starts both windows under it too. That is a first proposal: once the user has arranged things their own way, work with their arrangement.
 7. With pages, put the first page in front of the user within the first minutes (what will happen, in what order, how to steer); credentials, snapshots and helper scripts are prepared while they read. With bar only, start the first step: the bar says what is happening.
@@ -74,14 +63,7 @@ Only when the user chose pages at the start (Start, step 2). Choose by where the
 
 - One page per idea, written for the user's level: what this piece is for, why it is built this way, what would break without it. Put the page up before the action it explains, and `$DW say` which page to read.
 - A diagram for anything with a sequence, a relation or a before/after. `dw explain` reports each diagram that failed to render: fix the source and run it again with `--replace`.
-- **Tie every diagram to the real thing.** Whoever draws a diagram knows which part of the screen and which line of code each box stands for; the reader does not, and a diagram tied to nothing real leaves an impression instead of understanding. Under each diagram show, as far as it exists:
-  - the **real screen**: a screenshot with the same parts outlined and labelled (for a sequence, the recorded run: its log or requests, the lines numbered like the arrows);
-  - the **real code**: a table with a link to the lines (a GitHub permalink at a commit) for every box and every arrow. The reader sees those lines in a code preview by resting the pointer on the link. `$DW explain` lists the links that show no code (`explainer: page 12: 2 of 9 code links show no preview`, each with its reason) and the links that point past the end of their file: fix them before the page is read;
-  - the **same numbers and colours** in the diagram, on the screenshot and in the table. A part that is on the screenshot but not in the diagram is plain grey, without a number.
-
-  Write them so that pointing at a text lights what it names in the diagram and dims the rest: a mark (①, Ⓐ) that starts a node's or participant's label, `[n]` as code for an arrow of `autonumber`, the numbers of a table column headed 図の矢印 or 図の番号, and a recorded log as a ` ```record ` block instead of a picture (`# title {red}`, `## small line`, then one line each: `[2] onSubmit：⑤ … {green}`) are tied by themselves. Any other text is tied by hand, `<span data-part="⑤" data-step="2">…</span>` or `{blue step=4}` at the end of a log line, and `data-nolink` on an element keeps out what only looks like a mark.
-
-  Prepare them before the page is shown; when it takes time, hand the screenshots and the check of each link to subagents while the user reads. Pictures: keep the file in the record's `images/`, copy it to `<state>/explain/images/`, and write `<img src="../images/<file>" alt="…" width="860">` (the HUD reads pictures only under `<state>/explain/`, and the same path works in the Handout). A replaced picture gets a new file name, and what the page shows is checked on the HUD itself.
+- **Tie every diagram to the real thing.** Under each diagram include the real screen (annotated screenshot or ` ```record ` log) and a table of GitHub commit-permalink code links (fix any missing-preview or past-EOF link `$DW explain` reports), with matching numbers and colours. See `references/explainer-markup.md` for hover-link syntax (`①`, `[n]`, `record`, `data-part`, `data-nolink`) and `<state>/explain/images/` embedding rules.
 - `$DW step "<section>"` before the first page of a section: a page is filed under the section that is current when it is written.
 - A mistake found later is corrected in place: `$DW explain <file.md> --page N`.
 - A sentence that only makes sense on the HUD (「右の画面で」) goes in a `<!-- hud-only -->` block, so the record's Handout reads well without it (see Handout).
@@ -123,6 +105,7 @@ The exit status is the answer, of these commands and of every `dw` command that 
 | 3 | the HUD is closed | ask in the chat |
 
 - A wait that may outlast a foreground call runs as a background task whose last command is the wait itself, with nothing after it: the task's exit status is then the answer. Read it in a call that does nothing else, then act.
+- **Antigravity idle HUD messages:** before ending a turn when the user may reply from the HUD Mirror (or click a timed-out prompt card), launch `$DW watch-inbox` as a background `run_command` (`WaitMsBeforeAsync: 500`). When the user submits a HUD message while idle, `watch-inbox` prints it and exits `0`, waking the session via Reactive Wakeup (re-arm before the next idle pause; see `references/antigravity.md`).
 - A press is acknowledged for you: the bar shows it on its way, then that it arrived, and its line completes at your first tool call. Make that first action a quick `$DW say` of what you understood, before any long preparation.
 
 ## Rules for acting
@@ -145,51 +128,41 @@ Every walkthrough is recorded as it runs (`references/records.md`); what you add
 
 ## Handout
 
-A walkthrough with pages can leave a Handout: its pages in the Explainer's order and look, as one HTML file for people who did not watch it. Offer it at Finish when the run had pages, and make one whenever the user asks for something to share (配布物, 資料にして, 同僚に渡したい).
+A walkthrough with pages can leave a self-contained, offline HTML Handout (pages in the Explainer's order and look). Offer it at Finish when pages were shown, or whenever the user asks for something to share (配布物, 資料にして, 同僚に渡したい). Full rules (file safety, asset limits, secret scanning, marker edge cases): `references/handout.md`.
 
 ```bash
-$DW handout                          # the running walkthrough's record, else the last one → <record>/handout.html
-$DW handout <record> --out <path>    # another record (dw records lists them), another file
+$DW handout                          # running record, else last one → <record>/handout.html
+$DW handout <record> --out <path>    # another record (dw records lists them), another path
 ```
 
-It reads the record's pages, checks them, renders them in a WebKit view nobody sees, opens the finished file again under its own security policy to confirm it works, and only then writes it: seconds for a dozen pages, minutes for many pictures (10 at most). Run it as a background command and read its last line, so a long export is never cut off by a tool call's time limit. A Handout it replaces keeps its permissions, group and ACL (a new one gets what any new file in its folder gets), and its Finder tags when they can be copied: a warning says when they could not, and the file is then tagged again by hand, and nobody else can read the file while it is written; when dw itself is stopped, the renderer stops too and writes nothing. On a volume without atomic renames (exFAT, some network shares) it writes a new file only. It succeeds with `handout: written <path> (N pages, M diagrams, K warnings)` (exit 0) and a line in the record's journal. The file works alone, offline, in any browser: paging, `#N` links, table of contents, zoom, copying code, printing every page. Send that file; `handbook.md` is the raw text of every page.
+Run as a background command and read its last line (`handout: written <path> (N pages, M diagrams, K warnings)` on exit `0`). Send `handout.html`; `handbook.md` is raw Markdown.
 
-**Audience markers.** A page can hold text for one audience only, between two lines that hold nothing but the marker:
+**Audience markers** (each on its own line at column 0): `<!-- hud-only -->` … `<!-- /hud-only -->` (omitted in Handout) and `<!-- handout-only -->` … `<!-- /handout-only -->` (omitted in HUD). Local images (PNG/JPEG/GIF/WebP/AVIF/SVG, <=20 MB each / 100 MB total) are embedded; all text, metadata, and rendered HTML are secret-scanned; review screenshots manually before sharing.
 
-```markdown
-<!-- hud-only -->
-右の画面で、いま開いたファイルを見てください。
-<!-- /hud-only -->
-<!-- handout-only -->
-この手順は PhpStorm で行いました。
-<!-- /handout-only -->
-```
+**Error codes** (exits `1`, writes nothing, never replaces a non-Handout file; details in `references/handout.md`):
 
-The HUD leaves out handout-only blocks and the Handout leaves out hud-only ones; a marker inside fenced code or a code span (`` `<!-- hud-only -->` ``) is shown as code. Write each marker exactly so, on a line of its own at the left edge: a marker without its partner, or one written another way (`<!--hud-only-->`, capitals, beside text), stops `$DW explain` with its line and changes nothing. A marker the filter cannot see (indented inside a list item, or after a code fence that a list ends inside) stops the export with `HANDOUT_MARKER` instead of showing its block. Wording about the HUD itself in text the Handout shows (「解説パネル」「読んだ ▼」, outside a hud-only block or inside a handout-only one) gives a warning with its line and does not stop the export: move it into a hud-only block or reword it, then export again. A page whose only heading is hud-only is titled 「解説 N」 in the Handout.
-
-**What a Handout carries.** Images (`![…](…)`, `<img>`, and the `<image>` of an inline SVG) are embedded: a local file relative to the record's `pages/`, an absolute path or a `file://` link on this Mac, up to 20 MB each and 100 MB in all, whose bytes are a png, jpeg, gif, webp, avif or svg whatever its name says (a file without an extension too), and that the finished file can decode. Responsive alternatives (`srcset`) are dropped for the embedded image. A video or a sound, and a style that loads a picture or a file (`url(…)`, `image-set(…)`, `@import`), stop the export: a Handout carries pictures only. A link to a file on this Mac is a warning (the colleague cannot open it). What a picture shows is not checked (a token on a screenshot): the summary warns when there are pictures, so look at each one before sharing. A page's own `<style>` is left out, so no page can restyle another; inline `style` attributes stay. Secret shapes are looked for in the pages as written, in every title and section name, in images (an SVG's text as written and decoded, the pictures an SVG carries, a picture's metadata, XMP decoded and compressed text inflated), and again in each page as rendered (a value spelled with `&amp;` or other escapes; a page's `<template>` is left out). Messages name a page by its number (`page N:LINE`), never by its file name.
-
-**When it stops** it prints a code and where, exits 1, and writes nothing. A file that is not a Handout is never replaced, at either path.
-
-| Code | What stopped it | Fix |
+| Code | Cause | Fix |
 | --- | --- | --- |
-| `HANDOUT_EMPTY` | the record has no pages | show pages with `$DW explain` while it records, or name another record |
-| `HANDOUT_RECORD` | its pages changed while they were read, twice; a page could not be read; two files share a page number; a page, `pages/` or `sections.tsv` is a symbolic link (or `sections.tsv` a pipe or folder); a numbered entry in `pages/` is no page file (a link whose file is gone, a folder, a line break in its name); a page a stopped dw left under a hidden name (`pages/.NN.aside.*`, `pages/.N.clearing.*`) | export again once no page is being written; check the page's permissions; keep one file per number in `pages/`; put the page's own file in `pages/`; rename the page left aside back to `pages/NN-title.md` or delete it |
-| `HANDOUT_MARKER` | an audience marker without its partner or written another way, at `page N:LINE` (the page's number, never its file name), or one the page met as HTML (`page N`: indented inside a list item, or after a code fence a list ends inside) | fix the markers in the record's page `pages/NN-*.md`, each on a line of its own at the left edge (and `$DW explain <file> --page N` for the running walkthrough's copy) |
-| `HANDOUT_VENDOR` | a library of the Explainer is missing, changed, or did not load | `$DW doctor`; dw fetches the libraries, so check the network |
-| `HANDOUT_SECRET` | a secret shape at `page N:LINE` (or in a title, a section name, an image's text or metadata, or the page as rendered), named by its shape (never its value) | take the value out of the page or the file (say where it comes from instead, such as `op://…`; save a picture again without its metadata), then export again |
-| `HANDOUT_DIAGRAM` | a diagram did not render, or nothing was laid out to check | fix the diagram at the line given; when every diagram fails, `$DW doctor` |
-| `HANDOUT_OVERFLOW` | a diagram label lays out larger than the box mermaid made for it | an inline style around a diagram that changes its text is the usual cause: remove it (or shorten the label) |
-| `HANDOUT_IMAGE` | an image could not be embedded: missing, not local (the web, another computer's `file://`), not an image by its bytes, a malformed SVG, an SVG that links a file or carries data that is neither a picture nor a font (or a font whose compressed text cannot be read to check it), over 20 MB (100 MB in all), not a regular file, or cut off so the finished file cannot show it; or the page has a video, a sound, a style that loads a file, or an inline SVG that draws a part with `<use>`, or with an `<feImage>` that loads a file or a `data:` picture | point it at a local png, jpg, gif, webp, avif or svg that exists (relative to the record's `pages/`, absolute, or `file://`), save a broken picture again, embed what an SVG links in it as a picture; show a picture instead of a video or a style's `url(…)`; draw an inline SVG's part in the SVG itself |
-| `HANDOUT_TEMPLATE` | `explainer/page.html` lacks its reading-marks markers | a skill bug: report it with the message |
-| `HANDOUT_VERIFY` | the finished file, opened under its own policy, lost diagram labels or its controls did not run | a skill bug: report it with the message; nothing was published |
-| `HANDOUT_RENDERER` | the renderer could not run, took too long (30 s for a page, 10 min in all) or crashed | read the log it names and run `$DW doctor`; a page that never finishes can be tried with `$DW explain` |
-| `HANDOUT_OUT_EXISTS` | the output is a folder, a symbolic link or not a regular file (a pipe), holds a file that does not start as a Handout, or cannot be written | choose another `--out` (name the file itself, not a link to it) |
+| `HANDOUT_EMPTY` | record has no pages | show pages with `$DW explain`, or name another record |
+| `HANDOUT_RECORD` | concurrent change, unreadable/duplicate page, symlink/pipe/folder, or hidden `.NN.aside.*` | re-run when idle; keep one plain file per number under `pages/` |
+| `HANDOUT_MARKER` | mismatched, malformed, or list-nested audience marker (`page N:LINE`) | place markers on their own lines at column 0 and refresh with `--page N` |
+| `HANDOUT_VENDOR` | Explainer library missing, changed, or failed to load | run `$DW doctor` and check network |
+| `HANDOUT_SECRET` | secret shape in source, title, section, image/metadata, or rendered HTML | remove literal value (use `op://…` or strip metadata) and re-export |
+| `HANDOUT_DIAGRAM` | diagram failed to render or lay out | fix Mermaid at reported line (`$DW doctor` if all fail) |
+| `HANDOUT_OVERFLOW` | diagram label overflows its Mermaid box | remove inline text-sizing style or shorten label |
+| `HANDOUT_IMAGE` | missing/remote/invalid/oversized image, media, CSS `url()`, or `<use>`/`<feImage>` | use valid local PNG/JPG/GIF/WebP/AVIF/SVG under limits |
+| `HANDOUT_TEMPLATE` | `explainer/page.html` missing reading-marks markers | skill bug: report with message |
+| `HANDOUT_VERIFY` | finished Handout lost diagram labels or controls under CSP | skill bug: report with message |
+| `HANDOUT_RENDERER` | renderer failed, timed out (30 s/page, 10 min total), or crashed | read log, run `$DW doctor`, test page with `$DW explain` |
+| `HANDOUT_OUT_EXISTS` | `--out` is a dir/symlink/pipe, non-Handout file, or unwritable | choose another regular file path for `--out` |
 
 ## References
 
-- `references/records.md`: what a record holds and who writes each part, and the procedures to **resume** a paused walkthrough and to **repeat** a recorded one. Read it before either, and before writing a record's README for the first time.
-- `references/this-mac.md`: facts about this one machine (the user's PhpStorm keymap and how to drive it, screen, shell, how the user arranges a walkthrough). Read it before the first GUI action; add what you learn.
-- `references/pitfalls.md`: failures seen in real runs, their causes and the rule each one produced, plus per-app notes (agent-desktop, JetBrains IDEs, Chrome, Terminal, macOS). Read it before the first GUI action in an app you have not driven in this session.
-- `~/.config/desktop-walkthrough/notes.md`: private notes about the user's own projects (how their local services are wired, what a walkthrough there needs). It is outside the repository on purpose: facts about someone's work go there, not into the files above. Read it when a walkthrough touches one of those projects; add what you learn.
-- `references/developing.md`: how to change the HUD, the bridge or `dw` itself and try the change without disturbing the walkthrough on screen. Read it before editing anything under `hud/`, `hooks/`, `explainer/` or `scripts/`.
+- `references/antigravity.md`: Antigravity plugin install, hook bridge, `dw watch-inbox` wakeup flow, and known differences from Claude Code.
+- `references/explainer-markup.md`: diagram-to-code tying, hover-link syntax (`①`, `[n]`, `record`, `data-part`), and image path rules.
+- `references/handout.md`: full `dw handout` contract, marker rules, asset/secret rules, and error recovery details.
+- `references/records.md`: record layout, **resume** and **repeat** procedures. Read before either or before writing a record's README.
+- `references/this-mac.md`: machine-specific facts (PhpStorm keymap, screen, shell, layout). Read before the first GUI action; add what you learn.
+- `references/pitfalls.md`: real-run failure modes and per-app rules (agent-desktop, JetBrains IDEs, Chrome, Terminal, macOS). Read before driving an app for the first time in a session.
+- `~/.config/desktop-walkthrough/notes.md`: private project notes (outside repo). Read when a walkthrough touches those projects; add what you learn.
+- `references/developing.md`: editing and testing the HUD, bridge, or `dw` on a scratch instance. Read before editing `hud/`, `hooks/`, `packages/`, `explainer/`, or `scripts/`.

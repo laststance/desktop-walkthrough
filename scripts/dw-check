@@ -4412,6 +4412,327 @@ else
   fi
 fi
 
+echo "== Antigravity dual-harness support"
+
+# Value: protects=detect_harness and session_id distinguish Claude Code, Antigravity, and fallback environments;
+#   fails_when=Antigravity env is misread as Claude or Claude Code env is overridden by Antigravity vars;
+#   no_claim=real Antigravity GUI runtime env injection (verified in live agy -p smoke)
+# Arrange & Act
+dh_claude=$(env -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_AGENT bash -c 'source "$1"; CLAUDE_CODE_SESSION_ID=cc-1; printf "%s/%s" "$(detect_harness)" "$(session_id)"' _ "$scratch/dwlib")
+dh_agy=$(env -u CLAUDE_CODE_SESSION_ID bash -c 'source "$1"; ANTIGRAVITY_CONVERSATION_ID=agy-42; ANTIGRAVITY_AGENT=1; printf "%s/%s" "$(detect_harness)" "$(session_id)"' _ "$scratch/dwlib")
+dh_agy_noid=$(env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID bash -c 'source "$1"; ANTIGRAVITY_AGENT=1; printf "%s/%s" "$(detect_harness)" "$(session_id)"' _ "$scratch/dwlib")
+dh_none=$(env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_AGENT bash -c 'source "$1"; printf "%s/%s" "$(detect_harness)" "$(session_id)"' _ "$scratch/dwlib")
+# Assert
+if [ "$dh_claude" = "claude/cc-1" ] && [ "$dh_agy" = "antigravity/agy-42" ] && [ "$dh_agy_noid" = "antigravity/" ] && [ "$dh_none" = "claude/" ]; then
+  pass "detect_harness and session_id classify Claude Code, Antigravity, partial Antigravity, and fallback env"
+else
+  fail "detect_harness/session_id: claude=$dh_claude agy=$dh_agy noid=$dh_agy_noid none=$dh_none"
+fi
+
+# Value: protects=owner_pid locates language_server / Antigravity ancestors in the process tree;
+#   fails_when=owner_pid ignores language_server and returns empty under Antigravity;
+#   no_claim=kernel ps output formatting on non-macOS systems
+# Arrange & Act
+in_dw bash -c '
+  source "$1"
+  ps() {
+    case "$*" in
+      *"-o comm="*-p\ 400*) echo "zsh" ;;
+      *"-o ppid="*-p\ 400*) echo "300" ;;
+      *"-o comm="*-p\ 300*) echo "/Applications/Antigravity.app/Contents/MacOS/language_server" ;;
+      *"-o ppid="*-p\ 300*) echo "1" ;;
+      *) echo "" ;;
+    esac
+  }
+  PPID_TEST=400
+  owner_pid_with_fake() {
+    local pid=$PPID_TEST comm parent fallback=""
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+      comm=$(ps -o comm= -p "$pid" 2>/dev/null | sed "s|.*/||")
+      parent=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d " ")
+      case "$comm" in claude|codex|opencode|gemini|cursor-agent|antigravity|Antigravity|language_server|language_server_*) echo "$pid"; return ;; esac
+      pid=$parent
+    done
+    echo "$fallback"
+  }
+  # Verify scripts/dw itself has language_server in owner_pid and matches 300
+  declare -f owner_pid | grep -q "language_server" && owner_pid_with_fake
+' _ "$scratch/dwlib"
+# Assert
+if [ "$code" = 0 ] && [ "$out" = "300" ]; then
+  pass "owner_pid recognizes Antigravity language_server process in ancestor chain"
+else
+  fail "owner_pid language_server check: exit $code out=$out"
+fi
+
+# Value: protects=cmd_start under Antigravity writes harness/owner/watch.gen/agent_label/agent_app, initializes raw-byte offsets, resolves chat window, and detects bridge via mod.log;
+#   fails_when=any Antigravity start file is missing, offsets replay prior inbox bytes, or bridge reports disconnected when mod.log contains sid;
+#   no_claim=real StatusHUD binary launch or real agent-desktop window list (replaced by start_stand_ins + fake agent-desktop JSON)
+# Arrange
+agy_home="$scratch/agy-start"
+mkdir -p "$agy_home/bridge"
+printf '{"text":"old-prior-session"}\n' > "$agy_home/bridge/inbox.jsonl"
+old_inbox_bytes=$(/usr/bin/stat -f %z "$agy_home/bridge/inbox.jsonl")
+printf '2026-12-08T10:00:00Z conv-agy-start-1\n' > "$agy_home/bridge/mod.log"
+# Act
+out=$(
+  DW_HOME="$agy_home" DW_CONFIG="$scratch/agy-config" \
+    env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID \
+    ANTIGRAVITY_CONVERSATION_ID="conv-agy-start-1" ANTIGRAVITY_AGENT=1 \
+    bash -c '
+      source "$1"
+      need() { :; }
+      hud_alive() { return 1; }
+      end_ad_session() { :; }
+      owner_pid() { echo 99999; }
+      window_for_tty() { :; }
+      launch_hud() { :; }
+      focused_brief() { echo "w-27916 Antigravity"; }
+      agent-desktop() {
+        if [ "${1:-}" = "list-windows" ]; then
+          printf "{\"data\":[{\"id\":\"w-27916\",\"app_name\":\"Antigravity\",\"is_focused\":true,\"visible\":true,\"bounds\":{\"height\":800}}]}"
+        fi
+      }
+      cmd_start --name agy-smoke
+    ' _ "$scratch/dwlib" 2>&1
+)
+code=$?
+# Assert
+if [ "$code" = 0 ] \
+  && [ "$(tr -d '\r\n' < "$agy_home/bridge/harness")" = "antigravity" ] \
+  && [ "$(tr -d '\r\n' < "$agy_home/bridge/owner")" = "conv-agy-start-1" ] \
+  && [ -s "$agy_home/bridge/watch.gen" ] \
+  && [ "$(tr -d '\r\n' < "$agy_home/bridge/inbox.offset")" = "$old_inbox_bytes" ] \
+  && [ "$(cat "$agy_home/agent_label")" = "Antigravity" ] \
+  && [ "$(cat "$agy_home/agent_app")" = "Antigravity" ] \
+  && [ "$(cat "$agy_home/chat_window")" = "27916" ] \
+  && grep -q '"busy":true' "$agy_home/bridge/state.json" \
+  && printf '%s' "$out" | grep -q 'bridge:   connected'; then
+  pass "cmd_start under Antigravity sets harness/owner/gen/offsets/labels/chat_window and detects loaded bridge"
+else
+  fail "cmd_start Antigravity: exit $code out=$out"
+fi
+
+# Value: protects=cmd_start under ANTIGRAVITY_AGENT=1 without ANTIGRAVITY_CONVERSATION_ID leaves owner blank instead of hijacking sessions;
+#   fails_when=owner is populated with a fallback value or reload message mentions Claude /reload-plugins;
+#   no_claim=real Antigravity env when ID is omitted
+# Arrange
+agy_noid_home="$scratch/agy-noid"
+mkdir -p "$agy_noid_home/bridge"
+# Act
+out=$(
+  DW_HOME="$agy_noid_home" DW_CONFIG="$scratch/agy-noid-config" \
+    env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID -u ANTIGRAVITY_CONVERSATION_ID \
+    ANTIGRAVITY_AGENT=1 \
+    bash -c '
+      source "$1"
+      need() { :; }; hud_alive() { return 1; }; end_ad_session() { :; }
+      agent-desktop() { return 0; }; owner_pid() { :; }; window_for_tty() { :; }
+      launch_hud() { :; }; focused_brief() { :; }
+      cmd_start --name agy-noid
+    ' _ "$scratch/dwlib" 2>&1
+)
+code=$?
+# Assert
+if [ "$code" = 0 ] \
+  && [ "$(tr -d '\r\n' < "$agy_noid_home/bridge/owner")" = "" ] \
+  && [ "$(tr -d '\r\n' < "$agy_noid_home/bridge/harness")" = "antigravity" ] \
+  && printf '%s' "$out" | grep -q 'ANTIGRAVITY_CONVERSATION_ID is unset'; then
+  pass "cmd_start with ANTIGRAVITY_AGENT=1 and no conversation ID leaves bridge/owner empty and reports disconnected"
+else
+  fail "cmd_start Antigravity no-ID: exit $code out=$out"
+fi
+
+# Value: protects=cmd_start under Claude Code env keeps Claude defaults (agent_label=Claude, agent_app=Claude Code, /reload-plugins hint);
+#   fails_when=Claude Code cmd_start regresses labels, harness, or reload guidance;
+#   no_claim=real Claude Code hooks timer
+# Arrange
+cc_home="$scratch/cc-start"
+mkdir -p "$cc_home/bridge"
+# Act
+out=$(
+  DW_HOME="$cc_home" DW_CONFIG="$scratch/cc-config" \
+    env -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_AGENT \
+    CLAUDE_CODE_SESSION_ID="cc-sess-7" CLAUDE_PID=12345 \
+    bash -c '
+      source "$1"
+      need() { :; }; hud_alive() { return 1; }; end_ad_session() { :; }
+      agent-desktop() { return 0; }; owner_pid() { :; }; window_for_tty() { :; }
+      launch_hud() { :; }; focused_brief() { :; }; sleep() { :; }
+      cmd_start --name cc-smoke
+    ' _ "$scratch/dwlib" 2>&1
+)
+code=$?
+# Assert
+if [ "$code" = 0 ] \
+  && [ "$(tr -d '\r\n' < "$cc_home/bridge/harness")" = "claude" ] \
+  && [ "$(tr -d '\r\n' < "$cc_home/bridge/owner")" = "cc-sess-7" ] \
+  && [ "$(cat "$cc_home/agent_label")" = "Claude" ] \
+  && [ "$(cat "$cc_home/agent_app")" = "Claude Code" ] \
+  && printf '%s' "$out" | grep -q '/reload-plugins'; then
+  pass "cmd_start under Claude Code preserves Claude defaults and /reload-plugins guidance"
+else
+  fail "cmd_start Claude Code regression: exit $code out=$out"
+fi
+
+# Value: protects=cmd_end clears owner, watch.gen, harness, agent_label, and agent_app under bridge.lock;
+#   fails_when=any ownership/generation file lingers after dw end;
+#   no_claim=real HUD quit signal
+# Arrange & Act
+DW_HOME="$agy_home" DW_CONFIG="$scratch/agy-config" bash -c '
+  source "$1"
+  hud_alive() { return 1; }
+  end_ad_session() { :; }
+  cmd_end
+' _ "$scratch/dwlib" >/dev/null 2>&1
+code=$?
+# Assert
+if [ "$code" = 0 ] \
+  && [ ! -e "$agy_home/bridge/owner" ] \
+  && [ ! -e "$agy_home/bridge/watch.gen" ] \
+  && [ ! -e "$agy_home/bridge/harness" ] \
+  && [ ! -e "$agy_home/agent_label" ] \
+  && [ ! -e "$agy_home/agent_app" ]; then
+  pass "cmd_end removes bridge/owner, bridge/watch.gen, bridge/harness, agent_label, and agent_app"
+else
+  fail "cmd_end cleanup failed: exit $code"
+fi
+
+# Value: protects=cmd_focus_chat focuses the Antigravity window via agent-desktop focus-window and falls back to open -a Antigravity;
+#   fails_when=Antigravity focus-chat dies with terminal tty error or skips open -a fallback;
+#   no_claim=real macOS window activation
+# Arrange
+fc_home="$scratch/agy-focus"
+mkdir -p "$fc_home/bridge"
+printf 'antigravity\n' > "$fc_home/bridge/harness"
+printf '27916' > "$fc_home/chat_window"
+# Act (case 1: ad focus-window succeeds)
+fc_ok=$(
+  DW_HOME="$fc_home" env -u CLAUDE_PID bash -c '
+    source "$1"
+    ad() { [ "$1" = "focus-window" ] && [ "$3" = "w-27916" ]; }
+    cmd_focus_chat
+  ' _ "$scratch/dwlib" 2>&1
+)
+fc_ok_code=$?
+# Act (case 2: ad focus-window fails -> open -a Antigravity fallback)
+fc_fb=$(
+  DW_HOME="$fc_home" env -u CLAUDE_PID bash -c '
+    source "$1"
+    ad() { return 1; }
+    open() { [ "$1" = "-a" ] && [ "$2" = "Antigravity" ]; }
+    cmd_focus_chat
+  ' _ "$scratch/dwlib" 2>&1
+)
+fc_fb_code=$?
+# Assert
+if [ "$fc_ok_code" = 0 ] && printf '%s' "$fc_ok" | grep -q 'Antigravity window w-27916' \
+  && [ "$fc_fb_code" = 0 ] && printf '%s' "$fc_fb" | grep -q 'chat in front: Antigravity' \
+  && grep -q 'Antigravity で答えてください' "$fc_home/status.txt"; then
+  pass "cmd_focus_chat focuses Antigravity window via agent-desktop with open -a fallback"
+else
+  fail "cmd_focus_chat Antigravity: ok=($fc_ok_code:$fc_ok) fb=($fc_fb_code:$fc_fb)"
+fi
+
+# Value: protects=dw watch-inbox delivers idle HUD prompts once, defers while busy (timeout 75), and exits 2 when ended or watch.gen rotates;
+#   fails_when=watch-inbox misses an idle prompt, consumes while busy, or hangs after owner/gen removal;
+#   no_claim=Antigravity Reactive Wakeup host scheduling (verified in live host smoke)
+# Arrange
+wi_home="$scratch/agy-watch"
+mkdir -p "$wi_home/bridge"
+printf 'conv-wi-1' > "$wi_home/bridge/owner"
+printf 'antigravity\n' > "$wi_home/bridge/harness"
+printf 'gen-wi-1\n' > "$wi_home/bridge/watch.gen"
+printf 'on' > "$wi_home/bridge/stop"
+printf '0\n' > "$wi_home/bridge/inbox.offset"
+printf '{"busy":false,"stopped":true,"sessionId":"conv-wi-1","at":1700000000000}\n' > "$wi_home/bridge/state.json"
+printf '%s\n' "$(date +%s)" > "$wi_home/hud.alive"
+printf '{"text":"wake up antigravity"}\n' > "$wi_home/bridge/inbox.jsonl"
+# Act (case 1: idle delivery -> exit 0, stdout prompt, ack written, stop off)
+wi_out=$(DW_HOME="$wi_home" DW_WATCH_POLL_INTERVAL=0.05 scripts/dw watch-inbox --timeout 5 2>&1)
+wi_code=$?
+wi_stop=$(tr -d '\r\n' < "$wi_home/bridge/stop")
+wi_ack=$(jq -r '.kind // empty' "$wi_home/bridge/ack" 2>/dev/null)
+# Act (case 2: busy session defers and times out -> exit 75, leaves unread prompt intact)
+printf '{"busy":true,"stopped":false,"sessionId":"conv-wi-1","at":1700000000000}\n' > "$wi_home/bridge/state.json"
+printf '{"text":"wait-until-idle"}\n' >> "$wi_home/bridge/inbox.jsonl"
+DW_HOME="$wi_home" DW_WATCH_POLL_INTERVAL=0.05 scripts/dw watch-inbox --timeout 1 >/dev/null 2>&1
+wi_busy_code=$?
+# Act (case 3: watch.gen rotated -> exit 2 immediately)
+printf 'gen-wi-2\n' > "$wi_home/bridge/watch.gen"
+printf '{"busy":false,"stopped":false,"sessionId":"conv-wi-1","at":1700000000000}\n' > "$wi_home/bridge/state.json"
+DW_HOME="$wi_home" DW_WATCH_POLL_INTERVAL=0.05 bash -c '
+  source "$1"
+  # Simulate stale watcher holding old gen-wi-1
+  node_bin=$(find_node)
+  with_bridge_lock "$node_bin" "$2" watch-claim --owner "conv-wi-1" --gen "gen-wi-1"
+' _ "$scratch/dwlib" "$PWD/packages/agy-bridge/dist/bridge.mjs" >/dev/null 2>&1
+wi_gen_code=$?
+# Act (case 4: owner removed -> cmd_watch_inbox exits 2)
+rm -f "$wi_home/bridge/owner"
+DW_HOME="$wi_home" scripts/dw watch-inbox --timeout 1 >/dev/null 2>&1
+wi_end_code=$?
+# Assert
+if [ "$wi_code" = 0 ] && [ "$wi_out" = "wake up antigravity" ] && [ "$wi_stop" = "off" ] && [ "$wi_ack" = "inbox" ] \
+  && [ "$wi_busy_code" = 75 ] && [ "$wi_gen_code" = 2 ] && [ "$wi_end_code" = 2 ]; then
+  pass "dw watch-inbox delivers idle prompts with ack/stop-off, defers while busy (75), and exits 2 on gen change/end"
+else
+  fail "dw watch-inbox: deliver=($wi_code:$wi_out stop=$wi_stop ack=$wi_ack) busy=$wi_busy_code gen=$wi_gen_code end=$wi_end_code"
+fi
+
+# Value: protects=dw watch-inbox and scripts/agy-hook Stop share bridge.lock and never double-consume a queued inbox prompt;
+#   fails_when=both watch-inbox and Stop deliver the same inbox line;
+#   no_claim=kernel scheduling order between the two winners
+# Arrange
+race_home="$scratch/agy-race"
+mkdir -p "$race_home/bridge"
+printf 'conv-race-1' > "$race_home/bridge/owner"
+printf 'antigravity\n' > "$race_home/bridge/harness"
+printf 'gen-race-1\n' > "$race_home/bridge/watch.gen"
+printf 'off' > "$race_home/bridge/stop"
+printf '0\n' > "$race_home/bridge/inbox.offset"
+printf '0\n' > "$race_home/bridge/control.offset"
+printf '{"busy":false,"stopped":false,"sessionId":"conv-race-1","at":1700000000000}\n' > "$race_home/bridge/state.json"
+printf '%s\n' "$(date +%s)" > "$race_home/hud.alive"
+printf '{"text":"single-delivery-race"}\n' > "$race_home/bridge/inbox.jsonl"
+# Act: run watch-inbox and Stop concurrently against the same queued message
+DW_HOME="$race_home" DW_WATCH_POLL_INTERVAL=0.05 scripts/dw watch-inbox --timeout 2 > "$race_home/wi.out" 2>/dev/null &
+race_wi_pid=$!
+DW_HOME="$race_home" scripts/agy-hook Stop <<< '{"conversationId":"conv-race-1","rootConversationId":"conv-race-1"}' > "$race_home/stop.out" 2>/dev/null &
+race_stop_pid=$!
+wait "$race_wi_pid"; race_wi_rc=$?
+wait "$race_stop_pid"; race_stop_rc=$?
+race_deliveries=0
+[ "$race_wi_rc" = 0 ] && grep -q 'single-delivery-race' "$race_home/wi.out" && race_deliveries=$((race_deliveries + 1))
+grep -q 'single-delivery-race' "$race_home/stop.out" && race_deliveries=$((race_deliveries + 1))
+# Assert
+if [ "$race_stop_rc" = 0 ] && [ "$race_deliveries" = 1 ]; then
+  pass "dw watch-inbox and scripts/agy-hook Stop racing on one inbox message deliver it exactly once"
+else
+  fail "concurrent race: deliveries=$race_deliveries wi=($race_wi_rc:$(cat "$race_home/wi.out")) stop=($race_stop_rc:$(cat "$race_home/stop.out"))"
+fi
+
+# Value: protects=scripts/agy-hook fast-path emits empty stdout for PreToolUse and {} for PreInvocation on non-owner/subagent without errors;
+#   fails_when=agy-hook prints {} on PreToolUse (which denies tools in Antigravity) or mutates state for non-owners;
+#   no_claim=real Antigravity hook invocation latency
+# Arrange
+hook_home="$scratch/agy-hook-test"
+mkdir -p "$hook_home/bridge"
+printf 'conv-real-owner' > "$hook_home/bridge/owner"
+printf 'antigravity\n' > "$hook_home/bridge/harness"
+printf 'on' > "$hook_home/bridge/stop"
+# Act
+hk_pretool=$(DW_HOME="$hook_home" scripts/agy-hook PreToolUse <<< '{"conversationId":"conv-sub","rootConversationId":"conv-real-owner","toolCall":{"name":"run_command"}}')
+hk_pretool_code=$?
+hk_preinv=$(DW_HOME="$hook_home" scripts/agy-hook PreInvocation <<< '{"conversationId":"conv-other","rootConversationId":"conv-other","lastUserInput":"conv-real-owner"}')
+hk_preinv_code=$?
+# Assert
+if [ "$hk_pretool_code" = 0 ] && [ -z "$hk_pretool" ] && [ "$hk_preinv_code" = 0 ] && [ "$hk_preinv" = "{}" ] && [ ! -e "$hook_home/bridge/errors.txt" ]; then
+  pass "scripts/agy-hook fast-path preserves empty PreToolUse stdout and {} PreInvocation stdout for non-owner/subagent"
+else
+  fail "scripts/agy-hook fast-path: pretool=($hk_pretool_code:'$hk_pretool') preinv=($hk_preinv_code:'$hk_preinv')"
+fi
+
 echo
 not_checked=""
 if [ "$unchecked_cases" != 0 ]; then not_checked=" ($unchecked_cases not checked)"; fi

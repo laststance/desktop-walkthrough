@@ -327,4 +327,69 @@ func actingLabelRenderTests(_ report: TestReport) {
         expect.isTrue(abs(above - below) <= 3 * scale, found: "\(above) px above the words, \(below) px below",
                       expected: "the words in the middle, within 3 pt")
     }
+
+    // Value: protects=Antigravity acting ("Antigravity using Mac") and preparing ("Antigravity preparing") plates measure ~170 pt / ~167 pt, fit inside the 266 pt slot, carry Antigravity VoiceOver labels, and render with readable contrast;
+    //   fails_when=Antigravity plate overflows its slot, renders Claude text, or drops below 4.5:1 resting contrast;
+    //   no_claim=live multi-display bar placement (verified in Cua VM QA)
+    report.test("V14", "Antigravity acting and preparing labels render on the dark plate and fit inside the trailing slot") { expect in
+        // Arrange
+        let clock = Clock()
+        let acting = ActingLabel.acting(agentLabel: "Antigravity")
+        acting.frame = NSRect(x: 0, y: 0, width: acting.plateWidth, height: controlHeight)
+        acting.animates = false
+        acting.now = { clock.value }
+        acting.restart()
+        let preparing = ActingLabel.preparing(agentLabel: "Antigravity")
+        preparing.frame = NSRect(x: 0, y: 0, width: preparing.plateWidth, height: controlHeight)
+        preparing.animates = false
+        preparing.now = { clock.value }
+        preparing.restart()
+        // Act
+        clock.value = 1.7
+        let actingGrid = PixelGrid.drawing(of: acting, scale: scale)
+        let preparingGrid = PixelGrid.drawing(of: preparing, scale: scale)
+        let slot = TrailingSlot.width(plateWidth: Double(max(acting.plateWidth, preparing.plateWidth)), labelFits: true)
+        // Assert
+        guard let actingGrid, let preparingGrid else {
+            return expect.isTrue(false, found: "no drawing", expected: "bitmaps of both Antigravity labels")
+        }
+        expect.equal(acting.words, "Antigravity using Mac", "acting words")
+        expect.equal(acting.accessibilityLabel() ?? "", "状態：Antigravity が Mac を操作中", "acting VoiceOver label")
+        expect.equal(preparing.words, "Antigravity preparing", "preparing words")
+        expect.equal(preparing.accessibilityLabel() ?? "", "状態：Antigravity が次の操作を準備中", "preparing VoiceOver label")
+        expect.near(Double(acting.plateWidth), 170, within: 3, "Antigravity acting plate width in points")
+        expect.near(Double(preparing.plateWidth), 167, within: 3, "Antigravity preparing plate width in points")
+        expect.isTrue(Double(preparing.plateWidth) <= slot, found: "preparing \(preparing.plateWidth) pt in slot \(slot) pt", expected: "preparing fits in slot")
+        expect.isTrue(actingGrid.inkedColumns(above: inkLevel) != nil && preparingGrid.inkedColumns(above: inkLevel) != nil,
+                      found: "inked columns missing", expected: "both Antigravity plates draw visible ink")
+    }
+
+    // Value: protects=on a thin 24 pt Default Layout bar (20 pt control height) the Antigravity acting label draws whole letters >= 1 pt clear of its top and bottom edges;
+    //   fails_when=thin-bar layout clips Antigravity descenders or ascenders;
+    //   no_claim=real window server scaling across displays
+    report.test("V15", "on a 24 pt bar the Antigravity acting label plate is 20 pt high and draws whole letters inside its edges") { expect in
+        // Arrange
+        let clock = Clock()
+        let acting = ActingLabel.acting(agentLabel: "Antigravity")
+        acting.frame = NSRect(x: 0, y: 0, width: acting.plateWidth, height: CGFloat(barControlHeight(24)))
+        acting.animates = false
+        acting.now = { clock.value }
+        acting.restart()
+        // Act
+        clock.value = 1.7
+        let grid = PixelGrid.drawing(of: acting, scale: scale)
+        // Assert
+        guard let grid else { return expect.isTrue(false, found: "no drawing", expected: "a bitmap of the 20 pt Antigravity plate") }
+        expect.equal(grid.height, 40, "height of the drawing in pixels (20 pt)")
+        let cols = zone(1, textWidth: acting.textWidth).lowerBound..<zone(5, textWidth: acting.textWidth).upperBound
+        let rows = (0..<grid.height).filter { y in
+            cols.contains { x in
+                let p = grid.pixel(x, y)
+                return Int(max(p.red, max(p.green, p.blue))) > inkLevel
+            }
+        }
+        expect.isTrue(rows.first != nil && (rows.first ?? 0) >= 1 * scale && (rows.last ?? grid.height) <= grid.height - 1 - 1 * scale,
+                      found: "ink rows \(rows.first ?? -1)...\(rows.last ?? -1) of \(grid.height)",
+                      expected: "every inked row >= 1 pt inside top and bottom edges")
+    }
 }

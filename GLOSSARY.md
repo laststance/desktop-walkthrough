@@ -7,7 +7,7 @@ A skill that lets an agent show its work on the user's Mac: it acts in real apps
 ### Runs
 
 **Session**:
-The Claude Code run a walkthrough belongs to. It lives in a terminal; the HUD is its face on the desktop.
+The Claude Code or Antigravity run a walkthrough belongs to. It lives in a terminal or the Antigravity window; the HUD is its face on the desktop.
 _Avoid_: the process, the engine, the real one
 
 **Walkthrough**:
@@ -62,7 +62,7 @@ The words on the Status bar, beside the stop button, that say the agent is opera
 _Avoid_: spinner, shimmer (that is how it is drawn)
 
 **Preparing label**:
-The Acting label's plate with the words `Claude preparing`, between two stretches of a walkthrough: the agent prepares its next step, and the Mac is the user's (no border, no stop button).
+The Acting label's plate with the words `<Agent> preparing` (`Claude preparing` or `Antigravity preparing`), between two stretches of a walkthrough: the agent prepares its next step, and the Mac is the user's (no border, no stop button).
 _Avoid_: spinner, loading
 
 ### Layouts
@@ -99,7 +99,7 @@ _Avoid_: message (every Row is a message of some kind)
 ### Machinery
 
 **Bridge**:
-The part that connects a Session to the HUD: it tells the HUD what the Session shows and hands the user's input to the Session.
+The part that connects a Session to the HUD: it tells the HUD what the Session shows and hands the user's input to the Session (`hooks/register.ts` in Claude Code, `scripts/agy-hook` + `packages/agy-bridge/dist/bridge.mjs` in Antigravity).
 _Avoid_: mod, hooks (those are how it is built)
 
 **Checked release**:
