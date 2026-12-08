@@ -215,11 +215,12 @@ final class PageSelection {
             WKUserScript(source: selectionReportScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
     }
 
-    /// True while Command-C should copy from this page: text is selected, the reader's last click was
-    /// here, and the pointer is on the panel (not on a window lying over it), or the selection still
-    /// owns Command-C after a selection drag let go outside the panel ({@link ownsCopyAfterRelease}).
+    /// True while Command-C should copy from this page: text is selected, the panel is on the active
+    /// desktop, the reader's last click was here, and the pointer is on the panel (not on a window
+    /// lying over it), or the selection still owns Command-C after a selection drag let go outside
+    /// the panel ({@link ownsCopyAfterRelease}).
     var canCopy: Bool {
-        guard isCurrent, !text.isEmpty, panel.isVisible, panel.alphaValue > 0 else { return false }
+        guard isCurrent, !text.isEmpty, panel.isVisible, panel.alphaValue > 0, panel.isOnActiveSpace else { return false }
         // Let go outside the panel moments ago: Command-C still means this selection, wherever the pointer is
         if ownsCopyAfterRelease(releasedAt: releasedAt, now: clock()) { return true }
         return NSWindow.windowNumber(at: pointer(), belowWindowWithWindowNumber: 0) == panel.windowNumber

@@ -1521,3 +1521,164 @@ func codePreviewValuesTests(_ report: TestReport) {
         expect.equal(heightWithValues - heightPlain, 20, "extra 20 pt height at 100% zoom")
     }
 }
+
+/// U185 to U192: edges of selection drag, request ids, lone carriage returns and clipboard replacement (issue 20).
+func codePreviewEdgeTests(_ report: TestReport) {
+    let onParserLink = CGPoint(x: 1180, y: 409)
+
+    // Value: protects=issue 20: a selection drag begun in a pinned preview holds hover off so resting 0.3 s on
+    //   another code link during the drag does not open a new unpinned preview; once released, 0.3 s opens it;
+    //   fails_when=held only blocks hover when an unpinned preview exists, or leaves hover stuck after release;
+    //   no_claim=that CodePreviews.tick sets held from pinned panels too (hud/CodePreview.swift)
+    report.test("U185", "while a drag in a pinned preview is held, resting 1 second on another code link opens no preview; 0.3 seconds after release it opens") { expect in
+        // Arrange: boardLink is pinned and there is no unpinned preview
+        var hover = CodePreviewHover()
+        var duringHold: [CodePreviewStep] = []
+        // Act: 1 s resting on parserLink while held
+        for tick in 0...33 {
+            duringHold.append(hover.step(now: 100.0 + Double(tick) * 0.03, point: onParserLink,
+                                         link: (parserLink, parserAnchor), unpinned: nil, pinned: [boardLink], held: true))
+        }
+        // Release at 101.03, then dwell 0.3 s on parserLink
+        let afterRelease = [
+            hover.step(now: 101.03, point: onParserLink, link: (parserLink, parserAnchor), unpinned: nil, pinned: [boardLink], held: false),
+            hover.step(now: 101.32, point: onParserLink, link: (parserLink, parserAnchor), unpinned: nil, pinned: [boardLink], held: false),
+            hover.step(now: 101.33, point: onParserLink, link: (parserLink, parserAnchor), unpinned: nil, pinned: [boardLink], held: false),
+        ]
+        // Assert
+        expect.equal(duringHold.filter { $0 != .none }, [], "steps while pinned drag is held")
+        expect.equal(afterRelease, [.none, .none, .show(parserLink, anchor: parserAnchor)], "steps after release")
+    }
+
+    // Value: protects=issue 20: a second press elsewhere inside 0.3 s of a lost release does not reset the wait,
+    //   so the old drag still ends at 0.3 s after the button was first seen up even while that press is held;
+    //   fails_when=buttonDown == true resets buttonUpSince to nil, keeping the lost drag open indefinitely;
+    //   no_claim=that CodePreviewPanel clears dragButtonUpSince on a fresh drag in the same panel
+    report.test("U186", "a second press elsewhere inside 0.3 seconds of a lost release does not reset the wait and still ends the drag at 0.3 seconds") { expect in
+        // Arrange: button first seen up at 100.0
+        var upSince: TimeInterval? = nil
+        // Act: up at 100.0, then pressed elsewhere at 100.1 and held through 100.29 and 100.3
+        let atUp = stepLostDrag(buttonUpSince: &upSince, buttonDown: false, now: 100.0)
+        let afterSecondPress = stepLostDrag(buttonUpSince: &upSince, buttonDown: true, now: 100.1)
+        let rememberedSince = upSince
+        let beforeExpiry = stepLostDrag(buttonUpSince: &upSince, buttonDown: true, now: 100.29)
+        let atExpiry = stepLostDrag(buttonUpSince: &upSince, buttonDown: true, now: 100.3)
+        // Assert
+        expect.equal([atUp, afterSecondPress, beforeExpiry, atExpiry], [false, false, false, true], "lost drag expiry across a second press")
+        expect.equal(rememberedSince, 100.0, "first-seen-up timestamp kept while second press is held")
+        expect.equal(upSince, nil, "timestamp cleared once the lost drag expires")
+    }
+
+    // Value: protects=issue 20: a drag whose primary button stays down continuously never starts the lost-release
+    //   wait and never expires; fails_when=stepLostDrag records a timestamp while buttonDown is true
+    report.test("U187", "while the primary button stays down continuously, the lost-release clock never starts") { expect in
+        // Arrange
+        var upSince: TimeInterval? = nil
+        // Act
+        let results = [100.0, 100.5, 105.0].map { stepLostDrag(buttonUpSince: &upSince, buttonDown: true, now: $0) }
+        // Assert
+        expect.equal(results, [false, false, false], "lost drag results while button stayed down")
+        expect.equal(upSince, nil, "first-seen-up timestamp remains nil")
+    }
+
+    // Value: protects=issue 20: drag and shown message ids accept finite whole NSNumbers and refuse missing,
+    //   boolean, fractional, non-finite and string values so stale or malformed messages never match requestID;
+    //   fails_when=true matches requestID 1 (NSNumber boolean bridging) or non-integers are truncated
+    report.test("U188", "codePreviewMessageID accepts integer NSNumbers and rejects booleans, fractions, strings, non-finite values and nil") { expect in
+        // Arrange
+        let valid: [Any?] = [NSNumber(value: 0), NSNumber(value: 1), NSNumber(value: 42)]
+        let invalid: [Any?] = [nil, NSNumber(value: true), NSNumber(value: false), NSNumber(value: 1.5),
+                               NSNumber(value: Double.nan), NSNumber(value: Double.infinity), "1"]
+        // Act
+        let accepted = valid.map(codePreviewMessageID)
+        let rejected = invalid.map(codePreviewMessageID)
+        // Assert
+        expect.equal(accepted, [0, 1, 42], "accepted integer message ids")
+        expect.equal(rejected, [nil, nil, nil, nil, nil, nil, nil], "rejected invalid message ids")
+    }
+
+    // Value: protects=issue 20: a lone carriage return at the end of a file's last row (no trailing line feed) is
+    //   copied as the page keeps it, while earlier rows ended by CRLF still drop their carriage return;
+    //   fails_when=copyText strips trailing \r unconditionally from every row
+    report.test("U189", "copyText keeps a lone carriage return at the end of a last row with no line feed, while stripping CRLF on earlier rows") { expect in
+        // Arrange: row 1 ends in CRLF, row 2 ends in a lone CR with no LF
+        let text = "let a = 1\r\nlet b = 2\r"
+        // Act
+        let lastOnly = copyText(text: text, lines: 2...2, isNotice: false)
+        let both = copyText(text: text, lines: 1...2, isNotice: false)
+        // Assert
+        expect.equal(lastOnly, "let b = 2\r", "last row with lone CR")
+        expect.equal(both, "let a = 1\nlet b = 2\r", "CRLF row followed by lone-CR last row")
+    }
+
+    // Value: protects=issue 20: a last row holding only a lone carriage return (no line feed) is non-empty and
+    //   gets a copy button returning that carriage return, unlike a blank CRLF row;
+    //   fails_when=stripping the lone \r turns the last row empty and returns nil
+    report.test("U190", "copyText copies a last row that holds only a lone carriage return, while a blank CRLF row still returns nil") { expect in
+        // Arrange
+        let loneLast = "let a = 1\n\r"
+        let loneOnly = "\r"
+        let blankCRLF = "let a = 1\r\n\r\n"
+        // Act
+        let results = [
+            copyText(text: loneLast, lines: 2...2, isNotice: false),
+            copyText(text: loneOnly, lines: 1...1, isNotice: false),
+            copyText(text: blankCRLF, lines: 2...2, isNotice: false),
+        ]
+        // Assert
+        expect.equal(results, ["\r", "\r", nil], "lone CR last row, single lone CR file, blank CRLF row")
+    }
+
+    // Value: protects=issue 20: when preparing the clipboard payload fails, the clipboard is never cleared or
+    //   written so existing contents remain intact; fails_when=clear runs before prepare
+    report.test("U191", "replaceClipboard does not clear or write when preparing the payload fails") { expect in
+        // Arrange
+        var clipboard = "existing"
+        var cleared = 0
+        var writes = 0
+        // Act
+        let ok = replaceClipboard(
+            prepare: { nil as String? },
+            snapshot: { clipboard },
+            clear: { cleared += 1; clipboard = "" },
+            write: { writes += 1; clipboard = $0; return true }
+        )
+        // Assert
+        expect.equal(ok, false, "return value when prepare fails")
+        expect.equal([cleared, writes], [0, 0], "clear and write counts")
+        expect.equal(clipboard, "existing", "clipboard stays untouched")
+    }
+
+    // Value: protects=issue 20: when writing fails after clearing, replaceClipboard restores the pre-clear
+    //   snapshot so the clipboard is not left empty; when writing succeeds, the new payload replaces it;
+    //   fails_when=a failed write leaves the clipboard empty or a successful write keeps old contents
+    report.test("U192", "replaceClipboard restores the previous snapshot if writing fails after clear, and replaces it on success") { expect in
+        // Arrange: a failing write attempt followed by a restore
+        var clipboard = "before"
+        var attempt = 0
+        // Act: first call fails its initial write and restores "before"
+        let failed = replaceClipboard(
+            prepare: { "new code" },
+            snapshot: { clipboard.isEmpty ? nil : clipboard },
+            clear: { clipboard = "" },
+            write: { value in
+                attempt += 1
+                if attempt == 1 { return false }
+                clipboard = value
+                return true
+            }
+        )
+        let afterFailure = clipboard
+        // Act: second call succeeds
+        let succeeded = replaceClipboard(
+            prepare: { "new code" },
+            snapshot: { clipboard.isEmpty ? nil : clipboard },
+            clear: { clipboard = "" },
+            write: { value in clipboard = value; return true }
+        )
+        // Assert
+        expect.equal([failed, succeeded], [false, true], "return values for failed then succeeded write")
+        expect.equal(afterFailure, "before", "clipboard restored after failed write")
+        expect.equal(clipboard, "new code", "clipboard holds new code after successful write")
+    }
+}

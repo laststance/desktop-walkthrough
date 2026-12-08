@@ -337,6 +337,8 @@ function dragScrollStep(pointer, area, armed) {
   const rows = document.getElementById('rows');
   /** The rows the panel is sized for, as the last call said: the page opens with the first of them at the top. */
   let open = [1, 1];
+  /** Request id of the file drawn last (from dwCode): echoed in `shown` and every `drag` message. */
+  let requestId;
   /** CSS px of the empty bands over the first row and under the last row of the view. */
   const BAND = 6;
   /** One frame at 60 Hz, in ms: the speeds of dragScrollStep are per such frame. */
@@ -388,8 +390,8 @@ function dragScrollStep(pointer, area, armed) {
    *
    * Why it exists: while a drag runs the page scrolls toward an edge the pointer is near or past
    * ({@link dragScrollStep}), and the HUD keeps the preview that follows the pointer on screen while
-   * the button is held (issue 12). The page posts `{type: 'drag', active: true}` on the `dw` channel
-   * here, at the press, and `{type: 'drag', active: false, reason, selected}` when the drag ends
+   * the button is held (issue 12). The page posts `{type: 'drag', id, active: true}` on the `dw` channel
+   * here, at the press, and `{type: 'drag', id, active: false, reason, selected}` when the drag ends
    * ({@link endDrag}). The page scrolls only once the pointer has moved DRAG_START_DISTANCE from the
    * press (the mousemove listener starts the drag loop). Called for a primary press on a row, right
    * of its number cell.
@@ -399,11 +401,11 @@ function dragScrollStep(pointer, area, armed) {
    */
   function startDrag(x, y) {
     drag = {
-      x, y, fromX: x, fromY: y, moved: false, buttonUp: false, lastFrame: null,
+      id: requestId, x, y, fromX: x, fromY: y, moved: false, buttonUp: false, lastFrame: null,
       armed: { left: false, top: false, right: false, bottom: false },
     };
     armEdges();
-    post({ type: 'drag', active: true });
+    post({ type: 'drag', id: drag.id, active: true });
   }
 
   /**
@@ -430,9 +432,9 @@ function dragScrollStep(pointer, area, armed) {
    * gives the selection Command-C with that text at once (issue 12, decision from the review of the
    * pull request). The other ends carry no place.
    *
-   * @param reason - 'up' (the primary button was released), 'blur' (the window lost focus), 'redraw'
-   *   (dwCode drew another file) or 'nobutton' (a lost release: the HUD's dwEndDrag, once the button
-   *   has been up 0.3 s and no release reached the page).
+   * @param reason - 'up' (the primary button was released), 'redraw' (dwCode drew another file) or
+   *   'nobutton' (a lost release: the HUD's dwEndDrag, once the button has been up 0.3 s and no
+   *   release reached the page).
    * @param at - For 'up': `{ x, y }`, where the button was let go (the mouseup's place in the view).
    */
   /** Serialize the current selection without `.val` chips, `#note`, or `.num` cells so fallback copy never leaks values. */
@@ -475,9 +477,10 @@ function dragScrollStep(pointer, area, armed) {
 
   function endDrag(reason, at) {
     if (drag === null) return;
+    const { id } = drag;
     drag = null;
     const text = selectionText();
-    const message = { type: 'drag', active: false, reason, selected: text !== '' };
+    const message = { type: 'drag', id, active: false, reason, selected: text !== '' };
     // A release says where it happened and what it left selected; no other end has a place
     if (at) Object.assign(message, { x: at.x, y: at.y, text });
     post(message);
@@ -565,7 +568,6 @@ function dragScrollStep(pointer, area, armed) {
   document.addEventListener('mouseup', event => {
     if (event.button === 0) endDrag('up', { x: event.clientX, y: event.clientY });
   });
-  window.addEventListener('blur', () => { endDrag('blur'); });
 
   /** `[a, b]` from two numbers, the smaller first, or null when the value is no such pair. */
   function range(value) {
@@ -710,6 +712,7 @@ function dragScrollStep(pointer, area, armed) {
   window.dwCode = request => {
     const { id, path, text, lines, open: openRows, notice, note, values, source } = request || {};
     endDrag('redraw');
+    requestId = id;
     open = range(openRows) || [1, 1];
     document.title = path == null ? '' : String(path);
     const hasWarningNote = typeof note === 'string' && note !== '';

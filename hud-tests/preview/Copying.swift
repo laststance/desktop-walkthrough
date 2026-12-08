@@ -102,9 +102,13 @@ extension PreviewCheck {
             // Act: two presses 0.6 s apart, and a look 1.3 s after the first of them
             press("L289–307 をコピー", in: panel)
             let pairAt = uptime
+            // Put another string on the pasteboard so the second press proves it copies the rows back
+            previews.pasteboard.clearContents()
+            previews.pasteboard.setString("other text", forType: .string)
             spin(max(0, pairAt + 0.6 - uptime))
             let pressedAgain = press("コピーしました", in: panel)
             let againAt = uptime
+            let copiedAgain = clipboard
             spin(max(0, pairAt + 1.3 - uptime))
             let pastTheFirst = button.shownSymbol
             reach(within: 3) { button.shownSymbol == "doc.on.doc" }
@@ -115,6 +119,7 @@ extension PreviewCheck {
             expect.equal(before, ["doc.on.doc", "L289–307 をコピー", "L289–307 をコピー"], "symbol, tooltip and accessibility label before a press")
             expect.equal([pressed, pressedAgain], [true, true], "the header has a button labelled L289–307 をコピー, and コピーしました right after a press")
             expect.equal(copied, boardRows289To307, "the clipboard after the press")
+            expect.equal(copiedAgain, boardRows289To307, "the clipboard after the second press overwrote another string")
             expect.equal(during, ["checkmark", "コピーしました", "L289–307 をコピー"], "symbol, tooltip and accessibility label right after the press")
             expect.isTrue(firstLasted >= 1.1 && firstLasted <= 1.7, found: "they were back \(firstLasted) s after the press",
                           expected: "1.2 s: between 1.1 s and 1.7 s (a timer fires late, never early)")
