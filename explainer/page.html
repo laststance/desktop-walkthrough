@@ -195,6 +195,20 @@
   @media (prefers-reduced-motion: reduce) {
     .rd-block, #rd-frame, #rd-go, #rd-rail i, .rd-mark path, body.rd-on .rd-block::after { transition: none; }
   }
+  @media (prefers-color-scheme: light) {
+    body:not(.handout) .rd-mark::before { border-color: rgba(0, 0, 0, .32); }
+    body:not(.handout) .rd-mark path { stroke: #fff; }
+    body:not(.handout).rd-on .rd-block::after { background: rgba(0, 0, 0, .12); }
+    body:not(.handout).rd-on .rd-block.rd-read::after { background: rgba(26, 143, 99, .55); }
+    body:not(.handout) #rd-frame { box-shadow: 0 0 0 3px rgba(26, 143, 99, .14), 0 0 14px rgba(26, 143, 99, .2); }
+    body:not(.handout) #rd-go { color: #fff; box-shadow: 0 4px 12px rgba(0, 0, 0, .18); }
+    body:not(.handout) #rd-rail i { background: rgba(0, 0, 0, .2); }
+    body:not(.handout) #rd-rail i.cur { background: #1d232a; box-shadow: 0 0 6px var(--accent); }
+  }
+  @media (prefers-color-scheme: light) and (prefers-contrast: more) {
+    body:not(.handout) .rd-mark::before { border-color: rgba(0, 0, 0, .75); }
+    body:not(.handout) #rd-rail i { background: rgba(0, 0, 0, .55); }
+  }
   /* handout: reading marks end */
   /* Hover links (the script below): all but the text under the pointer and what it names steps back.
      Opacity alone changes, so nothing moves */
@@ -240,6 +254,101 @@
     body.rd-on .rd-ahead { opacity: .75; }
     #rd-rail i { background: rgba(255, 255, 255, .6); }
     .dw-dim { opacity: .3 !important; }
+  }
+  /* Follow system Light Mode in the live HUD while leaving dark Handouts (body.handout) untouched */
+  @media (prefers-color-scheme: light) {
+    body:not(.handout) {
+      color-scheme: light;
+      --accent: #1a8f63;
+      --line: rgba(0, 0, 0, .14);
+      --val-fg: #57606a;
+      --val-bg: rgba(175, 184, 193, .20);
+      --val-border: rgba(31, 35, 40, .18);
+      color: #1f2328;
+    }
+    body:not(.handout) h3 { color: #136f4c; }
+    body:not(.handout) h4 { color: #4b5563; }
+    body:not(.handout) a { color: #0969da; }
+    body:not(.handout) strong { color: #111827; }
+    body:not(.handout) em { color: #9a6700; }
+    body:not(.handout) code { background: rgba(175, 184, 193, .22); color: #1f2328; }
+    body:not(.handout) pre:not(.record) { background: #f6f8fa; border-color: rgba(31, 35, 40, .15); }
+    body:not(.handout) pre:not(.record) code,
+    body:not(.handout) pre:not(.record) code.hljs { background: none; color: #24292e; }
+    body:not(.handout) .copy {
+      color: #24292f; background: rgba(255, 255, 255, .85); border-color: rgba(31, 35, 40, .18);
+    }
+    body:not(.handout) .copy:active { background: rgba(26, 143, 99, .2); }
+    body:not(.handout) th, body:not(.handout) td { border-color: rgba(31, 35, 40, .16); }
+    body:not(.handout) th { background: rgba(26, 143, 99, .11); }
+    body:not(.handout) tr:nth-child(even) td { background: rgba(31, 35, 40, .03); }
+    body:not(.handout) blockquote {
+      border-left-color: #bf8700; background: rgba(212, 167, 44, .12); color: #4d3800;
+    }
+    body:not(.handout) summary { color: #136f4c; }
+    body:not(.handout) kbd { border-color: rgba(31, 35, 40, .25); background: #f6f8fa; color: #1f2328; }
+    body:not(.handout) .diagram { background: #f6f8fa; border-color: rgba(31, 35, 40, .12); }
+    body:not(.handout) .diagram-error { color: #cf222e; }
+    body:not(.handout) .record { border-color: rgba(31, 35, 40, .2); }
+    body:not(.handout) .dw-around::marker { color: rgba(0, 0, 0, .18); }
+    body:not(.handout) .dw-on:not(tr):not(.record-line) { background-color: rgba(0, 0, 0, .07); }
+    body:not(.handout) .dw-on:not(tr, span):not(.record-line) { box-shadow: 0 0 0 3px rgba(0, 0, 0, .07); }
+    body:not(.handout) tr.dw-on > td { background-color: rgba(0, 0, 0, .06); }
+    body:not(.handout) .dw-pin {
+      background: #fff; border-color: rgba(31, 35, 40, .22); box-shadow: 0 10px 30px rgba(0, 0, 0, .18);
+    }
+    /* GitHub Light syntax colours for highlight.js */
+    body:not(.handout) .hljs { color: #24292e; background: transparent; }
+    body:not(.handout) .hljs-doctag,
+    body:not(.handout) .hljs-keyword,
+    body:not(.handout) .hljs-meta .hljs-keyword,
+    body:not(.handout) .hljs-template-tag,
+    body:not(.handout) .hljs-template-variable,
+    body:not(.handout) .hljs-type,
+    body:not(.handout) .hljs-variable.language_ { color: #d73a49; }
+    body:not(.handout) .hljs-title,
+    body:not(.handout) .hljs-title.class_,
+    body:not(.handout) .hljs-title.class_.inherited__,
+    body:not(.handout) .hljs-title.function_ { color: #6f42c1; }
+    body:not(.handout) .hljs-attr,
+    body:not(.handout) .hljs-attribute,
+    body:not(.handout) .hljs-literal,
+    body:not(.handout) .hljs-meta,
+    body:not(.handout) .hljs-number,
+    body:not(.handout) .hljs-operator,
+    body:not(.handout) .hljs-variable,
+    body:not(.handout) .hljs-selector-attr,
+    body:not(.handout) .hljs-selector-class,
+    body:not(.handout) .hljs-selector-id { color: #005cc5; }
+    body:not(.handout) .hljs-regexp,
+    body:not(.handout) .hljs-string,
+    body:not(.handout) .hljs-meta .hljs-string { color: #032f62; }
+    body:not(.handout) .hljs-built_in,
+    body:not(.handout) .hljs-symbol { color: #e36209; }
+    body:not(.handout) .hljs-comment,
+    body:not(.handout) .hljs-code,
+    body:not(.handout) .hljs-formula { color: #6a737d; }
+    body:not(.handout) .hljs-name,
+    body:not(.handout) .hljs-quote,
+    body:not(.handout) .hljs-selector-tag,
+    body:not(.handout) .hljs-selector-pseudo { color: #22863a; }
+    body:not(.handout) .hljs-subst { color: #24292e; }
+    body:not(.handout) .hljs-section { color: #005cc5; font-weight: bold; }
+    body:not(.handout) .hljs-bullet { color: #735c0f; }
+    body:not(.handout) .hljs-emphasis { color: #24292e; font-style: italic; }
+    body:not(.handout) .hljs-strong { color: #24292e; font-weight: bold; }
+    body:not(.handout) .hljs-addition { color: #22863a; background-color: #f0fff4; }
+    body:not(.handout) .hljs-deletion { color: #b31d28; background-color: #ffeef0; }
+  }
+  @media (prefers-color-scheme: light) and (prefers-contrast: more) {
+    body:not(.handout) { --accent: #0d6e47; --line: rgba(0, 0, 0, .45); --val-fg: #1f2328; --val-border: rgba(0, 0, 0, .5); color: #000; }
+    body:not(.handout) th, body:not(.handout) td { border-color: rgba(0, 0, 0, .5); }
+    body:not(.handout) code { background: rgba(0, 0, 0, .12); }
+    body:not(.handout) pre:not(.record),
+    body:not(.handout) .diagram,
+    body:not(.handout) kbd { border-color: rgba(0, 0, 0, .45); }
+    body:not(.handout) .copy { opacity: 1; border-color: rgba(0, 0, 0, .55); }
+    body:not(.handout) a { text-decoration: underline; }
   }
 </style>
 </head>
@@ -1639,42 +1748,62 @@ function startCodeLinks(post, valuesByAddress) {
     setTimeout(() => { if (!ready) { start(); layout(false); report('init', -1); } }, 250);
   })();
 
-  if (diagrams.length && window.mermaid) {
-    mermaid.initialize({
-      startOnLoad: false, theme: 'dark', securityLevel: 'strict',
-      fontFamily: '-apple-system, "Hiragino Sans", sans-serif',
-    });
-  }
-  let index = 0;
-  for (const holder of diagrams) {
-    index += 1;
-    const id = handout ? `p${data.n}-d${index}` : `dw-diagram-${index}`;
-    try {
-      if (!window.mermaid) throw new Error('mermaid is not available');
-      const { svg } = await mermaid.render(id, holder.dataset.source);
-      holder.innerHTML = svg;
-      // Click toggles between fit-to-width and natural size (large diagrams are unreadable when fitted)
-      holder.addEventListener('click', () => {
-        const graphic = holder.querySelector('svg');
-        if (!graphic) return;
-        const wide = holder.classList.toggle('wide');
-        const natural = graphic.viewBox && graphic.viewBox.baseVal ? graphic.viewBox.baseVal.width : 0;
-        if (!graphic.dataset.fitted) graphic.dataset.fitted = graphic.style.maxWidth || '100%';
-        graphic.style.maxWidth = wide ? 'none' : graphic.dataset.fitted;
-        graphic.style.width = wide && natural ? `${Math.round(natural * 1.25)}px` : '';
+  // Live HUD injects `window.__dwFollowSystemMermaidTheme = true` so Mermaid follows macOS Light/Dark
+  // mode; Handout exports and golden snapshots omit it and keep dark Mermaid SVG output intact.
+  const followSystemMermaid = !handout && window.__dwFollowSystemMermaidTheme === true;
+  const lightSchemeQuery = followSystemMermaid && window.matchMedia
+    ? window.matchMedia('(prefers-color-scheme: light)')
+    : null;
+  const currentMermaidTheme = () => (lightSchemeQuery && lightSchemeQuery.matches ? 'default' : 'dark');
+  const zoomBound = new WeakSet();
+  let mermaidRenderPass = 0;
+
+  async function renderDiagrams({ collectErrors }) {
+    if (!diagrams.length) return;
+    mermaidRenderPass += 1;
+    if (window.mermaid) {
+      mermaid.initialize({
+        startOnLoad: false, theme: currentMermaidTheme(), securityLevel: 'strict',
+        fontFamily: '-apple-system, "Hiragino Sans", sans-serif',
       });
-    } catch (error) {
-      const text = String(error && error.message ? error.message : error);
-      errors.push(`diagram ${index}: ${text}`);
-      // mermaid leaves a temporary element behind when it fails
-      const stray = document.getElementById(`d${id}`);
-      if (stray) stray.remove();
-      const shown = document.createElement('pre');
-      shown.className = 'diagram-error';
-      shown.textContent = `図を描けませんでした: ${text}\n\n${holder.dataset.source}`;
-      holder.replaceChildren(shown);
+    }
+    let index = 0;
+    for (const holder of diagrams) {
+      index += 1;
+      const id = handout
+        ? `p${data.n}-d${index}`
+        : (mermaidRenderPass === 1 ? `dw-diagram-${index}` : `dw-diagram-${index}-t${mermaidRenderPass}`);
+      try {
+        if (!window.mermaid) throw new Error('mermaid is not available');
+        const { svg } = await mermaid.render(id, holder.dataset.source);
+        holder.innerHTML = svg;
+        if (!zoomBound.has(holder)) {
+          zoomBound.add(holder);
+          // Click toggles between fit-to-width and natural size (large diagrams are unreadable when fitted)
+          holder.addEventListener('click', () => {
+            const graphic = holder.querySelector('svg');
+            if (!graphic) return;
+            const wide = holder.classList.toggle('wide');
+            const natural = graphic.viewBox && graphic.viewBox.baseVal ? graphic.viewBox.baseVal.width : 0;
+            if (!graphic.dataset.fitted) graphic.dataset.fitted = graphic.style.maxWidth || '100%';
+            graphic.style.maxWidth = wide ? 'none' : graphic.dataset.fitted;
+            graphic.style.width = wide && natural ? `${Math.round(natural * 1.25)}px` : '';
+          });
+        }
+      } catch (error) {
+        const text = String(error && error.message ? error.message : error);
+        if (collectErrors) errors.push(`diagram ${index}: ${text}`);
+        // mermaid leaves a temporary element behind when it fails
+        const stray = document.getElementById(`d${id}`);
+        if (stray) stray.remove();
+        const shown = document.createElement('pre');
+        shown.className = 'diagram-error';
+        shown.textContent = `図を描けませんでした: ${text}\n\n${holder.dataset.source}`;
+        holder.replaceChildren(shown);
+      }
     }
   }
+  await renderDiagrams({ collectErrors: true });
   tieTexts(content);
   // The Handout's controller starts them there; in the HUD its PagePointer says where the pointer is
   if (!handout) {
@@ -1683,6 +1812,29 @@ function startCodeLinks(post, valuesByAddress) {
     const codeLinks = startCodeLinks(post, valuesByAddress);
     window.dwPointer = (x, y) => { hoverLinks.at(x, y); codeLinks.at(x, y); };
     window.dwRecheckCodeLink = () => { codeLinks.recheck(); };
+    // Re-render Mermaid diagrams live when macOS toggles between Light and Dark appearance
+    if (lightSchemeQuery && diagrams.length && window.mermaid) {
+      lightSchemeQuery.addEventListener('change', async () => {
+        hoverLinks.clear();
+        await renderDiagrams({ collectErrors: false });
+        const used = new Set();
+        for (const el of content.querySelectorAll('[data-dw-keys]')) {
+          for (const key of el.getAttribute('data-dw-keys').split(' ')) if (key) used.add(key);
+        }
+        const drawn = [...content.querySelectorAll('.diagram')]
+          .filter(holder => !holder.closest('[data-nolink]'))
+          .map(diagramTargets);
+        drawn.forEach(({ parts, numbers }, i) => {
+          const targets = [...parts, ...[...numbers].map(([number, { elements }]) => [`${i + 1}:${number}`, elements])];
+          for (const [key, elements] of targets) {
+            for (const element of used.has(key) ? elements : []) {
+              const keys = element.getAttribute('data-dw-keys');
+              element.setAttribute('data-dw-keys', keys ? `${keys} ${key}` : key);
+            }
+          }
+        });
+      });
+    }
   }
   const report = { type: 'rendered', page: data.n, ...(typeof data.buildId === 'string' && data.buildId ? { buildId: data.buildId } : {}), diagrams: diagrams.length, errors };
   // The Handout's builder requires every library: one that did not load leaves plain text behind

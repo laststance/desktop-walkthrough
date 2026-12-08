@@ -40,9 +40,9 @@ func scratchFolderFault() -> (found: String, expected: String)? {
         return ("a HUD is running on \(scratchFolder) (process \(pid))", "a folder no HUD uses")
     }
     // The settings as the HUD will read them: a missing or broken file would arm the default shortcuts
-    guard !settings.isOn("stop.hotkey"), settings.value("hud.toggleKey") == 0 else {
-        return ("settings that register a system-wide shortcut (stop.hotkey \(settings.value("stop.hotkey")), hud.toggleKey \(settings.value("hud.toggleKey")))",
-                "both 0 in \(scratchFolder)/settings.json")
+    guard !settings.isOn("stop.hotkey"), settings.value("hud.toggleKey") == 0, settings.value("mirror.summonKey") == 0 else {
+        return ("settings that register a system-wide shortcut (stop.hotkey \(settings.value("stop.hotkey")), hud.toggleKey \(settings.value("hud.toggleKey")), mirror.summonKey \(settings.value("mirror.summonKey")))",
+                "all 0 in \(scratchFolder)/settings.json")
     }
     try? FileManager.default.removeItem(atPath: marker)
     return nil
@@ -121,8 +121,9 @@ Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
     // Assert
     s4.isTrue(drawn, found: "no bar of 1000 pt within 10 s (bar \(hud.panel.frame), visible: \(hud.panel.isVisible)); see \(scratchFolder)/acting.log",
               expected: "the status bar on screen")
-    s4.equal([hud.stopHotKey.isEnabled, hud.toggleHotKey.isEnabled, hud.toggleChord.isEnabled], [false, false, false],
-             "system-wide shortcuts registered (stop, hide key, hide chord)")
+    s4.equal([hud.stopHotKey.isEnabled, hud.toggleHotKey.isEnabled, hud.toggleChord.isEnabled, hud.summonMirrorHotKey.isEnabled, hud.summonMirrorChord.isEnabled],
+             [false, false, false, false, false],
+             "system-wide shortcuts registered (stop, hide key, hide chord, summon mirror key, summon mirror chord)")
     // The clock is read between two readings of the uptime, so a process held up between them fails nothing
     let uptimeBefore = ProcessInfo.processInfo.systemUptime
     let actingNow = hud.actingClock()

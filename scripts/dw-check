@@ -5471,7 +5471,7 @@ else
   mkdir -p "$broken/scripts" "$broken/hud" "$broken/hud-tests/support" "$broken/hud-tests/unit" "$broken/hud-tests/acting" "$broken/hud-tests/preview"
   cp scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check "$broken/scripts/"
   printf 'this is not Swift\n' > "$broken/hud/ActingRules.swift"
-  for empty in hud/BorderGlow.swift hud/ActingLabel.swift hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift hud/MirrorFocusRules.swift hud-tests/support/Report.swift \
+  for empty in hud/BorderGlow.swift hud/ActingLabel.swift hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift hud/MirrorFocusRules.swift hud/HIGRules.swift hud-tests/support/Report.swift \
     hud-tests/unit/main.swift hud-tests/acting/main.swift hud-tests/preview/main.swift; do
     : > "$broken/$empty"
   done
@@ -5526,7 +5526,7 @@ else
   failing="$scratch/failing-unit"
   mkdir -p "$failing/scripts" "$failing/hud" "$failing/hud-tests/support" "$failing/hud-tests/unit"
   cp scripts/hud-unit "$failing/scripts/"
-  cp hud/ActingRules.swift hud/BorderGlow.swift hud/ActingLabel.swift hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift hud/MirrorFocusRules.swift "$failing/hud/"
+  cp hud/ActingRules.swift hud/BorderGlow.swift hud/ActingLabel.swift hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift hud/MirrorFocusRules.swift hud/HIGRules.swift "$failing/hud/"
   cp hud-tests/support/*.swift "$failing/hud-tests/support/"
   cat > "$failing/hud-tests/unit/main.swift" <<'SWIFT'
 import Foundation
@@ -5578,7 +5578,7 @@ else
     fail "the acting check's program did not build: $(head -n 3 "$refused/build.log" | tr '\n' ' ')"
   else
     # Three folders: no marker, another run's marker, and this run's marker + full quiet settings + live pid
-    quiet_settings='{"ask.sound": 0, "explain.visible": 0, "feedback.sound": 0, "hud.toggleKey": 0, "keycast.show": 0, "mirror.visible": 0, "stop.hotkey": 0}'
+    quiet_settings='{"ask.notify": 0, "ask.sound": 0, "explain.visible": 0, "feedback.sound": 0, "hud.toggleKey": 0, "keycast.show": 0, "mirror.summonKey": 0, "mirror.visible": 0, "stop.hotkey": 0}'
     printf 'somebody else wrote this\n' > "$refused/no-marker/note.txt"
     cp "$refused/no-marker/note.txt" "$refused/orig/note.txt"
     printf 'other-run-marker\n' > "$refused/other-run/.hud-acting-check"
@@ -5647,7 +5647,7 @@ else
     # the pid of a live process (this script's own)
     printf 'somebody else wrote this\n' > "$refused/no-marker/note.txt"
     printf 'run-of-this-case\n' > "$refused/live/.hud-preview-check"
-    printf '{"hud.toggleKey": 0, "stop.hotkey": 0}\n' > "$refused/live/settings.json"
+    printf '{"hud.toggleKey": 0, "mirror.summonKey": 0, "stop.hotkey": 0}\n' > "$refused/live/settings.json"
     printf '%s\n' "$$" > "$refused/live/hud.pid"
     # Act
     HUD_PREVIEW_CHECK_RUN=run-of-this-case "$refused/program" "$refused/no-marker" > "$refused/no-marker.out" 2>&1
@@ -6403,15 +6403,15 @@ else
     printf 'somebody else wrote this\n' > "$ptr_refused/no-marker/note.txt"
 
     printf 'run-ptr\n' > "$ptr_refused/live-scratch/.hud-preview-pointer-check"
-    printf '{"hud.toggleKey": 0, "stop.hotkey": 0}\n' > "$ptr_refused/live-scratch/settings.json"
+    printf '{"hud.toggleKey": 0, "mirror.summonKey": 0, "stop.hotkey": 0}\n' > "$ptr_refused/live-scratch/settings.json"
     printf '%s\n' "$$" > "$ptr_refused/live-scratch/hud.pid"
 
     printf 'run-ptr\n' > "$ptr_refused/live-walkthrough/.hud-preview-pointer-check"
-    printf '{"hud.toggleKey": 0, "stop.hotkey": 0}\n' > "$ptr_refused/live-walkthrough/settings.json"
+    printf '{"hud.toggleKey": 0, "mirror.summonKey": 0, "stop.hotkey": 0}\n' > "$ptr_refused/live-walkthrough/settings.json"
     printf '%s\n' "$$" > "$ptr_refused/walkthrough-state/hud.pid"
 
     printf 'run-ptr\n' > "$ptr_refused/unsafe-settings/.hud-preview-pointer-check"
-    printf '{"hud.toggleKey": 0, "stop.hotkey": 1}\n' > "$ptr_refused/unsafe-settings/settings.json"
+    printf '{"hud.toggleKey": 0, "mirror.summonKey": 0, "stop.hotkey": 1}\n' > "$ptr_refused/unsafe-settings/settings.json"
 
     HUD_PREVIEW_POINTER_CHECK_RUN=run-ptr HUD_PREVIEW_POINTER_LIVE_STATE="$ptr_refused/empty-walkthrough" \
       "$ptr_refused/program" "$ptr_refused/no-marker" > "$ptr_refused/no-marker.out" 2>&1

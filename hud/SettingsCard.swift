@@ -76,13 +76,17 @@ final class SettingsCard: NSObject {
     /// changes without a setting changing: the HUD calls this when the bar's frame changed.
     func syncRows() { list?.syncRows() }
 
-    /// Background and outline of the card, and which sliders can be used: opaque while "Reduce
-    /// transparency" is on (the see-through sliders then do nothing), a full outline with
-    /// "Increase contrast". Called at launch and when a display setting changes.
+    /// Background and outline of the card, and which rows can be used: follows the system's light
+    /// and dark appearance, opaque while "Reduce transparency" is on (the see-through sliders then
+    /// do nothing), a full outline with "Increase contrast". Called at launch and when a display
+    /// setting or system appearance changes.
     func applyLook() {
+        let dark = isDarkAppearance
         let contrast = DisplayOptions.increaseContrast
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: surfaceAlpha(0.97)).cgColor
-        root.layer?.borderColor = NSColor.white.withAlphaComponent(contrast ? 0.8 : 0.16).cgColor
+        let background = AppearanceRule.settingsBackground(isDark: dark, reduceTransparency: DisplayOptions.reduceTransparency)
+        root.layer?.backgroundColor = NSColor(rgba: background).cgColor
+        let borderBase: NSColor = dark ? .white : .black
+        root.layer?.borderColor = borderBase.withAlphaComponent(contrast ? 0.8 : 0.16).hudCG
         root.layer?.borderWidth = surfaceBorderWidth
         list?.syncRows()
     }

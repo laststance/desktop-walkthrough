@@ -136,7 +136,7 @@ final class EdgeResizeHandle: HoverCursorView {
     override func draw(_ dirtyRect: NSRect) {
         // Only the bottom-right corner shows grip lines; the other handles are invisible borders
         guard edges == [.right, .bottom] else { return }
-        NSColor.white.withAlphaComponent(0.55).setStroke()
+        (isDarkEffectiveAppearance ? NSColor.white : NSColor.black).withAlphaComponent(0.55).setStroke()
         let path = NSBezierPath()
         path.lineWidth = 1.5
         for d in [4.0, 8.0, 12.0] {
@@ -446,11 +446,20 @@ extension HUD {
         suppressMirrorMoveSave = false
     }
 
-    /// Tint and outline of the mirror: as see-through as the user chose (opaque while "Reduce
-    /// transparency" is on), its outline stronger with "Increase contrast".
+    /// Tint and outline of the mirror: follows system Light/Dark appearance for the plain feed,
+    /// keeps dark appearance when hosting the dark terminal TUI `MirrorPage`, opaque while
+    /// "Reduce transparency" is on, and a stronger outline with "Increase contrast".
     func applyMirrorOpacity() {
-        mirrorTint.layer?.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: surfaceAlpha(CGFloat(settings.value("mirror.opacity")))).cgColor
-        mirrorRoot.layer?.borderColor = accent.hudCG
+        let isPaged = !mirrorPage.webView.isHidden
+        mirror.appearance = isPaged ? hudDarkAppearance : nil
+        let tint = AppearanceRule.mirrorTint(
+            isDark: isDarkAppearance,
+            isPagedTUI: isPaged,
+            opacity: settings.value("mirror.opacity"),
+            reduceTransparency: DisplayOptions.reduceTransparency
+        )
+        mirrorTint.layer?.backgroundColor = NSColor(rgba: tint).cgColor
+        mirrorRoot.layer?.borderColor = accent.resolvedCG(for: isPaged ? hudDarkAppearance : hudAppearance)
         mirrorRoot.layer?.borderWidth = surfaceBorderWidth
     }
 
@@ -513,6 +522,39 @@ extension HUD {
         }
     }
 
+    /// Bring the Mirror onto the user's active desktop and focus its message box (global shortcut
+    /// `mirror.summonKey`, default `⌃⌥⌘M`, or menu bar item). Pressing Esc in the box hands focus
+    /// back to whichever app was active before summoning.
+    @objc func summonMirror() {
+        // Capture whichever non-HUD app is frontmost right now so repeated summons from different
+        // apps always return focus to the caller (never a stale earlier app)
+        let front = NSWorkspace.shared.frontmostApplication
+        let callerApp = (front?.processIdentifier != ProcessInfo.processInfo.processIdentifier) ? front : nil
+        if let callerApp { lastOtherApp = callerApp }
+        // If all HUD surfaces were hidden, reveal them so the summoned Mirror is visible
+        if hudHidden { toggleHidden() }
+        if !settings.isOn("mirror.visible") { settings.set("mirror.visible", 1) }
+        let paged = updateMirrorPage()
+        mirror.setConcealed(false)
+        activateMirror()
+        if !paged {
+            if let callerApp, !callerApp.isTerminated {
+                input.previousApp = callerApp
+            } else if input.previousApp == nil || input.previousApp?.isTerminated == true,
+                      let last = currentOtherApp() {
+                input.previousApp = last
+            }
+            mirror.makeFirstResponder(input)
+        } else {
+            if let callerApp, !callerApp.isTerminated {
+                mirrorPreviousApp = callerApp
+            } else if mirrorPreviousApp == nil || mirrorPreviousApp?.isTerminated == true,
+                      let last = currentOtherApp() {
+                mirrorPreviousApp = last
+            }
+            mirrorPage.focusInput()
+        }
+    }
     /// Show the mirror unless it is switched off; conceal it while it is suspended for a click or the
     /// real chat window is in front (it comes back on the desktop it was on, not on the one the user
     /// went to next).
@@ -547,6 +589,7 @@ extension HUD {
             for view in [scroll, input, sendButton] as [NSView] { view.isHidden = paged }
             // Clear the now-hidden input's remembered app so switching modes never leaves stale focus state behind
             if paged { input.previousApp = nil } else { mirrorPreviousApp = nil }
+            applyMirrorOpacity()
         }
         if paged { mirrorPage.refresh(zoom: zoom) }
         return paged

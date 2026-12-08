@@ -198,6 +198,7 @@ printf '%s\n' "$HUD_PREVIEW_POINTER_CHECK_RUN" > "$scratch/.hud-preview-pointer-
 # inert backdrop (level normal+1) while Code previews stay at floating level on top
 cat > "$scratch/settings.json" <<'JSON'
 {
+  "ask.notify": 0,
   "ask.sound": 0,
   "explain.codePreview": 1,
   "explain.floating": 1,
@@ -208,6 +209,7 @@ cat > "$scratch/settings.json" <<'JSON'
   "hud.toggleKey": 0,
   "keycast.show": 0,
   "layout.applied": 1,
+  "mirror.summonKey": 0,
   "mirror.visible": 0,
   "stop.hotkey": 0
 }

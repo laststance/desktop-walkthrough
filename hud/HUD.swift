@@ -11,10 +11,14 @@
 // - Mirror: the conversation of the agent session with a message box; close button in its header,
 //   drag the header to move, any edge to resize.
 // - Settings: one registry (Settings.swift) shown as a card above the bar (SettingsCard.swift).
-// - Stop: the red button on the bar, or Control-Option-Command-Period from anywhere.
+// - Stop: the red button on the bar, or Control-Option-Command-S from anywhere.
+// - Summon Mirror: Control-Option-Command-M (configurable in settings) shows the mirror on the
+//   current desktop with its message box focused; Esc gives focus back to the previous app.
 // - Hide: right Command with right Option, pressed together and let go (the user can record other
 //   keys in the settings), takes every surface off the screen and brings it back; the HUD keeps
 //   running meanwhile.
+// - Menu bar item: optional NSStatusItem (off by default, settings → ステータスバー) showing the
+//   session state as a compact SF Symbol with a standard menu.
 //
 // The status bar never takes focus. Clicking the mirror makes the HUD the frontmost app so dictation
 // tools can reach its message box; Enter or Esc gives focus back to the app that had it.
@@ -196,8 +200,9 @@ final class DragHandle: HoverCursorView {
 func startHUD() -> HUD {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    // Dark whatever the system theme is: native controls, menus and system colours follow
-    app.appearance = hudAppearance
+    // Follow the system's Light and Dark appearance (HIG: Dark Mode); surfaces that need to stay
+    // dark (the status bar, dark TUI Mirror, Code preview) set hudDarkAppearance on their own panel.
+    app.appearance = nil
     allowCursorInBackground()
     installEditMenu()
     startActivationObserver()
@@ -211,6 +216,16 @@ func startHUD() -> HUD {
 final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     let agentIdentity = AgentIdentity.current
     let settingsCard = SettingsCard()
+    /// Optional menu bar extra (`NSStatusItem`), enabled via the `bar.menuBarItem` toggle.
+    let menuBarItem = MenuBarItemController()
+    /// Delivers a system notification when a prompt card is out of sight or unanswered for a while.
+    let askNotifier = AskNotifier()
+    /// Seam for notification delivery (tests may override this without touching Notification Center).
+    lazy var deliverAskNotification: (AskNotificationPayload) -> Void = { [unowned self] payload in
+        self.askNotifier.deliver(payload)
+    }
+    /// Observes system Light/Dark appearance changes on `NSApp.effectiveAppearance`.
+    var appearanceObserver: NSKeyValueObservation?
 
     // Status bar
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -326,8 +341,14 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var barControlHeights: [NSLayoutConstraint] = []
     let grip = DragHandle()
     let gripLabel = NSTextField(labelWithString: "⠿")
+    /// Container of the bar's backdrop (`barMaterial` or `barGlass`) and `box`.
+    let barContent = NSView()
     /// Material under the bar's tint: it blurs what the bar covers (see {@link makeHUDMaterial}).
     let barMaterial = makeHUDMaterial(cornerRadius: 14)
+    /// Optional Liquid Glass view (`NSGlassEffectView` on macOS 26+) when `bar.liquidGlass` is on.
+    var barGlass: NSView?
+    /// True while the bar is currently backed by `barGlass` rather than `barMaterial`.
+    var barUsesGlass = false
     /// Symbol before the status line (stopped, typing, a press on its way); empty for the agent's narration.
     let statusIcon = NSImageView()
     var statusIconWidth: NSLayoutConstraint?
@@ -419,8 +440,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Feedback buttons of the current question (`--button`): a press sends its label to the agent and leaves the question open.
     let askExtras = NSStackView()
     var askExtraLabels: [String] = []
-    /// The card's background: dragging it anywhere outside the buttons moves the prompt.
-    let askGrip = DragHandle()
+    /// The card's background: dragging moves the prompt; clicking a parked strip opens it in full.
+    let askGrip = AskGrip()
     let askGripMark = NSTextField(labelWithString: "⠿")
     /// Size the card needs for the current question (see `layoutAsk`).
     var askSize = NSSize(width: 420, height: 58)
@@ -434,8 +455,12 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// for that same saved origin and pushes its top edge above the screen, it grows downward under the
     /// usable top instead of suddenly parking at the top edge.
     var askUnparkedOrigin: NSPoint?
+    /// True while the saved prompt position is parked partly off-screen at an edge.
+    var askParked = false
     /// True while a prompt parked off-screen is shown in full because the pointer is on it.
     var askRevealed = false
+    /// True while a parked prompt was explicitly opened (strip click or bar hand button) and stays open.
+    var askPinnedOpen = false
     /// False from the moment the user drags the prompt until the pointer has left it once.
     var askRevealArmed = true
     /// True while the card is behind the explainer because the user clicked the explainer (see {@link HUD.tuckAsk}).
@@ -446,10 +471,16 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// True while the user has put the card away with the hand button: it stays off every desktop
     /// until the button is pressed again or another question arrives (see {@link HUD.showAsk}).
     var askPutAway = false
+    /// When the current question arrived (for unanswered notification timing).
+    var askArrivedAt: Date?
+    /// When the current question was first observed continuously out of sight (nil while in sight).
+    var askOutOfSightSince: Date?
+    /// Id of the question for which a system notification was already delivered (at most one per question).
+    var askNotifiedID: String?
 
-    /// Control-Option-Command-Period stops the agent: while the agent moves the pointer, aiming at a
-    /// button is hard; a key works wherever the pointer is.
-    let stopHotKey = HotKey(id: 1, keyCode: kVK_ANSI_Period, modifiers: controlKey | optionKey | cmdKey)
+    /// Control-Option-Command-S stops the agent: while the agent moves the pointer, aiming at a
+    /// button is hard; a key works wherever the pointer is. Moved off `⌃⌥⌘.` (HIG Increase screen contrast).
+    let stopHotKey = HotKey(id: 1, keyCode: Shortcut.stop.keyCode, modifiers: Shortcut.stop.modifiers)
     /// Command-C over the explainer, the note or a code preview, registered only while it would copy something there
     /// (see {@link HUD.updateCopyHotKey}).
     let copyHotKey = HotKey(id: 2, keyCode: kVK_ANSI_C, modifiers: cmdKey)
@@ -464,6 +495,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// setting is modifier keys alone, the hot key while it is a key with modifiers (see {@link HUD.applyToggleKey}).
     let toggleChord = ModifierChord()
     let toggleHotKey = HotKey(id: 3, keyCode: kVK_ANSI_H, modifiers: controlKey | optionKey | cmdKey)
+    /// Summon the Mirror on the active Space with its message box focused (`mirror.summonKey`, default `⌃⌥⌘M`).
+    let summonMirrorChord = ModifierChord()
+    let summonMirrorHotKey = HotKey(id: 4, keyCode: Shortcut.summonMirrorDefault.keyCode, modifiers: Shortcut.summonMirrorDefault.modifiers)
 
     /// When the owning agent process was first seen missing (nil while it is alive).
     var ownerGoneSince: Date?
@@ -536,23 +570,41 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         toggleHotKey.onPress = { [weak self] in self?.toggleHidden() }
         toggleChord.onPress = { [weak self] in self?.toggleHidden() }
         applyToggleKey()
-        // While the user records new keys the current ones must reach the recorder, not hide the HUD
+        summonMirrorHotKey.onPress = { [weak self] in self?.summonMirror() }
+        summonMirrorChord.onPress = { [weak self] in self?.summonMirror() }
+        applySummonMirrorKey()
+        askNotifier.onAnswer = { [weak self] id, answer in
+            guard let self, self.askID == id else { return }
+            self.answerAsk(answer)
+        }
+        askNotifier.onReveal = { [weak self] id in
+            guard let self, self.askID == id else { return }
+            self.revealAskOnActiveSpace()
+        }
+        // While the user records new keys the current ones must reach the recorder, not act
         NotificationCenter.default.addObserver(forName: ShortcutRecorder.recordingChanged, object: nil, queue: .main) { [weak self] note in
             guard let self else { return }
             if (note.userInfo?["recording"] as? Bool) == true {
                 self.toggleHotKey.setEnabled(false)
                 self.toggleChord.setEnabled(false)
+                self.summonMirrorHotKey.setEnabled(false)
+                self.summonMirrorChord.setEnabled(false)
             } else {
                 self.applyToggleKey()
+                self.applySummonMirrorKey()
             }
         }
         settingsCard.attach(to: self)
-        // Contrast, transparency and motion are the user's system-wide choices: follow them as they change
+        menuBarItem.attach(to: self)
+        // Contrast, transparency, motion, and system Light/Dark mode: follow them as they change
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
                                                           object: nil, queue: .main) { [weak self] _ in self?.applyDisplayOptions() }
         // Follow display connect/disconnect, arrangement and scaling changes while the HUD runs
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in self?.screenParametersChanged() }
+        appearanceObserver = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.applyDisplayOptions() }
+        }
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
         Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
             self?.updateClickThrough()
@@ -609,19 +661,25 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
             reloadFeed(force: true, keepScroll: true)
         case "mirror.opacity": applyMirrorOpacity()
         case "bar.opacity": applyBarColor()
+        case "bar.menuBarItem": menuBarItem.syncVisibility()
+        case "bar.liquidGlass": applyBarMaterial()
+        case "ask.notify": if !settings.isOn(id), !askID.isEmpty { askNotifier.cancel(askID: askID) }
         case "stop.hotkey": stopHotKey.setEnabled(settings.isOn(id))
         case "hud.toggleKey": applyToggleKey()
+        case "mirror.summonKey": applySummonMirrorKey()
         case "reading.marks", "reading.dim": applyReadingOptions()
         case "keycast.show": if !settings.isOn(id) { keyCast.hide() }
         default: break
         }
     }
 
-    /// Redraw every surface for the accessibility display settings ({@link DisplayOptions}).
-    /// Called whenever the user changes one of them.
+    /// Redraw every surface for system Light/Dark mode and accessibility display settings ({@link DisplayOptions}).
+    /// Called whenever the user changes system appearance or an accessibility display option.
     func applyDisplayOptions() {
-        // The high-contrast variant of the dark appearance: system colours and native controls follow
-        NSApp.appearance = hudAppearance
+        // Follow system Light/Dark appearance globally; the Status bar stays dark over every app
+        NSApp.appearance = nil
+        panel.appearance = hudDarkAppearance
+        applyBarMaterial()
         applyBarColor()
         applyMirrorOpacity()
         applyAskLook()
@@ -660,6 +718,20 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         toggleHotKey.setEnabled(key != nil)
         // Keys the system refuses are not kept: the setting then says what is true, no shortcut
         if key != nil, !toggleHotKey.isEnabled { settings.set("hud.toggleKey", 0) }
+    }
+
+    /// Put the shortcut that summons the Mirror and focuses its message box (`mirror.summonKey`)
+    /// to work as a modifier chord or a Carbon hot key, or neither when cleared.
+    func applySummonMirrorKey() {
+        let shortcut = Shortcut(packed: settings.value("mirror.summonKey"))
+        let chord = shortcut.flatMap { $0.isModifiersOnly ? $0 : nil }
+        let key = shortcut.flatMap { $0.isModifiersOnly ? nil : $0 }
+        summonMirrorChord.setKeys(chord?.modifiers ?? 0)
+        summonMirrorChord.setEnabled(chord != nil)
+        if let key { summonMirrorHotKey.setKeys(keyCode: key.keyCode, modifiers: key.modifiers) }
+        summonMirrorHotKey.setEnabled(key != nil)
+        // Keys the system refuses are not kept: the setting then says what is true, no shortcut
+        if key != nil, !summonMirrorHotKey.isEnabled { settings.set("mirror.summonKey", 0) }
     }
 
     /// Hide every surface of the HUD, or bring them back as they were.
@@ -856,6 +928,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// so automation never blocks on a HUD that is no longer there.
     @objc func quitHUD() {
         pointerMoveWatcher.stop()
+        menuBarItem.remove()
+        if !askID.isEmpty { askNotifier.cancel(askID: askID) }
         for path in [typingPath, mirrorSuspendPath, quitRequestPath, pidPath, alivePath, hiddenPath, placeRequestPath] {
             try? FileManager.default.removeItem(atPath: path)
         }

@@ -26,7 +26,7 @@ Each surface has one job. Put each thing on the surface that fits it.
 | Explainer panel | the reasoning: numbered pages of Markdown, code and diagrams | `$DW explain` | page back, zoom, copy selection (Command-C), mark blocks read, raise via book button |
 | Note popup | a few sentences beside the thing they explain | `$DW note` | drag, copy, press 理解した (dismisses note), close |
 | Code preview | the code a link to the lines points at, beside the explainer | nothing: `$DW explain` reads the code as it builds the page | hover link, scroll, copy linked lines via header button, drag-select (auto-scrolls) + Command-C, pin, drag, close, toggle in settings |
-| Prompt card | a question, its two answers and feedback buttons | `$DW ask`, `$DW wait-user` | answer, give feedback, park at screen edge, tuck behind explainer (click explainer), toggle or summon to current desktop with hand button |
+| Prompt card | a question, its two answers and feedback buttons | `$DW ask`, `$DW wait-user` | answer, give feedback, park at screen edge (click strip or hand button to open), tuck behind explainer (click explainer), toggle or summon to current desktop with hand button |
 | Delivery line | that a press is on its way, then that it arrived | nothing: your first action after a press completes it | |
 | Key display | the keys you send, large at the bottom-left corner of the screen for a few seconds (⌘V, ⇧↓ ×3) | `$DW press`; `$DW keycast` for a key sent another way | switch it off in the settings |
 | Mirror | the conversation with its input box (Claude Code TUI redraw, or Antigravity step transcript) | nothing: the bridge fills it | write to you; Esc in the empty box stops your turn |
@@ -37,7 +37,7 @@ Each surface has one job. Put each thing on the surface that fits it.
 
 **Reading marks.** Each block has a 読んだ ▼ button and notes have 理解した (HUD plays sounds, updates `✓ 4/9`, shows achievements and clear banners). Read `$DW explain --progress` (and `wait-user`'s `📖 page N: x/y` line) before asking what was read or when 質問・中断 arrives; never require marks to proceed.
 
-Stop (red button or ⌃⌥⌘.), mirror, input box, closing, and hiding (right ⌘+⌥ or configured shortcut) belong to the user. A user-closed HUD stays closed (say in chat); a hidden HUD keeps running and `dw` notes when output is out of sight — leave it hidden and mention urgent prompts in chat.
+Stop (red button or ⌃⌥⌘S), mirror (⌃⌥⌘M to summon and focus), optional menu bar item (settings), closing, and hiding (right ⌘+⌥ or configured shortcut) belong to the user. A user-closed HUD stays closed (say in chat); a hidden HUD keeps running and `dw` notes when output is out of sight — leave it hidden and mention urgent prompts in chat.
 
 ## Start
 
@@ -90,16 +90,16 @@ Reading takes longer than acting, and the user answers where they are looking: o
 | You need | Command | Answers |
 | --- | --- | --- |
 | The user to read, or to do a step themselves (log in, authorize, type a password, change DNS) | `$DW wait-user "<what to read or do, one line>"` (for a step of their own, say in chat what to do first) | 完了しました / できない・中断 |
-| A yes or no | `$DW ask "<one-line question with the key facts, e.g. the price>"` | OK / キャンセル |
+| A yes or no | `$DW ask "<one-line question with the key facts, e.g. the price>"` | 続ける / キャンセル |
 | An answer that needs explanation or choices | `$DW focus-chat`, then ask in the chat (AskUserQuestion) | |
 
-Both commands take your own words: `--ok "<label>"` and `--no "<label>"` rename the two answers, and each `--button "<label>"` adds a feedback button (`--button "読んでいます" --button "もっと詳しく"`). A feedback button does not answer: its press reaches you as a message (`[HUD] フィードバック「…」`) and the question stays open. Choose the labels for the moment, acknowledge a press on the bar (`$DW say`), and act on what it asks for.
+Both commands take your own words: `--ok "<label>"` and `--no "<label>"` rename the two answers (use a verb for the outcome, never bare "OK"), and each `--button "<label>"` adds a feedback button (`--button "読んでいます" --button "もっと詳しく"`). A feedback button does not answer: its press reaches you as a message (`[HUD] フィードバック「…」`) and the question stays open. Choose the labels for the moment, acknowledge a press on the bar (`$DW say`), and act on what it asks for.
 
 The exit status is the answer, of these commands and of every `dw` command that honours stop:
 
 | Exit | Means | Do |
 | --- | --- | --- |
-| 0 | the first answer (OK, 次へ, 完了しました) | go on; after a step of the user's own, check the result on screen |
+| 0 | the first answer (続ける, 次へ, 完了しました) | go on; after a step of the user's own, check the result on screen |
 | 1 | the second answer (キャンセル, 質問・中断) | `$DW focus-chat` and ask in the chat what they need |
 | 75 | still unanswered, or the user started typing / sent a message mid-command | wait (`$DW ask --wait` / `$DW wait-user --wait` / `$DW gate`), read any message, then re-run the command (e.g. `dw front`, whose target may or may not be in front). If you end the turn on an unanswered prompt, a later click arrives as a message |
 | 76 | a HUD message was queued while the question was open (may be unconfirmed if ack timed out) | if the message reached the session, read and answer it first; otherwise check `bridge/errors.txt` or ask in chat. The question stays on the HUD — run `$DW ask --wait` / `$DW wait-user --wait` afterwards |

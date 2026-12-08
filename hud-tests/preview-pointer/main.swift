@@ -86,10 +86,10 @@ func scratchFolderFault() -> (found: String, expected: String)? {
     if let pid = livePID(in: liveState) {
         return ("a walkthrough HUD is running on \(liveState) (process \(pid))", "no live HUD before driving the real pointer")
     }
-    // Scratch settings must never register global stop or hide shortcuts
-    guard !settings.isOn("stop.hotkey"), settings.value("hud.toggleKey") == 0 else {
-        return ("settings that register a system-wide shortcut (stop.hotkey \(settings.value("stop.hotkey")), hud.toggleKey \(settings.value("hud.toggleKey")))",
-                "both 0 in \(scratchFolder)/settings.json")
+    // Scratch settings must never register global stop, hide, or summon-mirror shortcuts
+    guard !settings.isOn("stop.hotkey"), settings.value("hud.toggleKey") == 0, settings.value("mirror.summonKey") == 0 else {
+        return ("settings that register a system-wide shortcut (stop.hotkey \(settings.value("stop.hotkey")), hud.toggleKey \(settings.value("hud.toggleKey")), mirror.summonKey \(settings.value("mirror.summonKey")))",
+                "all 0 in \(scratchFolder)/settings.json")
     }
     // Final defense: refuse if any StatusHUD binary is running anywhere on this machine
     if let pid = runningStatusHUDPid() {
@@ -214,8 +214,9 @@ Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
     s4.isTrue(drawn, found: "status bar did not draw within 10 s; see \(scratchFolder)/pointer.log", expected: "the scratch status bar on screen")
     s4.isTrue(paged, found: "explainer shows page \(hud.explainer.shown) (visible: \(hud.explainer.panel.isVisible))", expected: "page 1 of the fixture in the explainer")
     s4.equal(hud.explainer.panel.level, .floating, "explainer window level (above inert backdrop)")
-    s4.equal([hud.stopHotKey.isEnabled, hud.toggleHotKey.isEnabled, hud.toggleChord.isEnabled], [false, false, false],
-             "global stop and hide shortcuts registered")
+    s4.equal([hud.stopHotKey.isEnabled, hud.toggleHotKey.isEnabled, hud.toggleChord.isEnabled, hud.summonMirrorHotKey.isEnabled, hud.summonMirrorChord.isEnabled],
+             [false, false, false, false, false],
+             "global stop, hide, and summon-mirror shortcuts registered")
     s4.equal(hud.codePreviews.hearsClicks, true, "previews hear real mouse-down events")
     s4.isTrue(linkFound, found: "page 1 reported no box for Board.tsx#L289-L307 within 15 s", expected: "first code link rendered and measurable")
     report.record("S4", "the inert backdrop is on screen and the scratch HUD shows page 1 with real pointer, clock and Command-C", s4)

@@ -159,6 +159,7 @@ extension HUD {
         // Not .screenSaver: windows at screen-saver level make macOS refuse Space switching (3-finger swipe)
         panel.level = .statusBar
         panel.collectionBehavior = hudCollectionBehavior
+        panel.appearance = hudDarkAppearance
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -197,7 +198,7 @@ extension HUD {
         // Each toggle wears the colour of the surface it stands for and is lit while that surface is
         // before the user; the hand, orange like its card, also gets an orange plate
         explainButton.activeSymbol = "book.fill"
-        explainButton.activeTint = explainAccent
+        explainButton.activeTint = explainDarkAccent
         mirrorButton.activeSymbol = "bubble.left.and.text.bubble.right.fill"
         mirrorButton.activeTint = accent
         askButton.activeSymbol = "hand.raised.fill"
@@ -331,16 +332,72 @@ extension HUD {
                 handle === barTopHandle ? handle.topAnchor.constraint(equalTo: edge) : handle.bottomAnchor.constraint(equalTo: edge),
             ])
         }
-        // The material lies under the box and blurs whatever the bar covers (often the menu bar)
-        let content = NSView()
-        for layer in [barMaterial, box] as [NSView] {
-            layer.frame = content.bounds
-            layer.autoresizingMask = [.width, .height]
-            content.addSubview(layer)
-        }
-        panel.contentView = content
+        // The backdrop lies under the box (standard NSVisualEffectView, or optional Liquid Glass on macOS 26+)
+        panel.contentView = barContent
+        applyBarMaterial()
         placeStatusBar()
         panel.orderFrontRegardless()
+    }
+
+    /// Capsule corner radius matching the bar's current height (or 14 pt before layout).
+    var barCornerRadius: CGFloat {
+        CGFloat(LiquidGlassRule.barCornerRadius(height: Double(panel.frame.height)))
+    }
+
+    /// Switch the bar's backdrop between standard `NSVisualEffectView` and optional Liquid Glass
+    /// (`NSGlassEffectView` on macOS 26+). Falls back to standard material under Reduce transparency
+    /// or on earlier macOS versions ({@link LiquidGlassRule.usesGlass}).
+    func applyBarMaterial() {
+        let wantGlass = LiquidGlassRule.usesGlass(
+            settingOn: settings.isOn("bar.liquidGlass"),
+            macOS26OrLater: isLiquidGlassRuntimeAvailable,
+            reduceTransparency: DisplayOptions.reduceTransparency
+        )
+        let radius = barCornerRadius
+        let tint = barGlassTintColor(stopped: isStopOn())
+
+        if wantGlass == barUsesGlass, !barContent.subviews.isEmpty {
+            if let glass = barGlass, barUsesGlass {
+                updateBarGlassView(glass, cornerRadius: radius, tintColor: tint)
+            }
+            applyBarColor()
+            return
+        }
+
+        // Detach existing backdrop cleanly before remounting `box`
+        if let oldGlass = barGlass {
+            if oldGlass.responds(to: Selector(("setContentView:"))) {
+                oldGlass.setValue(nil, forKey: "contentView")
+            }
+            oldGlass.removeFromSuperview()
+            barGlass = nil
+        }
+        barMaterial.removeFromSuperview()
+        box.removeFromSuperview()
+
+        box.translatesAutoresizingMaskIntoConstraints = true
+        box.autoresizingMask = [.width, .height]
+        box.frame = barContent.bounds
+
+        if wantGlass, let glass = makeBarGlassView(cornerRadius: radius, tintColor: tint, contentView: box) {
+            glass.frame = barContent.bounds
+            barContent.addSubview(glass)
+            barGlass = glass
+            barUsesGlass = true
+        } else {
+            for layer in [barMaterial, box] as [NSView] {
+                layer.frame = barContent.bounds
+                layer.autoresizingMask = [.width, .height]
+                barContent.addSubview(layer)
+            }
+            barUsesGlass = false
+        }
+        applyBarColor()
+    }
+
+    /// Tint colour applied to `NSGlassEffectView` for running vs stopped states.
+    func barGlassTintColor(stopped: Bool) -> NSColor {
+        NSColor(rgba: LiquidGlassRule.tintRGBA(stopped: stopped))
     }
 
     /// Fit the bar's contents to its height: control heights, corner radii, text sizes.
@@ -357,9 +414,12 @@ extension HUD {
         }
         // A capsule while the bar is one line high, like the system's own bars; the controls in it
         // are capsules too, so their corners follow the bar's
-        let radius = min(h / 2, 22)
+        let radius = barCornerRadius
         box.layer?.cornerRadius = radius
         barMaterial.maskImage = roundedMask(radius: radius)
+        if let glass = barGlass, barUsesGlass {
+            updateBarGlassView(glass, cornerRadius: radius, tintColor: barGlassTintColor(stopped: isStopOn()))
+        }
         for control in [askButton, explainButton, mirrorButton, settingsButton, stopButton, stateBadge] as [NSView] {
             control.layer?.cornerRadius = controlHeight / 2
         }
@@ -382,8 +442,19 @@ extension HUD {
     }
 
     /// The bar's tint over its material: as dark as the user chose (opaque while "Reduce
-    /// transparency" is on), or red while stopped.
+    /// transparency" is on), or red while stopped. Under Liquid Glass, applies a calibrated dark
+    /// dimming scrim so white text stays legible over bright windows or wallpapers.
     func barColor(stopped: Bool) -> NSColor {
+        if barUsesGlass {
+            let alpha = CGFloat(LiquidGlassRule.dimmingAlpha(
+                barOpacity: settings.value("bar.opacity"),
+                stopped: stopped,
+                increaseContrast: DisplayOptions.increaseContrast
+            ))
+            return stopped
+                ? NSColor(calibratedRed: 0.70, green: 0.08, blue: 0.10, alpha: alpha)
+                : NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.08, alpha: alpha)
+        }
         let alpha = surfaceAlpha(CGFloat(settings.value("bar.opacity")))
         return stopped
             ? NSColor(calibratedRed: 0.70, green: 0.08, blue: 0.10, alpha: max(0.66, alpha))
@@ -394,10 +465,15 @@ extension HUD {
     /// the stop button. With "Increase contrast" it is a full line.
     func applyBarColor() {
         let contrast = DisplayOptions.increaseContrast
-        box.layer?.backgroundColor = barColor(stopped: isStopOn()).cgColor
+        let stopped = isStopOn()
+        box.layer?.backgroundColor = barColor(stopped: stopped).cgColor
         box.layer?.borderWidth = surfaceBorderWidth
         box.layer?.borderColor = NSColor.white.withAlphaComponent(contrast ? 1 : 0.14).cgColor
         divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(contrast ? 1 : 0.35).cgColor
+        explainButton.activeTint = explainDarkAccent
+        if let glass = barGlass, barUsesGlass {
+            updateBarGlassView(glass, cornerRadius: barCornerRadius, tintColor: barGlassTintColor(stopped: stopped))
+        }
     }
 
     /// Show a symbol before the status line, or none (the agent's own narration has none).
@@ -879,6 +955,7 @@ extension HUD {
         // Every tick, after the switches above: the preparing plate and the badge share a place, and
         // the bar's width and the notch, not the state alone, decide between them
         updatePreparingLabelVisibility()
+        menuBarItem.update(activity: activity, stopped: isStopOn(), hudHidden: hudHidden)
     }
 
     /// Speak a delayed give-back line once its hold window has passed without a question arriving.
@@ -995,9 +1072,12 @@ extension HUD {
         label.layer?.add(fade, forKey: "change")
         statusIcon.layer?.add(fade, forKey: "change")
         layer.backgroundColor = base.cgColor
+        if let glass = barGlass, barUsesGlass {
+            updateBarGlassView(glass, cornerRadius: barCornerRadius, tintColor: barGlassTintColor(stopped: isStopOn()))
+        }
         guard modeChanged, settings.isOn("bar.flash"), !DisplayOptions.reduceMotion else { return }
         let flash = CABasicAnimation(keyPath: "backgroundColor")
-        flash.fromValue = flashColor.withAlphaComponent(0.45).hudCG
+        flash.fromValue = flashColor.withAlphaComponent(0.45).resolvedCG(for: hudDarkAppearance)
         flash.toValue = base.cgColor
         flash.duration = 0.3
         flash.timingFunction = CAMediaTimingFunction(name: .easeOut)

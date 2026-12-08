@@ -92,7 +92,7 @@ Each row is something that actually went wrong, why, and the rule or helper that
 - A file dialog is a sheet: click the sidebar folder, then the row whose child text is the file name.
 - `pgrep` on macOS skips its own ancestors unless `-a` is given.
 - The HUD bar lets clicks through except where the pointer rests: to click one of its buttons physically, `mouse-move` onto it, wait a moment, then `mouse-click` (the same before a `drag` that starts on its edge: without the wait the drag lands on the window behind); or press it through accessibility (`find --app StatusHUD --role button`), which moves no pointer.
-- The stop button and Control-Option-Command-Period abort the agent's own turn: never press them on the live HUD to test it; use a scratch state folder (`StatusHUD /tmp/x`).
+- The stop button and Control-Option-Command-S abort the agent's own turn: never press them on the live HUD to test it; use a scratch state folder (`StatusHUD /tmp/x`).
 
 **JetBrains IDEs**
 - A full-window `snapshot` can fail with `RefMap exceeds 1MB` (and `find` can time out) while the Project tree is open: use `--skeleton`, or take one `-i --compact` snapshot and read `get <ref> --property bounds` for what you need. Menu bar refs go stale at once (the IDE rebuilds its menus); toolbar buttons keep theirs.
