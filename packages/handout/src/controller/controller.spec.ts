@@ -622,3 +622,145 @@ test('the copy button of a code block with debugger values copies the code witho
   // Assert
   expect(copied).toEqual(['const total = price - discount;\nreturn total;\n'])
 })
+
+test('after jumping from the table of contents, browser Back returns to the page shown before the jump and Forward returns to the jumped page', () => {
+  // Arrange
+  loadHandout()
+  startHandout(document, memoryStore())
+  press('ArrowRight')
+  const tocButton = document.querySelector<HTMLButtonElement>('.btn[aria-label="目次"]')
+
+  // Act
+  tocButton?.click()
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="3"]')?.click()
+  const afterJump = { visible: visiblePages(), header: headerText(), hash: location.hash }
+  history.back()
+  const afterBack = {
+    visible: visiblePages(),
+    header: headerText(),
+    hash: location.hash,
+    currentToc: document.querySelector('nav.toc button[aria-current="page"]')?.getAttribute('data-page'),
+    announced: document.querySelector('[aria-live="polite"]')?.textContent,
+  }
+  history.forward()
+  const afterForward = { visible: visiblePages(), header: headerText(), hash: location.hash }
+
+  // Assert
+  expect(afterJump).toEqual({
+    visible: ['page-3'],
+    header: '3/3 <script>確認</script>',
+    hash: '#3',
+  })
+  expect(afterBack).toEqual({
+    visible: ['page-2'],
+    header: '2/3 【仕組み】判定の仕組み',
+    hash: '#2',
+    currentToc: '2',
+    announced: '2/3 【仕組み】判定の仕組み',
+  })
+  expect(afterForward).toEqual({
+    visible: ['page-3'],
+    header: '3/3 <script>確認</script>',
+    hash: '#3',
+  })
+})
+
+test('multiple jumps from the table of contents unwind in reverse order with browser Back', () => {
+  // Arrange
+  loadHandout()
+  startHandout(document, memoryStore())
+
+  // Act
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="3"]')?.click()
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="2"]')?.click()
+  history.back()
+  const afterFirstBack = { visible: visiblePages(), hash: location.hash }
+  history.back()
+  const afterSecondBack = { visible: visiblePages(), hash: location.hash }
+
+  // Assert
+  expect(afterFirstBack).toEqual({ visible: ['page-3'], hash: '#3' })
+  expect(afterSecondBack).toEqual({ visible: ['page-1'], hash: '#1' })
+})
+
+test('choosing the current page in the table of contents does not add a duplicate history entry', () => {
+  // Arrange
+  loadHandout()
+  startHandout(document, memoryStore())
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="3"]')?.click()
+
+  // Act
+  document.querySelector<HTMLButtonElement>('.btn[aria-label="目次"]')?.click()
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="3"]')?.click()
+  history.back()
+
+  // Assert
+  expect(visiblePages()).toEqual(['page-1'])
+  expect(location.hash).toBe('#1')
+})
+
+test('stepping page by page after a contents jump replaces that jump so one browser Back returns to the page before the jump', () => {
+  // Arrange
+  loadHandout()
+  startHandout(document, memoryStore())
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="2"]')?.click()
+  press('ArrowRight')
+
+  // Act
+  history.back()
+
+  // Assert
+  expect(visiblePages()).toEqual(['page-1'])
+  expect(location.hash).toBe('#1')
+})
+
+test('after opening a shared #2 link and jumping from the table of contents, browser Back returns to page 2', () => {
+  // Arrange
+  loadHandout()
+  history.replaceState(null, '', '#2')
+  startHandout(document, memoryStore())
+
+  // Act
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="1"]')?.click()
+  history.back()
+
+  // Assert
+  expect(visiblePages()).toEqual(['page-2'])
+  expect(headerText()).toBe('2/3 【仕組み】判定の仕組み')
+  expect(location.hash).toBe('#2')
+})
+
+test('after jumping from the table of contents off an in-page anchor, browser Back restores that page and keeps the anchor', () => {
+  // Arrange
+  loadHandout()
+  history.replaceState(null, '', '#2')
+  startHandout(document, memoryStore())
+  history.pushState(null, '', '#details')
+
+  // Act
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="3"]')?.click()
+  history.back()
+
+  // Assert
+  expect(visiblePages()).toEqual(['page-2'])
+  expect(location.hash).toBe('#details')
+})
+
+test('when the browser refuses history.pushState, jumping from the table of contents falls back to the hash so Back still returns to the previous page', () => {
+  // Arrange
+  loadHandout()
+  startHandout(document, memoryStore())
+  vi.spyOn(history, 'pushState').mockImplementation(() => {
+    throw new Error('SecurityError')
+  })
+
+  // Act
+  document.querySelector<HTMLButtonElement>('nav.toc button[data-page="3"]')?.click()
+  const afterJump = { visible: visiblePages(), hash: location.hash }
+  history.back()
+
+  // Assert
+  expect(afterJump).toEqual({ visible: ['page-3'], hash: '#3' })
+  expect(visiblePages()).toEqual(['page-1'])
+  expect(location.hash).toBe('#1')
+})
