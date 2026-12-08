@@ -9,7 +9,8 @@
 # check. The W assertions read the HUD's own objects (no permission needed); the R assertions look
 # at captures of the HUD's own windows, taken by window number, so nothing else of the screen is in
 # them.
-# It shows a second status bar and the screen border for about 20 s. It never touches the HUD the
+# It shows a second status bar and the screen border for about a minute, the last seconds of it in
+# four short launches of a HUD of its own (the first-launch cases). It never touches the HUD the
 # user is watching: its state folder is a scratch one, it registers no system-wide shortcut and it
 # says nothing to VoiceOver. references/developing.md, "Checks for the acting UI", says what each
 # id covers and what each S and N asks of whoever reads it.
@@ -96,7 +97,7 @@ cat > "$scratch/settings.json" <<'JSON'
 }
 JSON
 
-echo "hud-acting-check: shows a second status bar and the screen border for about 20 s; the Mac stays usable"
+echo "hud-acting-check: shows a second status bar and the screen border for about a minute; the Mac stays usable"
 # This script becomes the program (exec): ending this process ends the HUD under test, and nothing
 # is left on screen. The state folder is always the first argument: without one the HUD would fall
 # back to the real state folder. The owner and chat window of a live walkthrough are not handed on
