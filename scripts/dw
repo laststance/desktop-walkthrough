@@ -641,14 +641,16 @@ record_handbook() {
 }
 
 # Hold the lock file LOCK on file descriptor FD while the caller changes what it guards: the record's
-# pages and sections (pages/.dw-lock), or the explainer's numbering and index ($EXPLAIN/.dw-lock). Two
-# writers (parallel dw explain calls) would otherwise take the same page number or delete each other's
-# page. The lock is the system's advisory lock (flock), taken by perl on a descriptor dw keeps open:
-# it lasts while dw, or a command dw runs meanwhile, holds the descriptor, and ends however dw ends,
-# so no lock outlives its writer. Waits DW_LOCK_WAIT seconds (10) for another writer, then gives up
-# having changed nothing. Called by record_page, record_clear and cmd_explain
+# pages and sections (pages/.dw-lock), the explainer's numbering and index ($EXPLAIN/.dw-lock), or a
+# Handout export lock ($DW_HOME/locks/handout-*.lock). Two writers (parallel dw explain or dw handout
+# calls) would otherwise take the same page number, delete each other's page, or race on the target
+# Handout. The lock is the system's advisory lock (flock), taken by perl on a descriptor dw keeps
+# open: it lasts while dw, or a command dw runs meanwhile, holds the descriptor, and ends however dw
+# ends, so no lock outlives its writer. Waits DW_LOCK_WAIT seconds (or optional 3rd arg, else 10)
+# for another writer, then gives up having changed nothing. Called by record_page, record_clear,
+# cmd_explain, cmd_handout and handout_renderer
 hold_lock() {
-  local lock="$1" fd="$2" wait="${DW_LOCK_WAIT:-10}"
+  local lock="$1" fd="$2" wait="${DW_LOCK_WAIT:-${3:-10}}"
   # Whole seconds; 0 does not wait at all (perl's alarm 0 would wait forever), anything else is 10
   case "$wait" in ''|*[!0-9]*) wait=10 ;; esac
   # A link or a pipe is no lock dw made (a link would have dw open, or make, a file elsewhere)
@@ -3203,20 +3205,115 @@ handout_listing() {
   /usr/bin/stat -f '%N %i %z %Fm' "$2/pages/sections.tsv" 2>/dev/null
 }
 
-# Build the renderer when it is missing or its source is newer (like the HUD)
+# Canonical physical path for a Handout export lock key: resolves symlinks in the parent folder
+# (e.g. /tmp vs /private/tmp, or relative .. segments) without following a symlink at the final file
+# itself, so two concurrent exports targeting the same file or Record always map to the same lock.
+handout_canon_path() {
+  local p="$1" parent base real_parent
+  if [ -d "$p" ] && [ ! -L "$p" ]; then
+    ( cd "$p" 2>/dev/null && pwd -P ) && return 0
+  fi
+  parent=$(dirname "$p")
+  base=$(basename "$p")
+  real_parent=$( cd "$parent" 2>/dev/null && pwd -P ) || { printf '%s' "$p"; return 0; }
+  if [ "$real_parent" = "/" ]; then
+    printf '/%s' "$base"
+  else
+    printf '%s/%s' "$real_parent" "$base"
+  fi
+}
+
+# Fixed-length lock key for a canonical path so lock filenames stay short and safe under $DW_HOME/locks.
+handout_lock_key() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
+
+# Snapshot the target Handout right after acquiring export locks (before pages are built and
+# rendered) so edits made to the existing Handout during the export are detected and kept beside
+# the newly published file instead of being silently overwritten.
+handout_target_snapshot() {
+  local target="$1" before after dev ino size mtime mtime_sec mtime_nsec digest=""
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    printf '{"existed":false}\n'
+    return 0
+  fi
+  before=$(/usr/bin/stat -f '%d %i %z %Fm %Fc' "$target" 2>/dev/null) || {
+    printf '{"existed":true,"digest":null}\n'
+    return 0
+  }
+  read -r dev ino size mtime _ <<< "$before"
+  mtime_sec="${mtime%%.*}"
+  mtime_nsec="${mtime#*.}"
+  [ "$mtime_nsec" != "$mtime" ] || mtime_nsec="0"
+  # Same 512 MiB cap as digestLimitBytes in handout/main.swift; larger or changing files leave
+  # digest null so the renderer conservatively preserves the replaced copy beside the new one.
+  if [ -n "$size" ] && [ "$size" -le 536870912 ] 2>/dev/null; then
+    digest=$(perl -MFcntl -MDigest::SHA -e '
+      my ($path, $want_dev, $want_ino, $want_size) = @ARGV;
+      sysopen(my $fh, $path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW) or exit 1;
+      my @s1 = stat($fh);
+      exit 1 unless @s1 && -f $fh && $s1[0] == $want_dev && $s1[1] == $want_ino && $s1[7] == $want_size;
+      my $sha = Digest::SHA->new(256);
+      while (1) {
+        my $n = sysread($fh, my $buf, 1048576);
+        defined $n or exit 1;
+        $n or last;
+        $sha->add($buf);
+      }
+      my @s2 = stat($fh);
+      exit 1 unless @s2 && $s2[0] == $want_dev && $s2[1] == $want_ino && $s2[7] == $want_size
+        && $s2[9] == $s1[9] && $s2[10] == $s1[10];
+      print $sha->hexdigest;
+    ' "$target" "$dev" "$ino" "$size" 2>/dev/null) || digest=""
+    after=$(/usr/bin/stat -f '%d %i %z %Fm %Fc' "$target" 2>/dev/null) || after=""
+    [ "$before" = "$after" ] || digest=""
+  fi
+  if [ -n "$digest" ]; then
+    jq -cn --arg dev "$dev" --arg ino "$ino" --arg size "$size" \
+      --arg mtimeSec "$mtime_sec" --arg mtimeNsec "$mtime_nsec" --arg digest "$digest" \
+      '{existed: true, dev: $dev, ino: $ino, size: $size, mtimeSec: $mtimeSec, mtimeNsec: $mtimeNsec, digest: $digest}'
+  else
+    jq -cn --arg dev "$dev" --arg ino "$ino" --arg size "$size" \
+      --arg mtimeSec "$mtime_sec" --arg mtimeNsec "$mtime_nsec" \
+      '{existed: true, dev: $dev, ino: $ino, size: $size, mtimeSec: $mtimeSec, mtimeNsec: $mtimeNsec, digest: null}'
+  fi
+}
+
+# Atomically publish a run's scratch renderer log to $DW_HOME/handout.log without following a
+# symlink left there (its target is never touched) and without concurrent runs clobbering each other.
+handout_publish_log() {
+  local src="$1" part="$DW_HOME/handout.log.part.$$.$RANDOM"
+  [ -f "$src" ] || return 0
+  if [ -L "$DW_HOME/handout.log" ]; then rm -f "$DW_HOME/handout.log" 2>/dev/null; fi
+  if [ ! -d "$DW_HOME/handout.log" ] \
+    && ( umask 077; cp "$src" "$part" ) 2>/dev/null \
+    && mv -f "$part" "$DW_HOME/handout.log" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$part"
+  return 1
+}
+
+# Build the renderer when it is missing or its source is newer (like the HUD). Serialized via a
+# build lock so concurrent first-run exports do not run parallel swiftc builds or clobber the log.
 handout_renderer() {
   if [ -x "$HANDOUT_BIN" ] && [ -z "$(find "$SKILL_DIR/handout" -name '*.swift' -newer "$HANDOUT_BIN" 2>/dev/null | head -1)" ]; then
     return 0
   fi
   command -v swiftc >/dev/null 2>&1 || return 1
-  echo "handout: building the renderer (once, a few seconds)…" >&2
-  # Built beside, then renamed: an interrupted build never leaves a half-written renderer newer than its source
-  if swiftc -O -swift-version 5 "$SKILL_DIR"/handout/*.swift -o "$HANDOUT_BIN.$$" 2> "$DW_HOME/handout-build.log"; then
-    mv -f "$HANDOUT_BIN.$$" "$HANDOUT_BIN"
-  else
-    rm -f "$HANDOUT_BIN.$$"
-    return 1
-  fi
+  (
+    mkdir -p "$DW_HOME/locks" "$DW_HOME/bin"
+    hold_lock "$DW_HOME/locks/handout-build.lock" 9 120 2>/dev/null || exit 1
+    if [ -x "$HANDOUT_BIN" ] && [ -z "$(find "$SKILL_DIR/handout" -name '*.swift' -newer "$HANDOUT_BIN" 2>/dev/null | head -1)" ]; then
+      exit 0
+    fi
+    echo "handout: building the renderer (once, a few seconds)…" >&2
+    # Built beside, then renamed: an interrupted build never leaves a half-written renderer newer than its source
+    if swiftc -O -swift-version 5 "$SKILL_DIR"/handout/*.swift -o "$HANDOUT_BIN.$$" 2> "$DW_HOME/handout-build.log"; then
+      mv -f "$HANDOUT_BIN.$$" "$HANDOUT_BIN"
+    else
+      rm -f "$HANDOUT_BIN.$$"
+      exit 1
+    fi
+  )
 }
 
 # dw handout [<record>] [--out <path>]. In a subshell: its scratch folder goes with it, however it ends
@@ -3225,7 +3322,8 @@ cmd_handout() (
   # tmp is not local: the EXIT trap that removes the scratch folder runs after an exit has left the
   # function's scope, where a local would be unset (the folder holds copies of the pages)
   local name="" out="" dir listing attempt n page copy listed duplicate title section problems result status \
-    pages diagrams count line vendor_name vendor_url vendor_sum shown_out file page_limit_ms
+    pages diagrams count line vendor_name vendor_url vendor_sum shown_out file page_limit_ms \
+    canon_dir canon_out record_lock target_lock target_snapshot run_log log_published=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --out) out="${2:?--out needs a path}"; shift 2 ;;
@@ -3252,7 +3350,8 @@ cmd_handout() (
   # agent's own words; nothing from a page is printed before the builder masks it)
   shown_out=$(printf '%s' "$out" | tr -d '\000-\037\177')
   printf 'handout: record %s (%s)\n' "$name" "$dir" | tr -d '\000-\011\013-\037\177'
-  # Never replace what is not a Handout; the renderer checks again at the moment it writes (eng D7)
+  # Never replace what is not a Handout; validate path type before taking export locks so bogus
+  # paths (missing folder, folder, symlink, pipe) fail immediately without creating lock files
   if [ -d "$out" ]; then handout_fail HANDOUT_OUT_EXISTS "$shown_out is a folder: name a file"; exit 1; fi
   if [ ! -d "$(dirname "$out")" ]; then
     handout_fail HANDOUT_OUT_EXISTS "the folder of $shown_out does not exist: create it, or choose another --out"; exit 1
@@ -3265,9 +3364,37 @@ cmd_handout() (
   if [ -e "$out" ] && [ ! -f "$out" ]; then
     handout_fail HANDOUT_OUT_EXISTS "$shown_out is not a regular file: it was left as it is; choose another --out"; exit 1
   fi
+  # Serialize concurrent exports of the same Record and/or target path. Always acquire record lock
+  # (fd 6) before target lock (fd 7) — both live in disjoint namespaces under $DW_HOME/locks so the
+  # lock graph (record -> target -> pages/.dw-lock on fd 8) is strictly acyclic.
+  canon_dir=$(handout_canon_path "$dir")
+  canon_out=$(handout_canon_path "$out")
+  mkdir -p "$DW_HOME/locks"
+  record_lock="$DW_HOME/locks/handout-record-$(handout_lock_key "$canon_dir").lock"
+  target_lock="$DW_HOME/locks/handout-target-$(handout_lock_key "$canon_out").lock"
+  if ! hold_lock "$record_lock" 6 120 2>/dev/null; then
+    handout_fail HANDOUT_RECORD "another export of $name is already running: export again in a moment"; exit 1
+  fi
+  if ! hold_lock "$target_lock" 7 120 2>/dev/null; then
+    release_lock 6
+    handout_fail HANDOUT_OUT_EXISTS "another export is already writing $shown_out: export again in a moment"; exit 1
+  fi
+  # Re-check target under the locks: another export may just have finished writing it, or another
+  # program may have replaced it while we waited; the renderer checks again at write time (eng D7)
+  if [ -d "$out" ]; then handout_fail HANDOUT_OUT_EXISTS "$shown_out is a folder: name a file"; exit 1; fi
+  if [ -L "$out" ]; then
+    handout_fail HANDOUT_OUT_EXISTS "$shown_out is a symbolic link: name the file itself"; exit 1
+  fi
+  if [ -e "$out" ] && [ ! -f "$out" ]; then
+    handout_fail HANDOUT_OUT_EXISTS "$shown_out is not a regular file: it was left as it is; choose another --out"; exit 1
+  fi
   if [ -e "$out" ] && ! handout_marked "$out"; then
     handout_fail HANDOUT_OUT_EXISTS "$shown_out holds a file that is not a Handout: it was left as it is; choose another --out"; exit 1
   fi
+  # Snapshot the existing target before building and rendering pages so any edit made to it during
+  # the export is detected by HandoutRenderer and preserved beside the newly published file.
+  target_snapshot=$(handout_target_snapshot "$out")
+  [ -n "$target_snapshot" ] || target_snapshot='{"existed":true,"digest":null}'
   # One page per line in every list: a line break in a page's file name would split it
   for file in "$dir"/pages/[0-9]*-*.md; do
     case "$file" in *$'\n'*)
@@ -3288,7 +3415,7 @@ cmd_handout() (
   if ! tmp=$(mktemp -d) || [ ! -d "$tmp" ]; then
     handout_fail HANDOUT_RENDERER "no scratch folder could be made (mktemp -d failed: is the disk full?): nothing was read or written"; exit 1
   fi
-  trap 'rm -rf "$tmp"' EXIT
+  trap 'handout_publish_log "$tmp/handout.log"; rm -rf "$tmp"' EXIT
   mkdir -p "$tmp/explain/pages" "$tmp/explain/vendor"
   while IFS='|' read -r vendor_name vendor_url vendor_sum; do
     [ -n "$vendor_name" ] || continue
@@ -3402,23 +3529,28 @@ LIST
   awk -F '\t' '$1 == "warning" { print $2 }' "$tmp/problems.tsv" \
     | sed 's/: \(.*\)$/: HUD wording in text a Handout shows: 「\1」/' > "$tmp/warnings.txt"
   # parentPid: dw's own process ($$ is the same in this subshell), which the renderer watches: once dw
-  # is gone (killed, its terminal closed) the renderer stops without publishing
+  # is gone (killed, its terminal closed) the renderer stops without publishing. Log goes to a
+  # per-run file in $tmp so concurrent exports of different Records never clobber each other's log,
+  # then publishes atomically to $DW_HOME/handout.log once the renderer finishes.
   page_limit_ms=$(handout_page_limit_ms)
+  run_log="$tmp/handout.log"
   jq -n --slurpfile pages "$tmp/pages.jsonl" --arg name "$name" --arg dir "$dir" --arg explain "$EXPLAIN" \
-    --arg template "$SKILL_DIR/explainer/page.html" --arg out "$out" --arg log "$DW_HOME/handout.log" \
+    --arg template "$SKILL_DIR/explainer/page.html" --arg out "$out" --arg log "$run_log" \
     --argjson pageMs "$page_limit_ms" --argjson runMs "$HANDOUT_RUN_LIMIT_MS" --argjson parentPid "$$" \
+    --argjson targetSnapshot "$target_snapshot" \
     '{v: 1, record: {name: $name, dir: $dir}, explainDir: $explain, template: $template, out: $out, log: $log,
-      limits: {pageMs: $pageMs, runMs: $runMs}, parentPid: $parentPid, pages: $pages}' > "$tmp/input.json"
+      limits: {pageMs: $pageMs, runMs: $runMs}, parentPid: $parentPid, targetSnapshot: $targetSnapshot, pages: $pages}' > "$tmp/input.json"
   if ! handout_renderer; then
     handout_fail HANDOUT_RENDERER "the renderer could not be built: see $DW_HOME/handout-build.log (dw doctor checks swiftc)"; exit 1
   fi
   echo "handout: checking and rendering $(grep -c . "$tmp/pages.jsonl") page(s)…" >&2
-  # One run's log: emptied here, then added to by the renderer's lines and its standard error alike
-  # A fresh log of dw's own: a link left in its place is removed, its target never emptied
-  rm -f "$DW_HOME/handout.log"
-  : > "$DW_HOME/handout.log"
-  result=$("$HANDOUT_BIN" "$tmp/input.json" "$HANDOUT_DIST" 2>> "$DW_HOME/handout.log")
+  : > "$run_log"
+  result=$("$HANDOUT_BIN" "$tmp/input.json" "$HANDOUT_DIST" 2>> "$run_log")
   status=$?
+  if handout_publish_log "$run_log"; then
+    log_published=1
+    rm -f "$run_log"
+  fi
   if ! printf '%s' "$result" | jq -e '.v == 1' >/dev/null 2>&1; then
     handout_fail HANDOUT_RENDERER "the renderer ended without a result (exit $status): see $DW_HOME/handout.log"; exit 1
   fi
@@ -3426,7 +3558,11 @@ LIST
     # A message quotes the pages (an image's path, a label): no control character reaches the terminal
     printf '%s' "$result" | jq -r '.diagnostics[] | "handout: \(.code) \(.message)" | gsub("[[:cntrl:]]"; "")'
     if printf '%s' "$result" | jq -e 'any(.diagnostics[]; .code == "HANDOUT_RENDERER")' >/dev/null; then
-      echo "  log: $(printf '%s' "$result" | jq -r '.log')"
+      if [ "$log_published" = 1 ]; then
+        echo "  log: $DW_HOME/handout.log"
+      else
+        echo "  log: $(printf '%s' "$result" | jq -r '.log')"
+      fi
     fi
     exit 1
   fi
