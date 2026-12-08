@@ -1373,6 +1373,16 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
       axis: 'scrollLeft',
       from: 300,
     },
+    {
+      edge: 'right',
+      at: [997, 300],
+      steps: [
+        [995, 305],
+        [997, 310],
+      ],
+      axis: 'scrollLeft',
+      from: 300,
+    },
   ] as const)(
     'a drag 27 px inside the $edge edge that wobbles to 29 px and back scrolls nothing over 60 frames',
     ({ at, steps, axis, from }) => {
@@ -1452,6 +1462,87 @@ describe('a drag that begins inside the band of an edge: the edge pulls only onc
 
     // Assert
     expect(scroller().scrollLeft).toBe(300)
+  })
+
+  test('dwStopDragScroll stops drag scrolling immediately while keeping the drag alive for a subsequent mouseup', () => {
+    // Arrange: 200 rows, drag moving down into the bottom band so it scrolls
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    press(200, 300)
+    mouse(document, 'mousemove', { buttons: 1, clientX: 200, clientY: 752 })
+    page.runFrames(0)
+    page.runFrames(16.7)
+    const afterStart = scroller().scrollTop
+
+    // Act: HUD pauses scroll on first sight of button-up, frames run, then real mouseup arrives
+    page.dwStopDragScroll()
+    for (let frame = 2; frame <= 20; frame++) page.runFrames((frame * 1000) / 60)
+    const afterPause = scroller().scrollTop
+    mouse(document, 'mouseup', { button: 0, clientX: -100, clientY: 752 })
+
+    // Assert: scrolling stopped right away, and mouseup still emitted the 'up' end message
+    expect(afterStart).toBeGreaterThan(0)
+    expect(afterPause).toBe(afterStart)
+    expect(dragMessages(page).at(-1)).toMatchObject({ type: 'drag', active: false, reason: 'up' })
+  })
+})
+
+describe('accessibility, overflow cue, and row cap', () => {
+  test('code view sets region role, file aria-label, aria-current on linked rows, and status role on notices and notes', () => {
+    // Arrange
+    page = mountCodePage()
+
+    // Act: draw code with linked lines and a note
+    page.dwCode(file({ path: 'src/board/Board.tsx', lines: [2, 3], note: 'note text' }))
+    const codeRegion = [find('#rows').getAttribute('role'), find('#rows').getAttribute('aria-label')]
+    const linkedCurrent = findAll('.row.linked').map((row) => row.getAttribute('aria-current'))
+    const unlinkedCurrent = findAll('.row:not(.linked)').map((row) => row.getAttribute('aria-current'))
+    const noteRole = find('#note').getAttribute('role')
+
+    // Act: switch to a notice
+    page.dwCode(file({ text: '', open: [1, 2], notice: ['title', 'hint'], note: null }))
+    const noticeRegion = [find('#rows').getAttribute('role'), find('#rows').getAttribute('aria-label')]
+
+    // Assert
+    expect(codeRegion).toEqual(['region', 'src/board/Board.tsx'])
+    expect(linkedCurrent).toEqual(['location', 'location'])
+    expect(unlinkedCurrent.every((value) => value === null)).toBe(true)
+    expect(noteRole).toBe('status')
+    expect(noticeRegion).toEqual(['status', null])
+  })
+
+  test('toggles has-overflow-right class based on horizontal scroll overflow', () => {
+    // Arrange
+    page = mountCodePage()
+    Object.defineProperty(scroller(), 'scrollWidth', { configurable: true, value: 1200 })
+    Object.defineProperty(scroller(), 'clientWidth', { configurable: true, value: 600 })
+
+    // Act: drawn at scrollLeft 0 -> overflows right; scrolled to the end -> cue clears
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    const atStart = document.body.classList.contains('has-overflow-right')
+    scroller().scrollLeft = 600
+    dispatchEvent(new Event('scroll'))
+    const atEnd = document.body.classList.contains('has-overflow-right')
+
+    // Assert
+    expect(atStart).toBe(true)
+    expect(atEnd).toBe(false)
+  })
+
+  test('caps DOM rows at 20,000 and adds a note when more rows are handed to dwCode directly', () => {
+    // Arrange: 20,005 short lines
+    page = mountCodePage()
+    const huge = Array.from({ length: 20_005 }, (_, i) => `r${i}`).join('\n') + '\n'
+
+    // Act
+    page.dwCode(file({ text: huge, open: [1, 10] }))
+
+    // Assert
+    expect(findAll('.row')).toHaveLength(20_000)
+    expect(document.getElementById('note')?.textContent).toBe(
+      '先頭 20000 行まで表示しています（全 20005 行）',
+    )
   })
 })
 
@@ -1616,32 +1707,33 @@ describe('the numbers the HUD sizes the panel by, as the stylesheet states them'
     // Arrange: the page's stylesheet
 
     // Act
+    const root = declarationsOf(css, ':root')
     const row = declarationsOf(css, '.row')
     const cells = declarationsOf(css, '.num, .code')
     const rows = declarationsOf(css, '#rows')
     const body = declarationsOf(css, 'body')
+    const code = declarationsOf(css, '.code')
 
     // Assert
     expect(row['height']).toBe('20px')
     expect(cells['height']).toBe('20px')
     expect(rows['padding']).toBe('6px 0')
     expect(rows['margin']).toBe('0')
-    expect(body['font']).toBe('12.5px/20px "SF Mono", Menlo, monospace')
-    expect(declarationsOf(css, '.code')['tab-size']).toBe('4')
+    expect(body['font']).toBe('12.5px/20px ui-monospace, "SF Mono", Menlo, monospace')
+    expect(code['tab-size']).toBe('4')
+    expect(code['margin-right']).toBe('24px')
+    expect(code['padding-right']).toBeUndefined()
     expect(row['white-space']).toBe('pre')
+    expect(root['--bg']).toBe('#0d1117')
   })
 
-  // Value: protects=the note row is 20 px high and stays across the top of the view while the code
-  // scrolls, down or sideways, opaque, over the number cells, and the rows start 20 px lower to
-  // leave it its place; fails_when=it loses its height, its fixed place from the view's left edge
-  // to its right one, its background (code would show through), its place above the sticky number
-  // cells, or the rows' 20 px for it; no_claim=that it stays in a web view (headless Chromium and
-  // the HUD's own web view, tried by hand outside this suite, kept it in place with the code
-  // scrolled sideways)
-  test('the note row is 20px high, fixed across the top, opaque and above the number cells, and the rows start under it', () => {
+  // Value: protects=the note row is at least 20 px high, fixed across the top, opaque and above the
+  // number cells, wraps cleanly at narrow widths or high zoom, and the rows start under it
+  test('the note row is fixed across the top, opaque, wraps cleanly, and the rows start under it', () => {
     // Arrange: the page's stylesheet
 
     // Act
+    const root = declarationsOf(css, ':root')
     const note = declarationsOf(css, '#note')
     const num = declarationsOf(css, '.num')
     const rowsUnderNote = declarationsOf(css, '#note + #rows')
@@ -1649,11 +1741,13 @@ describe('the numbers the HUD sizes the panel by, as the stylesheet states them'
     // Assert
     expect(note['position']).toBe('fixed')
     expect([note['top'], note['left'], note['right']]).toEqual(['0', '0', '0'])
-    expect(note['height']).toBe('20px')
+    expect(note['min-height']).toBe('20px')
+    expect(note['white-space']).toBe('pre-wrap')
     expect(note['box-sizing']).toBe('border-box')
-    expect(note['background']).toBe('#161b22')
+    expect(note['background']).toBe('var(--header-bg)')
+    expect(root['--header-bg']).toBe('#161b22')
     expect(Number(note['z-index'])).toBeGreaterThan(Number(num['z-index']))
-    expect(rowsUnderNote['margin-top']).toBe('20px')
+    expect(rowsUnderNote['margin-top']).toBe('var(--note-height, 20px)')
   })
 
   // Value: protects=the 6 px above the first row of the view and under its last row stay empty, so
@@ -1677,31 +1771,33 @@ describe('the numbers the HUD sizes the panel by, as the stylesheet states them'
     expect(bands['position']).toBe('fixed')
     expect([bands['left'], bands['right']]).toEqual(['0', '0'])
     expect(bands['height']).toBe('6px')
-    expect(bands['background']).toBe('#0d1117')
+    expect(bands['background']).toBe('var(--bg)')
     expect(bands['pointer-events']).toBe('none')
     expect(Number(bands['z-index'])).toBeGreaterThan(Number(num['z-index']))
     expect(Number(bands['z-index'])).toBeLessThan(Number(note['z-index']))
     expect(upper['top']).toBe('0')
     expect(lower['bottom']).toBe('0')
-    expect(upperUnderNote['top']).toBe('20px')
+    expect(upperUnderNote['top']).toBe('var(--note-height, 20px)')
   })
 
-  // Value: protects=a notice is two rows of 20 px in the system font, the first at full strength and
-  // the second dimmed; fails_when=a notice row's height, font or colour changes, or the HUD's 2 x 20
-  // sizing no longer fits; no_claim=how the Japanese text wraps (it never does: white-space is pre)
-  test('a notice is two 20px rows in 13px/20px system font, #e6edf3 then #8b949e', () => {
+  // Value: protects=a notice uses 20 px line height in the system font and wraps inside narrow panels
+  test('a notice uses 13px/20px system font, wraps inside the panel, and uses #e6edf3 then #8b949e', () => {
     // Arrange: the page's stylesheet
 
     // Act
+    const root = declarationsOf(css, ':root')
     const row = declarationsOf(css, '.notice-row')
     const title = declarationsOf(css, '.notice-title')
     const hint = declarationsOf(css, '.notice-hint')
+    const noticeRows = declarationsOf(css, '#rows.is-notice')
 
     // Assert
-    expect(row['height']).toBe('20px')
+    expect(row['min-height']).toBe('20px')
     expect(row['font']).toBe('13px/20px -apple-system, "Hiragino Sans", sans-serif')
-    expect(row['white-space']).toBe('pre')
-    expect([title['color'], hint['color']]).toEqual(['#e6edf3', '#8b949e'])
+    expect(row['white-space']).toBe('pre-wrap')
+    expect(noticeRows['width']).toBe('100%')
+    expect([title['color'], hint['color']]).toEqual(['var(--fg-strong)', 'var(--muted)'])
+    expect([root['--fg-strong'], root['--muted']]).toEqual(['#e6edf3', '#8b949e'])
   })
 
   // Value: protects=a selection (and Command-C) never holds a row number: the number cell cannot be
@@ -1723,31 +1819,33 @@ describe('the numbers the HUD sizes the panel by, as the stylesheet states them'
     expect(num['text-align']).toBe('right')
   })
 
-  // Value: protects=a row number can be read on the page and on a linked row, whose number is the
-  // one the reader checks against the link (WCAG AA for text this small is 4.5:1), with and without
-  // "Increase contrast"; fails_when=the numbers are dimmed, the page's colour or the tint of a
-  // linked row changes so that either ratio falls under 4.5:1, or "Increase contrast" dims them;
-  // no_claim=the colours a display shows
-  test('a row number has a contrast of 4.5:1 or more on the page and on a linked row', () => {
-    // Arrange: the page's colour, and the tint of a linked row laid over it
+  // Value: protects=a row number has 4.5:1+ contrast in default and Increase contrast modes, and
+  // Increase contrast lifts accent (#87ebc4), linked tint, hairline, selection, and hint together
+  test('a row number has a contrast of 4.5:1 or more in default and Increase contrast modes', () => {
+    // Arrange: default and high-contrast linked row tints over the page colour
     const pageColour = channelsOf('#0d1117')
     const linkedRow = tinted(pageColour, [92, 204, 158], 0.13)
+    const highContrastLinked = tinted(pageColour, [135, 235, 196], 0.2)
 
     // Act
-    const colour = declarationsOf(css, '.num')['color'] ?? ''
-    const more =
-      /@media \(prefers-contrast: more\) \{\s*\.num \{ color: (#[0-9a-f]{6}); \}/.exec(css)?.[1] ?? ''
+    const root = declarationsOf(css, ':root')
+    const contrastBlock = /@media \(prefers-contrast: more\) \{([\s\S]*?)\n  \}/.exec(css)?.[1] ?? ''
+    const contrastRoot = declarationsOf(contrastBlock, ':root')
+    const colour = root['--muted'] ?? ''
+    const more = contrastRoot['--muted'] ?? ''
 
     // Assert
-    expect(declarationsOf(css, 'html, body')['background']).toBe('#0d1117')
-    expect(declarationsOf(css, '.row.linked')['background']).toBe('rgba(92, 204, 158, .13)')
+    expect(declarationsOf(css, 'html, body')['background']).toBe('var(--bg)')
+    expect(root['--accent-tint']).toBe('rgba(92, 204, 158, .13)')
     expect(contrastOf(channelsOf(colour), pageColour)).toBeGreaterThanOrEqual(4.5)
     expect(contrastOf(channelsOf(colour), linkedRow)).toBeGreaterThanOrEqual(4.5)
     expect(colour).toBe('#8b949e')
-    expect(more).toBe('#9198a1')
-    expect(contrastOf(channelsOf(more), linkedRow)).toBeGreaterThanOrEqual(
-      contrastOf(channelsOf(colour), linkedRow),
-    )
+    expect(more).toBe('#b1bac4')
+    expect(contrastOf(channelsOf(more), highContrastLinked)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRoot['--accent']).toBe('#87ebc4')
+    expect(contrastRoot['--accent-tint']).toBe('rgba(135, 235, 196, .20)')
+    expect(contrastRoot['--rule']).toBe('rgba(240, 246, 252, .35)')
+    expect(declarationsOf(css, '::selection')['background']).toBe('var(--selection-bg)')
   })
 
   // Value: protects=a heading of a Markdown, INI or TOML file can be read on the page and on a linked
@@ -1771,24 +1869,26 @@ describe('the numbers the HUD sizes the panel by, as the stylesheet states them'
   })
 
   // Value: protects=a linked row has the tint and, in its number cell, the 3 px bar in #5ccc9e, and
-  // the number cell stays opaque (the same tint over the page's colour); fails_when=a colour or the
-  // bar's width changes, or the number cell becomes see-through (code would show through it);
-  // no_claim=their look on screen
+  // the number cell stays opaque (the same tint over the page's colour)
   test('a linked row is tinted rgba(92, 204, 158, .13) and its number cell carries a 3px #5ccc9e bar', () => {
     // Arrange: the page's stylesheet
 
     // Act
+    const root = declarationsOf(css, ':root')
     const linked = declarationsOf(css, '.row.linked')
     const linkedNum = declarationsOf(css, '.row.linked .num')
     const pageStyle = declarationsOf(css, 'html, body')
 
     // Assert
-    expect(linked['background']).toBe('rgba(92, 204, 158, .13)')
-    expect(linkedNum['box-shadow']).toBe('inset 3px 0 0 #5ccc9e')
-    expect(linkedNum['background']).toBe(
-      'linear-gradient(rgba(92, 204, 158, .13), rgba(92, 204, 158, .13)), #0d1117',
-    )
-    expect(pageStyle['background']).toBe('#0d1117')
+    expect(linked['background']).toBe('var(--accent-tint)')
+    expect(linkedNum['box-shadow']).toBe('inset 3px 0 0 var(--accent)')
+    expect(linkedNum['background']).toBe('linear-gradient(var(--accent-tint), var(--accent-tint)), var(--bg)')
+    expect(pageStyle['background']).toBe('var(--bg)')
+    expect([root['--bg'], root['--accent'], root['--accent-tint']]).toEqual([
+      '#0d1117',
+      '#5ccc9e',
+      'rgba(92, 204, 158, .13)',
+    ])
   })
 
   // Value: protects=a row never wraps and the tint reaches the end of what scrolls sideways (the
@@ -1981,9 +2081,13 @@ describe('debugger-style values in explainer/code.html', () => {
       expect(m).not.toBeNull()
       return [[Number(m?.[1]), Number(m?.[2]), Number(m?.[3])], Number(m?.[4])]
     }
+    const resolveVar = (value: string): string => {
+      const m = /^var\((--[a-z0-9-]+)\)$/.exec(value.trim())
+      return m?.[1] ? (rootDecl[m[1]] ?? value) : value
+    }
     const [valBgRgb, valBgAlpha] = parseRgba(rootDecl['--val-bg'] ?? '')
-    const [linkedRgb, linkedAlpha] = parseRgba(linkedDecl['background'] ?? '')
-    const pageColour = channelsOf(pageDecl['background'] ?? '')
+    const [linkedRgb, linkedAlpha] = parseRgba(resolveVar(linkedDecl['background'] ?? ''))
+    const pageColour = channelsOf(resolveVar(pageDecl['background'] ?? ''))
     const linkedRow = tinted(pageColour, linkedRgb, linkedAlpha)
     const chipOnPage = tinted(pageColour, valBgRgb, valBgAlpha)
     const chipOnLinked = tinted(linkedRow, valBgRgb, valBgAlpha)

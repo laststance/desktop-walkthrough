@@ -510,9 +510,11 @@ describe('a page that moves under a pointer that stands still', () => {
     const beforeTheWaitIsOver = [...posted]
     vi.advanceTimersByTime(1)
 
-    // Assert
-    expect(beforeTheWaitIsOver).toEqual([])
+    // Assert: starting a scroll clears the pending link immediately so no preview opens mid-scroll,
+    // and the link under the pointer is reported 350 ms after the last scroll
+    expect(beforeTheWaitIsOver).toEqual([{ type: 'codeLink', href: null }])
     expect(posted).toEqual([
+      { type: 'codeLink', href: null },
       {
         type: 'codeLink',
         href: 'https://github.com/acme/shop/blob/main/src/b.ts#L2-L4',
@@ -545,6 +547,52 @@ describe('a page that moves under a pointer that stands still', () => {
     ])
   })
 
+  // Value: protects=a delayed browser scroll event fired after at(x, y) already sampled the link at its
+  // post-scroll box (e.g. scrollIntoView followed immediately by dwPointer) does not wipe out the fresh
+  // link, while a real scroll that moves the link's box clears it immediately; fails_when=scroll clears
+  // told unconditionally even when unchanged, or fails to clear when the link shifted under the pointer
+  test('a delayed scroll event leaves an unchanged link intact, while shifting the link box clears it immediately', () => {
+    // Arrange
+    vi.useFakeTimers()
+    let top = 340
+    const { anchors } = drawPage([
+      {
+        href: 'https://github.com/acme/shop/blob/main/src/a.ts#L1',
+        boxes: [{ left: 120, top, width: 80, height: 20 }],
+      },
+    ])
+    Object.assign(anchors[0] as HTMLElement, {
+      getClientRects: () => [{ left: 120, top, width: 80, height: 20, right: 200, bottom: top + 20 }],
+      getBoundingClientRect: () => ({ left: 120, top, width: 80, height: 20, right: 200, bottom: top + 20 }),
+    })
+    const codeLinks = startCodeLinks(post)
+    codeLinks.at(130, 350)
+    posted = []
+
+    // Act 1: async scroll event fires right after scrollIntoView + dwPointer with the link at the same box
+    dispatchEvent(new Event('scroll'))
+    vi.advanceTimersByTime(350)
+    const afterUnchangedScroll = [...posted]
+
+    // Act 2: real user scroll shifts the link upward under the resting pointer
+    top = 335
+    dispatchEvent(new Event('scroll'))
+    const duringShift = [...posted]
+    vi.advanceTimersByTime(350)
+
+    // Assert
+    expect(afterUnchangedScroll).toEqual([])
+    expect(duringShift).toEqual([{ type: 'codeLink', href: null }])
+    expect(posted).toEqual([
+      { type: 'codeLink', href: null },
+      {
+        type: 'codeLink',
+        href: 'https://github.com/acme/shop/blob/main/src/a.ts#L1',
+        rect: [120, 335, 80, 20],
+      },
+    ])
+  })
+
   // Value: protects=a scroll before the pointer was ever on the page asks the browser nothing and posts
   // nothing; fails_when=the missing pointer is read as a point and the HUD hears a link;
   // no_claim=nothing about links
@@ -562,7 +610,6 @@ describe('a page that moves under a pointer that stands still', () => {
     expect(posted).toEqual([])
   })
 })
-
 describe('code links carry debugger values attached to their address', () => {
   // Value: protects=issue 16, criteria 6 and 15: resting on a link whose address (without fragment) matches an @ values block posts values and source; a link to another file posts neither key;
   //   fails_when=values or source are omitted on a matching link, leaked onto another file's link, or fail to match when #L… is present;
@@ -621,5 +668,47 @@ describe('code links carry debugger values attached to their address', () => {
     ])
     expect('values' in (posted[1] as Record<string, unknown>)).toBe(false)
     expect('source' in (posted[1] as Record<string, unknown>)).toBe(false)
+  })
+})
+
+describe('keyboard focus and recheck', () => {
+  test('focusing a code link posts it without a pointer and blurring clears it', () => {
+    // Arrange
+    const { anchors } = drawPage(TWO_CODE_LINKS_AND_A_PULL)
+    startCodeLinks(post)
+
+    // Act
+    anchors[0]?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    anchors[0]?.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+
+    // Assert
+    expect(posted).toEqual([
+      {
+        type: 'codeLink',
+        href: 'https://github.com/acme/shop/blob/main/src/a.ts#L1',
+        rect: [120, 340, 80, 20],
+      },
+      { type: 'codeLink', href: null },
+    ])
+  })
+
+  test('recheck reposts the link under the pointer after previews are switched back on', () => {
+    // Arrange
+    drawPage(TWO_CODE_LINKS_AND_A_PULL)
+    const codeLinks = startCodeLinks(post)
+    codeLinks.at(130, 350)
+    posted = []
+
+    // Act
+    codeLinks.recheck()
+
+    // Assert
+    expect(posted).toEqual([
+      {
+        type: 'codeLink',
+        href: 'https://github.com/acme/shop/blob/main/src/a.ts#L1',
+        rect: [120, 340, 80, 20],
+      },
+    ])
   })
 })

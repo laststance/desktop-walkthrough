@@ -121,12 +121,14 @@ private func hexValue(_ byte: UInt8) -> UInt8? {
 /// @returns The lines; nil for line 0, a number of more than 9 digits, or any other fragment.
 private func codeLines(in fragment: ArraySlice<UInt8>) -> ClosedRange<Int>? {
     var rest = fragment
-    // A run of digits: its value, 0 for more than 9 digits (no file has that many lines)
+    // A run of digits: its value, 0 for more than 9 significant digits (leading zeroes do not count)
     func digits() -> Int? {
         let run = rest.prefix { $0 >= 48 && $0 <= 57 }
         guard !run.isEmpty else { return nil }
         rest = rest.dropFirst(run.count)
-        return run.count > 9 ? 0 : run.reduce(0) { $0 * 10 + Int($1 - 48) }
+        let significant = run.drop { $0 == 48 }
+        guard !significant.isEmpty, significant.count <= 9 else { return 0 }
+        return significant.reduce(0) { $0 * 10 + Int($1 - 48) }
     }
     // "L<digits>" with an optional "C<digits>": the line
     func position() -> Int? {
@@ -413,6 +415,13 @@ enum CodePreviewNotice {
     ///
     /// @param fileLines - The file's number of lines.
     static func pastEnd(fileLines: Int) -> String { "この行はファイルにありません（全 \(fileLines) 行）" }
+
+    /// The first notice row when a file has more lines than the preview draws ({@link CodePreviewLayout.maxRows}).
+    ///
+    /// @param fileLines - The file's number of lines.
+    static func tooManyRows(fileLines: Int) -> String {
+        "行数が多いため表示しません（全 \(fileLines) 行・上限 \(CodePreviewLayout.maxRows) 行）"
+    }
 }
 
 // MARK: when a preview shows and goes
@@ -484,7 +493,8 @@ struct CodePreviewHover {
     ///   its code scroll (issue 12).
     /// @returns What to do now.
     mutating func step(now: TimeInterval, point: CGPoint, link: (CodeLink, CGRect)?,
-                       unpinned: (CGRect, CodeLink)?, pinned: [CodeLink], held: Bool = false) -> CodePreviewStep {
+                       unpinned: (CGRect, CodeLink)?, pinned: [CodeLink], held: Bool = false,
+                       isCovered: Bool = false) -> CodePreviewStep {
         defer { lastPoint = point }
         // A held drag: the rest and the link waited on are forgotten, and count again from the release
         if held {
@@ -514,8 +524,8 @@ struct CodePreviewHover {
             stillSince = nil
             return .none
         }
-        // On the link or on the preview: it stays
-        if link?.0 == shown || frame.contains(point) {
+        // On the link or on the uncovered preview: it stays; a covered preview does not count as under the pointer
+        if link?.0 == shown || (!isCovered && frame.contains(point)) {
             stillSince = nil
             return .none
         }
@@ -844,6 +854,8 @@ enum CodePreviewLayout {
     static let rowsWithoutLines = 20
     /// Rows shown when the linked lines are past the end of the file: the file's last ones.
     static let rowsPastEnd = 7
+    /// Maximum rows drawn in one preview: prevents dense 1 MiB files from exhausting WebKit memory.
+    static let maxRows = 20_000
 }
 
 /// The rows a preview opens on: the linked lines with three before and after.
@@ -959,7 +971,38 @@ func codePreviewFrame(size: CGSize, link: CGRect, firstLinkedRowOffset: CGFloat,
     guard let side = codePreviewRoom(explainer: explainer, visible: visible).side else {
         // The link's row, from 10 pt inside the explainer's left edge to 10 pt inside its right edge
         let row = CGRect(x: explainer.minX + gap, y: link.minY, width: max(0, explainer.width - 2 * gap), height: link.height)
-        return popupFrame(size: size, anchor: row, visible: visible, sides: [.below, .above], gap: CodePreviewLayout.rowGap, minHeight: minHeight)
+        let fallback = popupFrame(size: size, anchor: row, visible: visible, sides: [.below, .above], gap: CodePreviewLayout.rowGap, minHeight: minHeight)
+        guard !taken.isEmpty, taken.contains(where: { $0.intersects(fallback) }) else { return fallback }
+        // Try to clear pinned previews over the explainer while keeping the link's row unobstructed
+        let inset = visible.insetBy(dx: 8, dy: 8)
+        let width = min(size.width, inset.width)
+        let x = min(max(row.minX, inset.minX), max(inset.minX, inset.maxX - width))
+        for placement in [PopupSide.below, PopupSide.above] {
+            let halfMinY = placement == .below ? inset.minY : row.maxY + CodePreviewLayout.rowGap
+            let halfMaxY = placement == .below ? row.minY - CodePreviewLayout.rowGap : inset.maxY
+            let halfHeight = halfMaxY - halfMinY
+            guard halfHeight >= minHeight else { continue }
+            let initialHeight = min(size.height, halfHeight)
+            var candidate = CGRect(x: x, y: placement == .below ? halfMaxY - initialHeight : halfMinY, width: width, height: initialHeight)
+            for _ in 0...taken.count {
+                let met = taken.filter { $0.intersects(candidate) }
+                if met.isEmpty { return candidate }
+                if placement == .below {
+                    let topBound = (met.map(\.minY).min() ?? candidate.minY) - gap
+                    let available = topBound - halfMinY
+                    if available < minHeight { break }
+                    let h = min(candidate.height, available)
+                    candidate = CGRect(x: x, y: topBound - h, width: width, height: h)
+                } else {
+                    let bottomBound = (met.map(\.maxY).max() ?? candidate.maxY) + gap
+                    let available = halfMaxY - bottomBound
+                    if available < minHeight { break }
+                    let h = min(candidate.height, available)
+                    candidate = CGRect(x: x, y: bottomBound, width: width, height: h)
+                }
+            }
+        }
+        return fallback
     }
     let area = visible.insetBy(dx: gap, dy: gap)
     var beside = CGRect(origin: .zero, size: size)
@@ -1013,4 +1056,250 @@ func codePreviewResized(_ frame: CGRect, to size: CGSize, visible: CGRect) -> CG
     next.origin.x = min(max(next.minX, visible.minX), max(visible.minX, visible.maxX - next.width))
     next.origin.y = min(max(next.minY, visible.minY), max(visible.minY, visible.maxY - next.height))
     return next
+}
+
+// MARK: guards, pinning, copy tooltips, secrets, and safe I/O
+
+/// Whether `frame` is safe to pass to `NSWindow.setFrame(_:display:)`: finite, positive size, and
+/// within `codeLinkBoxLimit` so AppKit never raises an Objective-C exception.
+func isValidPanelFrame(_ frame: CGRect) -> Bool {
+    guard frame.origin.x.isFinite, frame.origin.y.isFinite, frame.size.width.isFinite, frame.size.height.isFinite,
+          frame.size.width > 0, frame.size.height > 0 else { return false }
+    return abs(frame.origin.x) <= codeLinkBoxLimit && abs(frame.origin.y) <= codeLinkBoxLimit
+        && frame.size.width <= codeLinkBoxLimit && frame.size.height <= codeLinkBoxLimit
+}
+
+/// Whether a preview web view may navigate to `url`: only the exact `code.html` file in the state folder.
+func isAllowedCodePreviewURL(_ url: URL, codePagePath: String) -> Bool {
+    guard url.isFileURL else { return false }
+    return url.standardizedFileURL.path == URL(fileURLWithPath: codePagePath).standardizedFileURL.path
+}
+
+/// Schemes an explainer page may open externally in a browser or IDE.
+func isAllowedExplainerExternalScheme(_ scheme: String?) -> Bool {
+    guard let scheme = scheme?.lowercased() else { return false }
+    return ["http", "https", "phpstorm", "jetbrains", "vscode", "cursor"].contains(scheme)
+}
+
+/// Whether the preview should reload after its web content process terminated `count` times for the current request.
+func shouldReloadAfterTermination(count: Int, limit: Int = 2) -> Bool {
+    count > 0 && count <= limit
+}
+
+/// Whether pinning another preview should evict the oldest pinned preview.
+///
+/// A selection release outside an unpinned preview keeps the selection without closing a file the
+/// reader explicitly pinned; an explicit pin press or drag still caps at `limit`.
+func shouldEvictOldestPin(pinnedCount: Int, limit: Int = CodePreviewTiming.pinLimit, fromRelease: Bool) -> Bool {
+    !fromRelease && pinnedCount > limit
+}
+
+/// Tooltip for the copy button: clarifies when text is selected that the button still copies the link range.
+func copyToolTip(baseLabel: String, hasSelection: Bool) -> String {
+    guard !baseLabel.isEmpty else { return "" }
+    return hasSelection ? "\(baseLabel)（選択部分ではなくリンク範囲）" : baseLabel
+}
+
+/// Whether a debounced selection report makes the selection current for Command-C.
+///
+/// A late report arriving after the user clicked outside the panel must not reclaim Command-C.
+func selectionUpdateIsCurrent(reported: String, previous: String, wasCurrent: Bool, clickedOutsideSinceInteraction: Bool) -> Bool {
+    guard !reported.isEmpty else { return false }
+    if clickedOutsideSinceInteraction { return false }
+    return true
+}
+
+/// Serialize only the JSON-safe fields `dw explain` reads from a page's `rendered` message.
+///
+/// Guards against non-JSON values (`NaN`, `Infinity`, `Date`) in a page script message that would
+/// otherwise raise an uncatchable Objective-C `NSInvalidArgumentException` in `JSONSerialization`.
+func sanitizeRenderedReport(_ body: [String: Any]) -> Data? {
+    func safeInt(_ raw: Any?) -> Int {
+        // Reject bridged booleans (CFBoolean) and convert without trapping on out-of-Int-range doubles
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return 0 }
+        let value = num.doubleValue
+        guard value.isFinite else { return 0 }
+        return Int(exactly: value.rounded(.towardZero)) ?? 0
+    }
+    var clean: [String: Any] = [
+        "type": "rendered",
+        "page": safeInt(body["page"]),
+        "diagrams": safeInt(body["diagrams"]),
+    ]
+    if let rawErrors = body["errors"] as? [Any] {
+        clean["errors"] = rawErrors.compactMap { $0 as? String }
+    } else {
+        clean["errors"] = [String]()
+    }
+    if let buildId = body["buildId"] as? String {
+        clean["buildId"] = buildId
+    }
+    guard JSONSerialization.isValidJSONObject(clean) else { return nil }
+    return try? JSONSerialization.data(withJSONObject: clean)
+}
+
+/// Read a regular file without following symlinks and without blocking on FIFOs or special files.
+///
+/// Why it exists: the HUD reads `explain/code/index.json` and `explain/code/files/NNNN.txt` from
+/// the state folder; opening with `O_NONBLOCK | O_NOFOLLOW` and verifying `S_ISREG` guarantees a
+/// symlink, FIFO, or directory placed there is neither followed nor hung on.
+///
+/// @param path - Absolute path to the file.
+/// @param maxBytes - Maximum bytes accepted; files larger than this return nil.
+/// @returns The file's bytes, or nil if absent, non-regular, unreadable, or larger than `maxBytes`.
+func readPlainFile(atPath path: String, maxBytes: Int) -> Data? {
+    guard maxBytes >= 0 else { return nil }
+    let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
+        return nil
+    }
+    var result = Data()
+    result.reserveCapacity(Int(st.st_size))
+    var buffer = [UInt8](repeating: 0, count: 65_536)
+    while true {
+        let count = read(fd, &buffer, buffer.count)
+        if count < 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        if count == 0 { break }
+        if result.count + count > maxBytes { return nil }
+        result.append(contentsOf: buffer[0..<count])
+    }
+    return result
+}
+
+/// Secret-masking patterns aligned with `hooks/secrets.ts` for Code preview content.
+private enum CodeSecretMasker {
+    static let mask = "•••"
+    private static let reference = "(?![$`{<%])"
+    private static let notPageToken = "(?![A-Za-z0-9_.-]*(?:page|next|continuation|cursor|sync)[_-]?token\\b)"
+    private static let urlValue = "[A-Za-z0-9._~%+/=-]"
+    private static let namedValue = "[A-Za-z0-9_+/=~@%!^#*-]"
+    private static let urlReference = "(?![$`{<]|%(?![0-9A-Fa-f]{2}))"
+    private static let credential = "[A-Za-z0-9._~+/=-]"
+    private static let longCredential = "(?=\(credential){16})\(credential)*[A-Za-z0-9_~+/=-]"
+    private static let machineMade = "(?:(?=\(credential)*\\d)|(?=\(credential)*?[A-Z][a-z]?[A-Z])(?=[A-Z0-9._~+/=-]*[a-z]))"
+    private static let basicCredential =
+        "(?:(?=[A-Za-z]*[0-9+/=])|(?=[A-Za-z0-9+/]*?[A-Z][a-z]?[A-Z])(?=[A-Z0-9+/=]*[a-z]))"
+        + "(?:[A-Za-z0-9+/]{4}){1,256}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![A-Za-z0-9_~+/=-]|\\.[A-Za-z0-9._~+/=-])"
+
+    private static func mixed(_ chars: String) -> String { "(?=\(chars)*\\d)(?=\(chars)*[A-Za-z])" }
+
+    struct Rule {
+        let regex: NSRegularExpression
+        let template: String
+        let accepts: (([String]) -> Bool)?
+        let preserveNewlines: Bool
+    }
+
+    static let privateKeyBlock = try! NSRegularExpression(
+        pattern: "-----BEGIN ([A-Z ]*)PRIVATE KEY-----[\\s\\S]*?-----END \\1PRIVATE KEY-----",
+        options: [])
+
+    static let rules: [Rule] = {
+        func make(_ pattern: String, _ template: String, options: NSRegularExpression.Options = [],
+                  accepts: (([String]) -> Bool)? = nil, preserveNewlines: Bool = false) -> Rule {
+            Rule(regex: try! NSRegularExpression(pattern: pattern, options: options), template: template,
+                 accepts: accepts, preserveNewlines: preserveNewlines)
+        }
+        return [
+            make("-----BEGIN ([A-Z ]*)PRIVATE KEY-----(?:[ \\t]*[A-Za-z0-9+/=]{40,}|(?:[ \\t]*\\r?\\n[ \\t]*[A-Za-z0-9+/=]+(?=[ \\t]*(?:[\"'`;,)\\]\\r\\n]|$)))+)",
+                 "-----BEGIN $1PRIVATE KEY-----\(mask)",
+                 accepts: { groups in
+                     guard let full = groups.first, let endHeader = full.range(of: "PRIVATE KEY-----") else { return false }
+                     return full[endHeader.upperBound...].count >= 40
+                 },
+                 preserveNewlines: true),
+            make("\\b(?:([Bb][Ee][Aa][Rr][Ee][Rr])[ \\t]+\(reference)\(machineMade)\(longCredential)|([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:[ \\t]*[Bb][Aa][Ss][Ii][Cc])[ \\t]+\(reference)(?:\(basicCredential)|\(machineMade)\(longCredential)))",
+                 "$1$2 \(mask)"),
+            make("\\b([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:[ \\t]*[Bb][Aa][Ss][Ii][Cc])[ \\t]+\(reference)((?:[A-Za-z0-9+/]{4}){1,256}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)(?![A-Za-z0-9_~+/=-]|\\.[A-Za-z0-9._~+/=-])",
+                 "$1 \(mask)", accepts: { groups in
+                guard groups.count > 2, let data = Data(base64Encoded: groups[2]),
+                      let decoded = String(data: data, encoding: .ascii) else { return false }
+                return decoded.contains(":") && decoded.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }
+            }),
+            make("\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "eyJ\(mask)"),
+            make("\\b(gh[pousr]_|npm_|hf_|gsk_|r8_|lin_api_|ntn_|sbp_|phx_|shp(?:at|ss|ca|pa)_|whsec_|(?:sk|rk)_(?:live|test)_|tvly-(?:dev-)?|xai-|pplx-|dop_v1_)[A-Za-z0-9]{20,}", "$1\(mask)"),
+            make("\\b(sk-(?:ant-|proj-|svcacct-)?|github_pat_|glpat-|xox[abeprs]-|ops_eyJ|sntry[su]_|figd_)([A-Za-z0-9_-]{20,})", "$1\(mask)",
+                 accepts: { groups in groups.count > 2 && groups[2].contains(where: { $0.isASCII && $0.isNumber }) }),
+            make("\\b(AIza(?=[0-9A-Za-z_-]{35})|ya29\\.(?=[A-Za-z0-9._-]{30})|SG\\.(?=[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16})|re_(?=[A-Za-z0-9]{6,}_[A-Za-z0-9]{16}))[A-Za-z0-9._-]{16,}", "$1\(mask)"),
+            make("\\b(AKIA|ASIA)[0-9A-Z]{16}\\b", "$1\(mask)"),
+            make("(https://hooks\\.slack\\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/|https://(?:ptb\\.|canary\\.)?discord(?:app)?\\.com/api/webhooks/\\d+/)[A-Za-z0-9_-]{20,}", "$1\(mask)"),
+            make("([?&]\(notPageToken)[A-Za-z0-9_.-]*(?:signature|sig|token|api[_-]?key|secret|password|passwd|credentials?)=)\(urlReference)\(mixed(urlValue))\(urlValue){16,}",
+                 "$1\(mask)", options: [.caseInsensitive]),
+            make("(\\b[a-z][a-z0-9+.-]{0,31}://[^\\s:@/]+:)\(reference)\(mixed("[^\\s@/]"))[^\\s@/]{8,}(@)", "$1\(mask)$2", options: [.caseInsensitive]),
+            make("\\b(?![A-Za-z0-9_]*(?:PAGE|NEXT|CONTINUATION|CURSOR|SYNC)_?TOKEN=)([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?))=([\"']?)\(reference)\(mixed(namedValue))\(namedValue){12,}\\2(?=$|[\\s;&|)\\]},])",
+                 "$1=$2\(mask)$2", options: [.anchorsMatchLines]),
+            make("(\"\(notPageToken)[A-Za-z0-9_.-]*(?:api[_-]?key|private[_-]?key|token|secret|password|passwd|credentials?)\"\\s*:\\s*\")\(reference)\(mixed("[^\"\\s]"))[^\"\\s]{12,}(\")",
+                 "$1\(mask)$2", options: [.caseInsensitive]),
+        ]
+    }()
+}
+
+/// Mask literal secret shapes in Code preview text using the Bridge's patterns (`hooks/secrets.ts`),
+/// preserving line count so linked line numbers never shift.
+func maskCodeSecrets(_ text: String) -> String {
+    guard !text.isEmpty else { return text }
+    var shown = text
+    // Multi-line private key blocks: mask each interior line while keeping the exact line count
+    let nsInitial = shown as NSString
+    let keyMatches = CodeSecretMasker.privateKeyBlock.matches(in: shown, range: NSRange(location: 0, length: nsInitial.length))
+    if !keyMatches.isEmpty {
+        let mutable = NSMutableString(string: shown)
+        for match in keyMatches.reversed() {
+            let block = mutable.substring(with: match.range)
+            let parts = block.components(separatedBy: "\n")
+            if parts.count >= 2 {
+                var replaced = [parts[0]]
+                for _ in 1..<(parts.count - 1) { replaced.append(CodeSecretMasker.mask) }
+                replaced.append(parts[parts.count - 1])
+                mutable.replaceCharacters(in: match.range, with: replaced.joined(separator: "\n"))
+            } else {
+                let kind = mutable.substring(with: match.range(at: 1))
+                mutable.replaceCharacters(in: match.range, with: "-----BEGIN \(kind)PRIVATE KEY-----\(CodeSecretMasker.mask)-----END \(kind)PRIVATE KEY-----")
+            }
+        }
+        shown = mutable as String
+    }
+    for rule in CodeSecretMasker.rules {
+        let ns = shown as NSString
+        let matches = rule.regex.matches(in: shown, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { continue }
+        let mutable = NSMutableString(string: shown)
+        for match in matches.reversed() {
+            if let accepts = rule.accepts {
+                var groups: [String] = []
+                for idx in 0..<match.numberOfRanges {
+                    let r = match.range(at: idx)
+                    groups.append(r.location == NSNotFound ? "" : mutable.substring(with: r))
+                }
+                guard accepts(groups) else { continue }
+            }
+            var replacement = rule.regex.replacementString(for: match, in: mutable as String, offset: 0, template: rule.template)
+            if rule.preserveNewlines {
+                // Keep exact line count for truncated multi-line private keys without emitting a mask on trailing/blank lines
+                let raw = mutable.substring(with: match.range)
+                let parts = raw.components(separatedBy: "\n")
+                if parts.count > 1 {
+                    var lines = [replacement]
+                    for seg in parts.dropFirst() {
+                        let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty {
+                            lines.append(seg.hasSuffix("\r") ? "\r" : "")
+                        } else {
+                            lines.append(seg.hasSuffix("\r") ? "\(CodeSecretMasker.mask)\r" : CodeSecretMasker.mask)
+                        }
+                    }
+                    replacement = lines.joined(separator: "\n")
+                }
+            }
+            mutable.replaceCharacters(in: match.range, with: replacement)
+        }
+        shown = mutable as String
+    }
+    return shown
 }

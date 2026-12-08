@@ -104,8 +104,12 @@ Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
               expected: "the status bar on screen")
     s4.equal([hud.stopHotKey.isEnabled, hud.toggleHotKey.isEnabled, hud.toggleChord.isEnabled], [false, false, false],
              "system-wide shortcuts registered (stop, hide key, hide chord)")
-    s4.isTrue(abs(hud.actingClock() - ProcessInfo.processInfo.systemUptime) < 0.05, found: "the HUD's clock reads \(hud.actingClock())",
-              expected: "the system's uptime in seconds, \(ProcessInfo.processInfo.systemUptime)")
+    // The clock is read between two readings of the uptime, so a process held up between them fails nothing
+    let uptimeBefore = ProcessInfo.processInfo.systemUptime
+    let actingNow = hud.actingClock()
+    let uptimeAfter = ProcessInfo.processInfo.systemUptime
+    s4.isTrue(uptimeBefore <= actingNow && actingNow <= uptimeAfter, found: "the HUD's clock reads \(actingNow)",
+              expected: "the system's uptime in seconds, between \(uptimeBefore) and \(uptimeAfter)")
     report.record("S4", "the scratch HUD draws its bar, holds no system-wide shortcut, and runs on the system's clock", s4)
     guard drawn else { endRun() }
 

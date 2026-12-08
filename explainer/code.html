@@ -25,35 +25,62 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'; style-src file: 'unsafe-inline'; img-src file: data:; font-src file: data:">
 <link rel="stylesheet" href="vendor/highlight.css">
 <style>
-  :root { color-scheme: dark; --val-fg: #b1bac4; --val-bg: rgba(110, 118, 129, .22); --val-border: rgba(240, 246, 252, .22); }
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --header-bg: #161b22;
+    --fg: #c9d1d9;
+    --fg-strong: #e6edf3;
+    --muted: #8b949e;
+    --accent: #5ccc9e;
+    --accent-tint: rgba(92, 204, 158, .13);
+    --note-fg: #ffd60a;
+    --rule: rgba(240, 246, 252, .1);
+    --selection-bg: rgba(88, 166, 255, .34);
+    --note-height: 20px;
+    --val-fg: #b1bac4;
+    --val-bg: rgba(110, 118, 129, .22);
+    --val-border: rgba(240, 246, 252, .22);
+  }
   /* Hide the document's scroll bars: the HUD sizes a preview from N * 20 + 12 CSS px alone, so
      always-shown macOS scroll bars would cover the lower half of the last visible row and the
      right edge of the code (issue 18). Wheel, trackpad and selection drag still scroll both ways */
-  html, body { margin: 0; background: #0d1117; scrollbar-width: none; }
+  html, body { margin: 0; background: var(--bg); scrollbar-width: none; }
   html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
   /* The document itself scrolls, both ways. Nothing wraps: a row is one line */
   body {
-    color: #c9d1d9; font: 12.5px/20px "SF Mono", Menlo, monospace;
+    color: var(--fg); font: 12.5px/20px ui-monospace, "SF Mono", Menlo, monospace;
     -webkit-font-smoothing: antialiased;
   }
+  /* Explicit selection colour: a ReadingPanel never becomes key, so WebKit's default inactive selection is muted */
+  ::selection { background: var(--selection-bg); color: inherit; }
 
   /* The rows, or the two rows of a notice: 6px above and below, nothing else vertical. As wide as the
      longest row, so the tint of a linked row reaches the end of what scrolls sideways */
   #rows { width: max-content; min-width: 100%; margin: 0; padding: 6px 0; }
+  /* Notices wrap inside the panel width at narrow panels or high zoom instead of overflowing sideways */
+  #rows.is-notice { width: 100%; min-width: 0; }
   /* The view opens with a whole row at its top, 6px under its edge, and ends 6px under a whole row.
      Those two bands stay empty: without them they would show the cut edge of the row before and of
      the row after. They take no click. Under the note the upper one starts where the note ends */
   #rows::before, #rows::after {
     content: ""; position: fixed; left: 0; right: 0; z-index: 2; height: 6px;
-    background: #0d1117; pointer-events: none;
+    background: var(--bg); pointer-events: none;
   }
   #rows::before { top: 0; }
   #rows::after { bottom: 0; }
-  #note + #rows::before { top: 20px; }
+  #note + #rows::before { top: var(--note-height, 20px); }
+
+  /* Right-edge fade when a code line extends past the panel's right edge, signalling horizontal scroll */
+  body.has-overflow-right::after {
+    content: ""; position: fixed; top: 0; right: 0; bottom: 0; width: 24px; z-index: 2;
+    pointer-events: none; background: linear-gradient(to right, rgba(13, 17, 23, 0), rgba(13, 17, 23, .92));
+  }
+  body.has-overflow-right.has-note::after { top: var(--note-height, 20px); }
 
   /* One row of the file: exactly 20px high, however its text looks */
   .row { display: block; height: 20px; white-space: pre; }
-  .row.linked { background: rgba(92, 204, 158, .13); }
+  .row.linked { background: var(--accent-tint); }
   .num, .code { display: inline-block; box-sizing: border-box; height: 20px; vertical-align: top; }
   /* The row number: a cell of its own that cannot be selected, so a selection (and Command-C) holds
      the code and no number. It stays at the left while the code scrolls sideways under it, so its
@@ -62,15 +89,17 @@
   .num {
     position: sticky; left: 0; z-index: 1;
     width: calc(var(--digits, 3) * 1ch + 22px); padding: 0 12px 0 10px; text-align: right;
-    background: #0d1117; color: #8b949e;
+    background: var(--bg); color: var(--muted);
     -webkit-user-select: none; user-select: none;
   }
   .row.linked .num {
-    background: linear-gradient(rgba(92, 204, 158, .13), rgba(92, 204, 158, .13)), #0d1117;
-    box-shadow: inset 3px 0 0 #5ccc9e;
+    background: linear-gradient(var(--accent-tint), var(--accent-tint)), var(--bg);
+    box-shadow: inset 3px 0 0 var(--accent);
   }
-  /* A cell of its own, not an inline run: a tab stops at multiples of 4 counted from the start of the code */
-  .code { padding-right: 24px; color: #c9d1d9; tab-size: 4; }
+  /* A cell of its own, not an inline run: a tab stops at multiples of 4 counted from the start of the code.
+     Trailing breathing room uses margin-right (not padding-right) so WebKit does not paint a darker
+     selection block over the trailing 24px in multi-row selections */
+  .code { margin-right: 24px; color: var(--fg); tab-size: 4; }
   /* A heading of a Markdown, INI or TOML file. The theme's blue for it (#1f6feb) is too dim for text
      this small: 4.1:1 on the page and 3.3:1 on a linked row. This blue reads at 7.5:1 and 6.0:1; the
      theme keeps the heading bold */
@@ -89,32 +118,40 @@
     -webkit-user-select: none; user-select: none;
   }
 
-  /* A notice: two rows in place of the code, in the system's font */
+  /* A notice: two rows in place of the code, in the system's font; wraps cleanly at narrow panels or high zoom */
   .notice-row {
-    box-sizing: border-box; height: 20px; padding: 0 14px; white-space: pre;
+    box-sizing: border-box; min-height: 20px; padding: 0 14px; white-space: pre-wrap; overflow-wrap: anywhere;
     font: 13px/20px -apple-system, "Hiragino Sans", sans-serif;
   }
-  .notice-title { color: #e6edf3; }
-  .notice-hint { color: #8b949e; }
+  .notice-title { color: var(--fg-strong); }
+  .notice-hint { color: var(--muted); }
 
   /* The note: one row above the code that stays while the code scrolls, down or sideways. Opaque,
-     over the number cells and the band under it. It is out of the flow, so the rows leave it its 20px */
+     over the number cells and the band under it. It is out of the flow, so the rows leave it its room;
+     wraps when the panel is narrow or zoomed, and syncNoteHeight updates --note-height */
   #note {
-    position: fixed; top: 0; left: 0; right: 0; z-index: 3; box-sizing: border-box; height: 20px; padding: 0 14px;
-    background: #161b22; box-shadow: 0 1px 0 rgba(240, 246, 252, .1); color: #e3b341;
+    position: fixed; top: 0; left: 0; right: 0; z-index: 3; box-sizing: border-box; min-height: 20px; padding: 0 14px;
+    background: var(--header-bg); box-shadow: 0 1px 0 var(--rule); color: var(--note-fg);
     font: 13px/20px -apple-system, "Hiragino Sans", sans-serif;
-    white-space: pre; overflow: hidden; text-overflow: ellipsis;
+    white-space: pre-wrap; overflow-wrap: anywhere;
     -webkit-user-select: none; user-select: none;
   }
 
   #note.val-note { color: var(--val-fg); }
-  #note + #rows { margin-top: 20px; }
+  #note + #rows { margin-top: var(--note-height, 20px); }
 
-  /* System setting "Increase contrast": the dimmed texts at full strength */
+  /* System setting "Increase contrast": lift greys, hairlines, linked tint, selection and accent to match HUD */
   @media (prefers-contrast: more) {
-    .num { color: #9198a1; }
-    .notice-hint { color: #c9d1d9; }
-    :root { --val-fg: #e6edf3; --val-border: rgba(255, 255, 255, .6); }
+    :root {
+      --muted: #b1bac4;
+      --accent: #87ebc4;
+      --accent-tint: rgba(135, 235, 196, .20);
+      --rule: rgba(240, 246, 252, .35);
+      --selection-bg: rgba(88, 166, 255, .52);
+      --val-fg: #e6edf3;
+      --val-border: rgba(255, 255, 255, .6);
+    }
+    .notice-hint { color: #e6edf3; }
   }
 </style>
 </head>
@@ -221,17 +258,39 @@ function escapeText(text) {
 }
 
 /**
- * The HTML of every row of a file: highlighted when a grammar is known, escaped text otherwise.
+ * Upper bounds for syntax highlighting: past 20,000 rows or 256 KiB, highlight.js can go quadratic on
+ * degenerate inputs (e.g. long runs of empty lines), so rowsHtml falls back to plain escaped text.
+ */
+const HIGHLIGHT_MAX_ROWS = 20000;
+const HIGHLIGHT_MAX_BYTES = 256 * 1024;
+/** Maximum code rows drawn into the DOM for a single preview, guarding WebKit memory on dense files. */
+const MAX_DISPLAY_ROWS = 20000;
+
+/** Count line feeds in `text` without allocating an array, stopping once past `limit`. */
+function exceedsRowLimit(text, limit) {
+  let count = 0;
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) {
+    count += 1;
+    if (count > limit) return true;
+  }
+  return false;
+}
+
+/**
+ * The HTML of every row of a file: highlighted when a grammar is known and within highlight bounds,
+ * escaped text otherwise.
  *
  * Why it exists: the preview must show the code whether or not highlight.js loaded and knows the
- * language, and in the same rows. File content reaches the page only through this function's output
- * (highlight.js's escaped HTML or the escaped text) or as `textContent`. Called by `dwCode`.
+ * language, and in the same rows, without stalling on degenerate huge inputs. File content reaches
+ * the page only through this function's output (highlight.js's escaped HTML or the escaped text) or
+ * as `textContent`. Called by `dwCode`.
  *
  * @param text - The whole file.
  * @param language - What {@link languageOf} answered; null for plain text.
  * @param hljs - highlight.js, when it loaded.
  * @returns One HTML string per row, as {@link splitHighlighted} cuts them. A grammar that throws on
- *   this text gives plain rows too, and does not stop the preview.
+ *   this text, or a file beyond {@link HIGHLIGHT_MAX_BYTES} or {@link HIGHLIGHT_MAX_ROWS}, gives
+ *   plain rows too, and does not stop the preview.
  *
  * @example
  * rowsHtml('let a = 1\n', 'ts', hljs) // ['<span class="hljs-keyword">let</span> a = <span class="hljs-number">1</span>']
@@ -239,7 +298,13 @@ function escapeText(text) {
  */
 function rowsHtml(text, language, hljs) {
   const source = String(text);
-  if (language != null && hljs && typeof hljs.highlight === 'function') {
+  if (
+    language != null
+    && hljs
+    && typeof hljs.highlight === 'function'
+    && source.length <= HIGHLIGHT_MAX_BYTES
+    && !exceedsRowLimit(source, HIGHLIGHT_MAX_ROWS)
+  ) {
     try {
       // The whole file in one call, never row by row: a row can start inside a token
       return splitHighlighted(hljs.highlight(source, { language, ignoreIllegals: true }).value);
@@ -297,6 +362,9 @@ const DRAG_AT_EDGE = 20;
  *   cells, `top` is under the note row (if any) and the 6 px band, `bottom` is over the lower 6 px band.
  * @param armed - `{ left, top, right, bottom }`: true for each edge the drag has armed. Every caller
  *   passes all four; there is no default.
+ * @param atScreenEdge - Optional `{ left, top, right, bottom }`: true for an edge where the pointer
+ *   rests at the screen's own outermost reachable pixel (flush panel), letting an unarmed edge pull
+ *   gently at {@link DRAG_SLOWEST} once the pointer reaches the edge itself.
  * @returns `{ dx, dy }`: CSS px to scroll in one frame of 16.7 ms; 0 on an axis where the pointer is
  *   short of the band of both its edges.
  *
@@ -311,19 +379,23 @@ const DRAG_AT_EDGE = 20;
  * dragScrollStep({ x: 380, y: 6 }, area, topNot)  // { dx: 0, dy: 0 }: on the edge, no pull
  * dragScrollStep({ x: 380, y: -8 }, area, topNot) // { dx: 0, dy: -11 }: 14 px above the edge
  */
-function dragScrollStep(pointer, area, armed) {
+function dragScrollStep(pointer, area, armed, atScreenEdge) {
   /** The speed toward an edge for a pointer `d` px past the inner line of its band; 0 short of the line, the edge's past it. */
   const speed = d => (d < 0 ? 0 : Math.min(DRAG_AT_EDGE, DRAG_SLOWEST + d * (DRAG_AT_EDGE - DRAG_SLOWEST) / DRAG_BAND));
-  /** The pull of one edge. One that is not armed pulls only past the edge: its band begins there, 28 px further out. */
-  const pull = (d, isArmed) => {
+  /** The pull of one edge. One that is not armed pulls only past the edge (or at the screen's own edge). */
+  const pull = (d, isArmed, flushAtScreen) => {
     if (isArmed) return speed(d);
-    // Past the edge only: a pointer on the edge itself (the first pixel row of the first row) pulls nothing
-    return d - DRAG_BAND > 0 ? speed(d - DRAG_BAND) : 0;
+    if (d - DRAG_BAND > 0) return speed(d - DRAG_BAND);
+    // At the screen's own boundary the pointer cannot move past the edge: let holding at the edge pull gently
+    return flushAtScreen && d >= DRAG_BAND - 1 ? DRAG_SLOWEST : 0;
   };
+  const edge = atScreenEdge || {};
   // Each axis is the pull of its far edge less the pull of its near one: only one pulls unless the area is under 56 px
   return {
-    dx: pull(pointer.x - (area.right - DRAG_BAND), armed.right) - pull(area.left + DRAG_BAND - pointer.x, armed.left),
-    dy: pull(pointer.y - (area.bottom - DRAG_BAND), armed.bottom) - pull(area.top + DRAG_BAND - pointer.y, armed.top),
+    dx: pull(pointer.x - (area.right - DRAG_BAND), armed.right, edge.right)
+      - pull(area.left + DRAG_BAND - pointer.x, armed.left, edge.left),
+    dy: pull(pointer.y - (area.bottom - DRAG_BAND), armed.bottom, edge.bottom)
+      - pull(area.top + DRAG_BAND - pointer.y, armed.top, edge.top),
   };
 }
 </script>
@@ -376,13 +448,32 @@ function dragScrollStep(pointer, area, armed) {
    */
   function codeArea() {
     const num = rows.querySelector('.num');
-    const top = (document.getElementById('note') ? ROW_HEIGHT : 0) + BAND;
+    const note = document.getElementById('note');
+    const noteHeight = note ? Math.max(ROW_HEIGHT, note.offsetHeight || ROW_HEIGHT) : 0;
+    const top = noteHeight + BAND;
     const view = document.scrollingElement || document.documentElement;
     // Follow the visible edge (excluding any classic scroll bars); fall back when unlaid out (0 in jsdom)
     const right = view && view.clientWidth > 0 ? view.clientWidth : innerWidth;
     const height = view && view.clientHeight > 0 ? view.clientHeight : innerHeight;
     // The number cells stick to the left, so their right edge is where the code starts in view
     return { left: num ? num.getBoundingClientRect().right : 0, top, right, bottom: height - BAND };
+  }
+
+  /** Whether a mouse event sits on the screen's own outermost pixel along each edge. */
+  function screenEdgeOf(event) {
+    const sw = typeof screen === 'object' && screen && Number.isFinite(screen.width) ? screen.width : 0;
+    const sh = typeof screen === 'object' && screen && Number.isFinite(screen.height) ? screen.height : 0;
+    if (sw <= 0 || sh <= 0) return { left: false, top: false, right: false, bottom: false };
+    const sx = Number.isFinite(screen.availLeft) ? screen.availLeft : 0;
+    const sy = Number.isFinite(screen.availTop) ? screen.availTop : 0;
+    const aw = Number.isFinite(screen.availWidth) && screen.availWidth > 0 ? screen.availWidth : sw;
+    const ah = Number.isFinite(screen.availHeight) && screen.availHeight > 0 ? screen.availHeight : sh;
+    return {
+      left: event.screenX <= sx,
+      top: event.screenY <= sy,
+      right: event.screenX >= sx + aw - 1,
+      bottom: event.screenY >= sy + ah - 1,
+    };
   }
 
   /**
@@ -403,6 +494,7 @@ function dragScrollStep(pointer, area, armed) {
     drag = {
       id: requestId, x, y, fromX: x, fromY: y, moved: false, buttonUp: false, lastFrame: null,
       armed: { left: false, top: false, right: false, bottom: false },
+      atScreenEdge: { left: false, top: false, right: false, bottom: false },
     };
     armEdges();
     post({ type: 'drag', id: drag.id, active: true });
@@ -526,7 +618,7 @@ function dragScrollStep(pointer, area, armed) {
     const frames = drag.lastFrame === null ? 1 : Math.min(MOST_FRAMES, (now - drag.lastFrame) / FRAME_MS);
     drag.lastFrame = now;
     const area = codeArea();
-    const step = dragScrollStep({ x: drag.x, y: drag.y }, area, drag.armed);
+    const step = dragScrollStep({ x: drag.x, y: drag.y }, area, drag.armed, drag.atScreenEdge);
     // A frame with no step does nothing: WebKit extends the selection itself as the pointer moves
     if (step.dx !== 0 || step.dy !== 0) {
       const scroller = document.scrollingElement || document.documentElement;
@@ -558,6 +650,7 @@ function dragScrollStep(pointer, area, armed) {
     }
     drag.x = event.clientX;
     drag.y = event.clientY;
+    drag.atScreenEdge = screenEdgeOf(event);
     armEdges();
     // The first move of 4 px or more from the press starts the scroll: a press held still scrolls nothing
     if (!drag.moved && Math.hypot(drag.x - drag.fromX, drag.y - drag.fromY) >= DRAG_START_DISTANCE) {
@@ -626,9 +719,40 @@ function dragScrollStep(pointer, area, armed) {
     return span;
   }
 
+  /** Update the right-edge fade cue when horizontal code overflow exists past the current scroll position. */
+  function updateOverflowCue() {
+    const scroller = document.scrollingElement || document.documentElement;
+    const isNotice = rows.classList.contains('is-notice');
+    const overflowsRight = !isNotice
+      && scroller.scrollWidth > scroller.clientWidth + 1
+      && scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1;
+    document.body.classList.toggle('has-overflow-right', overflowsRight);
+  }
+
+  /** Keep --note-height in sync with a wrapped #note element so rows and upper band clear it. */
+  function syncNoteHeight() {
+    const note = document.getElementById('note');
+    document.body.classList.toggle('has-note', note !== null);
+    if (!note) {
+      document.documentElement.style.removeProperty('--note-height');
+      return;
+    }
+    const height = Math.max(ROW_HEIGHT, note.offsetHeight || ROW_HEIGHT);
+    document.documentElement.style.setProperty('--note-height', `${height}px`);
+  }
+
+  addEventListener('scroll', updateOverflowCue, { passive: true });
+  addEventListener('resize', () => { syncNoteHeight(); updateOverflowCue(); });
+
   /** The rows of a file, the linked ones marked and any in-range values appended as `.val` chips. */
   function drawCode(path, text, linked, values) {
-    const html = rowsHtml(text, languageOf(path, window.hljs), window.hljs);
+    rows.classList.remove('is-notice');
+    rows.setAttribute('role', 'region');
+    if (path) rows.setAttribute('aria-label', path);
+    else rows.removeAttribute('aria-label');
+    const all = rowsHtml(text, languageOf(path, window.hljs), window.hljs);
+    const truncated = all.length > MAX_DISPLAY_ROWS;
+    const html = truncated ? all.slice(0, MAX_DISPLAY_ROWS) : all;
     // The number cell is as wide as the largest row number, and no narrower than two digits
     rows.style.setProperty('--digits', String(Math.max(2, String(html.length).length)));
     const parts = new Array(html.length);
@@ -636,7 +760,7 @@ function dragScrollStep(pointer, area, armed) {
       const isLinked = linked !== null && n >= linked[0] && n <= linked[1];
       // A row with no text still takes a line of its own in a selection: only a break gives it one
       const code = /^(?:<[^>]*>)*$/.test(html[n - 1]) ? `${html[n - 1]}<br>` : html[n - 1];
-      parts[n - 1] = `<div class="row${isLinked ? ' linked' : ''}" data-line="${n}">`
+      parts[n - 1] = `<div class="row${isLinked ? ' linked' : ''}" data-line="${n}"${isLinked ? ' aria-current="location"' : ''}>`
         + `<span class="num">${n}</span><span class="code">${code}</span></div>`;
     }
     rows.innerHTML = parts.join('');
@@ -654,11 +778,15 @@ function dragScrollStep(pointer, area, armed) {
         drawn += 1;
       }
     }
-    return drawn;
+    const capNote = truncated ? `先頭 ${MAX_DISPLAY_ROWS} 行まで表示しています（全 ${all.length} 行）` : null;
+    return { drawn, capNote };
   }
 
   /** Two rows of text in place of the code. */
   function drawNotice(texts) {
+    rows.classList.add('is-notice');
+    rows.setAttribute('role', 'status');
+    rows.removeAttribute('aria-label');
     rows.style.removeProperty('--digits');
     const title = document.createElement('div');
     title.className = 'notice-row notice-title';
@@ -674,15 +802,19 @@ function dragScrollStep(pointer, area, armed) {
     let note = document.getElementById('note');
     if (typeof text !== 'string' || text === '') {
       if (note) note.remove();
+      syncNoteHeight();
       return;
     }
     if (!note) {
       note = document.createElement('div');
       note.id = 'note';
+      note.setAttribute('role', 'status');
       document.body.insertBefore(note, rows);
     }
     note.classList.toggle('val-note', Boolean(isValues));
     note.textContent = text;
+    note.title = text;
+    syncNoteHeight();
   }
 
   /**
@@ -722,9 +854,11 @@ function dragScrollStep(pointer, area, armed) {
     } else {
       // Past-end warning overrides values: show the warning note and no value chips
       const activeValues = hasWarningNote ? null : valuesMap(values);
-      const drawn = drawCode(path == null ? '' : String(path), text == null ? '' : String(text), range(lines), activeValues);
+      const { drawn, capNote } = drawCode(path == null ? '' : String(path), text == null ? '' : String(text), range(lines), activeValues);
       if (hasWarningNote) {
         drawNote(note, false);
+      } else if (capNote !== null) {
+        drawNote(capNote, false);
       } else if (drawn > 0) {
         const label = typeof source === 'string' && Object.prototype.hasOwnProperty.call(VALUE_SOURCES, source)
           ? VALUE_SOURCES[source]
@@ -740,13 +874,23 @@ function dragScrollStep(pointer, area, armed) {
     const selection = getSelection();
     if (selection !== null) selection.removeAllRanges();
     scrollToOpen();
+    updateOverflowCue();
     post({ type: 'shown', id });
     // A web view that is not on screen yet may lay out late: the same scroll once more at the next frame
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { scrollToOpen(); });
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => { scrollToOpen(); syncNoteHeight(); updateOverflowCue(); });
+    }
   };
 
   /** Scroll back to where the page opened: row `open[0]` at the top, and the view at the left. Called by the header's "L…" control. */
-  window.dwToLines = () => { scrollToOpen(); };
+  window.dwToLines = () => { scrollToOpen(); updateOverflowCue(); };
+
+  /**
+   * Stop the drag scroll loop immediately when the HUD first sees the primary button up, without
+   * ending the drag itself: a real mouseup still arrives and pins, while a lost release does not
+   * overshoot for 0.3 s before dwEndDrag ends it.
+   */
+  window.dwStopDragScroll = () => { if (drag !== null) drag.buttonUp = true; };
 
   /**
    * End the selection drag that runs, for the HUD: its release never reached the page.

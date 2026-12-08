@@ -41,6 +41,10 @@ final class IconButton: NSButton {
     private var flashing: (symbol: String, tint: NSColor)?
     /// The tooltip the button had before the flash: it has it again when the flash ends.
     private var toolTipBeforeFlash: String?
+    /// True when the flash's tooltip stays after the symbol returns (e.g. a refused copy write).
+    private var keepToolTipAfterFlash = false
+    /// True while a flash or a retained failure tooltip owns the button's tooltip.
+    var hasFlashToolTip: Bool { flashing != nil || keepToolTipAfterFlash }
     /// Ends the flash; cancelled by a second flash and by {@link IconButton.endFlash}.
     private var flashTimer: Timer?
     /// True while the mouse button is held on it.
@@ -117,6 +121,12 @@ final class IconButton: NSButton {
         updateLook()
     }
 
+    override func accessibilityValue() -> Any? {
+        // Expose toggle state (0/1) to assistive technology when the button represents an on/off toggle
+        if activeSymbol != nil { return NSNumber(value: isActive) }
+        return super.accessibilityValue()
+    }
+
     /// Show another symbol and tooltip for a while, on the button's ordinary background.
     ///
     /// Why it exists: a press that did something says so on the button itself, as the コピー button
@@ -129,32 +139,48 @@ final class IconButton: NSButton {
     /// @param tint - That symbol's colour.
     /// @param text - Tooltip meanwhile: what the press did.
     /// @param seconds - How long it shows. A second flash before then starts the time over.
+    /// @param keepToolTip - True to keep `text` in the tooltip after the symbol restores (e.g. a refused copy).
     ///
     /// @example
     /// ```swift
     /// copyButton.flash(symbol: "checkmark", tint: explainAccent, toolTip: "コピーしました", seconds: 1.2)
     /// ```
-    func flash(symbol: String, tint: NSColor, toolTip text: String, seconds: TimeInterval) {
+    func flash(symbol: String, tint: NSColor, toolTip text: String, seconds: TimeInterval, keepToolTip: Bool = false) {
         flashTimer?.invalidate()
         // A flash over a flash keeps the tooltip from before the first
-        if flashing == nil { toolTipBeforeFlash = toolTip }
+        if flashing == nil && !keepToolTipAfterFlash { toolTipBeforeFlash = toolTip }
         flashing = (symbol, tint)
+        keepToolTipAfterFlash = keepToolTip
         toolTip = text
         updateLook()
-        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in self?.endFlash() }
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            self?.finishFlashTimer()
+        }
         // Common modes: the feedback still ends on time while a menu is open (event-tracking mode)
         RunLoop.main.add(timer, forMode: .common)
         flashTimer = timer
     }
 
-    /// End a flash at once: the button shows its own symbol and tooltip again. Called when the flash's
-    /// time is up, and by {@link CodePreviewPanel} when the panel shows another file or none.
-    func endFlash() {
+    /// Called when the flash's timer expires: restores symbol, and restores tooltip unless kept until next press/file.
+    private func finishFlashTimer() {
         flashTimer?.invalidate()
         flashTimer = nil
         guard flashing != nil else { return }
         flashing = nil
-        toolTip = toolTipBeforeFlash
+        if !keepToolTipAfterFlash { toolTip = toolTipBeforeFlash }
+        updateLook()
+    }
+
+    /// End a flash at once: the button shows its own symbol and tooltip again. Called by {@link CodePreviewPanel}
+    /// when the panel shows another file or none.
+    func endFlash() {
+        flashTimer?.invalidate()
+        flashTimer = nil
+        let hadKept = keepToolTipAfterFlash
+        keepToolTipAfterFlash = false
+        guard flashing != nil || hadKept else { return }
+        flashing = nil
+        if let before = toolTipBeforeFlash { toolTip = before }
         updateLook()
     }
 

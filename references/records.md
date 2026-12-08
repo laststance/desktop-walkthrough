@@ -36,7 +36,7 @@ Every walkthrough is recorded in a folder of its own under `~/.config/desktop-wa
 
 ## Resume a paused walkthrough
 
-1. `$DW resume <name>` instead of `$DW start`. It starts the HUD, keeps recording into the same record and puts its pages back in the explainer under their numbers, so the next page continues the count and the user can page back to the earlier day. The pages are not news: the panel comes back open or closed, as the user left it. A page whose audience markers broke keeps its number and shows a stand-in headed 「解説 N」 that says so: fix the record's page and show it again with `$DW explain <file> --page N`.
+1. `$DW resume <name>` instead of `$DW start`. It starts the HUD, keeps recording into the same record and puts its pages back in the explainer under their numbers, so the next page continues the count and the user can page back to the earlier day. After launching the HUD it also reads the code for restored pages' GitHub links (unless `explain.codePreview` is off, within `DW_CODE_BUDGET`). The pages are not news: the panel comes back open or closed, as the user left it. A page whose audience markers broke keeps its number and shows a stand-in headed 「解説 N」 that says so: fix the record's page and show it again with `$DW explain <file> --page N`.
 2. Read the record's `README.md` for the resume point.
 3. Show one page first: where it stopped, today's order, what is being prepared.
 4. Redo the preparation while the user reads it (a pause puts the environment back).

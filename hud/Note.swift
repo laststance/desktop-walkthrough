@@ -113,6 +113,7 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         doneBadge.layer?.backgroundColor = noteAccent.hudCG
         doneBadge.isHidden = true
 
+        closeButton.hasExactFrame = true
         for v in [grip, webView, doneBadge, closeButton] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)

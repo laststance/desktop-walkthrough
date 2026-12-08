@@ -10,7 +10,12 @@ export type Rules = {
   /** The HTML of every row of a file: highlighted when a language is given, escaped text otherwise. */
   rowsHtml(text: string, language: string | null, hljs: Hljs | undefined): string[]
   /** CSS px to scroll in one frame while a selection is dragged near or past an edge of the code. */
-  dragScrollStep(pointer: Point, area: Area, armed: Edges): { dx: number; dy: number }
+  dragScrollStep(
+    pointer: Point,
+    area: Area,
+    armed: Edges,
+    atScreenEdge?: Partial<Edges>,
+  ): { dx: number; dy: number }
 }
 
 /**

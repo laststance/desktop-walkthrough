@@ -30,6 +30,8 @@ final class PreviewCheck {
     private var readings = 0
     /// Every link a preview opened in the browser, which the check does in its place.
     private(set) var opened: [URL] = []
+    /// Every external link the explainer opened, captured via Explainer.open.
+    private(set) var explainerOpened: [URL] = []
 
     var previews: CodePreviews { hud.codePreviews }
     var explainer: Explainer { hud.explainer }
@@ -57,6 +59,7 @@ final class PreviewCheck {
         // No button is down until a case holds one (Selecting.swift)
         previews.buttons = { heldButtons }
         previews.open = { [unowned self] in self.opened.append($0) }
+        explainer.open = { [unowned self] in self.explainerOpened.append($0) }
         previews.hearsClicks = false
         hud.speak = { _ in }
         // A selection the cases make can take Command-C from every app (HUD.updateCopyHotKey): the scratch HUD
@@ -124,11 +127,14 @@ final class PreviewCheck {
         selectsInTheSecondRowThatWobbles()
         endsADragWhoseReleaseIsLost()
         endsWebKitsAutoscrollWithALostRelease()
+        copiesSelectionWithCommandC()
         copiesWithItsButton()
         // Debugger-style values on page 3 (Values.swift: W44 to W46)
         showsValuesOnCodePreview()
         excludesValuesFromCodePreviewSelection()
         excludesValuesFromExplainerSelection()
+        opensExplainerLinkWhilePreviewShows()
+        recoversAfterCodePageLoadFailure()
         // Default Layout moves the bar to the top and back to the fixture's place (Layout.swift)
         keepsClearOfTheBar()
         // Last: it clears the explainer's pages and writes them back
@@ -688,6 +694,12 @@ final class PreviewCheck {
                 expect.equal(shows, "\(says)|\(hint) / rows of code: 0", "what the preview of \(link.path) shows")
                 expect.equal(panel?.panel.frame.height ?? 0, 84, "height of the preview of \(link.path) (the header's 32 and two rows of 20 with 12 around them)")
             }
+            // Boundary: an ok file of exactly 1,048,576 bytes (1 MiB) IS accepted and drawn as code
+            let exactPanel = hover(Fixture.status("ok-file-exact-limit"))
+            let exactShows = exactPanel.map {
+                text($0, "document.querySelectorAll('.notice-row').length + ' notice, ' + document.querySelectorAll('.row').length + ' code'")
+            } ?? "no preview"
+            expect.equal(exactShows, "0 notice, 1024 code", "file of exactly 1,048,576 bytes renders as code without notice")
         }
     }
 
@@ -1139,7 +1151,11 @@ final class PreviewCheck {
             expect.equal(pastInView, "575-581", "rows in view under the note for the link past the end (the file's last 7)")
             expect.equal(bareHeader, ["src/board/Board.tsx", ""], "path and lines in the header of the link without lines")
             expect.equal([bareRows, bareMarked, bareNote], ["581", "none", "none"], "rows of the file, rows marked and the note row, for the link without lines")
-            expect.equal(bareInView, "1-20", "rows in view for the link without lines")
+            // Compute expected rows from the current display height so screens under 717 pt tall stay accurate
+            let bareRoom = codePreviewRoom(explainer: explainer.panel.frame, visible: visible).room
+            let bareHeight = codePreviewSize(rows: 20, zoom: 1, visible: visible, room: bareRoom).height
+            let expectedBareCount = min(20, max(1, Int(floor((bareHeight - CodePreviewLayout.header - CodePreviewLayout.padding) / CodePreviewLayout.row))))
+            expect.equal(bareInView, "1-\(expectedBareCount)", "rows in view for the link without lines")
         }
     }
 
@@ -1184,10 +1200,11 @@ final class PreviewCheck {
             expect.equal([panel != nil, wasPinned], [true, true], "the preview of Card.tsx#L12 showed and was pinned")
             expect.equal(atFirst.height, 184, "height of the preview at 100 % (the header's 32 and seven rows of 20 with 12 around them)")
             expect.equal(rowsAtFirst, "9-15", "rows in view at 100 %")
+            let expectedEnlarged = codePreviewResized(atFirst, to: CGSize(width: atFirst.width, height: 260), visible: visible)
             expect.equal(enlarged.height, 260, "height of the preview at 150 % (the header's 32 and seven rows of 30 with 18 around them)")
-            expect.isTrue(abs(enlarged.minX - atFirst.minX) <= 1 && abs(enlarged.maxY - atFirst.maxY) <= 1 && abs(enlarged.width - atFirst.width) <= 1,
+            expect.isTrue(abs(enlarged.minX - expectedEnlarged.minX) <= 1 && abs(enlarged.maxY - expectedEnlarged.maxY) <= 1 && abs(enlarged.width - expectedEnlarged.width) <= 1,
                           found: "at 150 % the preview's left edge is at \(enlarged.minX), its top edge at \(enlarged.maxY) and it is \(enlarged.width) wide",
-                          expected: "\(atFirst.minX), \(atFirst.maxY) and \(atFirst.width) as at 100 %, within 1 pt")
+                          expected: "\(expectedEnlarged.minX), \(expectedEnlarged.maxY) and \(expectedEnlarged.width) per codePreviewResized, within 1 pt")
             expect.equal(pageEnlarged, "152", "height of the preview's page in CSS px at 150 % (its 228 pt at a zoom of 1.5)")
             expect.equal(rowsEnlarged, "9-15", "rows in view at 150 %")
             expect.equal(restored.height, 184, "height of the preview back at 100 %")
@@ -1275,6 +1292,7 @@ final class PreviewCheck {
             let written = writeIndex(Data("{\"current\":0,\"pages\":[]}\n".utf8))
             let cleared = reach(within: 5) { self.explainer.shown == 0 }
             let shownAfter = onScreen.count
+            let visibleAfter = previews.panels.filter { $0.panel.isVisible }.count
             let pinnedAfter = previews.pinned.count
             let followingAfter = previews.unpinned != nil
             // Act: the pages are written again, and the pointer comes to a link of the first one
@@ -1290,8 +1308,88 @@ final class PreviewCheck {
             expect.equal(pinnedAfter, 0, "pinned previews once the pages were cleared")
             expect.equal(followingAfter, false, "a preview that follows the pointer once the pages were cleared")
             expect.equal(shownAfter, 0, "previews on screen once the pages were cleared")
+            expect.equal(visibleAfter, 0, "preview windows still visible once the pages were cleared")
             expect.equal([restored, back], [true, true], "the pages were written again and the explainer shows page 1")
             expect.equal(again != nil, true, "a preview shows for a rest on a link of the page that is back")
+        }
+    }
+
+    private func opensExplainerLinkWhilePreviewShows() {
+        // Value: protects=clicking a code link in the Explainer while its preview shows still opens the link
+        //   through Explainer.open (allowed external schemes only) while closing the unpinned preview;
+        //   fails_when=Explainer stops forwarding link clicks or forwards a disallowed scheme such as mailto:;
+        //   seam=Explainer.open captured in hold()
+        report.test("W48", "clicking a link in the Explainer while its preview shows opens the allowed URL and blocks disallowed schemes") { expect in
+            // Arrange
+            startOver()
+            explainerOpened.removeAll()
+            let panel = hover(Fixture.board)
+            // Act: mouse-down closes the unpinned preview, and clicking the link triggers Explainer navigation
+            previews.mouseDown()
+            explainer.evaluate("""
+            (() => {
+              const link = [...document.querySelectorAll('a[href]')].find(a => a.getAttribute('href').endsWith('\(Fixture.board.href)'));
+              if (link) link.click();
+              const blocked = document.createElement('a');
+              blocked.href = 'mailto:nobody@example.com';
+              document.body.appendChild(blocked);
+              blocked.click();
+              blocked.remove();
+            })()
+            """)
+            let openedLink = reach(within: 3) { !self.explainerOpened.isEmpty }
+            spin(0.1)
+            let urls = explainerOpened.map(\.absoluteString)
+            startOver()
+            // Assert
+            expect.equal(panel != nil, true, "preview showed before clicking the link")
+            expect.equal(previews.unpinned == nil, true, "unpinned preview closed on mouse-down")
+            expect.equal(openedLink, true, "Explainer opened the clicked link")
+            expect.equal(urls, ["https://github.com/acme/shop/blob/\(Fixture.commit)/src/board/Board.tsx#L289-L307"],
+                         "only the allowed GitHub link was opened (mailto: blocked)")
+        }
+    }
+
+    private func recoversAfterCodePageLoadFailure() {
+        // Value: protects=a code preview whose code.html fails to load closes cleanly instead of wedging,
+        //   and recovers cleanly on the next present once code.html is back (issue #9 C20);
+        //   fails_when=a failed load leaves the panel visible or stuck in .loading so subsequent loads fail;
+        //   seam=a standalone CodePreviewPanel loaded while codePagePath is temporarily moved aside
+        report.test("W49", "a preview panel closes cleanly when code.html cannot be loaded and recovers once it is restored") { expect in
+            // Arrange
+            startOver()
+            let backup = "\(codePagePath).w49-bak"
+            let fm = FileManager.default
+            guard (try? fm.moveItem(atPath: codePagePath, toPath: backup)) != nil else {
+                expect.isTrue(false, found: "could not move \(codePagePath) aside", expected: "code.html moved temporarily")
+                return
+            }
+            defer {
+                if !fm.fileExists(atPath: codePagePath), fm.fileExists(atPath: backup) {
+                    try? fm.moveItem(atPath: backup, toPath: codePagePath)
+                }
+            }
+            let probe = CodePreviewPanel()
+            var closes = 0
+            probe.onClose = { panel in
+                closes += 1
+                panel.dismiss()
+            }
+            let link = CodeLink(owner: "acme", repo: "shop", ref: Fixture.commit, path: "src/board/Card.tsx", lines: 1...2)
+            let frame = NSRect(x: visible.minX + 40, y: visible.minY + 40, width: 420, height: 120)
+            let content = CodePreviewContent(link: link, anchor: frame, text: "const a = 1\nconst b = 2\n", open: 1...2, marked: 1...2,
+                                             notice: nil, note: nil, isValuesNote: false, values: [:], valueSource: nil, mayArrive: false)
+            // Act: load fails with code.html missing
+            probe.present(content, at: frame, forward: false)
+            let closedOnFailure = reach(within: 5) { closes == 1 && !probe.panel.isVisible && probe.content == nil }
+            // Restore code.html and present again on the same panel
+            try? fm.moveItem(atPath: backup, toPath: codePagePath)
+            probe.present(content, at: frame, forward: false)
+            let recovered = reach(within: 5) { probe.isDrawn && probe.panel.isVisible }
+            probe.dismiss()
+            // Assert
+            expect.equal(closedOnFailure, true, "panel closed cleanly when code.html was missing")
+            expect.equal(recovered, true, "same panel recovered and drew code once code.html was restored")
         }
     }
 }

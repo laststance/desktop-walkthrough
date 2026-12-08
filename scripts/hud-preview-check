@@ -47,7 +47,8 @@ for argument in "$@"; do
     *) echo "hud-preview-check: unknown argument: $argument (it takes --captures, --keep and -h)" >&2; usage >&2; exit 2 ;;
   esac
 done
-cd "$(dirname "$0")/.." || exit 1
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)" || exit 1
+cd "$SKILL_DIR" || exit 1
 
 # The check's last line counts the time from here, the build included
 HUD_CHECK_STARTED=$(date +%s)
@@ -110,9 +111,10 @@ sed '/^case "\${1:-}" in$/,$d' scripts/dw > "$scratch/dwlib"
 # libraries are not as dw pins them
 built=$(
   # dw makes its state folders as it is loaded: for the check they are the scratch ones, never the
-  # real state and config of whoever runs it (read by dw's code sourced below)
+  # real state and config of whoever runs it (read by dw's code sourced below). SKILL_DIR is passed
+  # explicitly so starting this script by any relative path never misresolves it inside dwlib.
   # shellcheck disable=SC2034
-  DW_HOME="$scratch" DW_CONFIG="$scratch/config"
+  SKILL_DIR="$SKILL_DIR" DW_HOME="$scratch" DW_CONFIG="$scratch/config"
   # shellcheck source=/dev/null
   source "$scratch/dwlib"
   explain_vendor > /dev/null 2>&1
@@ -176,6 +178,8 @@ awk 'BEGIN {
 awk 'BEGIN { row = sprintf("%1023s", ""); gsub(/ /, "x", row); for (n = 1; n <= 1024; n++) print row; printf "x" }' \
   > "$scratch/explain/code/files/0006.txt"
 printf 'export const caf\351 = 1\n' > "$scratch/explain/code/files/0007.txt"
+awk 'BEGIN { row = sprintf("%1023s", ""); gsub(/ /, "x", row); for (n = 1; n <= 1024; n++) print row }' \
+  > "$scratch/explain/code/files/0009.txt"
 board_bytes=$(wc -c < "$scratch/explain/code/files/0001.txt" | tr -d ' ')
 card_bytes=$(wc -c < "$scratch/explain/code/files/0002.txt" | tr -d ' ')
 checkout_bytes=$(wc -c < "$scratch/explain/code/files/0008.txt" | tr -d ' ')
@@ -196,7 +200,8 @@ cat > "$scratch/explain/code/index.json" <<JSON
     "acme/shop@$commit:src/status/ok-file-gone.ts": {"status": "ok", "file": "0004.txt", "lines": 3, "bytes": 96, "source": "clone"},
     "acme/shop@$commit:src/status/ok-file-empty.ts": {"status": "ok", "file": "0005.txt", "lines": 3, "bytes": 96, "source": "clone"},
     "acme/shop@$commit:src/status/ok-file-over-limit.ts": {"status": "ok", "file": "0006.txt", "lines": 1025, "bytes": 1048577, "source": "gh"},
-    "acme/shop@$commit:src/status/ok-file-not-utf8.ts": {"status": "ok", "file": "0007.txt", "lines": 1, "bytes": 22, "source": "clone"}
+    "acme/shop@$commit:src/status/ok-file-not-utf8.ts": {"status": "ok", "file": "0007.txt", "lines": 1, "bytes": 22, "source": "clone"},
+    "acme/shop@$commit:src/status/ok-file-exact-limit.ts": {"status": "ok", "file": "0009.txt", "lines": 1024, "bytes": 1048576, "source": "clone"}
   }
 }
 JSON

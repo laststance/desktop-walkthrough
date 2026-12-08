@@ -41,6 +41,7 @@ https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a
 https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a%0Ab.ts	other	-	-	-	-	-	-
 https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts#L123456789	code	acme	shop	0123456789abcdef0123456789abcdef01234567	src/a.ts	123456789	123456789
 https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts#L1234567890	code	acme	shop	0123456789abcdef0123456789abcdef01234567	src/a.ts	-	-
+https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts#L0000000001	code	acme	shop	0123456789abcdef0123456789abcdef01234567	src/a.ts	1	1
 https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts#L10C	code	acme	shop	0123456789abcdef0123456789abcdef01234567	src/a.ts	-	-
 https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts#L10x	code	acme	shop	0123456789abcdef0123456789abcdef01234567	src/a.ts	-	-
 https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts#L10-L20x	code	acme	shop	0123456789abcdef0123456789abcdef01234567	src/a.ts	-	-

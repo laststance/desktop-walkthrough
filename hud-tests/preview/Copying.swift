@@ -185,7 +185,7 @@ extension PreviewCheck {
         //   no_claim=what makes a real clipboard refuse a write (none was seen); the 1.2 s are read on the real clock,
         //   between 1.1 s and 1.7 s: a timer fires late, never early, and 0.5 s late at most is allowed for a slow
         //   machine (the VM)
-        report.test("W28", "when the clipboard refuses the write, the copy button shows a yellow exclamationmark.triangle and says コピーできませんでした for 1.2 s") { expect in
+        report.test("W28", "when the clipboard refuses the write, the copy button shows a yellow exclamationmark.triangle for 1.2 s and keeps コピーできませんでした in its tooltip until the next press") { expect in
             // Arrange: the preview of Card.tsx#L12, and a clipboard that refuses every write
             startOver()
             guard let panel = hover(Fixture.card) else {
@@ -198,25 +198,31 @@ extension PreviewCheck {
             previews.copyToClipboard = { _ in false }
             var said: [String] = []
             hud.speak = { said.append($0) }
-            // Act
+            // Act: refused copy keeps コピーできませんでした in the tooltip after the 1.2 s icon flash
             let pressed = press("L12 をコピー", in: panel)
             let pressedAt = uptime
             let during = looks(of: button)
             let yellow = button.contentTintColor == NSColor.systemYellow
-            reach(within: 3) { button.toolTip == "L12 をコピー" }
+            reach(within: 3) { button.shownSymbol == "doc.on.doc" }
             let lasted = uptime - pressedAt
             let after = looks(of: button)
+            // Restore clipboard and press again: the retained failure tooltip clears on the next successful copy
             previews.copyToClipboard = wired
+            let retried = press("コピーできませんでした", in: panel)
+            reach(within: 3) { button.shownSymbol == "doc.on.doc" }
+            let afterRetry = looks(of: button)
             hud.speak = { _ in }
             startOver()
             // Assert
             expect.equal(pressed, true, "the header has a button labelled L12 をコピー")
             expect.equal(during, ["exclamationmark.triangle", "コピーできませんでした", "L12 をコピー"], "symbol, tooltip and accessibility label right after the press")
             expect.equal(yellow, true, "the symbol is in the system's yellow right after the press")
-            expect.isTrue(lasted >= 1.1 && lasted <= 1.7, found: "the tooltip was back \(lasted) s after the press",
+            expect.isTrue(lasted >= 1.1 && lasted <= 1.7, found: "the symbol was back \(lasted) s after the press",
                           expected: "1.2 s: between 1.1 s and 1.7 s (a timer fires late, never early)")
-            expect.equal(after, ["doc.on.doc", "L12 をコピー", "L12 をコピー"], "symbol, tooltip and accessibility label afterwards")
-            expect.equal(said, ["コピーできませんでした"], "what VoiceOver was told")
+            expect.equal(after, ["doc.on.doc", "コピーできませんでした", "L12 をコピー"], "symbol resets while failure tooltip remains until the next press")
+            expect.equal(retried, true, "pressing the button with its retained failure tooltip works")
+            expect.equal(afterRetry, ["doc.on.doc", "L12 をコピー", "L12 をコピー"], "symbol, tooltip and accessibility label after a successful retry")
+            expect.equal(said, ["コピーできませんでした", "コピーしました"], "what VoiceOver was told")
         }
     }
 
