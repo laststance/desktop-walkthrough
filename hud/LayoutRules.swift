@@ -151,6 +151,45 @@ enum LayoutRule {
         Int(Double(screen.maxY - bar.minY).rounded(.up))
     }
 
+    /// The widest the Status bar started before layouts, and its height then, in points.
+    static let widthBeforeLayouts = 1240.0
+    static let heightBeforeLayouts = 60.0
+
+    /// Where the Status bar starts at launch, from the frame files a drag or a resize saved
+    /// (`hud-position`, `hud-width`, `hud-height`).
+    ///
+    /// Why it exists: a version before layouts saved the bar's place at every launch, but its width
+    /// only after a resize of the width or a `dw stage`, and its height only after a resize of the
+    /// height: a place alone is the usual state of such an install. Filled with Default Layout's
+    /// numbers, that place gave a bar as wide as the screen from its old left edge, its stop button
+    /// off the screen. A saved place keeps the frame the version before gave it; a bar with no saved
+    /// place starts in Default Layout. Called by `HUD.placeStatusBar` at launch and after a reset.
+    ///
+    /// @param screen - The frame of the screen the bar starts on.
+    /// @param layout - Default Layout's frame for the bar on that screen ({@link LayoutRule.defaultBarFrame}).
+    /// @param place - The saved place (the bar's lower-left corner), nil when none is saved.
+    /// @param width - The saved width, nil when none is saved.
+    /// @param height - The saved height, nil when none is saved.
+    /// @returns With a saved place: there, the saved width or min(1240, screen width − 40), the saved
+    ///   height or 60. Without one: Default Layout's left and top edge, the saved width and height or
+    ///   the layout's.
+    ///
+    /// @example
+    /// ```swift
+    /// LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), layout: CGRect(x: 0, y: 1069, width: 1728, height: 24),
+    ///                        place: CGPoint(x: 244, y: 22), width: nil, height: nil) // (244, 22, 1240, 60)
+    /// ```
+    static func launchFrame(screen: CGRect, layout: CGRect, place: CGPoint?, width: Double?, height: Double?) -> CGRect {
+        // A saved place: the frame the version before layouts gave it
+        if let place {
+            return CGRect(x: Double(place.x), y: Double(place.y), width: width ?? min(widthBeforeLayouts, Double(screen.width) - 40),
+                          height: height ?? heightBeforeLayouts)
+        }
+        // No place: the layout's top-left corner, whatever width and height were saved
+        let h = height ?? Double(layout.height)
+        return CGRect(x: Double(layout.minX), y: Double(layout.maxY) - h, width: width ?? Double(layout.width), height: h)
+    }
+
     /// How long the surfaces take to reach the places of a layout that was chosen.
     ///
     /// @param reduceMotion - The system's "Reduce motion".

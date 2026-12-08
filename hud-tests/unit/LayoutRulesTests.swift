@@ -1,8 +1,9 @@
 // Unit tests of hud/LayoutRules.swift (issue 14): the height of the menu bar's strip (U107 to U110),
 // the Status bar's frame in Default Layout (U111 to U113), a surface moved out from under the bar's
 // strip (U114 to U118), the area left to the other surfaces (U119 and U120), the height of the bar's
-// controls (U121 to U124), when the bar is in the layout and the `top` dw reads (U125 and U126), and
-// how long the surfaces take to move (U127).
+// controls (U121 to U124), when the bar is in the layout and the `top` dw reads (U125 and U126), how
+// long the surfaces take to move (U127), and where the bar starts at launch from its saved files
+// (U128 to U133).
 // Each test is named by what the user sees and compares with hard-coded values.
 import Foundation
 
@@ -334,5 +335,93 @@ func layoutStateTests(_ report: TestReport) {
         let durations = [LayoutRule.moveDuration(reduceMotion: false), LayoutRule.moveDuration(reduceMotion: true)]
         // Assert
         expect.equal(durations, [0.25, 0], "seconds without and with Reduce motion")
+    }
+}
+
+/// U128 to U133: where the Status bar starts at launch, from the frame files a drag or a resize saved.
+func launchFrameTests(_ report: TestReport) {
+    // Value: protects=issue 14: a bar with a saved place and nothing else, the usual files of an install made before
+    //   layouts, starts where the version before put it: 1240 pt wide and 60 high at that place, its stop button on
+    //   the screen;
+    //   fails_when=the missing width and height are taken from Default Layout, so the bar is as wide as the screen
+    //   from its old place and its trailing end lies off the screen;
+    //   why_new=the place at launch was worked out inside HUD.placeStatusBar, out of the unit build;
+    //   seam=none, a pure function;
+    //   no_claim=that placeStatusBar reads the three files into it (hud-acting-check W46 and W47)
+    report.test("U128", "a bar with a saved place alone starts there 1240 pt wide and 60 high, as before layouts") { expect in
+        // Arrange: a 1728 pt screen, its layout's bar, and only hud-position saved
+        // Act
+        let frame = LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), layout: layoutBar,
+                                           place: CGPoint(x: 244, y: 22), width: nil, height: nil)
+        // Assert
+        expect.equal(frame, CGRect(x: 244, y: 22, width: 1240, height: 60), "the bar's frame")
+    }
+
+    // Value: protects=issue 14: a saved place keeps the saved width with the height the version before gave;
+    //   fails_when=the height is Default Layout's whenever a place is saved;
+    //   why_new=the place at launch was worked out inside HUD.placeStatusBar;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U129", "a bar with a saved place and width starts there that wide and 60 high") { expect in
+        // Arrange and act
+        let frame = LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), layout: layoutBar,
+                                           place: CGPoint(x: 244, y: 22), width: 900, height: nil)
+        // Assert
+        expect.equal(frame, CGRect(x: 244, y: 22, width: 900, height: 60), "the bar's frame")
+    }
+
+    // Value: protects=issue 14: a saved place keeps the saved height with the width the version before gave;
+    //   fails_when=the width is Default Layout's (the whole screen) whenever a place is saved;
+    //   why_new=the place at launch was worked out inside HUD.placeStatusBar;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U130", "a bar with a saved place and height starts there that high and 1240 pt wide") { expect in
+        // Arrange and act
+        let frame = LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), layout: layoutBar,
+                                           place: CGPoint(x: 244, y: 22), width: nil, height: 33)
+        // Assert
+        expect.equal(frame, CGRect(x: 244, y: 22, width: 1240, height: 33), "the bar's frame")
+    }
+
+    // Value: protects=issue 14: on a screen narrower than 1280 pt a saved place alone gives the bar the screen's width
+    //   less 40, as the version before did;
+    //   fails_when=the 1240 pt are taken whatever the screen, or the screen's whole width;
+    //   why_new=the place at launch was worked out inside HUD.placeStatusBar;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U131", "on a screen 1200 pt wide a bar with a saved place alone starts 1160 pt wide") { expect in
+        // Arrange: a 1200 × 800 screen and its layout's bar
+        let layout = CGRect(x: 0, y: 752, width: 1200, height: 24)
+        // Act
+        let frame = LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1200, height: 800), layout: layout,
+                                           place: CGPoint(x: 244, y: 22), width: nil, height: nil)
+        // Assert
+        expect.equal(frame, CGRect(x: 244, y: 22, width: 1160, height: 60), "the bar's frame")
+    }
+
+    // Value: protects=issue 14: a bar with no saved file starts in Default Layout;
+    //   fails_when=it starts at the bottom centre, or at the old 1240 by 60;
+    //   why_new=the place at launch was worked out inside HUD.placeStatusBar;
+    //   seam=none, a pure function;
+    //   no_claim=the frame the HUD's panel takes (hud-acting-check W39)
+    report.test("U132", "a bar with nothing saved starts in Default Layout") { expect in
+        // Arrange and act
+        let frame = LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), layout: layoutBar,
+                                           place: nil, width: nil, height: nil)
+        // Assert
+        expect.equal(frame, CGRect(x: 0, y: 1069, width: 1728, height: 24), "the bar's frame")
+    }
+
+    // Value: protects=issue 14: a saved width without a saved place keeps Default Layout's top-left corner and height;
+    //   fails_when=the bar goes to the bottom centre, or the width is dropped;
+    //   why_new=the place at launch was worked out inside HUD.placeStatusBar;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U133", "a bar with a saved width alone starts at Default Layout's top-left corner that wide") { expect in
+        // Arrange and act
+        let frame = LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), layout: layoutBar,
+                                           place: nil, width: 1000, height: nil)
+        // Assert
+        expect.equal(frame, CGRect(x: 0, y: 1069, width: 1000, height: 24), "the bar's frame")
     }
 }

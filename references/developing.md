@@ -205,10 +205,10 @@ The settings card's first section, `Layout`, has one row, `Layout を適用`, wh
 
 | Command | Checks | Takes |
 | --- | --- | --- |
-| `scripts/hud-unit` | the rules as plain functions (U107 to U127) and the acting label drawn at the heights of a thin bar's controls (V12, V13) | with the other unit tests |
+| `scripts/hud-unit` | the rules as plain functions (U107 to U133) and the acting label drawn at the heights of a thin bar's controls (V12, V13) | with the other unit tests |
 | `scripts/check` | that no file of `hud/` reads a screen's visible frame outside `HUD.usableFrame(of:)`'s own definition (comments do not count) | a second |
 | `scripts/dw-check` | `dw stage` with a `top` it may use, without one, with another HUD's pid, with the bar on another display, with a `layout.json` that is no layout; `dw layout` with and without a `top`; `dw start`'s launch waiting for the new HUD's heartbeat (a stand-in HUD that writes `layout.json` 2 s after it started) | with its other cases |
-| `scripts/hud-acting-check` | W34 to W45 (below), last in its run: they move its bar to the top of the screen. W39's second half and W41 to W43 start the check's own program once more, as `hud-acting-check <folder> --first-launch` on a folder of their own inside the scratch folder (`hud-tests/acting/FirstLaunch.swift`): one first launch of the real HUD, reported to `first-launch.json` | about 10 s of its run |
+| `scripts/hud-acting-check` | W34 to W47 (below), last in its run: they move its bar to the top of the screen. W39's second half, W41 to W43, W46 and W47 start the check's own program once more, as `hud-acting-check <folder> --first-launch` on a folder of their own inside the scratch folder (`hud-tests/acting/FirstLaunch.swift`): one first launch of the real HUD, reported to `first-launch.json` | about 10 s of its run |
 | `scripts/hud-preview-check` | W43 (above) | a few seconds of its run |
 
 The check programs count as migrated: `hud-tests/acting/main.swift` and `hud-tests/preview/main.swift` store `"layout.applied": 1` in their scratch `settings.json` before the HUD starts, so its first launch leaves the fixture's bar where the fixture puts it. A first-launch folder is made without it.
@@ -221,6 +221,7 @@ The check programs count as migrated: `hud-tests/acting/main.swift` and `hud-tes
 | U119, U120 | the area the other surfaces keep to: cut at the bar's lower edge while the bar is in the layout, the visible frame otherwise (`LayoutRule.usable`) | the same |
 | U121 to U124 | the height of the bar's controls: 20 pt on a bar of 22 or 24, 30 on one of 38, 36 on one of 60 (`barControlHeight`) | the same |
 | U125 to U127 | in the layout within 0.5 pt (`LayoutRule.isIn`), the `top` of `layout.json` rounded up (`LayoutRule.top`), 0.25 s for the move and none with Reduce motion (`LayoutRule.moveDuration`) | the same |
+| U128 to U133 | where the bar starts at launch from its saved files: a saved place as a version before layouts gave it (the saved width or min(1240, screen width − 40), the saved height or 60), no saved place at Default Layout's top-left corner (`LayoutRule.launchFrame`) | the same |
 | V12, V13 | the acting label's plate drawn at the height a bar of 24 and 38 pt gives its controls (20 and 30 pt): its words whole and in its middle | the rule's heights or the label's drawing changed |
 | W34 | the card's first section is `Layout`; its one row, `Layout を適用`, has a pull-down of the リセット button's size and style, named `Layout` for assistive tools, that reads `選択…` with the bar elsewhere and `Default Layout` with a checkmark with the bar in the layout, `選択…` again once the bar was dragged 100 pt down, and `Default Layout` when it is chosen again | the line carries the value found and the value expected |
 | W35 | choosing `Default Layout` puts the bar at the rule's frame, its top edge on the menu bar's lower edge of the screen it is on, as high as the menu bar, across that screen, with its controls laid out for that height | the same |
@@ -234,6 +235,8 @@ The check programs count as migrated: `hud-tests/acting/main.swift` and `hud-tes
 | W43 | with `layout-before/` read-only, a first launch leaves the bar where its files put it, writes no `layout.applied`, and says why in `hud.log` | the same |
 | W44 | the status line says `Default Layout を適用しました（設定 → Layout）` for 4 s on the check's clock, and gives way at once to a narration | the same |
 | W45 | the symbols of the section and of the row, `rectangle.3.group` and `rectangle.topthird.inset.filled`, exist on the system | the same |
+| W46 | a bar with a saved place alone (an install made before layouts saved its width and height only after a resize), whose first launch cannot keep it in `layout-before/`, starts at that place 60 pt high and min(1240, screen width − 40) wide, its right edge on the screen | the same |
+| W47 | README.md's way back, its three lines run by `/bin/sh` as they are written (HOME points to a scratch home whose state folder is the first launch's), after a first launch that applied the layout to a saved place alone: `hud-position` alone is left, byte for byte, and the next launch gives the bar the frame from before the layout and applies nothing | the same |
 
 What these checks do not show: a display with a notch and its 38 pt menu bar (the VM has none: U107, U109, U111 and V13 hold the rule and the drawing; W38 sets its bar to 38 pt), a drag by the real pointer (W37 and W43 set the window's origin, which reaches the same delegate calls; a pinned preview held over the bar by the pointer follows it there and drops under it when it is let go), and the window server's delivery of a real press near a button's edge (W38 hands the bar's window a mouse-down and posts its release, and asks `HUD.barTakesPointer` for each point).
 

@@ -65,11 +65,15 @@ Until the bridge of a session has written its first transcript (a session that l
 
 The settings card (the slider icon on the bar) opens on `Layout`: its row `Layout を適用` lists `Default Layout`, which puts the Status bar directly under the macOS menu bar, across the whole screen and about as high as the menu bar, where it reads like a second menu bar. The Explainer, the Mirror and a prompt card you placed move out from under it, and every other surface (a code preview, a note, the settings card) keeps to the area under it. The button reads `Default Layout` while the bar is there and `選択…` once you drag or resize it away; choose it again to bring the bar back. `位置と幅 → リセット` and a HUD with no saved place put the bar there too. `dw stage` and `dw layout` then start the app windows under the bar.
 
-The first launch of a HUD with layouts applies Default Layout once by itself and says so on the bar. Before it does, it copies the frames you had (`hud-position`, `hud-width`, `hud-height`, `explain-frame`, `mirror-frame`, `ask-position`, those that existed) into `~/.local/state/desktop-walkthrough/layout-before/`. To put them back, quit the HUD (its settings → HUD → 終了, or `scripts/dw end`), copy them into the state folder while no HUD runs, and start the next walkthrough:
+The first launch of a HUD with layouts applies Default Layout once by itself and says so on the bar. Before it does, it copies the frames you had (`hud-position`, `hud-width`, `hud-height`, `explain-frame`, `mirror-frame`, `ask-position`, those that existed) into `~/.local/state/desktop-walkthrough/layout-before/`. To put them back, quit the HUD (its settings → HUD → 終了, or `scripts/dw end`); then, while no HUD runs, remove the six frame files the layout wrote, copy the kept ones back, and start the next walkthrough:
 
 ```sh
-cp ~/.local/state/desktop-walkthrough/layout-before/* ~/.local/state/desktop-walkthrough/
+cd ~/.local/state/desktop-walkthrough
+rm -f hud-position hud-width hud-height explain-frame mirror-frame ask-position
+cp -p layout-before/* .
 ```
+
+A surface whose frame you did not have before then starts at its own first place, and the bar where the version before layouts put it. The layout is not applied again by itself: choose it in the settings when you want it. (`scripts/hud-acting-check` runs these three lines as they are written here.)
 
 ## Requirements
 

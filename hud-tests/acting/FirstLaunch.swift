@@ -2,7 +2,7 @@
 // once more on a scratch folder of its own (`hud-acting-check <folder> --first-launch`), which starts the
 // real HUD as hud/main.swift does, writes what that HUD shows into `first-launch.json` and ends. The
 // HUD of the check itself cannot start a second time: its state folder is fixed for its process.
-// W41 to W43 and the second half of W39 read those reports and the files the HUD left in the folder.
+// W41 to W43, W46, W47 and the second half of W39 read those reports and the files the HUD left in the folder.
 import AppKit
 
 /// What one first launch reported: the HUD's own objects a moment after it started.
@@ -139,8 +139,10 @@ extension ActingCheck {
         ]
     }
 
-    /// W41 to W43: a first launch applies Default Layout once and keeps what was there; a later launch
-    /// leaves a dragged bar where it is; a launch that cannot keep what was there applies nothing.
+    /// W41 to W43, W46 and W47: a first launch applies Default Layout once and keeps what was there; a
+    /// later launch leaves a dragged bar where it is; a launch that cannot keep what was there applies
+    /// nothing, and a bar with a saved place alone then starts as before layouts; README.md's way back
+    /// gives the next launch the bar from before the layout.
     func firstLaunches() {
         let earlier = earlierFrames()
         let folder = firstLaunchFolder("first-launch", appliedBefore: false, frames: earlier)
@@ -235,5 +237,87 @@ extension ActingCheck {
             expect.isTrue(log.contains("Default Layout was not applied"), found: "hud.log: \(log.prefix(200))", expected: "a line that says Default Layout was not applied")
             expect.equal(launched.statusLine == Self.noticeLine, false, "the status line says the layout was applied")
         }
+
+        // The frame a version before layouts gave a bar with a saved place and nothing else: 1240 pt wide at most, 60 high
+        let screen = NSScreen.main?.frame ?? .zero
+        let place = "\(Int(screen.minX) + 244),\(Int(screen.minY) + 22)"
+        let before = NSRect(x: screen.minX + 244, y: screen.minY + 22, width: min(1240, screen.width - 40), height: 60)
+
+        // Value: protects=issue 14: an install made before layouts saved its bar's place alone (its width and height only
+        //   after a resize); when the first launch cannot keep that in layout-before/, the bar stays where the version
+        //   before put it, its stop button and its trailing end on the screen;
+        //   fails_when=placeStatusBar gives a saved place Default Layout's width (the whole screen) and height, so the
+        //   bar runs past the screen's right edge;
+        //   why_new=W43's fixture saves all three of the bar's files, the state of an install whose bar was resized;
+        //   seam=layout-before/ made read-only (mode 0500); a first launch of this program on a folder of its own;
+        //   no_claim=a check run as root, which can write the folder all the same
+        report.test("W46", "a bar with a saved place alone, which the first launch cannot keep, starts there as before layouts: 60 pt high, on the screen") { expect in
+            // Arrange: hud-position alone, and layout-before/ that cannot be written
+            let refused = firstLaunchFolder("place-alone-refused", appliedBefore: false, frames: ["hud-position": place])
+            try? FileManager.default.createDirectory(atPath: "\(refused)/layout-before", withIntermediateDirectories: true)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: "\(refused)/layout-before")
+            // Act
+            let launched = firstLaunch(in: refused)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: "\(refused)/layout-before")
+            // Assert
+            guard let launched else { return expect.isTrue(false, found: "no report (see \(refused)/first-launch.out and hud.log)", expected: "the launch's report") }
+            expect.equal(launched.bar, before, "the bar's frame")
+            expect.isTrue(launched.bar.maxX <= launched.screen.maxX, found: "the bar's right edge at \(launched.bar.maxX), the screen's at \(launched.screen.maxX)",
+                          expected: "the bar's right edge on the screen")
+        }
+
+        // Value: protects=issue 14: README.md's way back to the frames from before the layout, done as it is written there
+        //   after a first launch that applied the layout to an install with a saved place alone, gives the next launch the
+        //   bar the version before gave, and the layout is not applied again;
+        //   fails_when=the way back leaves the width and height the layout wrote (the bar comes back as wide as the screen
+        //   at the old place), the README's commands no longer remove the six frame files, or the launch applies the
+        //   layout again;
+        //   why_new=nothing ran the README's commands;
+        //   seam=the three lines of the README's sh block, run by /bin/sh in the folder with HOME pointing to a scratch
+        //   home whose ~/.local/state/desktop-walkthrough is that folder; first launches of this program;
+        //   no_claim=quitting the HUD (the first launch's process has ended when the lines run), the owner's shell (zsh and
+        //   fish refuse a pattern that matches nothing, which an empty layout-before/ gives), and the real state folder
+        report.test("W47", "README.md's way back after the first launch gives the next launch the bar as before layouts, and the layout is not applied again") { expect in
+            // Arrange: a first launch on hud-position alone, which applies the layout
+            let folder = firstLaunchFolder("way-back", appliedBefore: false, frames: ["hud-position": place])
+            let applied = firstLaunch(in: folder)
+            // Act: the README's lines, as written there
+            let ran = runReadmeWayBack(in: folder)
+            let left = ["hud-position", "hud-width", "hud-height", "explain-frame", "mirror-frame", "ask-position"].filter { exists("\(folder)/\($0)") }
+            let position = try? String(contentsOfFile: "\(folder)/hud-position", encoding: .utf8)
+            let launched = firstLaunch(in: folder)
+            // Assert
+            expect.isTrue(applied.map { same($0.bar, $0.layoutBar) } ?? false, found: "the first launch's bar at \(applied?.bar ?? .zero)",
+                          expected: "Default Layout, applied by the first launch")
+            expect.isTrue(ran != nil, found: "no sh block under ## Default Layout in README.md, or it did not run", expected: "the README's way back")
+            expect.equal(ran ?? -1, 0, "the exit status of the README's lines")
+            expect.equal(left, ["hud-position"], "the frame files after the README's lines")
+            expect.equal(position, place, "hud-position after the README's lines, byte for byte")
+            guard let launched else { return expect.isTrue(false, found: "no report (see \(folder)/first-launch.out and hud.log)", expected: "the next launch's report") }
+            expect.equal(launched.bar, before, "the bar's frame at the next launch")
+            expect.equal(launched.statusLine == Self.noticeLine, false, "the status line says the layout was applied")
+            expect.equal(launched.spoken.contains("Default Layout を適用しました"), false, "VoiceOver heard Default Layout を適用しました")
+        }
+    }
+
+    /// Run README.md's way back to the earlier frames (the sh block under `## Default Layout`) as it is written,
+    /// on a folder that stands in for `~/.local/state/desktop-walkthrough`.
+    ///
+    /// @param folder - The state folder: a scratch home's `.local/state/desktop-walkthrough` is a link to it.
+    /// @returns The lines' exit status, or nil when README.md has no such block or the lines could not be started.
+    func runReadmeWayBack(in folder: String) -> Int32? {
+        guard let readme = try? String(contentsOfFile: "README.md", encoding: .utf8),
+              let section = readme.components(separatedBy: "\n## Default Layout\n").dropFirst().first,
+              let block = section.components(separatedBy: "```sh\n").dropFirst().first?.components(separatedBy: "\n```").first else { return nil }
+        let home = "\(scratch)/home-\((folder as NSString).lastPathComponent)"
+        try? FileManager.default.createDirectory(atPath: "\(home)/.local/state", withIntermediateDirectories: true)
+        try? FileManager.default.createSymbolicLink(atPath: "\(home)/.local/state/desktop-walkthrough", withDestinationPath: folder)
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", block]
+        shell.environment = ["HOME": home, "PATH": "/usr/bin:/bin"]
+        guard (try? shell.run()) != nil else { return nil }
+        shell.waitUntilExit()
+        return shell.terminationStatus
     }
 }

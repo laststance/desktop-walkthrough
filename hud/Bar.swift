@@ -374,7 +374,8 @@ extension HUD {
     }
 
     /// Put the bar where its saved files say (`hud-position`, `hud-width`, `hud-height`, as a drag or
-    /// a resize left them), and in Default Layout for whatever they do not say.
+    /// a resize left them): a saved place as a version before layouts placed it, no saved place in
+    /// Default Layout ({@link LayoutRule.launchFrame}).
     ///
     /// Called once at launch by {@link HUD.buildStatusBar}, and by {@link HUD.resetBarFrame} after
     /// it removed the files: a bar with no saved frame starts in Default Layout.
@@ -382,22 +383,15 @@ extension HUD {
         // The screen the bar is on; at launch, before it has a frame, the main screen
         guard !positioned, let screen = (panel.frame.isEmpty ? nil : panel.screen) ?? NSScreen.main else { return }
         positioned = true
-        let layout = defaultBarFrame(on: screen)
-        var w = layout.width
-        if let saved = try? String(contentsOfFile: widthPath, encoding: .utf8), let v = Double(saved.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            w = CGFloat(v)
+        /// A number a saved file holds, nil when the file is missing or holds none.
+        func number(_ path: String) -> Double? {
+            (try? String(contentsOfFile: path, encoding: .utf8)).flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         }
-        var h = layout.height
-        if let saved = try? String(contentsOfFile: heightPath, encoding: .utf8), let v = Double(saved.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            h = CGFloat(v)
-        }
-        // Without a saved place the bar's top edge is the layout's, whatever height was saved
-        var origin = NSPoint(x: layout.minX, y: layout.maxY - h)
-        if let saved = try? String(contentsOfFile: positionPath, encoding: .utf8) {
-            let parts = saved.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            if parts.count == 2 { origin = NSPoint(x: parts[0], y: parts[1]) }
-        }
-        panel.setFrame(NSRect(x: origin.x, y: origin.y, width: w, height: h), display: true)
+        let parts = ((try? String(contentsOfFile: positionPath, encoding: .utf8)) ?? "").split(separator: ",")
+            .compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let place = parts.count == 2 ? CGPoint(x: parts[0], y: parts[1]) : nil
+        panel.setFrame(LayoutRule.launchFrame(screen: screen.frame, layout: defaultBarFrame(on: screen), place: place,
+                                              width: number(widthPath), height: number(heightPath)), display: true)
         layoutBarForHeight()
     }
 
