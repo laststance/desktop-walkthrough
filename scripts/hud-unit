@@ -53,7 +53,7 @@ if ! scratch=$(mktemp -d) || [ ! -d "$scratch" ]; then
 fi
 trap 'rm -rf "$scratch"' EXIT
 if ! swiftc -swift-version 5 hud/ActingRules.swift hud/BorderGlow.swift hud/ActingLabel.swift \
-  hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift \
+  hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift hud/MirrorFocusRules.swift \
   hud-tests/support/*.swift hud-tests/unit/*.swift -o "$scratch/hud-unit" 2> "$scratch/build.log"; then
   echo "  ✗ S2 build: swiftc failed, expected the tests to compile; the compiler's errors follow"
   cat "$scratch/build.log"

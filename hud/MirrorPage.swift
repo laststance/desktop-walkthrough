@@ -35,8 +35,12 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private var isLoading = false
     /// Modification time of the page file that was loaded: a file with another time is loaded anew.
     private var pageStamp: Date?
+    /// Readiness and queued-focus state of the page ({@link MirrorPageFocusState}).
+    private(set) var focusState = MirrorPageFocusState()
     /// True once the page said it takes documents.
-    private var isReady = false
+    var isReady: Bool { focusState.isReady }
+    /// True while a focusInput() request is queued until `"ready"` arrives.
+    var pendingFocusInput: Bool { focusState.pendingFocusInput }
     /// Modification times of the documents last handed over: each goes to the page only when it changed.
     private var transcriptStamp: Date?
     private var liveStamp: Date?
@@ -57,6 +61,10 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var onRelease: (() -> Void)?
     /// The Input box took or lost the keyboard.
     var onFocus: ((Bool) -> Void)?
+    /// Guard checked right before a queued focusInput() fires on `"ready"`.
+    var canFocusPendingInput: () -> Bool = { true }
+    /// Called whenever focusInput() dispatches focus to the web view (used by acting checks to observe focus delivery).
+    var onFocusDispatched: (() -> Void)?
 
     private static let externalSchemes: Set<String> = ["http", "https", "phpstorm", "jetbrains", "vscode", "cursor"]
 
@@ -105,7 +113,7 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         // while the HUD runs, and `dw` copied its page) is loaded in its place
         if isLoading, modified == pageStamp { return }
         isLoading = true
-        isReady = false
+        focusState.pageDidBeginLoad()
         pageStamp = modified
         webView.loadFileURL(URL(fileURLWithPath: mirrorPagePath), allowingReadAccessTo: URL(fileURLWithPath: mirrorPageDir, isDirectory: true))
     }
@@ -137,10 +145,23 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
 
     /// Put the keyboard in the page's Input box (the user clicked the Mirror's chat button, or pressed stop).
+    /// When the page has not reported `"ready"` yet, queues the request and runs it once `"ready"` arrives.
     func focusInput() {
-        guard isReady else { return }
+        guard focusState.requestFocus() else { return }
+        dispatchFocusInput()
+    }
+
+    /// Clear any queued Input box focus request (Mirror closed/concealed, or Stop toggled off).
+    func cancelPendingFocus() {
+        focusState.cancelPendingFocus()
+    }
+
+    /// Make the web view first responder and focus the page's textarea via `window.dwMirror.focusInput()`.
+    private func dispatchFocusInput() {
         webView.window?.makeFirstResponder(webView)
-        webView.evaluateJavaScript("window.dwMirror && window.dwMirror.focusInput && window.dwMirror.focusInput()")
+        // Retry briefly on animation frames if React is still finishing its initial commit right after "ready"
+        webView.evaluateJavaScript("(function f(n){if(!window.dwMirror||!window.dwMirror.focusInput)return;window.dwMirror.focusInput();var a=document.activeElement;if((!a||a.tagName!=='TEXTAREA')&&n>0){requestAnimationFrame(function(){f(n-1)})}})(5)")
+        onFocusDispatched?()
     }
 
     /// The page is a local file; a clicked link to anything else opens in the app that handles it.
@@ -164,10 +185,21 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     /// What the page posts: that it is ready, a Prompt, an interrupt, a release of the keyboard, the
     /// Input box's focus and draft (`PageMessage` in packages/protocol).
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+        guard let body = message.body as? [String: Any] else { return }
+        handlePageMessage(body)
+    }
+
+    /// Handle one decoded message from the Mirror page (`PageMessage` in packages/protocol).
+    ///
+    /// Separated from `userContentController(_:didReceive:)` so acting checks can deliver `"ready"`
+    /// deterministically without constructing a `WKScriptMessage`.
+    ///
+    /// @param body - Decoded message dictionary containing `"type"` and any payload fields.
+    func handlePageMessage(_ body: [String: Any]) {
+        guard let type = body["type"] as? String else { return }
         switch type {
         case "ready":
-            isReady = true
+            let shouldFocus = focusState.pageDidReportReady(canFocus: canFocusPendingInput())
             transcriptStamp = nil
             liveStamp = nil
             zoomSent = 0
@@ -177,6 +209,10 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             if isFocused {
                 isFocused = false
                 onFocus?(false)
+            }
+            // Dispatch any queued Stop focus now that the page can receive window.dwMirror.focusInput()
+            if shouldFocus {
+                dispatchFocusInput()
             }
         case "submit":
             if let text = body["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { onSubmit?(text) }

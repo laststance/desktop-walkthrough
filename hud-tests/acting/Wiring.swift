@@ -21,6 +21,8 @@ final class ActingCheck {
     let clock = CheckClock()
     /// Every line the HUD would have said to VoiceOver, in order.
     var spoken: [String] = []
+    /// How many times the HUD asked to activate the Mirror for keyboard focus.
+    var mirrorActivations = 0
     // The display settings, read once before the first assertion: each assertion that depends on
     // one of them names the form for the setting on and for the setting off
     let reduceMotion = DisplayOptions.reduceMotion
@@ -59,6 +61,7 @@ final class ActingCheck {
         let notChecked = phasePixels()
         phaseGivingBack()
         phasePreparing()
+        phaseStopMirrorFocus()
         // Last: it moves the bar to the top of the screen
         phaseLayout()
         return notChecked
