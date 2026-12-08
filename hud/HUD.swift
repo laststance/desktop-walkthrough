@@ -60,8 +60,14 @@ let mirrorFramePath = "\(stateDir)/mirror-frame"
 let layoutPath = "\(stateDir)/layout.json"
 /// Copies of the saved frames as they were before the first launch of a HUD with layouts applied
 /// Default Layout (`hud-position`, `hud-width`, `hud-height`, `explain-frame`, `mirror-frame`,
-/// `ask-position`, those that existed). README.md says how to put them back.
+/// `ask-position`, those that existed). They are the frames from before the first try, and once the
+/// set is whole nothing writes them again. README.md says how to put them back.
 let layoutBeforeDir = "\(stateDir)/layout-before"
+/// Present in `layout-before/` once every copy there succeeded: a later launch keeps that set.
+let layoutKeptMark = "\(layoutBeforeDir)/.kept"
+/// Present in `layout-before/` once Default Layout was applied by itself: a later launch applies
+/// nothing, whatever `settings.json` says (a file deleted or broken starts without `layout.applied`).
+let layoutAppliedMark = "\(layoutBeforeDir)/.applied"
 /// `dw ask` / `dw wait-user` write {"id","text"[,"ok","no","icon"]} here; the answer goes to askAnswerPath ("<id> ok|no").
 let askPath = "\(stateDir)/ask.json"
 let askAnswerPath = "\(stateDir)/ask-answer"
@@ -890,15 +896,28 @@ extension HUD {
     /// without a press, and a bar dragged away afterwards stays where it was put. What was there is
     /// kept first: the init copies the saved frames into `layout-before/` before it places anything
     /// ({@link HUD.keepFramesBeforeLayout}), and nothing is applied, nor `layout.applied` stored, when a
-    /// copy failed (the next launch tries again). After it VoiceOver hears `Default Layout を適用しました`,
-    /// and the status line says where to change it for 4 s ({@link HUD.layoutNoticeLine}). Called once
-    /// by the HUD's init, after every surface was built.
+    /// copy failed (the next launch tries again). That it was applied is kept twice: `layout.applied` in
+    /// `settings.json`, and a mark in `layout-before/` ({@link layoutAppliedMark}) that a lost
+    /// `settings.json` cannot take; a launch that finds the mark applies nothing, says nothing and puts
+    /// `layout.applied` back. A launch cut off between the copies and the mark applies again, on the
+    /// copies kept before. After it VoiceOver hears `Default Layout を適用しました`, and the status line
+    /// says where to change it for 4 s ({@link HUD.layoutNoticeLine}). Called once by the HUD's init,
+    /// after every surface was built.
     ///
-    /// @param framesKept - True when the init copied the saved frames into `layout-before/`.
+    /// @param framesKept - True when `layout-before/` holds a whole set of copies.
     func applyLayoutAtFirstLaunch(framesKept: Bool) {
         // Applied once: a settings.json that says so was written by a HUD that applied it
         guard settings.value("layout.applied") < 0.5, framesKept else { return }
+        // Applied by an earlier launch, whose settings.json was lost since: the setting comes back, nothing moves
+        if exists(layoutAppliedMark) {
+            settings.set("layout.applied", 1)
+            return
+        }
         applyLayout(animated: false)
+        // After the frames were moved: a launch cut off before this line applies again, on the same copies
+        if !FileManager.default.createFile(atPath: layoutAppliedMark, contents: Data()) {
+            FileHandle.standardError.write("desktop-walkthrough HUD: \(layoutAppliedMark) could not be written\n".data(using: .utf8)!)
+        }
         settings.set("layout.applied", 1)
         showLayoutNotice()
         // Said once the app runs: VoiceOver hears nothing of an app that has not started yet
@@ -906,23 +925,31 @@ extension HUD {
     }
 
     /// Copy the saved frames that exist into `layout-before/`, byte for byte, before the first
-    /// launch's Default Layout overwrites them.
+    /// launch's Default Layout overwrites them; once.
     ///
-    /// A copy left there by a launch whose apply failed is replaced, and the copy of a file that is gone
-    /// is removed, so the folder holds the frames of this moment. Called by the HUD's init, first of
-    /// all, when `settings.json` has no `layout.applied`.
+    /// The copies are the frames from before the first try: once every copy succeeded the folder is
+    /// marked ({@link layoutKeptMark}), and no later launch writes it again, also when `settings.json`
+    /// lost `layout.applied` or a launch was cut off before it stored it. A set that was never finished
+    /// (a copy failed) is made again from scratch: a copy left by that try is replaced, and the copy of
+    /// a file that is gone is removed. Called by the HUD's init, first of all, when `settings.json` has
+    /// no `layout.applied`.
     ///
-    /// @returns False when a copy failed: a line says why on standard error (`hud.log`).
+    /// @returns True when the folder holds a whole set; false when a copy failed: a line says why on
+    ///   standard error (`hud.log`).
     func keepFramesBeforeLayout() -> Bool {
         let manager = FileManager.default
+        // A whole set from an earlier try stays: it holds the frames from before the first one
+        if manager.fileExists(atPath: layoutKeptMark) { return true }
         do {
             try manager.createDirectory(atPath: layoutBeforeDir, withIntermediateDirectories: true)
             for path in [positionPath, widthPath, heightPath, explainFramePath, mirrorFramePath, askPositionPath] {
                 let copy = "\(layoutBeforeDir)/\((path as NSString).lastPathComponent)"
-                // A copy of an earlier try goes: the folder holds the frames of this launch only
+                // A copy of a try that did not finish goes: the set is made again from scratch
                 if manager.fileExists(atPath: copy) { try manager.removeItem(atPath: copy) }
                 if manager.fileExists(atPath: path) { try manager.copyItem(atPath: path, toPath: copy) }
             }
+            // The set is whole: no later launch writes it again
+            try Data().write(to: URL(fileURLWithPath: layoutKeptMark))
             return true
         } catch {
             let line = "desktop-walkthrough HUD: Default Layout was not applied: the saved frames could not be copied into \(layoutBeforeDir) "

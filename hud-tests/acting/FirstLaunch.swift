@@ -2,7 +2,7 @@
 // once more on a scratch folder of its own (`hud-acting-check <folder> --first-launch`), which starts the
 // real HUD as hud/main.swift does, writes what that HUD shows into `first-launch.json` and ends. The
 // HUD of the check itself cannot start a second time: its state folder is fixed for its process.
-// W41 to W43, W46 to W49 and the second half of W39 read those reports and the files the HUD left in the folder.
+// W41 to W43, W46 to W49, W51, W52 and the second half of W39 read those reports and the files the HUD left in the folder.
 import AppKit
 
 /// What one first launch reported: the HUD's own objects a moment after it started.
@@ -152,9 +152,10 @@ extension ActingCheck {
         ]
     }
 
-    /// W41 to W43 and W46 to W49: a first launch applies Default Layout once and keeps what was there; a
-    /// later launch leaves a dragged bar where it is; a launch that cannot keep what was there applies
-    /// nothing, and a bar with a saved place alone then starts as before layouts; README.md's way back
+    /// W41 to W43, W51, W52 and W46 to W49: a first launch applies Default Layout once and keeps what was
+    /// there, whatever happens to settings.json or to a launch cut off; a later launch leaves a dragged bar
+    /// where it is; a launch that cannot keep what was there applies nothing, and a bar with a saved place
+    /// alone then starts as before layouts; README.md's way back
     /// gives the next launch the bar from before the layout; a bar the HUD placed by itself, at a launch
     /// or by 位置と幅 → リセット, is in Default Layout at the next launch too.
     func firstLaunches() {
@@ -186,7 +187,7 @@ extension ActingCheck {
             let settingsFile = (try? JSONSerialization.jsonObject(with: FileManager.default.contents(atPath: "\(folder)/settings.json") ?? Data())) as? [String: Any]
             expect.equal(settingsFile?["layout.applied"] as? Int, 1, "layout.applied in settings.json")
             let kept = ((try? FileManager.default.contentsOfDirectory(atPath: "\(folder)/layout-before")) ?? []).sorted()
-            expect.equal(kept, names, "the files in layout-before/")
+            expect.equal(kept, [".applied", ".kept"] + names, "the files in layout-before/ (the copies, and the marks of a whole set and of the layout applied)")
             for name in names {
                 let copy = try? String(contentsOfFile: "\(folder)/layout-before/\(name)", encoding: .utf8)
                 expect.equal(copy, earlier[name], "layout-before/\(name), byte for byte")
@@ -225,8 +226,10 @@ extension ActingCheck {
 
         // Value: protects=issue 14: when the earlier frames cannot be kept (layout-before/ cannot be
         //   written), the first launch applies nothing: the bar stays where its files put it, settings.json gets no
-        //   layout.applied (the next launch tries again), and hud.log says why;
-        //   fails_when=the layout is applied anyway and the earlier frames are lost, or it is marked as applied;
+        //   layout.applied, and hud.log says why; the next launch, with the folder writable, tries again: it keeps the
+        //   earlier frames byte for byte and applies the layout;
+        //   fails_when=the layout is applied anyway and the earlier frames are lost, it is marked as applied, or the next
+        //   launch keeps no copies or copies of something else;
         //   why_new=nothing copied frames at a launch before;
         //   seam=layout-before/ made read-only (mode 0500) by the check; a first launch of this program on a folder of
         //   its own (FirstLaunch.swift);
@@ -250,6 +253,79 @@ extension ActingCheck {
             let log = (try? String(contentsOfFile: "\(refused)/hud.log", encoding: .utf8)) ?? ""
             expect.isTrue(log.contains("Default Layout was not applied"), found: "hud.log: \(log.prefix(200))", expected: "a line that says Default Layout was not applied")
             expect.equal(launched.statusLine == Self.noticeLine, false, "the status line says the layout was applied")
+            // Act: the next launch, the folder writable
+            let again = firstLaunch(in: refused)
+            // Assert: it tries again, and keeps the earlier frames
+            expect.isTrue(again.map { same($0.bar, $0.layoutBar) } ?? false, found: "the bar at \(again?.bar ?? .zero) at the next launch",
+                          expected: "Default Layout, applied by the next launch")
+            for name in names {
+                expect.equal(try? String(contentsOfFile: "\(refused)/layout-before/\(name)", encoding: .utf8), earlier[name],
+                             "layout-before/\(name) after the next launch, byte for byte")
+            }
+        }
+
+        // Value: protects=issue 14: the frames kept in layout-before/ are those from before the first try, and the layout is
+        //   applied by itself once, whatever happens to settings.json: with layout.applied lost (the file deleted, or
+        //   written again without it), a launch leaves the bar where the user dragged it, says nothing, keeps the earlier
+        //   bytes in layout-before/ and puts layout.applied back;
+        //   fails_when=a launch without layout.applied copies the frames the layout wrote (or the user's later ones) over
+        //   the only copy of the earlier arrangement, applies the layout again over a bar the user dragged away, or shows
+        //   the notice and tells VoiceOver a second time;
+        //   why_new=W42 restarts with layout.applied in settings.json, which is what the HUD read until now;
+        //   seam=first launches of this program on a folder of its own; settings.json written again by the check with the
+        //   keys that keep that HUD off the keyboard and without layout.applied, as a lost file is (a file deleted for good
+        //   would arm the default shortcuts, which the check's program refuses);
+        //   no_claim=a settings.json that cannot be parsed (the store starts empty the same way), and a launch by dw
+        report.test("W51", "with layout.applied lost from settings.json, a launch keeps the earlier frames in layout-before/ and leaves a dragged bar where it is") { expect in
+            // Arrange: a first launch on the earlier frames; then settings.json loses layout.applied and the bar is dragged
+            let screen = NSScreen.main?.frame ?? .zero
+            let folder = firstLaunchFolder("settings-lost", appliedBefore: false, frames: earlier)
+            let first = firstLaunch(in: folder)
+            _ = firstLaunchFolder("settings-lost", appliedBefore: false, frames: [
+                "hud-position": "\(Int(screen.minX) + 300),\(Int(screen.minY) + 200)", "hud-width": "900", "hud-height": "40",
+            ])
+            // Act
+            let launched = firstLaunch(in: folder)
+            // Assert
+            guard let first, let launched else { return expect.isTrue(false, found: "a launch wrote no report (see \(folder))", expected: "both reports") }
+            expect.isTrue(same(first.bar, first.layoutBar), found: "the first launch's bar at \(first.bar)", expected: "Default Layout, applied by the first launch")
+            expect.equal(launched.bar, NSRect(x: screen.minX + 300, y: screen.minY + 200, width: 900, height: 40), "the bar's frame at the launch after layout.applied was lost")
+            expect.equal(launched.statusLine == Self.noticeLine, false, "the status line says the layout was applied")
+            expect.equal(launched.spoken.contains("Default Layout を適用しました"), false, "VoiceOver heard Default Layout を適用しました")
+            for name in names {
+                expect.equal(try? String(contentsOfFile: "\(folder)/layout-before/\(name)", encoding: .utf8), earlier[name], "layout-before/\(name), byte for byte")
+            }
+            let settingsFile = (try? JSONSerialization.jsonObject(with: FileManager.default.contents(atPath: "\(folder)/settings.json") ?? Data())) as? [String: Any]
+            expect.equal(settingsFile?["layout.applied"] as? Int, 1, "layout.applied in settings.json after that launch")
+        }
+
+        // Value: protects=issue 14: a first launch cut off after its copies and before it marked the layout as applied (the
+        //   HUD killed, or its write of settings.json lost) is finished by the next launch: the layout is applied on the
+        //   copies already kept, and those are not replaced by the frames the cut-off launch had moved;
+        //   fails_when=the next launch copies the moved frames over the earlier ones, or keeps the copies and applies nothing;
+        //   why_new=every first launch the check made ran to its end;
+        //   seam=the folder's state written by the check as a cut-off launch leaves it: layout-before/ with the earlier
+        //   frames and the mark of finished copies (.kept), no mark of the layout applied (.applied), the bar's files
+        //   moved, and settings.json without layout.applied; a first launch of this program on it;
+        //   no_claim=the moment a real launch is cut off (any moment between the two marks leaves this state)
+        report.test("W52", "a first launch cut off after its copies is finished by the next one, which applies the layout on the frames kept before") { expect in
+            // Arrange: a launch cut off between its copies and the mark that the layout was applied
+            let screen = NSScreen.main?.frame ?? .zero
+            let folder = firstLaunchFolder("cut-off", appliedBefore: false, frames: [
+                "hud-position": "\(Int(screen.minX) + 300),\(Int(screen.minY) + 200)", "hud-width": "900", "hud-height": "40",
+            ])
+            try? FileManager.default.createDirectory(atPath: "\(folder)/layout-before", withIntermediateDirectories: true)
+            for name in names { try? earlier[name]?.write(toFile: "\(folder)/layout-before/\(name)", atomically: true, encoding: .utf8) }
+            FileManager.default.createFile(atPath: "\(folder)/layout-before/.kept", contents: Data())
+            // Act
+            let launched = firstLaunch(in: folder)
+            // Assert
+            guard let launched else { return expect.isTrue(false, found: "no report (see \(folder)/first-launch.out and hud.log)", expected: "the launch's report") }
+            expect.isTrue(same(launched.bar, launched.layoutBar), found: "the bar at \(launched.bar)", expected: "Default Layout's frame \(launched.layoutBar), applied")
+            expect.equal(launched.statusLine, Self.noticeLine, "the status line at that launch")
+            for name in names {
+                expect.equal(try? String(contentsOfFile: "\(folder)/layout-before/\(name)", encoding: .utf8), earlier[name], "layout-before/\(name), byte for byte")
+            }
         }
 
         // The frame a version before layouts gave a bar with a saved place and nothing else: 1240 pt wide at most, 60 high

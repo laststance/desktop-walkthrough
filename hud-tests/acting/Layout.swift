@@ -1,5 +1,5 @@
-// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W50, read from
-// the HUD's own objects and files. W41 to W43, W46 to W49 and the second half of W39 start this program once more
+// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W52, read from
+// the HUD's own objects and files. W41 to W43, W46 to W49, W51, W52 and the second half of W39 start this program once more
 // as a first launch of the HUD on scratch folders of their own (FirstLaunch.swift). The phase moves
 // the bar to the top of the screen, so it runs last.
 import AppKit
@@ -74,7 +74,7 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, W50, then the first launches (W41 to W43, W46 to W49).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, W50, then the first launches (W41 to W43, W51, W52, W46 to W49).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
