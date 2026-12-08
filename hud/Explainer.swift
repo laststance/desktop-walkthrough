@@ -128,8 +128,41 @@ final class PagePointer: NSResponder {
 private let selectionReportScript = """
 (() => {
   let timer = 0;
+  const SKIP = '.val, .val-source, .num, #note, .copy, .rd-mark, #rd-go';
+  const touchesValues = (range) => {
+    const anc = range.commonAncestorContainer;
+    const el = anc && anc.nodeType === 1 ? anc : anc && anc.parentElement;
+    if (el && el.closest && el.closest(SKIP)) return true;
+    const nodes = (el || document).querySelectorAll('.val, .val-source');
+    for (let j = 0; j < nodes.length; j++) {
+      if (range.intersectsNode(nodes[j])) return true;
+    }
+    return false;
+  };
+  const cleanText = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return '';
+    let needsClean = false;
+    for (let i = 0; i < sel.rangeCount; i++) {
+      if (touchesValues(sel.getRangeAt(i))) { needsClean = true; break; }
+    }
+    if (!needsClean) return String(sel);
+    let out = '';
+    for (let i = 0; i < sel.rangeCount; i++) {
+      const range = sel.getRangeAt(i);
+      const anc = range.commonAncestorContainer;
+      const el = anc && anc.nodeType === 1 ? anc : anc && anc.parentElement;
+      if (el && el.closest && el.closest(SKIP)) continue;
+      const box = document.createElement('div');
+      box.appendChild(range.cloneContents());
+      box.querySelectorAll(SKIP).forEach(node => node.remove());
+      const rows = box.querySelectorAll('.row');
+      out += rows.length > 0 ? Array.from(rows, row => row.textContent || '').join('\\n') : (box.textContent || '');
+    }
+    return out;
+  };
   const report = () => {
-    try { window.webkit.messageHandlers.dw.postMessage({ type: 'selection', text: String(window.getSelection()) }); } catch (_) { /* no HUD */ }
+    try { window.webkit.messageHandlers.dw.postMessage({ type: 'selection', text: cleanText() }); } catch (_) { /* no HUD */ }
   };
   document.addEventListener('selectionchange', () => { clearTimeout(timer); timer = setTimeout(report, 60); });
 })();
@@ -472,9 +505,10 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     var onReading: (([String: Any]) -> Void)?
     /// A page finished loading: the number of the page on screen.
     var onPageLoaded: ((Int) -> Void)?
-    /// The page said which code link is under the pointer: its `href` as the page wrote it and its
-    /// box on screen, or nil when the pointer is on none (see {@link CodePreviews.linkChanged}).
-    var onCodeLink: ((String?, NSRect) -> Void)?
+    /// The page said which code link is under the pointer: its `href` as the page wrote it, its
+    /// box on screen, and any optional debugger-style `values` and `source` from the page, or nil
+    /// when the pointer is on none (see {@link CodePreviews.linkChanged}).
+    var onCodeLink: ((String?, NSRect, Any?, Any?) -> Void)?
     /// A page was loaded (true), or the panel was shown or put away (false): a code preview that
     /// follows a link of the page goes with it (see {@link CodePreviews.explainerChanged}).
     var onChange: ((Bool) -> Void)?
@@ -880,7 +914,8 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         case "codeLink":
             // What the page says is data: a link without a box on screen is no link
             let box = screenRect(pageRect: body["rect"])
-            onCodeLink?(box == nil ? nil : body["href"] as? String, box ?? .zero)
+            onCodeLink?(box == nil ? nil : body["href"] as? String, box ?? .zero,
+                        box == nil ? nil : body["values"], box == nil ? nil : body["source"])
         default:
             break
         }

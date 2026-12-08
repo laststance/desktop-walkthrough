@@ -1659,6 +1659,88 @@ else
   fail "VENDOR: $result"
 fi
 
+echo "== debugger-style values (issue 16)"
+# Value: protects=issue 16, criterion 9: a Handout shows code-block values and their source label, removes the values fence, and ships .val CSS outside reading marks;
+#   fails_when=values chips or source label are stripped by DOMPurify, values block stays raw, or .val CSS is missing from the Handout;
+#   no_claim=clipboard write in a colleague's browser (controller copy stripping is verified by packages/handout/src/controller/controller.spec.ts)
+new_record values-block
+cat >> "$RECORDS/values-block/pages/01-書き出しの流れ.md" <<'MD'
+
+```ts
+export function applyCoupon(cart: Cart, code: string): Cart {
+  const coupon = coupons.find(c => c.code === code);
+  if (!coupon || coupon.expiresAt < now()) return cart;
+  return { ...cart, total: cart.total - coupon.amount };
+}
+```
+```values
+source: run
+1: cart = {id: 1042, total: 5400, items: 3}   code = "SPRING10"
+2: coupon = {code: "SPRING10", amount: 540, expiresAt: 2027-03-31}
+4: → {id: 1042, total: 4860, items: 3}
+```
+MD
+export_record values-block
+if [ "$code" = 0 ] \
+  && grep -q 'class="val"' "$RECORDS/values-block/handout.html" \
+  && grep -q 'class="val-sr"' "$RECORDS/values-block/handout.html" \
+  && grep -q 'title="' "$RECORDS/values-block/handout.html" \
+  && grep -q -- '--val-fg:' "$RECORDS/values-block/handout.html" \
+  && grep -q '値：実行時の値' "$RECORDS/values-block/handout.html" \
+  && grep -q 'has-values' "$RECORDS/values-block/handout.html" \
+  && ! grep -q 'language-values' "$RECORDS/values-block/handout.html"; then
+  pass "a Handout shows code-block values with source label and strips the raw values block"
+else
+  fail "values block in Handout: code=$code out=$out"
+fi
+
+# Value: protects=issue 16, criterion 10: a secret shape inside a ```values line stops dw handout with HANDOUT_SECRET and never prints the secret;
+#   fails_when=values blocks bypass the secret scanner or leak the value in output;
+#   no_claim=secret shapes outside hooks/secrets.ts
+new_record values-secret
+cat >> "$RECORDS/values-secret/pages/01-書き出しの流れ.md" <<MD
+
+\`\`\`ts
+const url = buildSignedUrl(req);
+\`\`\`
+\`\`\`values
+source: run
+1: url = "https://docs.test/a?signature=${SIGNATURE}"
+\`\`\`
+MD
+export_record values-secret
+if [ "$code" = 1 ] && grep -q 'HANDOUT_SECRET' <<< "$out" \
+  && ! grep -q "$SIGNATURE" <<< "$out" && [ ! -e "$RECORDS/values-secret/handout.html" ]; then
+  pass "a secret shape in a values line stops with HANDOUT_SECRET and never prints the value"
+else
+  fail "values secret: code=$code out=$out"
+fi
+
+# Value: protects=issue 16, criterion 20 and eng decision 4: an @ values block in a Handout renders inline with the path link, source label, and L<row> rows;
+#   fails_when=@ values blocks disappear in a Handout, lose the path link, or misformat L<row> lines;
+#   no_claim=Code preview hover in the HUD (tested by hud-preview-check W44)
+new_record values-at
+cat >> "$RECORDS/values-at/pages/01-書き出しの流れ.md" <<'MD'
+
+```values
+@ https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/cart/checkout.ts
+source: test
+112: cart.items.length = 3
+113: limit = 50
+```
+MD
+export_record values-at
+if [ "$code" = 0 ] \
+  && grep -q 'class="val-block"' "$RECORDS/values-at/handout.html" \
+  && grep -q 'src/cart/checkout.ts</a>' "$RECORDS/values-at/handout.html" \
+  && grep -q '値：テストの値' "$RECORDS/values-at/handout.html" \
+  && grep -q 'L112  cart.items.length = 3' "$RECORDS/values-at/handout.html" \
+  && grep -q 'L113  limit = 50' "$RECORDS/values-at/handout.html"; then
+  pass "an @ values block renders inline in a Handout with path link, source label, and L<row> rows"
+else
+  fail "values @ block in Handout: code=$code out=$out"
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "✗ handout-check: $failures case(s) failed"
   exit 1

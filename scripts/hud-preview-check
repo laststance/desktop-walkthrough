@@ -129,6 +129,7 @@ LIST
   mkdir -p "$EXPLAIN/pages"
   printf '{"current":0,"pages":[]}\n' > "$EXPLAIN/index.json"
   status=ok
+  explain_build 3 "デバッガー風の値" "preview check" fixtures/code-preview/page-3.md 1 || status=failed
   explain_build 2 "縦に長いページ" "preview check" fixtures/code-preview/page-2.md 1 || status=failed
   explain_build 1 "コードプレビューの確認" "preview check" fixtures/code-preview/page-1.md 1 || status=failed
   cp explainer/code.html "$EXPLAIN/code.html" || status=failed
@@ -164,18 +165,27 @@ awk 'BEGIN {
 }' > "$scratch/explain/code/files/0001.txt"
 awk 'BEGIN { for (n = 1; n <= 40; n++) printf "export function card%d(title: string) { return <li>{title}</li> }\n", n }' \
   > "$scratch/explain/code/files/0002.txt"
+awk 'BEGIN {
+  for (n = 1; n <= 150; n++) {
+    if (n == 112) print "  if (cart.items.length > limit) throw new Error(\"too many items in checkout cart to process in one batch — split order first\");"
+    else if (n == 113) print "  const remaining = limit - cart.items.length;"
+    else printf "export const checkoutRow%d = %d;\n", n, n
+  }
+}' > "$scratch/explain/code/files/0008.txt"
 : > "$scratch/explain/code/files/0005.txt"
 awk 'BEGIN { row = sprintf("%1023s", ""); gsub(/ /, "x", row); for (n = 1; n <= 1024; n++) print row; printf "x" }' \
   > "$scratch/explain/code/files/0006.txt"
 printf 'export const caf\351 = 1\n' > "$scratch/explain/code/files/0007.txt"
 board_bytes=$(wc -c < "$scratch/explain/code/files/0001.txt" | tr -d ' ')
 card_bytes=$(wc -c < "$scratch/explain/code/files/0002.txt" | tr -d ' ')
+checkout_bytes=$(wc -c < "$scratch/explain/code/files/0008.txt" | tr -d ' ')
 cat > "$scratch/explain/code/index.json" <<JSON
 {
   "v": 1,
   "files": {
     "acme/shop@$commit:src/board/Board.tsx": {"status": "ok", "file": "0001.txt", "lines": 581, "bytes": $board_bytes, "source": "clone"},
     "acme/shop@$commit:src/board/Card.tsx": {"status": "ok", "file": "0002.txt", "lines": 40, "bytes": $card_bytes, "source": "gh"},
+    "acme/shop@$commit:src/cart/checkout.ts": {"status": "ok", "file": "0008.txt", "lines": 150, "bytes": $checkout_bytes, "source": "clone"},
     "acme/shop@$commit:src/status/missing.ts": {"status": "missing", "reason": "the path is not in that commit"},
     "acme/shop@$commit:src/status/not-a-file.ts": {"status": "not-a-file", "reason": "the path is a folder"},
     "acme/shop@$commit:src/status/too-large.ts": {"status": "too-large", "reason": "the file has 1048577 bytes"},

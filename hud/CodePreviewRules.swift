@@ -6,13 +6,38 @@ import Foundation
 
 // MARK: code links
 
+/// Where the debugger-style values attached to a code link came from (issue 16, design decision 2).
+enum CodeValueSource: String, Equatable {
+    case run
+    case test
+    case example
+
+    /// The label shown in the preview's note row above the code.
+    var label: String {
+        switch self {
+        case .run: return "値：実行時の値"
+        case .test: return "値：テストの値"
+        case .example: return "値：例の値"
+        }
+    }
+}
+
+/// Limits the HUD holds a page's `codeLink` values to (issue 16, eng decision 2).
+enum CodeValueLimits {
+    /// Most `[row, text]` entries kept from one `codeLink` message.
+    static let maxEntries = 500
+    /// Most Unicode characters kept per value text (cut after 199 + "…" when longer).
+    static let maxLength = 200
+}
+
 /// A link to a file on GitHub at a commit, a tag or a branch, as a page of the explainer writes it:
 /// `https://github.com/<owner>/<repo>/blob/<ref>/<path>[?<query>][#L<a>[-L<b>]]`.
 ///
 /// Why it exists: `dw` (scripts/dw, `explain_code`), the page (explainer/page.html) and the HUD read
 /// the same form, and what the page says about a link is data: the HUD takes nothing from it but
 /// these parts. Made by {@link parseCodeLink}; fixtures/code-links/links.tsv holds the form for all
-/// three readers.
+/// three readers. `values` and `valueSource` are part of the link's identity so two links to the
+/// same lines with different values open separate previews (issue 16, eng decision 3).
 struct CodeLink: Equatable {
     /// Owner and repository, in lower case: GitHub compares both without case.
     let owner: String
@@ -23,6 +48,26 @@ struct CodeLink: Equatable {
     let path: String
     /// The linked lines, 1-based; nil when the link names none.
     let lines: ClosedRange<Int>?
+    /// Debugger-style values shown beside the file's rows: 1-based row → text (up to 200 chars). Empty when none.
+    let values: [Int: String]
+    /// Where `values` came from; nil when `values` is empty.
+    let valueSource: CodeValueSource?
+
+    init(owner: String, repo: String, ref: String, path: String, lines: ClosedRange<Int>?,
+         values: [Int: String] = [:], valueSource: CodeValueSource? = nil) {
+        self.owner = owner
+        self.repo = repo
+        self.ref = ref
+        self.path = path
+        self.lines = lines
+        self.values = values
+        self.valueSource = values.isEmpty ? nil : (valueSource ?? .example)
+    }
+
+    /// Return this link carrying validated debugger-style values and their source.
+    func withValues(_ values: [Int: String], source: CodeValueSource?) -> CodeLink {
+        CodeLink(owner: owner, repo: repo, ref: ref, path: path, lines: lines, values: values, valueSource: source)
+    }
 
     /// The file's key in `explain/code/index.json`: `<owner>/<repo>@<ref>:<path>`.
     var key: String { "\(owner)/\(repo)@\(ref):\(path)" }
@@ -207,6 +252,73 @@ func codeLinkPageBox(_ value: Any?) -> [CGFloat]? {
     // A value that is not a number fails the comparison too
     guard box.allSatisfy({ abs($0) <= codeLinkBoxLimit }), box[2] >= 0, box[3] >= 0 else { return nil }
     return box
+}
+
+/// Cut `text` to at most `CodeValueLimits.maxLength` characters, ending with "…" when cut.
+private func cutCodeValue(_ text: String) -> String {
+    guard text.count > CodeValueLimits.maxLength else { return text }
+    return String(text.prefix(CodeValueLimits.maxLength - 1)) + "…"
+}
+
+/// Read and validate debugger-style `values` and `source` from a page's `codeLink` message.
+///
+/// Why it exists: a page's script message is untrusted data (issue 16, eng decision 2). Invalid
+/// pairs (wrong shape, row < 1, non-integer or boolean row, non-string or empty text) are dropped;
+/// at most 500 entries are kept; each text is cut to 200 characters (199 + "…"); and an unknown or
+/// missing `source` becomes `.example` (`値：例の値`) whenever at least one value is kept.
+/// Called by {@link CodePreviews.linkChanged}.
+///
+/// @param values - What the message holds under `values`: `[[row, text], ...]`.
+/// @param source - What the message holds under `source`: `"run"`, `"test"` or `"example"`.
+/// @returns Validated row → text map and source (nil when no values were kept).
+func parseCodeLinkValues(values rawValues: Any?, source rawSource: Any?) -> (values: [Int: String], source: CodeValueSource?) {
+    guard let list = rawValues as? [Any] else { return ([:], nil) }
+    var kept: [Int: String] = [:]
+    var accepted = 0
+    for item in list {
+        guard accepted < CodeValueLimits.maxEntries else { break }
+        guard let pair = item as? [Any], pair.count >= 2,
+              let rowNum = pair[0] as? NSNumber,
+              CFGetTypeID(rowNum) != CFBooleanGetTypeID(),
+              let rawText = pair[1] as? String, !rawText.isEmpty else { continue }
+        // Only whole positive line numbers fit a file's rows; Int(exactly:) rejects 2^63 without trapping
+        guard let row = Int(exactly: rowNum.doubleValue), row >= 1 else { continue }
+        accepted += 1
+        if let existing = kept[row] {
+            kept[row] = cutCodeValue("\(existing)  \(rawText)")
+        } else {
+            kept[row] = cutCodeValue(rawText)
+        }
+    }
+    guard !kept.isEmpty else { return ([:], nil) }
+    let source = (rawSource as? String).flatMap(CodeValueSource.init(rawValue:)) ?? .example
+    return (kept, source)
+}
+
+/// The note row above a preview's code, and whether it is the values' source label or a past-end warning.
+///
+/// Why it exists: a preview with in-range values shows its source label in the note row (`値：…`),
+/// adding one row to the panel's height; when linked lines lie past the file's end, that warning
+/// stands instead and no values are drawn (issue 16, design decision 2). Called by
+/// {@link CodePreviews.content}.
+///
+/// @param lines - The link's own lines; nil when it names none.
+/// @param fileLines - The file's number of lines ({@link codeLineCount}).
+/// @param values - The link's validated values.
+/// @param source - The link's validated value source.
+/// @returns `(text, isValues)` when a note row shows; nil when neither warning nor in-range values apply.
+func codePreviewNote(lines: ClosedRange<Int>?, fileLines: Int, values: [Int: String], source: CodeValueSource?) -> (text: String, isValues: Bool)? {
+    if let lines, lines.lowerBound > fileLines {
+        return (CodePreviewNotice.pastEnd(fileLines: fileLines), false)
+    }
+    guard values.keys.contains(where: { $0 >= 1 && $0 <= fileLines }) else { return nil }
+    return ((source ?? .example).label, true)
+}
+
+/// Rows the preview panel is tall enough for: the rows it opens on (or 2 for a notice), plus 1 when
+/// a note row sits above the code (past-end warning or values source label).
+func codePreviewTotalRows(open: ClosedRange<Int>, isNotice: Bool, hasNote: Bool) -> Int {
+    (isNotice ? 2 : open.count) + (hasNote ? 1 : 0)
 }
 
 // MARK: what dw kept

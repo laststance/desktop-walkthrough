@@ -1,6 +1,6 @@
 {
   "name": "desktop-walkthrough",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Narrated desktop walkthroughs for macOS (Claude Code + Antigravity): operates real apps with an on-screen HUD, explainer panel, code previews, handout export, and session bridge",
   "author": {
     "name": "Ryota Murakami"
