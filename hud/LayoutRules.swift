@@ -270,3 +270,85 @@ extension LayoutRule {
 func barControlHeight(_ barHeight: Double) -> Double {
     min(barHeight - 2, min(36, max(20, barHeight - 8)))
 }
+
+/// Fast-path bounding and hit-testing rules for the Status bar's click-through (issue 8).
+///
+/// Why it exists: the global pointer monitor fires on every `.mouseMoved` and `.leftMouseDragged`
+/// event across the whole screen. Keeping the bounding check, margin constants and pure hit-test
+/// rules here lets off-bar pointer moves take a single O(1) rect check without converting subview
+/// coordinates, and lets `scripts/hud-unit` test every boundary case without a screen. Read by
+/// `HUD.updateClickThrough`, `HUD.barTakesPointer` and `HUD.barHeightHandle`.
+enum BarPointerRule {
+    /// Extra hit padding around every bar button, grip and right-edge resize handle, in points.
+    static let controlMargin: Double = 4
+    /// Extra vertical hit padding around the top and bottom height-resize handles, in points.
+    static let heightHandleMargin: Double = 2
+    /// Bounding margin around the bar's frame that strictly encloses every control and handle hot
+    /// zone (larger than {@link BarPointerRule.controlMargin} for rounding slack).
+    static let hotZoneMargin: Double = 8
+
+    /// True when a point on screen lies within `margin` points of the Status bar's frame.
+    ///
+    /// Why it exists: every interactive control and edge handle sits inside `barFrame`, so any point
+    /// outside `barFrame` expanded by `hotZoneMargin` cannot hit a bar control. An empty frame
+    /// (before the bar is placed) always returns false so it never matches points around the origin.
+    ///
+    /// @param point - Pointer location in screen coordinates.
+    /// @param barFrame - The Status bar's window frame in screen coordinates.
+    /// @param margin - Margin around `barFrame` in points (defaults to {@link BarPointerRule.hotZoneMargin}).
+    /// @returns True when `barFrame` is non-empty and its expanded rect contains `point`.
+    static func isNearBar(_ point: CGPoint, barFrame: CGRect, margin: Double = hotZoneMargin) -> Bool {
+        guard !barFrame.isEmpty else { return false }
+        return barFrame.insetBy(dx: -margin, dy: -margin).contains(point)
+    }
+
+    /// True when a pointer event or polling tick must run the full per-control click-through update.
+    ///
+    /// Why it exists: off-bar pointer movement makes up almost all global `.mouseMoved` traffic. When
+    /// the bar is already click-through with no hovered control or active edge cursor (`!barIsActive`),
+    /// moves outside the expanded bar frame can return immediately. When `barIsActive` is true, the
+    /// update still runs after the pointer jumps far outside the bar so hover, click-through and any
+    /// resize cursor clear immediately. During a drag started in another app (`leftButtonDown` while
+    /// `!barIsActive`), sweeping across the bar skips activation so the bar neither flashes a resize
+    /// cursor nor latches a bar drag.
+    ///
+    /// @param pointer - Pointer location in screen coordinates.
+    /// @param barFrame - The Status bar's window frame in screen coordinates.
+    /// @param barIsActive - True while the bar accepts mouse events, hovers a button or holds an edge cursor.
+    /// @param leftButtonDown - True while the primary mouse button is currently pressed.
+    /// @param margin - Bounding margin around `barFrame` in points.
+    /// @returns True when the full per-control update must run; false when it can be skipped in O(1).
+    static func needsUpdate(pointer: CGPoint, barFrame: CGRect, barIsActive: Bool,
+                            leftButtonDown: Bool = false, margin: Double = hotZoneMargin) -> Bool {
+        // Ignore drags that began outside the bar while the primary button stays held
+        if leftButtonDown && !barIsActive { return false }
+        return barIsActive || isNearBar(pointer, barFrame: barFrame, margin: margin)
+    }
+
+    /// True when a point on screen hits any visible control's hot zone or a height-resize handle.
+    ///
+    /// @param point - Pointer location in screen coordinates.
+    /// @param controls - Screen rects of visible interactive controls (buttons, grip, right handle).
+    /// @param shownButtons - Screen rects of currently visible bar buttons (height handles yield to them).
+    /// @param heightHandles - Screen rects of the top and bottom height-resize handles.
+    /// @returns True when the bar should accept clicks at `point`.
+    static func takesPointer(at point: CGPoint, controls: [CGRect], shownButtons: [CGRect], heightHandles: [CGRect]) -> Bool {
+        if controls.contains(where: { $0.insetBy(dx: -controlMargin, dy: -controlMargin).contains(point) }) {
+            return true
+        }
+        return heightHandleIndex(at: point, shownButtons: shownButtons, heightHandles: heightHandles) != nil
+    }
+
+    /// Index of the height-resize handle that takes the pointer at `point`, or nil when none does
+    /// (including over any visible button's face, where the button wins).
+    ///
+    /// @param point - Pointer location in screen coordinates.
+    /// @param shownButtons - Screen rects of currently visible bar buttons.
+    /// @param heightHandles - Screen rects of the top and bottom height-resize handles.
+    /// @returns Index into `heightHandles` of the first matching handle, or nil.
+    static func heightHandleIndex(at point: CGPoint, shownButtons: [CGRect], heightHandles: [CGRect]) -> Int? {
+        // Over a button's face the button takes the pointer (issue 14)
+        if shownButtons.contains(where: { $0.contains(point) }) { return nil }
+        return heightHandles.firstIndex { $0.insetBy(dx: 0, dy: -heightHandleMargin).contains(point) }
+    }
+}

@@ -490,17 +490,18 @@ extension HUD {
     /// Why it exists: the bar lets every click through to the app underneath except over its
     /// controls, and what counts as "over a control" is this one rule. The state badge and the
     /// acting label's plate are labels and are not in it. Called by {@link HUD.updateClickThrough}
-    /// on the fast timer with the pointer's place; the acting check asks it at the plate's centre
-    /// and at the stop button's.
+    /// on pointer moves and the fast timer; the acting check asks it at the plate's centre and at
+    /// the stop button's.
     ///
     /// @param point - A point in screen coordinates.
     /// @returns True over a button that shows, the grip, the resize handle or a height handle.
     func barTakesPointer(at point: NSPoint) -> Bool {
+        guard BarPointerRule.isNearBar(point, barFrame: panel.frame) else { return false }
         // The stop button takes the pointer only while it shows; the state badge and the acting label let clicks through
-        let controls: [NSView] = [explainButton, mirrorButton, settingsButton, resizeHandle, grip]
-            + (stopButton.isHidden ? [] : [stopButton]) + (askButton.isHidden ? [] : [askButton])
-        let hot = controls.map { screenRect(of: $0).insetBy(dx: -4, dy: -4) }
-        return hot.contains { $0.contains(point) } || barHeightHandle(at: point) != nil
+        let shownButtons = shownBarButtons.map { screenRect(of: $0) }
+        let controls = shownButtons + [screenRect(of: resizeHandle), screenRect(of: grip)]
+        let heightHandles = [screenRect(of: barTopHandle), screenRect(of: barBottomHandle)]
+        return BarPointerRule.takesPointer(at: point, controls: controls, shownButtons: shownButtons, heightHandles: heightHandles)
     }
 
     /// The bar's buttons that show: a height handle leaves the pointer to them.
@@ -521,35 +522,97 @@ extension HUD {
     /// @returns The top or the bottom handle within a few points of its edge, outside the frames of the
     ///   buttons that show; nil elsewhere.
     func barHeightHandle(at point: NSPoint) -> EdgeResizeHandle? {
-        // Over a button's face the button takes the pointer
-        if shownBarButtons.contains(where: { screenRect(of: $0).contains(point) }) { return nil }
-        // The height handles are thin on purpose: only a few points along each edge take the pointer
-        return [barTopHandle, barBottomHandle].first { screenRect(of: $0).insetBy(dx: 0, dy: -2).contains(point) }
+        guard BarPointerRule.isNearBar(point, barFrame: panel.frame) else { return nil }
+        let shownButtons = shownBarButtons.map { screenRect(of: $0) }
+        let heightHandles = [screenRect(of: barTopHandle), screenRect(of: barBottomHandle)]
+        guard let index = BarPointerRule.heightHandleIndex(at: point, shownButtons: shownButtons, heightHandles: heightHandles) else {
+            return nil
+        }
+        return index == 0 ? barTopHandle : barBottomHandle
+    }
+
+    /// True while the Status bar holds pointer state that must clear when the pointer leaves
+    /// (accepting mouse events, hovering a button or holding a resize/grip cursor).
+    private var barHasPointerState: Bool {
+        !panel.ignoresMouseEvents || barEdgeHovered
+            || askButton.isHovered || explainButton.isHovered || mirrorButton.isHovered
+            || settingsButton.isHovered || stopButton.isHovered
+    }
+
+    /// Start watching pointer moves so clicks arriving within 0.03 s of pointer arrival reach the
+    /// bar's controls instead of falling through to the app beneath (issue 8).
+    ///
+    /// Called once during {@link HUD.init}; stopped on quit, `deinit` and in isolated preview tests.
+    func startBarPointerMonitor() {
+        pointerMoveWatcher.start(
+            onMove: { [weak self] in self?.updateClickThrough() },
+            onLeftMouseUp: { [weak self] in self?.handleBarLeftMouseUp() }
+        )
+    }
+
+    /// Re-sync bar click-through on the next run-loop turn after a left-button release when the
+    /// pointer is near the bar or the bar had active pointer state.
+    ///
+    /// Why it exists: releasing a bar resize outside the bar must restore click-through and the arrow
+    /// cursor immediately, and releasing another app's drag over a bar button must immediately arm
+    /// that button for a follow-up click; deferring one turn lets `mouseUp` finish dispatching first.
+    private func handleBarLeftMouseUp() {
+        guard !hudHidden else { return }
+        guard BarPointerRule.needsUpdate(pointer: NSEvent.mouseLocation, barFrame: panel.frame,
+                                         barIsActive: barHasPointerState, leftButtonDown: false) else { return }
+        DispatchQueue.main.async { [weak self] in self?.updateClickThrough() }
     }
 
     /// Accept mouse events only over the controls and the handles; everything else clicks through.
+    ///
+    /// Called synchronously on `.mouseMoved` / `.leftMouseDragged` (via {@link HUD.pointerMoveWatcher})
+    /// and every 0.03 s by the fast timer for non-pointer changes (bar moves, resizes, visibility shifts).
     func updateClickThrough() {
         // Hidden by the user's shortcut: the bar is concealed and lets every click through
         guard !hudHidden else { return }
         let mouse = NSEvent.mouseLocation
-        askButton.isHovered = !askButton.isHidden && screenRect(of: askButton).contains(mouse)
-        explainButton.isHovered = screenRect(of: explainButton).contains(mouse)
-        mirrorButton.isHovered = screenRect(of: mirrorButton).contains(mouse)
-        settingsButton.isHovered = screenRect(of: settingsButton).contains(mouse)
-        stopButton.isHovered = !stopButton.isHidden && screenRect(of: stopButton).contains(mouse)
-        let dragging = NSEvent.pressedMouseButtons & 1 == 1 && !panel.ignoresMouseEvents
-        panel.ignoresMouseEvents = !(barTakesPointer(at: mouse) || dragging)
+        let leftButtonDown = NSEvent.pressedMouseButtons & 1 == 1
+        // Fast path: off-bar moves with no active bar state do a single O(1) rect check
+        guard BarPointerRule.needsUpdate(pointer: mouse, barFrame: panel.frame,
+                                         barIsActive: barHasPointerState, leftButtonDown: leftButtonDown) else { return }
+        let askRect = askButton.isHidden ? nil : screenRect(of: askButton)
+        let explainRect = screenRect(of: explainButton)
+        let mirrorRect = screenRect(of: mirrorButton)
+        let settingsRect = screenRect(of: settingsButton)
+        let stopRect = stopButton.isHidden ? nil : screenRect(of: stopButton)
+        let resizeRect = screenRect(of: resizeHandle)
+        let gripRect = screenRect(of: grip)
+        askButton.isHovered = askRect?.contains(mouse) ?? false
+        explainButton.isHovered = explainRect.contains(mouse)
+        mirrorButton.isHovered = mirrorRect.contains(mouse)
+        settingsButton.isHovered = settingsRect.contains(mouse)
+        stopButton.isHovered = stopRect?.contains(mouse) ?? false
+        let shownButtons = [askRect, explainRect, mirrorRect, settingsRect, stopRect].compactMap { $0 }
+        let controls = shownButtons + [resizeRect, gripRect]
+        let heightHandles = [screenRect(of: barTopHandle), screenRect(of: barBottomHandle)]
+        let heightHandle = BarPointerRule.heightHandleIndex(at: mouse, shownButtons: shownButtons, heightHandles: heightHandles)
+            .map { $0 == 0 ? barTopHandle : barBottomHandle }
+        let takesPointer = controls.contains { $0.insetBy(dx: -BarPointerRule.controlMargin, dy: -BarPointerRule.controlMargin).contains(mouse) }
+            || heightHandle != nil
+        let dragging = leftButtonDown && !panel.ignoresMouseEvents
+        let ignores = !(takesPointer || dragging)
+        if panel.ignoresMouseEvents != ignores {
+            panel.ignoresMouseEvents = ignores
+        }
         // The bar ignores the pointer until it rests on a control, so a tracking area misses a pointer
-        // that arrived meanwhile: this polling also shows the cursor of the grip and of the three edges
-        let edge: HoverCursorView? = screenRect(of: resizeHandle).contains(mouse) ? resizeHandle
-            : screenRect(of: grip).contains(mouse) ? grip
-            : barHeightHandle(at: mouse)
-        if let edge, panel.isVisible {
-            edge.hoverCursor.set()
-            barEdgeHovered = true
-        } else if barEdgeHovered, !dragging {
-            barEdgeHovered = false
-            NSCursor.arrow.set()
+        // that arrived meanwhile: this also shows the cursor of the grip and of the three edges.
+        // Leave the cursor alone while a drag on the bar is in progress.
+        if !dragging {
+            let edge: HoverCursorView? = resizeRect.contains(mouse) ? resizeHandle
+                : gripRect.contains(mouse) ? grip
+                : heightHandle
+            if let edge, panel.isVisible {
+                edge.hoverCursor.set()
+                barEdgeHovered = true
+            } else if barEdgeHovered {
+                barEdgeHovered = false
+                NSCursor.arrow.set()
+            }
         }
     }
 

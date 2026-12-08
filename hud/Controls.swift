@@ -708,6 +708,51 @@ final class OutsideClickWatcher {
     }
 }
 
+/// Hear pointer moves across the screen so the Status bar drops click-through on arrival instead of
+/// waiting for the next polling tick (issue 8).
+///
+/// Why it exists: the Status bar lets clicks through except over its controls, so another app
+/// receives `.mouseMoved` and `.leftMouseDragged` while the pointer travels toward a button or edge
+/// handle; polling every 0.03 s alone let quick clicks pass through to the app beneath. A global
+/// monitor observes mouse events without Accessibility permission, and a local monitor covers moves
+/// while the HUD itself is frontmost (e.g. typing in the Mirror). Owned by {@link HUD} as
+/// `pointerMoveWatcher`, started by {@link HUD.startBarPointerMonitor}, and stopped on quit and
+/// `deinit` (and in `PreviewCheck.hold` during isolated preview tests).
+final class PointerMoveWatcher {
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+
+    /// True while either event monitor is installed.
+    var isRunning: Bool { globalMonitor != nil || localMonitor != nil }
+
+    /// Start observing pointer movement and left-button releases across all apps and HUD windows.
+    ///
+    /// @param onMove - Called synchronously on the main thread for `.mouseMoved` and `.leftMouseDragged`.
+    /// @param onLeftMouseUp - Called on the main thread when the primary mouse button is released.
+    func start(onMove: @escaping () -> Void, onLeftMouseUp: @escaping () -> Void) {
+        stop()
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseUp]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { event in
+            if event.type == .leftMouseUp { onLeftMouseUp() } else { onMove() }
+        }
+        // Moves while the HUD itself is active (e.g. typing in the Mirror) arrive locally instead
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+            if event.type == .leftMouseUp { onLeftMouseUp() } else { onMove() }
+            return event
+        }
+    }
+
+    /// Remove both event monitors. Safe to call more than once.
+    func stop() {
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        globalMonitor = nil
+        localMonitor = nil
+    }
+
+    deinit { stop() }
+}
+
 /// Hear another application coming to the front.
 ///
 /// Why it exists: a selection let go outside its code preview owns Command-C for a while wherever the

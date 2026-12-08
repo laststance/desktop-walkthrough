@@ -66,6 +66,7 @@ final class PreviewCheck {
         hud.copyHotKey.setKeys(keyCode: kVK_F19, modifiers: controlKey | optionKey | cmdKey)
         hud.copyClickWatcher.stop()
         hud.copyActivationWatcher.stop()
+        hud.pointerMoveWatcher.stop()
         // The copy buttons write a pasteboard of the check's own, never the user's clipboard
         previews.pasteboard = NSPasteboard.withUniqueName()
     }
