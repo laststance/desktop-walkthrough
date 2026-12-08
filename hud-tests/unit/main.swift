@@ -1,7 +1,7 @@
 // Unit and render tests of the HUD's rules, run by scripts/hud-unit: the plain functions of
-// hud/ActingRules.swift, hud/BorderGlow.swift, hud/PopupFrame.swift and hud/CodePreviewRules.swift (the
-// U tests), and the acting label drawn off screen (the V tests). No screen and no permission are
-// needed. Exit status: 0 when every test passed, 1 otherwise.
+// hud/ActingRules.swift, hud/BorderGlow.swift, hud/PopupFrame.swift, hud/CodePreviewRules.swift and
+// hud/LayoutRules.swift (the U tests), and the acting label drawn off screen (the V tests). No screen
+// and no permission are needed. Exit status: 0 when every test passed, 1 otherwise.
 import Foundation
 
 let report = TestReport(script: "hud-unit")
@@ -30,4 +30,12 @@ codePreviewLostReleaseTests(report)
 codePreviewCopyAfterReleaseTests(report)
 copyTextTests(report)
 copyFeedbackTests(report)
+menuBarHeightTests(report)
+defaultBarFrameTests(report)
+clearedTests(report)
+usableFrameTests(report)
+barControlHeightTests(report)
+layoutStateTests(report)
+launchFrameTests(report)
+layoutRecordTests(report)
 exit(report.finish())

@@ -1,5 +1,5 @@
-// Render tests of hud/ActingLabel.swift (V1 to V11; V9 to V11 for the preparing label): the plate and its label drawn off screen at
-// scale 2, with the clock set by the test. The five zones are five equal parts of the text's
+// Render tests of hud/ActingLabel.swift (V1 to V13; V9 to V11 for the preparing label, V12 and V13 at the heights of
+// the controls of a thin bar): the plate and its label drawn off screen at scale 2, with the clock set by the test. The five zones are five equal parts of the text's
 // width, and a zone's brightness is the largest channel value of any pixel in it.
 import AppKit
 
@@ -18,11 +18,13 @@ private final class Clock { var value = 0.0 }
 /// @param animates - False for the static form (the setting off, or Reduce motion).
 /// @param increaseContrast - True for the Increase contrast form.
 /// @param preparing - True for the preparing label ("Claude preparing"), false for the acting label.
+/// @param height - The plate's height in points: the height of the bar's controls on a bar of the default height unless given.
 /// @returns The label and the clock that drives it.
-private func makeLabel(animates: Bool = true, increaseContrast: Bool = false, preparing: Bool = false) -> (label: ActingLabel, clock: Clock) {
+private func makeLabel(animates: Bool = true, increaseContrast: Bool = false, preparing: Bool = false,
+                       height: CGFloat = controlHeight) -> (label: ActingLabel, clock: Clock) {
     let clock = Clock()
     let label = preparing ? ActingLabel.preparing() : ActingLabel.acting()
-    label.frame = NSRect(x: 0, y: 0, width: label.plateWidth, height: controlHeight)
+    label.frame = NSRect(x: 0, y: 0, width: label.plateWidth, height: height)
     label.animates = animates
     label.increaseContrast = increaseContrast
     label.now = { clock.value }
@@ -53,7 +55,22 @@ private func zones(_ grid: PixelGrid, textWidth: Double = actingTextWidth) -> [I
     (1...5).map { grid.brightness(columns: zone($0, textWidth: textWidth)) }
 }
 
-/// V1 to V8: what the acting label draws.
+/// The first and the last pixel row with ink in the columns of the acting label's text.
+///
+/// @returns The two rows from the top, or nil when no pixel there is ink.
+private func inkedRows(_ grid: PixelGrid) -> (first: Int, last: Int)? {
+    let columns = zone(1).lowerBound..<zone(5).upperBound
+    let rows = (0..<grid.height).filter { y in
+        columns.contains { x in
+            let pixel = grid.pixel(x, y)
+            return Int(max(pixel.red, max(pixel.green, pixel.blue))) > inkLevel
+        }
+    }
+    guard let first = rows.first, let last = rows.last else { return nil }
+    return (first, last)
+}
+
+/// V1 to V13: what the acting label and the preparing label draw.
 func actingLabelRenderTests(_ report: TestReport) {
     report.test("V1", "the light is in the middle of the label halfway through a pass") { expect in
         // Arrange
@@ -262,5 +279,52 @@ func actingLabelRenderTests(_ report: TestReport) {
         expect.near(Double(actingEnd), 265, within: 3, "last inked column of the acting plate, in pixels at scale 2")
         expect.isTrue(preparingEnd + 4 <= actingEnd, found: "preparing ends at \(preparingEnd), acting at \(actingEnd)",
                       expected: "the preparing text ends 4 pixels or more before the acting text")
+    }
+
+    // Value: protects=issue 14: on a bar of 24 pt, Default Layout under a menu bar of 24 or less, the
+    //   plate beside 停止 (which takes the stop button's height) is 20 pt high and its 13 pt words are drawn whole,
+    //   1 pt clear of its top and bottom edge;
+    //   fails_when=barControlHeight gives that bar controls too low for a line of text (14 pt cut the feet off the
+    //   letters), or the label stops centring its words in the plate;
+    //   why_new=V1 to V11 draw the label at 36 pt, the height of a bar of the old default height only;
+    //   seam=none: the label as the HUD makes it, at the height the HUD's rule gives;
+    //   no_claim=the stop button's and the state badge's own titles, which AppKit draws (hud-acting-check W38 reads
+    //   their frames and the status line's type); one label drawn off screen on a test clock
+    report.test("V12", "on a bar of 24 pt the acting label's plate is 20 pt high and its words are drawn whole") { expect in
+        // Arrange: the plate at the height the bar's rule gives a bar of 24 pt, standing still
+        let made = makeLabel(animates: false, height: CGFloat(barControlHeight(24)))
+        // Act
+        let grid = draw(made, at: 1.7)
+        // Assert
+        guard let grid else { return expect.isTrue(false, found: "no drawing", expected: "a bitmap of the label") }
+        expect.equal(grid.height, 40, "height of the drawing in pixels (20 pt)")
+        let rows = inkedRows(grid)
+        expect.isTrue(rows != nil, found: "no ink in the text's columns", expected: "the label's words")
+        expect.isTrue((rows?.first ?? 0) >= 1 * scale && (rows?.last ?? grid.height) <= grid.height - 1 - 1 * scale,
+                      found: "ink from row \(rows?.first ?? -1) to row \(rows?.last ?? -1) of \(grid.height)",
+                      expected: "every inked row 1 pt or more inside the plate's top and bottom edge")
+    }
+
+    // Value: protects=issue 14: on a bar as high as a 38 pt menu bar the plate is 30 pt high and its
+    //   words are drawn whole in its middle;
+    //   fails_when=the controls of that bar keep 36 pt (2 pt from the bar's edges), or the words are drawn off centre;
+    //   why_new=V1 to V11 draw the label at 36 pt only;
+    //   seam=none: the label as the HUD makes it, at the height the HUD's rule gives;
+    //   no_claim=a display with a 38 pt menu bar itself (the VM has none: hud-acting-check W38 sets the bar to 38 pt);
+    //   the stop button's and the state badge's own titles
+    report.test("V13", "on a bar of 38 pt the acting label's plate is 30 pt high and its words lie in its middle") { expect in
+        // Arrange: the plate at the height the bar's rule gives a bar of 38 pt, standing still
+        let made = makeLabel(animates: false, height: CGFloat(barControlHeight(38)))
+        // Act
+        let grid = draw(made, at: 1.7)
+        // Assert
+        guard let grid else { return expect.isTrue(false, found: "no drawing", expected: "a bitmap of the label") }
+        expect.equal(grid.height, 60, "height of the drawing in pixels (30 pt)")
+        let rows = inkedRows(grid) ?? (first: -1, last: -1)
+        let above = rows.first, below = grid.height - 1 - rows.last
+        expect.isTrue(above >= 4 * scale && below >= 4 * scale, found: "ink from row \(rows.first) to row \(rows.last) of \(grid.height)",
+                      expected: "4 pt or more of plate above and below the words")
+        expect.isTrue(abs(above - below) <= 3 * scale, found: "\(above) px above the words, \(below) px below",
+                      expected: "the words in the middle, within 3 pt")
     }
 }

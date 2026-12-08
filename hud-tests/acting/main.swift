@@ -3,6 +3,8 @@
 // same process. Compiled with every hud/*.swift but hud/main.swift, whose place this file takes.
 //
 // Usage: hud-acting-check <scratch state folder> [--no-screen] [--keep]
+//        hud-acting-check <scratch state folder> --first-launch   (started by the check itself: one first
+//                                                                 launch of the HUD, see FirstLaunch.swift)
 //   The folder is always the first argument: the HUD takes its state folder from it and falls back
 //   to the real one when it is missing or begins with "--". HUD_ACTING_CHECK_RUN names this run;
 //   the folder must hold a marker file with the same name.
@@ -69,7 +71,7 @@ if let fault = scratchFolderFault() {
     exit(report.finish())
 }
 report.record("S3", "the HUD under test runs on the scratch folder made for this run, off the keyboard", Expectation())
-installEndings(folder: scratchFolder, limit: 180)
+installEndings(folder: scratchFolder, limit: flags.contains("--first-launch") ? 30 : 180)
 
 // N0: no screen to draw on (no window server session, as over ssh)
 _ = NSApplication.shared
@@ -77,8 +79,13 @@ guard let screen = NSScreen.main else {
     endRun(notChecked: "N0, this process has no screen to draw on (no window server session, as over ssh): run it in a logged-in macOS session. Nothing was checked")
 }
 
+// The second form: a first launch of the HUD on a folder the check prepared, with its own settings and frames
+if flags.contains("--first-launch") { runFirstLaunch(folder: scratchFolder) }
+
 // The fixture: a bar of 1000 by 60 pt low on the main screen, clear of the notch, a fixed status
-// line, and a turn that has ended
+// line, and a turn that has ended. The HUD counts as having applied Default Layout once already
+// (`layout.applied`), so its first launch leaves this bar where the fixture puts it
+settings.set("layout.applied", 1)
 try? "\(screen.frame.minX + 20),\(screen.frame.minY + 120)".write(toFile: positionPath, atomically: true, encoding: .utf8)
 try? "1000".write(toFile: widthPath, atomically: true, encoding: .utf8)
 try? "60".write(toFile: heightPath, atomically: true, encoding: .utf8)

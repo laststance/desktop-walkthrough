@@ -1198,9 +1198,31 @@ cmd_click_xy() {
   sleep 0.3; rm -f "$DW_HOME/mirror-suspend"
 }
 
+# How far under the primary display's top edge dw starts the windows it places: the `top` of the HUD's
+# layout.json (the Status bar's lower edge, while the bar is in Default Layout) when dw may use it, else 33.
+# Why: in Default Layout the bar lies under the menu bar, where dw put the app windows' title bars (issue 14).
+# dw may use the file only when it is the running HUD's (its `pid` is the one in hud.pid: a file an earlier
+# HUD left names a process no later HUD has) and the bar is on the primary display (`primary`), the one
+# dw stage and dw layout place windows on. A file that is no JSON, or lacks `pid`, `primary` or a `top`
+# that is a whole number of points from 0 up, is no layout. Prints the number; status 0 when it came
+# from layout.json, 1 for the 33. Called by cmd_stage and cmd_layout.
+layout_top() {
+  local pid top
+  pid=$(cat "$DW_HOME/hud.pid" 2>/dev/null)
+  top=$(jq -r --arg pid "$pid" \
+    'if (.pid | tostring) == $pid and .primary == true and (.top | type) == "number" and .top >= 0 and .top == (.top | floor)
+     then .top else empty end' "$DW_HOME/layout.json" 2>/dev/null)
+  # No HUD's pid to compare with is no match either, and neither is the pid of a HUD that has ended (its files stay)
+  if [ -n "$pid" ] && [ -n "$top" ] && kill -0 "$pid" 2>/dev/null; then echo "$top"; return 0; fi
+  echo 33
+  return 1
+}
+
 cmd_layout() {
-  local left="${1:?usage: dw layout <left w-ID> <right w-ID>}" right="${2:?usage: dw layout <left w-ID> <right w-ID>}" w h top=33
+  local left="${1:?usage: dw layout <left w-ID> <right w-ID>}" right="${2:?usage: dw layout <left w-ID> <right w-ID>}" w h top
   gate; mark_action
+  # Under the Status bar while it is in Default Layout, else 33 pt under the top
+  top=$(layout_top)
   w=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
   h=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
   [ -n "$w" ] && [ "$w" != null ] || die "could not read the display size"
@@ -1214,11 +1236,14 @@ cmd_layout() {
 }
 
 # Arrange the stage for a walkthrough that explains as it goes: the app window on the left, the
-# explainer on the right, the status bar in a strip under the app, so nothing covers anything.
+# explainer on the right, the status bar in a strip under the app, so nothing covers anything. While
+# the Status bar is in Default Layout (layout_top), the app and the explainer start under it and reach
+# down to the Dock, and the bar stays where it is: no strip is left under the app.
 cmd_stage() {
   local win="${1:?usage: dw stage <w-ID> [explainer width in percent of the screen, default 42]}" pct="${2:-42}"
-  local w h top=33 strip=68 dock=0 ew aw
+  local w h top strip=68 dock=0 ew aw under_menu=""
   gate; mark_action
+  if top=$(layout_top); then strip=0; under_menu=1; fi
   w=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
   h=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
   [ -n "$w" ] && [ "$w" != null ] || die "could not read the display size"
@@ -1229,11 +1254,16 @@ cmd_stage() {
   ew=$((w * pct / 100)); aw=$((w - ew))
   ad move-window --window-id "$win" --x 0 --y "$top" >/dev/null 2>&1 || die "cannot move $win (on another desktop? run: dw front $win)"
   ad resize-window --window-id "$win" --width "$aw" --height $((h - top - strip - dock)) >/dev/null 2>&1
-  # HUD frames are in screen points from the bottom-left corner; the HUD applies the request on its next tick
-  jq -n --argjson aw "$aw" --argjson ew "$ew" --argjson h "$h" --argjson top "$top" --argjson dock "$dock" \
-    '{bar: [6, ($dock + 4), ($aw - 12)], explain: [$aw, $dock, $ew, ($h - $top - $dock)]}' > "$DW_HOME/place.json.part" \
-    && mv "$DW_HOME/place.json.part" "$DW_HOME/place.json"
-  echo "stage: $win ${aw}pt wide on the left | explainer ${ew}pt on the right | status bar under the app"
+  # HUD frames are in screen points from the bottom-left corner; the HUD applies the request on its next tick.
+  # A bar in Default Layout is not moved: the request carries no bar
+  jq -n --argjson aw "$aw" --argjson ew "$ew" --argjson h "$h" --argjson top "$top" --argjson dock "$dock" --arg under "$under_menu" \
+    '(if $under == "" then {bar: [6, ($dock + 4), ($aw - 12)]} else {} end) + {explain: [$aw, $dock, $ew, ($h - $top - $dock)]}' \
+    > "$DW_HOME/place.json.part" && mv "$DW_HOME/place.json.part" "$DW_HOME/place.json"
+  if [ -n "$under_menu" ]; then
+    echo "stage: $win ${aw}pt wide on the left | explainer ${ew}pt on the right | status bar under the menu bar"
+  else
+    echo "stage: $win ${aw}pt wide on the left | explainer ${ew}pt on the right | status bar under the app"
+  fi
 }
 
 # ---- Terminal.app: addressed, non-blocking commands ------------------------------------------------
@@ -2555,9 +2585,16 @@ launch_hud() {
     need swiftc
     swiftc -O -swift-version 5 "$SKILL_DIR"/hud/*.swift -o "$HUD_BIN" 2> "$DW_HOME/hud-build.log" || die "HUD build failed: $DW_HOME/hud-build.log"
   fi
+  # The heartbeat a HUD that is gone left behind is not the new one's
+  rm -f "$DW_HOME/hud.alive"
   DW_CLAUDE_WINDOW="$(cat "$DW_HOME/chat_window" 2>/dev/null)" DW_OWNER_PID="$(cat "$DW_HOME/owner.pid" 2>/dev/null)" \
     nohup "$HUD_BIN" "$DW_HOME" > "$DW_HOME/hud.log" 2>&1 &
-  sleep 1.2
+  local launched=$! waited=0
+  # Until its first heartbeat, which it writes after layout.json: a dw stage right after dw start then reads
+  # this HUD's file. Up to 10 s; a HUD that ended at launch is not waited for
+  until [ -f "$DW_HOME/hud.alive" ] || ! kill -0 "$launched" 2>/dev/null || [ "$waited" -ge 50 ]; do
+    sleep 0.2; waited=$((waited + 1))
+  done
   hud_alive
 }
 

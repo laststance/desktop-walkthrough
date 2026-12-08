@@ -151,6 +151,8 @@ extension HUD {
         guard !askID.isEmpty else { return }
         // Never move the prompt while a mouse button is down: that would fight the user's drag
         if askPanel.isVisible, NSEvent.pressedMouseButtons & 1 == 1 { return }
+        // Nor while a chosen layout moves it: a step of that move is no drag
+        if isMovingSurfaces { return }
         // It is not where it was last placed: the user dragged it, so it stays there for later questions too
         if askPanel.isVisible, let placed = askPlacedOrigin,
            abs(askPanel.frame.origin.x - placed.x) > 1 || abs(askPanel.frame.origin.y - placed.y) > 1 {
@@ -316,7 +318,8 @@ extension HUD {
         let w = ceil(askSize.width), h = ceil(askSize.height)
         var origin = NSPoint(x: bar.midX - w / 2, y: bar.maxY + 8)
         guard let display = panel.screen ?? NSScreen.main else { return NSRect(x: origin.x.rounded(), y: origin.y.rounded(), width: w, height: h) }
-        let screen = display.frame, visible = display.visibleFrame
+        // The card keeps to the usable frame: in Default Layout it hangs under the Status bar, not over it
+        let screen = display.frame, visible = usableFrame(of: display)
         if origin.y + h > visible.maxY { origin.y = bar.minY - h - 8 }
         // True when the place is the user's own: they dragged the card there
         var userPlaced = false
@@ -331,6 +334,9 @@ extension HUD {
         let strip: CGFloat = 44
         var frame = NSRect(x: min(max(screen.minX - w + strip, origin.x), screen.maxX - strip),
                            y: min(max(screen.minY - h + strip, origin.y), screen.maxY - strip), width: w, height: h)
+        // A card the user placed under the usable frame's top keeps its upper edge there: a taller question grows it
+        // down, keeping its side, never up into the Status bar's strip. One parked over the top edge stays parked
+        if userPlaced, origin.y < visible.maxY, frame.maxY > visible.maxY { frame.origin.y = visible.maxY - h }
         let parked = !screen.contains(frame)
         if parked {
             // Parked: show the whole card while the pointer is on its strip (or, once shown, on the card)

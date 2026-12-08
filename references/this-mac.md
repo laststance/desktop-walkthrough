@@ -5,7 +5,7 @@ The skill is used on one machine by one person, so what was learned about that m
 ## Screen and shell
 
 - One display, 1728 × 1117 points (Retina 2x). The Dock hides itself.
-- The display has a notch (built-in Liquid Retina XDR, 3456 × 2234): x 771.5–956.5 points, 32 points high (`NSScreen.safeAreaInsets.top`, `auxiliaryTopLeftArea`, `auxiliaryTopRightArea`). The user keeps the status bar up there, beside the menu bar; a screenshot does not show the notch, so judge by coordinates.
+- The display has a notch (built-in Liquid Retina XDR, 3456 × 2234): x 771.5–956.5 points, 32 points high (`NSScreen.safeAreaInsets.top`, `auxiliaryTopLeftArea`, `auxiliaryTopRightArea`). The user keeps the status bar directly under the menu bar, across the whole screen (Default Layout, asked for on 2026-12-07; before that it lay up there, beside the menu bar and the notch); a screenshot does not show the notch, so judge by coordinates.
 - Terminal.app opens `fish`. `dw term` installs its exit-status hook for it.
 - The chat can run inside herdr (a terminal multiplexer) in a Terminal.app tab (seen on 2026-11-26). The agent's tty is then herdr's, so `dw focus-chat` finds no tab with it and answers `the chat is not in Terminal.app`: say in the chat that a reply is wanted there, and keep everything a button can answer on the HUD.
 - The Bash tool runs `zsh`: `local path=…` empties `PATH` inside a function (`path` is tied to it). Write helper scripts for `/bin/bash` and run them as files.
@@ -75,7 +75,7 @@ The skill is used on one machine by one person, so what was learned about that m
 - When code is the thing to read: PhpStorm in front, the lines being explained selected, and the explanation in a note popup beside the selection (the bar is too short for it: asked for on 2026-11-20). The long page stays behind and comes forward with the book button.
 - The bar must say what is going on: the stop button only while the walkthrough acts, a state label otherwise. With the blue border around the screen the user keeps their hands off; without it they check mail or chat, also in the middle of a walkthrough.
 - Other apps are used in between (Slack, the chat). Keys are never sent while PhpStorm is not the focused window: wait for it to be in front again, or bring it forward as part of an announced step.
-- The status bar at the very top, beside the menu bar and the notch. The prompt card parked at the left edge.
+- The status bar directly under the menu bar, across the whole screen and about as high as the menu bar (Default Layout). The prompt card parked at the left edge.
 - Presses 読んでいます while reading and 質問・中断 to give feedback about the HUD itself, then types in the chat.
 - Asks a short question from the mirror's message box while reading a page (seen on 2026-11-20): answer it in a note beside the page, with the question on the prompt card left open.
 - While an answer or a fix to the skill is being prepared, moves between desktops (the chat, Slack) and quits the HUD from its settings; asks for the walkthrough to go on in the chat, which takes `dw resume <record>` (seen twice on 2026-11-20).

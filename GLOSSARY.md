@@ -65,6 +65,16 @@ _Avoid_: spinner, shimmer (that is how it is drawn)
 The Acting label's plate with the words `Claude preparing`, between two stretches of a walkthrough: the agent prepares its next step, and the Mac is the user's (no border, no stop button).
 _Avoid_: spinner, loading
 
+### Layouts
+
+**Layout**:
+A named arrangement of the HUD's surfaces on the screen, chosen in the settings card's `Layout` section. The names are the owner's and are shown as written.
+_Avoid_: preset, レイアウト; `dw layout` is an older command that puts two app windows side by side, not a Layout
+
+**Default Layout**:
+The Layout with the Status bar directly under the macOS menu bar, across the whole screen and about as high as the menu bar (24 to 44 pt), and every other surface clear of it. A HUD applies it once by itself at its first launch, and whenever it is chosen.
+_Avoid_: top bar, menu bar mode
+
 ### Inside the Mirror
 
 **Transcript**:

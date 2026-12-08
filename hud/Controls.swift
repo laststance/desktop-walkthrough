@@ -449,7 +449,8 @@ func sectionHeading(_ title: String) -> NSTextField {
     return label
 }
 
-/// A labelled control bound to one setting: switch, slider, button or shortcut recorder, chosen by the setting's kind.
+/// A labelled control bound to one setting: switch, slider, button, shortcut recorder or pull-down
+/// button, chosen by the setting's kind.
 ///
 /// Why it exists: every setting is shown the same way, whatever its kind; the settings card only
 /// places the list. Created by {@link SettingsList}.
@@ -460,6 +461,9 @@ final class SettingRow: NSView {
     private var slider: NSSlider?
     private var valueLabel: NSTextField?
     private var recorder: ShortcutRecorder?
+    /// The pull-down button of a `.choice` setting: its title names the option in effect, or 選択…
+    /// when none is. Read by the acting check.
+    private(set) var choice: NSPopUpButton?
 
     /// - Parameters:
     ///   - compact: Stack a slider under its title, for narrow columns.
@@ -549,6 +553,22 @@ final class SettingRow: NSView {
             control.setContentHuggingPriority(.required, for: .horizontal)
             line.addArrangedSubview(control)
             recorder = control
+        case let .choice(options):
+            // A pull-down button of the size and style of the action rows' buttons (リセット)
+            let control = NSPopUpButton(frame: .zero, pullsDown: true)
+            control.bezelStyle = .rounded
+            control.controlSize = .small
+            control.font = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .small))
+            // A pull-down's first item is its title (set by sync); the menu lists the options after it
+            control.addItem(withTitle: "")
+            for option in options { control.menu?.addItem(NSMenuItem(title: option, action: nil, keyEquivalent: "")) }
+            control.target = self
+            control.action = #selector(choicePicked(_:))
+            // Named by the setting's short label; its value is what the button reads (set by sync)
+            control.setAccessibilityLabel(setting.short ?? setting.title)
+            control.setContentHuggingPriority(.required, for: .horizontal)
+            line.addArrangedSubview(control)
+            choice = control
         }
 
         body.translatesAutoresizingMaskIntoConstraints = false
@@ -572,11 +592,35 @@ final class SettingRow: NSView {
         slider?.isEnabled = !(DisplayOptions.reduceTransparency && setting.id.hasSuffix(".opacity"))
         valueLabel?.stringValue = sliderValueText(store.value(setting.id), of: setting)
         recorder?.shortcut = Shortcut(packed: store.value(setting.id))
+        syncChoice()
+    }
+
+    /// Name the option in effect on the pull-down button and tick it in the menu; 選択… and no tick when
+    /// none is (the Status bar was dragged or resized out of its layout).
+    private func syncChoice() {
+        guard let choice, case let .choice(options) = setting.kind else { return }
+        // What the HUD says is in effect; the stored value for a setting the HUD says nothing about
+        let current = store.current[setting.id].map { $0() } ?? Int(store.value(setting.id))
+        let title = current.flatMap { options.indices.contains($0) ? options[$0] : nil } ?? "選択…"
+        // A pull-down's title is its first item's
+        choice.setTitle(title)
+        for (index, item) in choice.itemArray.dropFirst().enumerated() { item.state = index == current ? .on : .off }
+        choice.setAccessibilityValue(title)
     }
 
     @objc private func switchChanged(_ sender: HUDSwitch) { store.set(setting.id, sender.isOn ? 1 : 0) }
     @objc private func sliderChanged(_ sender: NSSlider) { store.set(setting.id, sender.doubleValue) }
     @objc private func actionPressed(_ sender: NSButton) { store.perform(setting.id) }
+
+    /// An option was chosen in the pull-down's menu: its index is stored and the setting's action
+    /// runs, also for the option already in effect (choosing Default Layout again applies it again).
+    @objc private func choicePicked(_ sender: NSPopUpButton) {
+        // Item 0 is the button's title; the options follow it
+        let index = sender.indexOfSelectedItem - 1
+        guard index >= 0 else { return }
+        store.set(setting.id, Double(index))
+        store.perform(setting.id)
+    }
 }
 
 /// Vertical list of settings under section headings, generated from the registry.
@@ -624,6 +668,9 @@ final class SettingsList: NSStackView {
 
     /// Show every row's stored value and whether it can be changed right now.
     func syncRows() { rows.forEach { $0.sync() } }
+
+    /// The row of a setting, nil when the list does not show it. Read by the acting check.
+    func row(_ id: String) -> SettingRow? { rows.first { $0.setting.id == id } }
 
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
@@ -750,6 +797,12 @@ class HoverCursorView: NSView {
     var hoverCursor: NSCursor { .arrow }
     private var cursorArea: NSTrackingArea?
 
+    /// The shape to show at a point of this view: {@link HoverCursorView.hoverCursor}, unless a subclass
+    /// leaves that point to a view under it. Asked by the tracking area's enter and move.
+    ///
+    /// @param point - A point in this view's own coordinates.
+    func cursor(at point: NSPoint) -> NSCursor { hoverCursor }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let cursorArea { removeTrackingArea(cursorArea) }
@@ -758,8 +811,8 @@ class HoverCursorView: NSView {
         cursorArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) { hoverCursor.set() }
-    override func mouseMoved(with event: NSEvent) { hoverCursor.set() }
+    override func mouseEntered(with event: NSEvent) { cursor(at: convert(event.locationInWindow, from: nil)).set() }
+    override func mouseMoved(with event: NSEvent) { cursor(at: convert(event.locationInWindow, from: nil)).set() }
     override func mouseExited(with event: NSEvent) {
         // During a drag the pointer may run ahead of the edge: the shape stays until the button is released
         if NSEvent.pressedMouseButtons & 1 == 0 { NSCursor.arrow.set() }

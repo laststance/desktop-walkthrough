@@ -676,6 +676,9 @@ final class CodePreviews {
     var hearsClicks = true
     /// A preview's selection changed what Command-C may copy (see {@link HUD.updateCopyHotKey}).
     var onSelectionChange: (() -> Void)?
+    /// The area of a screen a preview may take: {@link HUD.usableFrame}, handed over by the HUD at
+    /// launch. The whole screen until then.
+    var usableFrame: (NSScreen) -> NSRect = { $0.frame }
 
     private weak var explainer: Explainer?
     /// Every panel made so far, in use or spare: five at most.
@@ -730,6 +733,7 @@ final class CodePreviews {
         // A selection let go outside its preview owns Command-C for 10 s: the HUD hears when they are over
         for panel in panels { panel.selection.expireCopyAfterRelease() }
         endLostDrags()
+        keepHeadersInSight()
         guard settings.isOn("explain.codePreview") else { return }
         // While the surfaces are out of sight nothing shows and nothing closes; the waits start over afterwards
         guard !isConcealed else {
@@ -744,6 +748,26 @@ final class CodePreviews {
         case .none: break
         case let .show(link, anchor): show(link, anchor: anchor)
         case .closeUnpinned: closeUnpinned()
+        }
+    }
+
+    /// Move a pinned preview whose header lies above the top of the HUD's usable frame down to it.
+    ///
+    /// Why it exists: in Default Layout the Status bar lies under the menu bar, and a pinned preview
+    /// dragged up, or pinned there before the layout was chosen, had its header (path, copy, pin,
+    /// close) under the bar. Only the top edge moves, and only while no button is held: a drag the
+    /// reader still holds is theirs, and the preview drops under the bar when it is let go. Called on
+    /// every tick.
+    private func keepHeadersInSight() {
+        // A held button is a drag (or a selection) still going on
+        guard buttons() & 1 == 0 else { return }
+        for panel in pinned {
+            let frame = panel.panel.frame
+            guard let screen = panel.panel.screen ?? NSScreen.main else { continue }
+            let top = usableFrame(screen).maxY
+            // Only a header above the usable frame's top is moved: one inside it stays where the reader put it
+            guard frame.maxY > top + CGFloat(LayoutRule.tolerance) else { continue }
+            panel.place(NSRect(x: frame.minX, y: top - frame.height, width: frame.width, height: frame.height))
         }
     }
 
@@ -814,7 +838,7 @@ final class CodePreviews {
         for panel in panels {
             panel.applyZoom(zoom)
             guard let content = panel.content else { continue }
-            let visible = (panel.panel.screen ?? NSScreen.main)?.visibleFrame ?? panel.panel.frame
+            let visible = (panel.panel.screen ?? NSScreen.main).map(usableFrame) ?? panel.panel.frame
             let size = codePreviewSize(rows: content.rows, zoom: zoom, visible: visible, room: panel.panel.frame.width, minRows: content.minRows)
             panel.place(codePreviewResized(panel.panel.frame, to: size, visible: visible))
         }
@@ -892,8 +916,8 @@ final class CodePreviews {
     private func frame(for content: CodePreviewContent, in panel: CodePreviewPanel) -> NSRect {
         let zoom = CGFloat(settings.value("explain.zoom"))
         let current = panel.panel.frame
-        guard !panel.isPinned, let explainer, let visible = (explainer.panel.screen ?? NSScreen.main)?.visibleFrame else {
-            let visible = (panel.panel.screen ?? NSScreen.main)?.visibleFrame ?? current
+        guard !panel.isPinned, let explainer, let visible = (explainer.panel.screen ?? NSScreen.main).map(usableFrame) else {
+            let visible = (panel.panel.screen ?? NSScreen.main).map(usableFrame) ?? current
             let size = codePreviewSize(rows: content.rows, zoom: zoom, visible: visible, room: current.width, minRows: content.minRows)
             return codePreviewResized(current, to: size, visible: visible)
         }

@@ -52,6 +52,9 @@ final class KeyCast {
     private var offset: UInt64
     /// The status bar's frame at the last poll: the lines start above a bar that lies in their corner.
     private var barFrame: NSRect?
+    /// The area of a screen the lines may take: {@link HUD.usableFrame}, handed over by the HUD at
+    /// launch. The whole screen until then.
+    var usableFrame: (NSScreen) -> NSRect = { $0.frame }
 
     init() {
         // Keys sent before this HUD started are history, not news
@@ -184,7 +187,7 @@ final class KeyCast {
         }
         let width = sizes.map(\.width).max() ?? 0
         let height = sizes.map(\.height).reduce(0, +) + KeyCast.gap * CGFloat(max(0, lines.count - 1))
-        let visible = screen.visibleFrame
+        let visible = usableFrame(screen)
         var origin = NSPoint(x: visible.minX + KeyCast.margin, y: visible.minY + KeyCast.margin)
         // A status bar parked in this corner stays readable: the lines start above it
         if let bar = barFrame, bar.intersects(NSRect(x: origin.x, y: origin.y, width: width, height: height)) {

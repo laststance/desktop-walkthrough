@@ -16,6 +16,10 @@ struct Setting {
         case action(button: String, destructive: Bool)
         /// A keyboard shortcut the user records, stored as one number ({@link Shortcut.packed}; 0 is none).
         case shortcut
+        /// One of named options, stored as its index. The row's pull-down button names the option in
+        /// effect ({@link SettingsStore.current}); choosing one, the one in effect too, stores its
+        /// index and runs the setting's action.
+        case choice(options: [String])
     }
     let id: String
     /// Id of the {@link SettingSection} it is listed under.
@@ -50,6 +54,8 @@ final class SettingsStore {
     static let changed = Notification.Name("dw.settings.changed")
 
     static let sections: [SettingSection] = [
+        // First: where every surface goes. `Layout` is the owner's word, shown as written
+        SettingSection(id: "layout", title: "Layout", symbol: "rectangle.3.group"),
         SettingSection(id: "explain", title: "解説パネル", symbol: "book"),
         SettingSection(id: "reading", title: "読んだ印と効果音", symbol: "checkmark.circle"),
         SettingSection(id: "mirror", title: "ミラー", symbol: "bubble.left.and.text.bubble.right"),
@@ -60,6 +66,8 @@ final class SettingsStore {
 
     /// Every option, in display order. Adding a line here adds it to the settings card.
     static let registry: [Setting] = [
+        Setting(id: "layout.name", section: "layout", title: "Layout を適用", symbol: "rectangle.topthird.inset.filled",
+                kind: .choice(options: LayoutRule.names), defaultValue: 0, short: "Layout"),
         Setting(id: "explain.visible", section: "explain", title: "解説を表示", symbol: "book",
                 kind: .toggle, defaultValue: 1, short: "解説", hasDirectControl: true),
         Setting(id: "explain.floating", section: "explain", title: "常にほかのウィンドウの手前に表示", symbol: "pin",
@@ -120,8 +128,16 @@ final class SettingsStore {
 
     private let path: String
     private var values: [String: Double] = [:]
-    /// Handlers of `.action` settings, registered by the HUD at launch.
+    /// Handlers of `.action` settings and of `.choice` settings (run when an option is chosen),
+    /// registered by the HUD at launch.
     var actions: [String: () -> Void] = [:]
+    /// Which option of a `.choice` setting is in effect now, by setting id; nil when none is.
+    ///
+    /// Why it exists: the option in effect can change without the setting changing (the Status bar
+    /// dragged out of Default Layout), and its row must say what is true, not what was chosen last.
+    /// Registered by the HUD at launch; read by the row ({@link SettingRow.sync}). A `.choice` setting
+    /// without one shows its stored value.
+    var current: [String: () -> Int?] = [:]
 
     /// - Parameter stateDir: Folder shared with `dw`; `settings.json` lives directly in it.
     init(stateDir: String) {
@@ -157,7 +173,7 @@ final class SettingsStore {
 
     func toggle(_ id: String) { set(id, isOn(id) ? 0 : 1) }
 
-    /// Run the command behind an `.action` setting.
+    /// Run the command behind an `.action` setting, or behind a `.choice` setting once an option was chosen.
     func perform(_ id: String) { actions[id]?() }
 
     /// Write the values as small, stable JSON (sorted keys, at most three decimals).

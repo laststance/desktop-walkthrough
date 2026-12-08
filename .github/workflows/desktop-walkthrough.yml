@@ -55,6 +55,16 @@ jobs:
       - name: The HUD type-checks
         run: swiftc -typecheck hud/*.swift
 
+      # Every surface is placed inside HUD.usableFrame(of:), the one reader of a screen's visible frame (issue
+      # 14): scripts/check's own check, cut out of it, so the rule has one copy. It names each other read.
+      # Cut into a file and sourced from there: bash 3.2, which this job runs, reads nothing from `source <(…)`
+      - name: The HUD reads a screen's visible frame in HUD.usableFrame alone
+        run: |
+          sed -n '/^usable_frame_only() {$/,/^}$/p' scripts/check > "$RUNNER_TEMP/usable-frame-only.sh"
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/usable-frame-only.sh"
+          usable_frame_only
+
       # The acting check's own sources build against the HUD: every hud/*.swift but its entry point
       - name: The acting check type-checks
         run: swiftc -typecheck $(ls hud/*.swift | grep -v '^hud/main\.swift$') hud-tests/support/*.swift hud-tests/acting/*.swift
