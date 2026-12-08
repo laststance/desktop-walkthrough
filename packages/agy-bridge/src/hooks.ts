@@ -336,19 +336,23 @@ export function handleHookEvent(
     if (conversationId) {
       appendModLog(p, conversationId, new Date(now()))
     }
-    if (isAntigravityOwner(p, conversationId) && isHudAlive(p, now())) {
+    if (isAntigravityOwner(p, conversationId)) {
       clearToolRunning(p)
-      const existing = readBridgeState(p)
-      writeBridgeState(p, {
-        busy: false,
-        stopped: isStopOn(p),
-        sessionId: conversationId!,
-        at: now(),
-        ...(existing !== undefined && existing.sessionId === conversationId && existing.syncSeq !== undefined
-          ? { syncSeq: existing.syncSeq }
-          : {}),
-      })
-      trySyncTranscript(p, event, conversationId!, payload.transcriptPath, false, now())
+      if (isHudAlive(p, now())) {
+        const existing = readBridgeState(p)
+        writeBridgeState(p, {
+          busy: false,
+          stopped: isStopOn(p),
+          sessionId: conversationId!,
+          at: now(),
+          ...(existing !== undefined &&
+          existing.sessionId === conversationId &&
+          existing.syncSeq !== undefined
+            ? { syncSeq: existing.syncSeq }
+            : {}),
+        })
+        trySyncTranscript(p, event, conversationId!, payload.transcriptPath, false, now())
+      }
     }
     return { stdout: {}, exitCode: 0 }
   }
@@ -501,14 +505,14 @@ export function handleHookEvent(
   }
 
   if (event === 'PreInvocation') {
+    // No foreground tool from a prior step runs when a new LLM invocation starts: clear any
+    // leftover tool-running marker (for example after a denied/aborted PreToolUse without PostToolUse).
+    clearToolRunning(p)
     // Capture prior stop state BEFORE draining controls so a stop pressed after processControlBatch
     // reads controls cannot be misclassified as a stale stop from an earlier turn.
     const stopBeforeControl = isStopOn(p)
     const control = processControlBatch(p, now())
     const isNewTurn = payload.invocationNum === 0
-    if (isNewTurn && hudUp) {
-      clearToolRunning(p)
-    }
     // Step 2: a fresh user prompt from Antigravity chat lifts any pre-existing stop from an earlier turn.
     if (isNewTurn && stopBeforeControl && !control.freshStop) {
       atomicWrite(p.stop, 'off')

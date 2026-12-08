@@ -165,7 +165,10 @@ enum ActivityRule {
         }()
         switch raw {
         case .performing:
-            return (.performing, freshActed ?? now, lastEndedAt)
+            // Count the hold from the last refresh that saw performing (preserving legacy bridges and
+            // long-running dw actions); short dw calls that end between refreshes arrive as .thinking
+            // and anchor their 6 s hold at freshActed via stretchStart above.
+            return (.performing, now, lastEndedAt)
         // Waiting and stopped mean it: the agent will not touch the screen until the user acts. They
         // end the stretch too: other work or thinking after them is no pause between two performed steps,
         // and showing it as acting would say (and tell VoiceOver) that the agent took the Mac

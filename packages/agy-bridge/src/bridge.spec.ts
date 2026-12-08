@@ -1839,10 +1839,43 @@ describe('CodeRabbit review hardening regressions', () => {
     )
     const existsAfterAllDone = fs.existsSync(paths.toolRunning)
 
-    // Act 6: Stop clears any leftover tool-running marker
+    // Act 6: unmatched PostToolUse id does not pop a different active tool call; PreInvocation (invocationNum>=1) clears orphaned tool-running
+    handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-active', name: 'run_command', args: { CommandLine: 'sleep 1' } },
+      },
+      paths,
+      { now: () => t0 + 500 },
+    )
+    handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-unrelated', name: 'run_command', args: {} },
+      },
+      paths,
+      { now: () => t0 + 510 },
+    )
+    const afterUnmatchedPost = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      calls?: { id?: string }[]
+    }
+    handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-tools', rootConversationId: 'conv-tools', invocationNum: 2 },
+      paths,
+      { now: () => t0 + 550 },
+    )
+    const existsAfterMidTurnPreInvocation = fs.existsSync(paths.toolRunning)
+
+    // Act 7: Stop clears any leftover tool-running marker
     fs.writeFileSync(
       paths.toolRunning,
-      JSON.stringify({ count: 1, class: 'other', startedAt: t0 + 500 }),
+      JSON.stringify({ count: 1, class: 'other', startedAt: t0 + 560 }),
       'utf8',
     )
     handleHookEvent('Stop', { conversationId: 'conv-tools', rootConversationId: 'conv-tools' }, paths, {
@@ -1859,6 +1892,9 @@ describe('CodeRabbit review hardening regressions', () => {
     expect(duringBoth).toMatchObject({ count: 2, class: 'skill', startedAt: t0 + 200 })
     expect(afterCall2Ended).toMatchObject({ count: 1, class: 'other', startedAt: t0 + 100 })
     expect(existsAfterAllDone).toBe(false)
+    expect(afterUnmatchedPost.count).toBe(1)
+    expect(afterUnmatchedPost.calls?.[0]?.id).toBe('call-active')
+    expect(existsAfterMidTurnPreInvocation).toBe(false)
     expect(existsAfterStop).toBe(false)
   })
 })

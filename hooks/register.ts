@@ -394,11 +394,11 @@ async function readNewLines($: EngineInterface, path: string, offset: number) {
   try {
     size = (await $.fs.stat(path)).size
   } catch {
-    return { lines: [] as JsonlEntry[], offset: 0 }
+    return { lines: [] as JsonlEntry[], offset: 0, reset: offset > 0 }
   }
   // First poll (or a truncated file): start at the end so old lines are not replayed
-  if (offset < 0 || size < offset) return { lines: [] as JsonlEntry[], offset: size }
-  if (size === offset) return { lines: [] as JsonlEntry[], offset }
+  if (offset < 0 || size < offset) return { lines: [] as JsonlEntry[], offset: size, reset: true }
+  if (size === offset) return { lines: [] as JsonlEntry[], offset, reset: false }
   const added = String(await $.fs.read(path, { offset, length: size - offset }))
   const lines: JsonlEntry[] = []
   let cursor = offset
@@ -426,7 +426,7 @@ async function readNewLines($: EngineInterface, path: string, offset: number) {
     }
     lines.push({ startOffset, endOffset, complete, parsed })
   }
-  return { lines, offset: size }
+  return { lines, offset: size, reset: false }
 }
 
 /** Pull the conversation rows stored since the last poll into the feed. */
@@ -453,35 +453,43 @@ async function syncFeed($: EngineInterface) {
 async function pollHud($: EngineInterface) {
   const p = await paths($)
   const control = await readNewLines($, p.control, S.controlOffset)
-  if (control.lines.length === 0) {
-    S.controlOffset = control.offset
-  } else {
-    for (const item of control.lines) {
-      if (!item.parsed) {
-        if (item.complete) S.controlOffset = item.endOffset
-        else break
-        continue
-      }
-      S.controlOffset = item.endOffset
-      const c = item.parsed
-      if (c.cmd === 'stop') {
-        await pushFeed($, [{ role: 'hud', text: '⏹ 停止ボタンが押されました（処理を中断）', ts: Date.now() }])
-        S.runningTools = []
-        await $.fs.remove(p.toolRunning).catch(() => undefined)
-        // Immediate stop: end the running turn; tool.call refuses everything while the switch is on
-        await abortRunningTurn($)
-      }
-      await writeState($)
-      // The HUD shows the press as "on its way" until this says the session took it
-      await $.fs.write(p.ack, JSON.stringify({ kind: 'control', at: Date.now(), offset: S.controlOffset })).catch(() => undefined)
-    }
-  }
-
   const inbox = await readNewLines($, p.inbox, S.inboxOffset)
+  if (control.lines.length === 0) S.controlOffset = control.offset
   if (inbox.lines.length === 0) {
     S.inboxOffset = inbox.offset
+    if (inbox.reset) {
+      S.inboxFailedOffset = -1
+      S.inboxFailures = 0
+    }
+  }
+  // Idle fast-timer path ends here after strictly two fs.stat calls (control.jsonl and inbox.jsonl).
+  if (control.lines.length === 0 && inbox.lines.length === 0) return
+  // Re-verify active ownership before mutating shared files or delivering to this session.
+  if (!(await isActive($))) {
+    S.wasActive = false
     return
   }
+
+  for (const item of control.lines) {
+    if (!item.parsed) {
+      if (item.complete) S.controlOffset = item.endOffset
+      else break
+      continue
+    }
+    S.controlOffset = item.endOffset
+    const c = item.parsed
+    if (c.cmd === 'stop') {
+      await pushFeed($, [{ role: 'hud', text: '⏹ 停止ボタンが押されました（処理を中断）', ts: Date.now() }])
+      S.runningTools = []
+      await $.fs.remove(p.toolRunning).catch(() => undefined)
+      // Immediate stop: end the running turn; tool.call refuses everything while the switch is on
+      await abortRunningTurn($)
+    }
+    await writeState($)
+    // The HUD shows the press as "on its way" until this says the session took it
+    await $.fs.write(p.ack, JSON.stringify({ kind: 'control', at: Date.now(), offset: S.controlOffset })).catch(() => undefined)
+  }
+
   for (const item of inbox.lines) {
     if (!item.parsed) {
       if (item.complete) {
@@ -510,13 +518,13 @@ async function pollHud($: EngineInterface) {
           throw new Error(`session.append denied: ${result.deny}`)
         }
       } else {
-        // Idle (or stopped): a new turn in the person's own words; speaking lifts the stop
-        await $.fs.write(p.stop, 'off')
-        await writeState($)
+        // Idle (or stopped): submit first, and lift stop only once delivery succeeds
         const result = (await $.prompt.submit({ text, asUser: true })) as { drop?: unknown } | undefined
         if (result?.drop !== undefined) {
           throw new Error('prompt.submit dropped')
         }
+        await $.fs.write(p.stop, 'off')
+        await writeState($)
       }
     } catch (err: unknown) {
       if (S.inboxFailedOffset === item.startOffset) {
@@ -591,9 +599,12 @@ export const register: Register = on => {
         if (taking) {
           // Remove any leftover tool-running marker left by a previous session on takeover
           if (S.runningTools.length === 0) await $.fs.remove(p.toolRunning).catch(() => undefined)
-          // Anchor HUD cursors at EOF so lines written after takeover are read on the next 100 ms tick
-          if (S.controlOffset < 0) S.controlOffset = (await readNewLines($, p.control, -1)).offset
-          if (S.inboxOffset < 0) S.inboxOffset = (await readNewLines($, p.inbox, -1)).offset
+          // Unconditionally anchor HUD cursors at EOF on takeover (including re-takeover after another
+          // owner ran) so lines from another session are never replayed on the next 100 ms tick.
+          S.controlOffset = (await readNewLines($, p.control, -1)).offset
+          S.inboxOffset = (await readNewLines($, p.inbox, -1)).offset
+          S.inboxFailedOffset = -1
+          S.inboxFailures = 0
         }
         S.wasActive = true
         // `dw start` deletes the state file and waits for the owning session to write it back
@@ -640,13 +651,15 @@ export const register: Register = on => {
     return done
   })
 
-  // A prompt from the person (typed or sent from the HUD) lifts a stop, in the owning session only
+  // A prompt from the person (typed or sent from the HUD) lifts a stop once accepted, in the owning session only
   on('prompt.submit', async ($, e, next) => {
-    if ((await isStopOn($)) && (await isOwner($))) {
+    const result = await next(e)
+    const dropped = (result as { drop?: unknown } | undefined)?.drop !== undefined
+    if (!dropped && (await isStopOn($)) && (await isOwner($))) {
       await $.fs.write((await paths($)).stop, 'off')
       await writeState($)
     }
-    return next(e)
+    return result
   })
 
   on('tool.call', async ($, e, next) => {
@@ -698,7 +711,7 @@ export const register: Register = on => {
     } finally {
       const idx = S.runningTools.findIndex(item => item.id === entry.id)
       if (idx >= 0) S.runningTools.splice(idx, 1)
-      await syncToolRunning($, p).catch(() => undefined)
+      if (await isActive($)) await syncToolRunning($, p).catch(() => undefined)
     }
   })
 }

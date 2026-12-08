@@ -101,14 +101,14 @@ end_ad_session() {
 hud_alive() {
   local pid=""
   [ -f "$DW_HOME/hud.pid" ] || return 1
-  IFS= read -r pid < "$DW_HOME/hud.pid" || true
+  { IFS= read -r pid < "$DW_HOME/hud.pid"; } 2>/dev/null || true
   pid="${pid%$'\r'}"
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 stop_on() {
   local val=""
   [ -f "$BRIDGE/stop" ] || return 1
-  IFS= read -r val < "$BRIDGE/stop" || true
+  { IFS= read -r val < "$BRIDGE/stop"; } 2>/dev/null || true
   val="${val%$'\r'}"
   [ "$val" = on ]
 }
@@ -1122,7 +1122,7 @@ cmd_step() {
 take_ask_answer() {
   local id="$1" kind="$2" ok_label="$3" no_label="$4" ans=""
   [ -f "$DW_HOME/ask-answer" ] || return 1
-  IFS= read -r ans < "$DW_HOME/ask-answer" || true
+  { IFS= read -r ans < "$DW_HOME/ask-answer"; } 2>/dev/null || true
   ans="${ans%$'\r'}"
   [ "${ans%% *}" = "$id" ] || return 1
   rm -f "$DW_HOME/ask-answer"
@@ -1210,7 +1210,7 @@ cmd_ask() {
           fi
         fi
         if [ "$ack_waited" -ge 20 ]; then break; fi
-        if [ "$ack_waited" -ge 16 ] && [ $(($(now_ms) - ack_start_ms)) -ge 2000 ]; then break; fi
+        if [ "$ack_waited" -ge 12 ] && [ $(($(now_ms) - ack_start_ms)) -ge 2000 ]; then break; fi
         sleep 0.1; ack_waited=$((ack_waited + 1))
       done
       # Remove ask-waiter first, then check ask-answer once more so a last-instant click is never lost to exit 76
@@ -1223,7 +1223,7 @@ cmd_ask() {
     # that stays gone ends the wait (15 s = 150 ticks at 0.1 s)
     if hud_alive; then gone=0; else gone=$((gone + 1)); fi
     [ "$gone" -ge 150 ] && { echo "❓ the HUD closed before an answer: ask in the chat instead" >&2; exit 3; }
-    if [ "$waited" -ge $((limit * 10)) ] || { [ "$waited" -ge $((limit * 8)) ] && [ $(($(now_ms) - start_ms)) -ge $((limit * 1000)) ]; }; then
+    if [ "$waited" -ge $((limit * 10)) ] || { [ "$waited" -ge $((limit * 6)) ] && [ $(($(now_ms) - start_ms)) -ge $((limit * 1000)) ]; }; then
       rm -f "$DW_HOME/ask-waiter"
       take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
       echo "⏳ no answer after ${limit}s (the question stays on the HUD; a later click arrives as a chat message): run 'dw $kind --wait' to keep waiting, or end the turn" >&2
@@ -2934,10 +2934,10 @@ cmd_start() {
   echo off > "$BRIDGE/stop"
   printf '%s\n' "$(file_line_end_offset "$BRIDGE/inbox.jsonl")" > "$BRIDGE/inbox.offset"
   printf '%s\n' "$(file_line_end_offset "$BRIDGE/control.jsonl")" > "$BRIDGE/control.offset"
-  rm -f "$BRIDGE/state.json" "$BRIDGE/ack"
+  rm -f "$BRIDGE/state.json" "$BRIDGE/ack" "$BRIDGE/tool-running"
   if [ "$harness" = "antigravity" ] && [ -n "$sid" ] && mod_log_has_session "$sid"; then
     now_ms=$(($(date +%s) * 1000))
-    jq -nc --arg sid "$sid" --argjson at "$now_ms" '{busy:true,stopped:false,sessionId:$sid,at:$at}' > "$BRIDGE/state.json"
+    jq -nc --arg sid "$sid" --argjson at "$now_ms" '{busy:true,stopped:false,sessionId:$sid,at:$at,tools:true}' > "$BRIDGE/state.json"
     bridge=connected
   fi
   printf '%s\n' "$watch_gen" > "$BRIDGE/watch.gen"
@@ -3076,7 +3076,7 @@ cmd_end() {
   rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/step" \
     "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/hud-closed-by-user" "$DW_HOME/hud-hidden" \
     "$DW_HOME/agent_label" "$DW_HOME/agent_app"
-  rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness"
+  rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness" "$BRIDGE/tool-running"
   # End the agent-desktop session before releasing bridge.lock so a concurrent cmd_start cannot write
   # a new ad_session that this shutdown would immediately terminate.
   end_ad_session

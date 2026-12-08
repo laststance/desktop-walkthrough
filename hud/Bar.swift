@@ -560,12 +560,34 @@ extension HUD {
     /// work after that, until a wait or a stop, is the agent preparing its next stretch.
     ///
     /// @returns The state for the bar's trailing end and the screen border (see {@link Activity}).
+    /// Parsed contents of `bridge/tool-running` while a new Bridge is running one or more tools.
+    private func readToolRunning() -> (className: String, startedAt: Date?)? {
+        guard exists(toolRunningPath) else { return nil }
+        let fallbackDate = mtime(toolRunningPath)
+        guard let data = FileManager.default.contents(atPath: toolRunningPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ("", fallbackDate)
+        }
+        let className = (obj["class"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let startedAt: Date? = {
+            if let ms = obj["startedAt"] as? Double, ms > 0 {
+                return Date(timeIntervalSince1970: ms / 1000.0)
+            }
+            if let ms = obj["startedAt"] as? Int, ms > 0 {
+                return Date(timeIntervalSince1970: Double(ms) / 1000.0)
+            }
+            return fallbackDate
+        }()
+        return (className, startedAt ?? fallbackDate)
+    }
+
     func currentActivity() -> Activity {
         let now = Date()
-        let toolRunning: Bool? = modReportsTools ? exists(toolRunningPath) : nil
+        let runningInfo = modReportsTools ? readToolRunning() : nil
+        let toolRunning: Bool? = modReportsTools ? (runningInfo != nil) : nil
         lastToolRunning = toolRunning
         let actedAt = [mtime(actionStampPath), mtime(narrationStampPath)].compactMap { $0 }.max()
-        let raw = rawActivity(toolRunning: toolRunning, now: now)
+        let raw = rawActivity(toolRunning: toolRunning, runningInfo: runningInfo, now: now)
         let step = ActivityRule.step(raw: raw, lastPerformingAt: lastPerformingAt, actedAt: actedAt,
                                      lastEndedAt: lastActivityEndedAt, now: now, bridge: modBusy != nil)
         lastPerformingAt = step.lastPerformingAt
@@ -577,8 +599,10 @@ extension HUD {
 
     /// The state as the files say it this instant, from the bridge's turn state, whether a tool call
     /// is running, the class of its newest tool call and the times `dw` last acted or narrated.
-    private func rawActivity(toolRunning: Bool?, now: Date) -> Activity {
-        let tool = mtime(toolClassPath)
+    private func rawActivity(toolRunning: Bool?, runningInfo: (className: String, startedAt: Date?)?, now: Date) -> Activity {
+        // When a new Bridge reports a running tool, its own class and startedAt outrank stale
+        // `tool-class` values (quiet tools do not rewrite `tool-class`, and overlapping calls revert).
+        let tool = runningInfo?.startedAt ?? mtime(toolClassPath)
         let action = mtime(actionStampPath), narration = mtime(narrationStampPath)
         /// True when `dw` did that since the newest tool call began (without a tool class from the
         /// bridge: within the last seconds).
@@ -587,7 +611,8 @@ extension HUD {
             return tool.map { stamp >= $0 } ?? (now.timeIntervalSince(stamp) < 15)
         }
         let recentWithoutBridge = [action, narration].compactMap { $0 }.max().map { now.timeIntervalSince($0) < 15 } ?? false
-        let toolClass = ((try? String(contentsOfFile: toolClassPath, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackClass = ((try? String(contentsOfFile: toolClassPath, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolClass = (runningInfo?.className.isEmpty == false ? runningInfo?.className : nil) ?? fallbackClass
         return ActivityRule.raw(
             stopped: isStopOn(),
             busy: modBusy,

@@ -547,4 +547,20 @@ func activityRuleTests(_ report: TestReport) {
                      [.thinking, .other, .other, .thinking, .skill],
                      "narrow-bar badge mapping for preparing (no tool, tool running, legacy) and non-preparing states")
     }
+
+    // Value: protects=a long-running dw action (>6 s) and an older Bridge (toolRunning == nil) keep a full 6 s hold after performing ends;
+    //   fails_when=case .performing pins lastPerformingAt to actedAt instead of now so the hold vanishes after a >6 s action;
+    //   no_claim=none beyond protects
+    report.test("U151", "a long dw action (>6 s) keeps its six-second hold after performing ends") { expect in
+        // Arrange: dw front touched activity-action at t=0 and kept running (.performing) through t=8
+        let startedAt = Date(timeIntervalSinceReferenceDate: 600)
+        let prevWait = startedAt.addingTimeInterval(-10)
+        // Act: still performing at t=8, then ends at t=8.25 (.thinking), and passes 6 s hold at t=14.25
+        let at8s = ActivityRule.step(raw: .performing, lastPerformingAt: startedAt, actedAt: startedAt, lastEndedAt: prevWait, now: startedAt.addingTimeInterval(8), bridge: true)
+        let rightAfter = ActivityRule.step(raw: .thinking, lastPerformingAt: at8s.lastPerformingAt, actedAt: startedAt, lastEndedAt: at8s.lastEndedAt, now: startedAt.addingTimeInterval(8.25), bridge: true)
+        let pastHold = ActivityRule.step(raw: .thinking, lastPerformingAt: rightAfter.lastPerformingAt, actedAt: startedAt, lastEndedAt: rightAfter.lastEndedAt, now: startedAt.addingTimeInterval(14.25), bridge: true)
+        // Assert
+        expect.equal([at8s.shown, rightAfter.shown, pastHold.shown], [.performing, .performing, .preparing],
+                     "performing at 8 s, still performing 0.25 s after ending, preparing after 6 s hold")
+    }
 }

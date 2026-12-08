@@ -443,12 +443,20 @@ export function finishRunningTool(p: BridgePaths, toolCallId?: string): void {
         break
       }
     }
-  }
-  if (idx >= 0) {
-    calls.splice(idx, 1)
+    // Never pop an unrelated running tool carrying a different non-empty id; only fall back to an untagged entry.
+    if (idx < 0) {
+      for (let i = calls.length - 1; i >= 0; i -= 1) {
+        if (!calls[i]?.id) {
+          idx = i
+          break
+        }
+      }
+    }
+    if (idx < 0) return
   } else {
-    calls.pop()
+    idx = calls.length - 1
   }
+  calls.splice(idx, 1)
   const latest = calls[calls.length - 1]
   if (!latest) {
     clearToolRunning(p)

@@ -53,7 +53,8 @@ enum Session {
     /// `bridge/tool-running`: present while a tool call executes; removed when none runs.
     static func toolRunning(_ running: Bool, className: String = "other") {
         if running {
-            try? "{\"count\": 1, \"class\": \"\(className)\", \"startedAt\": 1}\n".write(toFile: toolRunningPath, atomically: true, encoding: .utf8)
+            let startedAt = Int(Date().timeIntervalSince1970 * 1000)
+            try? "{\"count\": 1, \"class\": \"\(className)\", \"startedAt\": \(startedAt)}\n".write(toFile: toolRunningPath, atomically: true, encoding: .utf8)
         } else {
             try? FileManager.default.removeItem(atPath: toolRunningPath)
         }

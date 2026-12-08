@@ -380,9 +380,15 @@ function finishRunningTool(p, toolCallId) {
 			idx = i;
 			break;
 		}
-	}
-	if (idx >= 0) calls.splice(idx, 1);
-	else calls.pop();
+		if (idx < 0) {
+			for (let i = calls.length - 1; i >= 0; i -= 1) if (!calls[i]?.id) {
+				idx = i;
+				break;
+			}
+		}
+		if (idx < 0) return;
+	} else idx = calls.length - 1;
+	calls.splice(idx, 1);
 	const latest = calls[calls.length - 1];
 	if (!latest) {
 		clearToolRunning(p);
@@ -1642,17 +1648,19 @@ function handleHookEvent(event, payload, p, deps = {}) {
 	if (isSubagent(payload)) return passthrough(event);
 	if (event === "SessionStart") {
 		if (conversationId) appendModLog(p, conversationId, new Date(now()));
-		if (isAntigravityOwner(p, conversationId) && isHudAlive(p, now())) {
+		if (isAntigravityOwner(p, conversationId)) {
 			clearToolRunning(p);
-			const existing = readBridgeState(p);
-			writeBridgeState(p, {
-				busy: false,
-				stopped: isStopOn(p),
-				sessionId: conversationId,
-				at: now(),
-				...existing !== void 0 && existing.sessionId === conversationId && existing.syncSeq !== void 0 ? { syncSeq: existing.syncSeq } : {}
-			});
-			trySyncTranscript(p, event, conversationId, payload.transcriptPath, false, now());
+			if (isHudAlive(p, now())) {
+				const existing = readBridgeState(p);
+				writeBridgeState(p, {
+					busy: false,
+					stopped: isStopOn(p),
+					sessionId: conversationId,
+					at: now(),
+					...existing !== void 0 && existing.sessionId === conversationId && existing.syncSeq !== void 0 ? { syncSeq: existing.syncSeq } : {}
+				});
+				trySyncTranscript(p, event, conversationId, payload.transcriptPath, false, now());
+			}
 		}
 		return {
 			stdout: {},
@@ -1799,10 +1807,10 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		};
 	}
 	if (event === "PreInvocation") {
+		clearToolRunning(p);
 		const stopBeforeControl = isStopOn(p);
 		const control = processControlBatch(p, now());
 		const isNewTurn = payload.invocationNum === 0;
-		if (isNewTurn && hudUp) clearToolRunning(p);
 		if (isNewTurn && stopBeforeControl && !control.freshStop) {
 			atomicWrite(p.stop, "off");
 			processControlBatch(p, now());

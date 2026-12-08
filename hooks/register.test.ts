@@ -427,7 +427,7 @@ async function setupBridgeHarness(
     const text = e.text ?? ''
     if (onSubmit) {
       const drop = await onSubmit(text)
-      if (drop) return { drop: true } as never
+      if (drop) return { drop: 'rejected' } as never
     }
     submitted.push(text)
     return { text } as never
@@ -859,4 +859,53 @@ test('a leftover bridge/tool-running file is removed when this session takes ove
   // Assert
   expect(beforeTakeover).not.toBeUndefined()
   expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
+})
+
+// Value: protects=a dropped prompt.submit while stopped keeps bridge/stop on instead of clearing it prematurely;
+//   fails_when=pollHud or on('prompt.submit') writes stop='off' before delivery succeeds;
+//   no_claim=real Claude Code prompt queue drop conditions
+test('a dropped prompt.submit leaves bridge/stop on until delivery succeeds', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.clock.advance(600)
+  h.submitBehavior.set(async () => true)
+
+  // Act
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"まだ再開しない"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.readFile(`${h.bridge}/stop`)).toBe('on')
+  expect(h.readFile(`${h.bridge}/ack`)).toBeUndefined()
+})
+
+// Value: protects=after ownership moves to another session and later returns, this session neither consumes the other owner's lines nor replays them on re-takeover;
+//   fails_when=pollHud acts without checking isActive on non-empty reads or re-takeover keeps stale non-negative offsets;
+//   no_claim=concurrent multi-process filesystem races
+test('losing ownership stops HUD delivery immediately and re-takeover does not replay lines from the other owner', async ($, on) => {
+  // Arrange: own HUD, then lose ownership to another session
+  const h = await setupBridgeHarness($, on, { sessionId: 'sess-a' })
+  await h.setRunningTurn($, 'turn-a')
+  await h.clock.advance(600)
+  h.writeFile(`${h.bridge}/owner`, 'sess-b\n')
+
+  // Act 1: another session receives stop + inbox lines within the 600 ms window -> sess-a must ignore them
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"for-sess-b"}\n')
+  await h.clock.advance(100)
+  const abortedWhileDisplaced = [...h.aborted]
+  const appendedWhileDisplaced = [...h.appended]
+
+  // Act 2: 600 ms tick confirms displacement, then sess-a takes over again -> must anchor at EOF, not replay
+  await h.clock.advance(600)
+  h.writeFile(`${h.bridge}/owner`, 'sess-a\n')
+  await h.clock.advance(600)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(abortedWhileDisplaced).toEqual([])
+  expect(appendedWhileDisplaced).toEqual([])
+  expect(h.aborted).toEqual([])
+  expect(h.appended).toEqual([])
 })
