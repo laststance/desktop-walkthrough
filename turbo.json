@@ -25,6 +25,19 @@
       "dependsOn": ["^build"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts", "$TURBO_ROOT$/explainer/page.html"]
     },
+    "@dw/agy-bridge#build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts"]
+    },
+    "@dw/agy-bridge#typecheck": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts"]
+    },
+    "@dw/agy-bridge#test": {
+      "dependsOn": ["build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts", "$TURBO_ROOT$/scripts/agy-hook"]
+    },
     "@dw/codepreview#typecheck": {
       "dependsOn": ["^build"],
       "inputs": [

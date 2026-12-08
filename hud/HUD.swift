@@ -195,6 +195,7 @@ func startHUD() -> HUD {
 /// Why it exists: it is the user's window into what the agent is doing, and their controls over it.
 /// Created once at launch by {@link startHUD}; timers poll the state files.
 final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
+    let agentIdentity = AgentIdentity.current
     let settingsCard = SettingsCard()
 
     // Status bar
@@ -212,11 +213,11 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     lazy var stopButton = StopButton(target: self, action: #selector(toggleStop))
     /// Shown in the stop button's place while the walkthrough is not acting (see {@link Activity}).
     let stateBadge = StateBadge()
-    /// "Claude using Mac" on its plate, left of the stop button while the agent has the Mac (see ActingLabel.swift).
-    let actingLabel = ActingLabel.acting()
-    /// "Claude preparing" on the same plate, at the acting plate's left edge, while the agent prepares
+    /// `"<Agent> using Mac"` on its plate, left of the stop button while the agent has the Mac (see ActingLabel.swift).
+    let actingLabel = ActingLabel.acting(agentLabel: AgentIdentity.current.label)
+    /// `"<Agent> preparing"` on the same plate, at the acting plate's left edge, while the agent prepares
     /// the next stretch of a walkthrough and the Mac is the user's (see {@link Activity.preparing}).
-    let preparingLabel = ActingLabel.preparing()
+    let preparingLabel = ActingLabel.preparing(agentLabel: AgentIdentity.current.label)
     /// The trailing end of the bar: the plate with the stop button, or the state badge. It has one
     /// width in every state, so nothing left of it moves when the state changes (see {@link TrailingSlot}).
     let trailingSlot = NSLayoutGuide()
@@ -301,7 +302,7 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     // Not .nonactivatingPanel: clicking the mirror must make the HUD the frontmost app, or dictation tools
     // (which insert into the frontmost app's focused element) cannot reach the message box
     let mirror = KeyablePanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
-    let mirrorTitle = NSTextField(labelWithString: "⠿ Claude Code")
+    let mirrorTitle = NSTextField(labelWithString: "⠿ \(AgentIdentity.current.app)")
     let mirrorRoot = NSView()
     /// Material under the conversation and the mirror's colour over it (see {@link HUD.applyMirrorOpacity}).
     let mirrorMaterial = makeHUDMaterial(cornerRadius: surfaceCornerRadius)
@@ -599,12 +600,16 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Pressed again, it only clears the red state (sending a message clears it too).
     @objc func toggleStop() {
         if isStopOn() {
-            setStop(false)
             appendLine(controlPath, ["cmd": "resume"])
+            setStop(false)
         } else {
-            setStop(true)
+            // Append control record before flipping bridge/stop so PreInvocation sees the fresh stop
+            // rather than mistaking the flag for a stale stop from an earlier turn; capture sentAt first
+            // so an immediate control ack is never rejected as stale.
+            let sentAt = Date()
             appendLine(controlPath, ["cmd": "stop"])
-            notePending("停止", route: .stop)
+            setStop(true)
+            notePending("停止", route: .stop, at: sentAt)
             // The next thing the person does is tell the agent what to do instead
             settings.set("mirror.visible", 1)
         }

@@ -336,9 +336,8 @@ extension HUD {
         label.font = NSFont.systemFont(ofSize: min(17, max(13, (h - 8) * 0.42 + 2)), weight: .bold)
         gripLabel.font = NSFont.systemFont(ofSize: min(22, max(12, h * 0.42)), weight: .bold)
         statusIcon.symbolConfiguration = .init(pointSize: label.font.pointSize, weight: .semibold)
-        // The slot is wide enough for the plate beside the stop button when the bar has the room; on
-        // a narrower bar the label is left out and the slot is the badge's width in every state
-        let plate = Double(actingLabel.plateWidth)
+        // Measure the wider of the two plates so neither acting nor preparing ever overflows the slot
+        let plate = Double(max(actingLabel.plateWidth, preparingLabel.plateWidth))
         actingLabelFits = TrailingSlot.labelFits(barWidth: Double(panel.frame.width), plateWidth: plate)
         slotWidth?.constant = CGFloat(TrailingSlot.width(plateWidth: plate, labelFits: actingLabelFits))
         // At once, not on the next tick: a plate left showing would lie over the buttons of a bar made narrower
@@ -613,7 +612,7 @@ extension HUD {
         updateActingLabelVisibility()
         // One line for VoiceOver per refresh: a change of hands, a changed mode's own line, or both
         let handoff = ActingRule.handoff(performing: activity == .performing, typing: lastMode == "typing")
-        if let line = ActingRule.spokenLine(before: lastHandoff, after: handoff, modeLine: modeLine) { announce(line) }
+        if let line = ActingRule.spokenLine(before: lastHandoff, after: handoff, modeLine: modeLine, agent: agentIdentity.label) { announce(line) }
         lastHandoff = handoff
         if changed {
             let button = activity == .performing || activity == .stopped

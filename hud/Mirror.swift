@@ -427,7 +427,7 @@ extension HUD {
             let (tag, tagColor, bodyColor, bodyFont): (String, NSColor, NSColor, NSFont) = {
                 switch role {
                 case "you": return ("あなた ", NSColor.systemGreen, NSColor.labelColor, NSFont.systemFont(ofSize: size, weight: .semibold))
-                case "agent": return ("Claude ", accent, NSColor.labelColor, NSFont.systemFont(ofSize: size))
+                case "agent": return ("\(agentIdentity.label) ", accent, NSColor.labelColor, NSFont.systemFont(ofSize: size))
                 case "tool": return ("  ▸ ", NSColor.systemGray, NSColor.systemGray, NSFont.monospacedSystemFont(ofSize: size * 0.85, weight: .regular))
                 default: return ("HUD ", NSColor.systemOrange, NSColor.systemOrange, NSFont.systemFont(ofSize: size, weight: .semibold))
                 }
@@ -497,8 +497,10 @@ extension HUD {
     /// Hand a Prompt to the Bridge through the inbox file; it reaches the Session without any GUI step.
     /// Called for the message box ({@link HUD.sendMessage}) and for the page's Input box.
     func submitPrompt(_ text: String) {
+        // Capture send time before publishing so an immediate ack from watch-inbox or a hook is not rejected as stale
+        let sentAt = Date()
         appendLine(inboxPath, ["text": text.trimmingCharacters(in: .whitespacesAndNewlines)])
-        notePending("メッセージ", route: .message)
+        notePending("メッセージ", route: .message, at: sentAt)
         // Speaking lifts a stop, as typing in Claude Code would
         if isStopOn() { setStop(false) }
     }

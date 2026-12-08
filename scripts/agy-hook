@@ -1,0 +1,115 @@
+#!/bin/bash
+# agy-hook — fast-path shell wrapper for Antigravity lifecycle hooks (`hooks.json`).
+#
+# Why it exists: Antigravity runs command hooks synchronously on every turn and tool call in every
+# session. Non-walkthrough sessions and subagents must exit in ~1 ms without spawning Node, and
+# `PreToolUse` / `PostToolUse` MUST emit empty stdout on passthrough (emitting `{}` causes
+# Antigravity to deny the tool call).
+#
+# Usage: scripts/agy-hook <SessionStart|PreInvocation|PreToolUse|PostToolUse|PostInvocation|Stop>
+set -u
+
+EVENT="${1:-}"
+[ -n "$EVENT" ] || exit 0
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DW_HOME="${DW_HOME:-$HOME/.local/state/desktop-walkthrough}"
+BRIDGE="$DW_HOME/bridge"
+BRIDGE_JS="$SKILL_DIR/packages/agy-bridge/dist/bridge.mjs"
+
+# Passthrough helper: empty stdout for PreToolUse/PostToolUse, `{}` for lifecycle hooks.
+passthrough() {
+  case "$EVENT" in
+    PreToolUse|PostToolUse) ;;
+    *) printf '{}\n' ;;
+  esac
+  exit 0
+}
+
+# Read trimmed text from FILE without leaking bash 3.2 missing-file stderr.
+read_trimmed() {
+  [ -f "$1" ] || return 0
+  tr -d '\r\n' < "$1" 2>/dev/null
+}
+
+# Locate a binary even when Antigravity launches hooks with a minimal GUI PATH.
+find_jq() {
+  local candidate
+  if candidate=$(command -v jq 2>/dev/null); then
+    printf '%s' "$candidate"
+    return 0
+  fi
+  for candidate in /opt/homebrew/bin/jq /usr/local/bin/jq /usr/bin/jq; do
+    if [ -x "$candidate" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Read stdin once (hooks deliver one camelCase JSON object on stdin).
+PAYLOAD=$(cat)
+
+# Fast-path 1: no active Antigravity walkthrough -> exit without starting Node (~1 ms).
+if [ "$EVENT" != "SessionStart" ]; then
+  if [ ! -s "$BRIDGE/owner" ] || [ "$(read_trimmed "$BRIDGE/harness")" != "antigravity" ]; then
+    passthrough
+  fi
+  OWNER=$(read_trimmed "$BRIDGE/owner")
+  [ -n "$OWNER" ] || passthrough
+
+  # Fast-path 2: exact JSON field check so non-owner sessions and subagents never start Node
+  # (even if the owner ID appears inside `lastUserInput` or `rootConversationId`).
+  if JQ_BIN=$(find_jq); then
+    IDS=$(printf '%s' "$PAYLOAD" | "$JQ_BIN" -r '[.conversationId // "", .rootConversationId // ""] | @tsv' 2>/dev/null) || passthrough
+    CID="${IDS%%$'\t'*}"
+    RCID="${IDS#*$'\t'}"
+    if [ "$CID" != "$OWNER" ] || { [ -n "$RCID" ] && [ "$RCID" != "$OWNER" ]; }; then
+      passthrough
+    fi
+  fi
+fi
+
+# Locate Node even when Antigravity launches hooks with a minimal GUI PATH.
+find_node() {
+  local candidate
+  if candidate=$(command -v node 2>/dev/null); then
+    printf '%s' "$candidate"
+    return 0
+  fi
+  for candidate in /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.vite-plus/bin/node" "$HOME/.volta/bin/node"; do
+    if [ -x "$candidate" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ ! -f "$BRIDGE_JS" ] || ! NODE_BIN=$(find_node); then
+  if [ -d "$BRIDGE" ]; then
+    printf '%s [agy-hook] skipped %s: node or %s unavailable\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$EVENT" "$BRIDGE_JS" >> "$BRIDGE/errors.txt" 2>/dev/null || true
+  fi
+  passthrough
+fi
+
+mkdir -p "$BRIDGE" 2>/dev/null || true
+
+# PreToolUse may wait up to 90 s while the user types in the HUD; run it without holding bridge.lock
+# so Stop/inbox/dw commands are never blocked. Every other event serializes under kernel flock(2).
+if [ "$EVENT" = "PreToolUse" ]; then
+  printf '%s' "$PAYLOAD" | "$NODE_BIN" "$BRIDGE_JS" "$EVENT"
+  exit $?
+fi
+
+if ! printf '%s' "$PAYLOAD" | perl -MFcntl=:flock,F_SETFD -e '
+  open(my $lock, "+>>", $ARGV[0]) or exit 1;
+  flock($lock, LOCK_EX) or exit 1;
+  fcntl($lock, F_SETFD, 0) or exit 1;
+  shift @ARGV;
+  exec @ARGV or exit 127;
+' "$BRIDGE/bridge.lock" "$NODE_BIN" "$BRIDGE_JS" "$EVENT"; then
+  printf '%s [agy-hook] failed %s under bridge.lock; falling back to passthrough\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$EVENT" >> "$BRIDGE/errors.txt" 2>/dev/null || true
+  passthrough
+fi

@@ -42,14 +42,14 @@ run() {
 
 # The scripts parse under macOS /bin/bash 3.2
 bash_syntax() {
-  /bin/bash -n scripts/dw && /bin/bash -n scripts/check && /bin/bash -n scripts/typecheck-hooks && /bin/bash -n scripts/hud-golden \
+  /bin/bash -n scripts/dw && /bin/bash -n scripts/agy-hook && /bin/bash -n scripts/check && /bin/bash -n scripts/typecheck-hooks && /bin/bash -n scripts/hud-golden \
     && /bin/bash -n scripts/handout-check && /bin/bash -n scripts/dw-check && /bin/bash -n scripts/hud-unit \
     && /bin/bash -n scripts/hud-acting-check && /bin/bash -n scripts/hud-preview-check
 }
 
 # bash 3.2 reads "$name（" as a longer variable name and stops with "unbound variable": brace it
 multibyte_after_variable() {
-  perl -ne 'if (!/^\s*#/ && /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/) { print "$ARGV:$.: $_"; $hit = 1 } close ARGV if eof; END { exit($hit ? 1 : 0) }' scripts/dw scripts/check scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check
+  perl -ne 'if (!/^\s*#/ && /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/) { print "$ARGV:$.: $_"; $hit = 1 } close ARGV if eof; END { exit($hit ? 1 : 0) }' scripts/dw scripts/agy-hook scripts/check scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check
 }
 
 # The acting check's own sources build against the HUD (every hud/*.swift but its entry point): a
@@ -101,6 +101,48 @@ validate_plugin() {
   status=$?
   printf '%s\n' "$out" | grep -E '✘|[Ee]rror' || true
   return $status
+}
+
+# Antigravity truncates skill files past 24,000 bytes; keep SKILL.md under that limit and symlinked under skills/
+skill_size() {
+  local bytes target
+  if [ ! -L skills/desktop-walkthrough/SKILL.md ] || [ ! -f skills/desktop-walkthrough/SKILL.md ]; then
+    echo "skills/desktop-walkthrough/SKILL.md must be a symlink to ../../SKILL.md"
+    return 1
+  fi
+  target=$(readlink skills/desktop-walkthrough/SKILL.md 2>/dev/null || true)
+  if [ "$target" != "../../SKILL.md" ]; then
+    echo "skills/desktop-walkthrough/SKILL.md points to '$target' (must be '../../SKILL.md')"
+    return 1
+  fi
+  bytes=$(wc -c < SKILL.md | tr -d ' ')
+  if [ "$bytes" -gt 24000 ]; then
+    echo "SKILL.md is ${bytes} bytes (> 24000 byte Antigravity truncation limit)"
+    return 1
+  fi
+  return 0
+}
+
+# Antigravity plugin manifest, root hooks.json, and skills/ validation
+validate_antigravity_plugin() {
+  local out status
+  out=$(agy plugin validate . --json 2>&1)
+  status=$?
+  if [ "$status" != 0 ]; then
+    printf '%s\n' "$out"
+    return "$status"
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    if ! printf '%s' "$out" | jq -e '([.findings[]? | select(.severity == "error")] | length) == 0 and .components.hooks == 1 and .components.skills == 1' >/dev/null 2>&1; then
+      printf '%s\n' "$out"
+      return 1
+    fi
+    if printf '%s' "$out" | jq -r '.findings[]?.message // empty' 2>/dev/null | grep -q '24000'; then
+      printf '%s\n' "$out"
+      return 1
+    fi
+  fi
+  return 0
 }
 
 # The workspace's own checks: lint, formatting, and each package's types, tests and build. The
@@ -188,7 +230,7 @@ PY
 
 run "bash syntax (/bin/bash 3.2)" bash_syntax
 if command -v shellcheck >/dev/null 2>&1; then
-  run "shellcheck" shellcheck -S warning scripts/dw scripts/check scripts/typecheck-hooks scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check
+  run "shellcheck" shellcheck -S warning scripts/dw scripts/agy-hook scripts/check scripts/typecheck-hooks scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check
 else
   echo "== shellcheck: skipped (brew install shellcheck)"
 fi
@@ -216,6 +258,12 @@ if command -v claude >/dev/null 2>&1; then
   run "hooks tests: claude plugin test" claude plugin test .
 else
   echo "== claude CLI not found: plugin validate and tests skipped"
+fi
+run "SKILL.md: symlinked and <= 24,000 bytes (Antigravity limit)" skill_size
+if command -v agy >/dev/null 2>&1; then
+  run "plugin: agy plugin validate" validate_antigravity_plugin
+else
+  echo "== agy CLI not found: Antigravity plugin validate skipped"
 fi
 run "hooks types: tsc" scripts/typecheck-hooks
 if [ -d node_modules ] && command -v pnpm >/dev/null 2>&1; then

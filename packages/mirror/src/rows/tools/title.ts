@@ -31,6 +31,10 @@ const ROWLESS_TOOLS: ReadonlySet<string> = new Set([
   'AskUserQuestion',
   'EnterPlanMode',
   'ExitPlanMode',
+  // Antigravity internal chat UI / question tools
+  'update_focus',
+  'update_steps',
+  'ask_question',
 ])
 
 /** The most characters of a Bash command's summary. */
@@ -226,6 +230,48 @@ export function describeCall(call: ToolCall): CallTitle | null {
     }
     case 'LSP':
       return { name: 'LSP', summary: '' }
+    // Antigravity native tools
+    case 'run_command':
+      return { name: 'Run', summary: bashSummary(readText(field(input, 'CommandLine'))) }
+    case 'read_file': {
+      const agyPath = textField(input, 'Path')
+      const shown = agyPath === undefined ? '' : displayPath(agyPath)
+      const start = numberField(input, 'StartLine')
+      const end = numberField(input, 'EndLine')
+      let range: string | undefined
+      if (start !== undefined && end !== undefined) {
+        range = `L${start}-${end}`
+      } else if (start !== undefined) {
+        range = `L${start}+`
+      } else if (end !== undefined) {
+        range = `through L${end}`
+      }
+      return { name: 'Read', summary: range ? `${shown} · ${range}` : shown }
+    }
+    case 'edit_file': {
+      const agyPath = textField(input, 'Path')
+      return { name: 'Update', summary: agyPath === undefined ? '' : displayPath(agyPath) }
+    }
+    case 'write_file': {
+      const agyPath = textField(input, 'Path')
+      return { name: 'Write', summary: agyPath === undefined ? '' : displayPath(agyPath) }
+    }
+    case 'search_web':
+      return { name: 'Web Search', summary: `"${textField(input, 'query') ?? ''}"` }
+    case 'invoke_subagent': {
+      const role = textField(input, 'Role') || textField(input, 'TypeName') || 'Subagent'
+      const prompt = collapseSpace(textField(input, 'Prompt') ?? '')
+      const summary = prompt.length > VALUE_CHARS ? `${prompt.slice(0, VALUE_CHARS)}…` : prompt
+      return { name: role, summary }
+    }
+    case 'call_mcp_tool': {
+      const server = textField(input, 'ServerName') ?? 'mcp'
+      const name = textField(input, 'ToolName') ?? 'tool'
+      return {
+        name: collapseSpace(`${server} - ${name} (MCP)`),
+        summary: keyValueSummary(field(input, 'Arguments')),
+      }
+    }
     default: {
       const mcp = parseMcpTool(tool)
       // Fallback for a tool the terminal names no title for: nothing silently disappears

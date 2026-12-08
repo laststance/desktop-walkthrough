@@ -2,10 +2,27 @@
 // or sends a message, the bar shows that the input is on its way, that the session took it, and it
 // goes away once the agent has visibly reacted. Methods of the HUD class; stored state is in HUD.swift.
 import AppKit
+import Darwin
 import QuartzCore
+
+/// Read a file's contents and modification time from the same open file descriptor so an atomic
+/// rename by another writer cannot pair old bytes with a newer file's mtime.
+private func readFileSnapshot(_ path: String) -> (data: Data, mtime: Date)? {
+    guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? handle.close() }
+    var st = stat()
+    guard fstat(handle.fileDescriptor, &st) == 0 else { return nil }
+    let data = handle.readDataToEndOfFile()
+    let mtime = Date(
+        timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000
+    )
+    return (data, mtime)
+}
 
 /// Written by the bridge mod after it handed a HUD message or a stop to the session: `{"kind", "at"}`.
 let bridgeAckPath = "\(bridgeDir)/ack"
+/// Active harness written by `scripts/dw start` (`"claude"` or `"antigravity"`).
+let bridgeHarnessPath = "\(bridgeDir)/harness"
 /// Rewritten by the bridge mod at every tool call of the owning session: the agent is doing something.
 let toolAtPath = "\(bridgeDir)/tool-at"
 
@@ -43,8 +60,9 @@ extension HUD {
     ///
     /// @param label - The words on the pressed control (shown back to the user).
     /// @param route - How it travels (decides what counts as "arrived").
-    func notePending(_ label: String, route: PendingInput.Route) {
-        pendingInput = PendingInput(label: label, route: route, at: Date())
+    /// @param at - Timestamp captured before publishing the input so an immediate ack is not rejected as stale.
+    func notePending(_ label: String, route: PendingInput.Route, at: Date = Date()) {
+        pendingInput = PendingInput(label: label, route: route, at: at)
         if pendingBar.superlayer == nil {
             pendingBar.anchorPoint = .zero
             pendingBar.zPosition = 10
@@ -61,7 +79,7 @@ extension HUD {
     func pendingStatus() -> (symbol: String?, tint: NSColor, text: String)? {
         guard let pending = pendingInput, pending.done == nil, pending.route != .stop else { return nil }
         if pending.delivered != nil {
-            return ("tray.and.arrow.down.fill", .labelColor, "「\(pending.label)」が Claude Code に届きました。応答を待っています…")
+            return ("tray.and.arrow.down.fill", .labelColor, "「\(pending.label)」が \(agentIdentity.app) に届きました。応答を待っています…")
         }
         // Long on its way: the session is probably busy with something that cannot be interrupted
         if Date().timeIntervalSince(pending.at) > 20 {
@@ -81,13 +99,39 @@ extension HUD {
         let stageBefore = (pending.delivered != nil, pending.done != nil)
 
         if pending.delivered == nil {
+            let harness = (try? String(contentsOfFile: bridgeHarnessPath, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isAntigravity = harness == "antigravity"
             let taken: Bool
             switch pending.route {
             // The waiting process deletes the answer file when it has read it
             case .answer: taken = !exists(askAnswerPath)
-            // The bridge acknowledges; one loaded before that existed still rewrites the feed for each HUD message
-            case .message: taken = written(bridgeAckPath) || written(feedPath)
-            case .stop: taken = written(bridgeAckPath) || written(feedPath) || modBusy == false
+            // Under Antigravity, transcript sync rewrites feed.jsonl on every tool call, so only a matching
+            // bridge/ack proves delivery; Claude Code keeps the legacy feedPath fallback.
+            case .message:
+                if isAntigravity {
+                    let ack = readFileSnapshot(bridgeAckPath)
+                    taken = BridgeAckRule.matches(
+                        ackData: ack?.data,
+                        ackMtime: ack?.mtime,
+                        since: pending.at,
+                        expectedKind: BridgeAckRule.expectedAckKind(isStop: false)
+                    )
+                } else {
+                    taken = written(bridgeAckPath) || written(feedPath)
+                }
+            case .stop:
+                if isAntigravity {
+                    let ack = readFileSnapshot(bridgeAckPath)
+                    taken = BridgeAckRule.matches(
+                        ackData: ack?.data,
+                        ackMtime: ack?.mtime,
+                        since: pending.at,
+                        expectedKind: BridgeAckRule.expectedAckKind(isStop: true)
+                    ) || modBusy == false
+                } else {
+                    taken = written(bridgeAckPath) || written(feedPath) || modBusy == false
+                }
             }
             if taken { pending.delivered = now }
         }

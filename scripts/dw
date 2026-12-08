@@ -43,7 +43,8 @@
 #     both take: --ok "<label>" --no "<label>"   other words on the two answers
 #                --button "<label>" (repeatable)  feedback buttons: a press reaches the agent as a message and
 #                                                 the question stays open (e.g. --button "読んでいます")
-#   focus-chat                     bring the agent's chat (Terminal tab) to the front for a longer question
+#   focus-chat                     bring the agent's chat (Terminal tab or Antigravity window) to the front for a longer question
+#   watch-inbox [--timeout N]      wait for an idle HUD message (Antigravity Reactive Wakeup); prints it and exits 0 (2 ended, 75 timeout)
 #   ad <agent-desktop args>        agent-desktop bound to the walkthrough session, after the gate
 #   windows [App]                  list windows: id, app, focused, visible, title
 #   front <w-ID|App> [App]         bring a window/app to the front (Dock click across desktops) and verify
@@ -65,6 +66,7 @@ SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DW_HOME="${DW_HOME:-$HOME/.local/state/desktop-walkthrough}"
 BRIDGE="$DW_HOME/bridge"
 HUD_BIN="$DW_HOME/bin/StatusHUD"
+AGY_BRIDGE_DIST="$SKILL_DIR/packages/agy-bridge/dist/bridge.mjs"
 # Explainer pages (pages/NNN.html + .md, index.json) and the libraries that render them (vendor/)
 EXPLAIN="$DW_HOME/explain"
 # Records: one folder per walkthrough under the skill's own config folder. A record outlives the
@@ -141,13 +143,106 @@ yield_to_user() {
   fi
 }
 
-# The agent CLI can restart under the same session (model or effort change, update) with a new pid.
+# Read trimmed text from FILE without emitting bash 3.2 redirection errors when FILE is absent.
+read_trimmed() {
+  [ -f "$1" ] || return 0
+  tr -d '\r\n' < "$1" 2>/dev/null
+}
+
+# True when $BRIDGE/mod.log contains an exact second-column match for session ID $1.
+mod_log_has_session() {
+  [ -f "$BRIDGE/mod.log" ] || return 1
+  awk -v sid="$1" '$2 == sid { found = 1; exit } END { exit !found }' "$BRIDGE/mod.log" 2>/dev/null
+}
+
+# True when $BRIDGE/state.json reports sessionId == $1.
+state_has_session() {
+  [ -f "$BRIDGE/state.json" ] || return 1
+  jq -e --arg sid "$1" '.sessionId == $sid' "$BRIDGE/state.json" >/dev/null 2>&1
+}
+
+# Current agent session/conversation ID exported by Claude Code or Antigravity ("" when unset).
+session_id() {
+  printf '%s' "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
+}
+
+# Active agent harness ("claude" or "antigravity"). Defaults to "claude" when neither env is set.
+detect_harness() {
+  if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+    printf 'claude'
+  elif [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] || [ "${ANTIGRAVITY_AGENT:-}" = "1" ]; then
+    printf 'antigravity'
+  else
+    printf 'claude'
+  fi
+}
+
+# Exact byte offset after the last complete newline in FILE (0 when absent or no newline yet);
+# used to initialize raw-byte JSONL cursors on start without skipping an in-flight partial line.
+file_line_end_offset() {
+  [ -f "$1" ] || { printf '0'; return 0; }
+  perl -e '
+    open(my $fh, "<:raw", $ARGV[0]) or do { print 0; exit 0 };
+    local $/;
+    my $data = <$fh>;
+    my $pos = defined($data) ? rindex($data, "\n") : -1;
+    print($pos >= 0 ? $pos + 1 : 0);
+  ' "$1" 2>/dev/null || printf '0'
+}
+
+# Locate Node even when invoked from a minimal GUI PATH (matches scripts/agy-hook).
+find_node() {
+  local candidate
+  if candidate=$(command -v node 2>/dev/null); then
+    printf '%s' "$candidate"
+    return 0
+  fi
+  for candidate in /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.vite-plus/bin/node" "$HOME/.volta/bin/node"; do
+    if [ -x "$candidate" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Execute "$@" while holding kernel flock(2) on $BRIDGE/bridge.lock with an optional lock wait
+# timeout in seconds ($1; 0 = wait indefinitely, >0 = exit 75 if the lock is not acquired in time).
+with_bridge_lock_timeout() {
+  local limit="$1"
+  shift
+  mkdir -p "$BRIDGE" 2>/dev/null || true
+  perl -MFcntl=:flock,F_SETFD -e '
+    my $limit = shift @ARGV;
+    open(my $lock, "+>>", $ARGV[0]) or exit 1;
+    if ($limit > 0) {
+      $SIG{ALRM} = sub { exit 75 };
+      alarm($limit);
+    }
+    flock($lock, LOCK_EX) or exit 1;
+    alarm(0);
+    fcntl($lock, F_SETFD, 0) or exit 1;
+    shift @ARGV;
+    exec @ARGV or exit 127;
+  ' "$limit" "$BRIDGE/bridge.lock" "$@"
+}
+
+# Execute "$@" while holding kernel flock(2) on $BRIDGE/bridge.lock (shared with scripts/agy-hook).
+with_bridge_lock() {
+  with_bridge_lock_timeout 0 "$@"
+}
+
+# The agent CLI/app can restart under the same session (model or effort change, update) with a new pid.
 # Record the current one so the HUD follows it instead of quitting with the old process.
 note_owner() {
-  [ -n "${CLAUDE_PID:-}" ] || return 0
+  local sid pid
+  sid=$(session_id)
+  [ -n "$sid" ] || return 0
   [ -f "$BRIDGE/owner" ] || return 0
-  [ "$(cat "$BRIDGE/owner")" = "${CLAUDE_CODE_SESSION_ID:-}" ] || return 0
-  printf '%s' "$CLAUDE_PID" > "$DW_HOME/owner.pid"
+  [ "$(read_trimmed "$BRIDGE/owner")" = "$sid" ] || return 0
+  pid="${CLAUDE_PID:-$(owner_pid)}"
+  [ -n "$pid" ] || return 0
+  printf '%s' "$pid" > "$DW_HOME/owner.pid"
 }
 
 # The Mirror's page follows the skill: when the built page differs from the copy the HUD loads (the
@@ -1066,16 +1161,18 @@ cmd_ask() {
   done
 }
 
-# Bring the Terminal tab that runs the agent's chat to the front (switching desktops if needed),
+# Bring the agent's chat window (Terminal tab for Claude Code, or Antigravity window) to the front,
 # so a question that needs explanation or several options can be answered there.
 cmd_focus_chat() {
-  local owner tty id
-  owner="${CLAUDE_PID:-$(cat "$DW_HOME/owner.pid" 2>/dev/null)}"
+  local owner tty id harness chat
+  harness=$(read_trimmed "$BRIDGE/harness")
+  [ -n "$harness" ] || harness=$(detect_harness)
+  owner="${CLAUDE_PID:-$(read_trimmed "$DW_HOME/owner.pid")}"
   tty=$([ -n "$owner" ] && ps -o tty= -p "$owner" 2>/dev/null | tr -d ' ')
-  [ -n "$tty" ] && [ "$tty" != "??" ] || die "cannot tell which terminal runs the chat"
-  rm -f "$DW_HOME/ask.json"
-  printf '%s\n' "💬 チャットで質問しています。ターミナルで答えてください" > "$DW_HOME/status.txt"
-  id=$(osascript - "/dev/$tty" <<'OSA' 2>/dev/null
+  if [ -n "$tty" ] && [ "$tty" != "??" ]; then
+    rm -f "$DW_HOME/ask.json"
+    printf '%s\n' "💬 チャットで質問しています。ターミナルで答えてください" > "$DW_HOME/status.txt"
+    id=$(osascript - "/dev/$tty" <<'OSA' 2>/dev/null
 on run argv
   tell application "Terminal"
     repeat with w in windows
@@ -1095,8 +1192,103 @@ on run argv
 end run
 OSA
 )
-  [ -n "$id" ] || die "the chat is not in Terminal.app (tty $tty): ask the user to switch to it"
-  echo "chat in front: Terminal window $id ($tty)"
+    [ -n "$id" ] || die "the chat is not in Terminal.app (tty $tty): ask the user to switch to it"
+    echo "chat in front: Terminal window $id ($tty)"
+    return 0
+  fi
+  if [ "$harness" = "antigravity" ]; then
+    chat=$(read_trimmed "$DW_HOME/chat_window")
+    [ -n "$chat" ] || chat=$(window_for_antigravity)
+    rm -f "$DW_HOME/ask.json"
+    printf '%s\n' "💬 チャットで質問しています。Antigravity で答えてください" > "$DW_HOME/status.txt"
+    if [ -n "$chat" ] && ad focus-window --window-id "w-$chat" >/dev/null 2>&1; then
+      echo "chat in front: Antigravity window w-$chat"
+      return 0
+    fi
+    if open -a Antigravity >/dev/null 2>&1; then
+      echo "chat in front: Antigravity"
+      return 0
+    fi
+    die "cannot bring Antigravity to the front: ask the user to switch to it"
+  fi
+  die "cannot tell which terminal runs the chat"
+}
+
+# Wait for one idle HUD prompt in Antigravity mode and exit 0 so Antigravity Reactive Wakeup triggers.
+# Shares kernel flock(2) on $BRIDGE/bridge.lock and raw-byte $BRIDGE/inbox.offset with scripts/agy-hook.
+cmd_watch_inbox() {
+  local timeout=600 poll_interval="${DW_WATCH_POLL_INTERVAL:-0.5}"
+  local owner harness gen node_bin start_ts now_ts remaining rc pid
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help)
+        echo "usage: dw watch-inbox [--timeout SECONDS]"
+        echo "Waits for an idle HUD prompt in an Antigravity walkthrough, prints it on stdout, and exits 0."
+        echo "Exit codes: 0 delivered, 2 walkthrough/HUD ended or owner changed, 75 timed out."
+        return 0 ;;
+      --timeout)
+        [ $# -ge 2 ] || die "watch-inbox: --timeout requires a positive integer (example: dw watch-inbox --timeout 600)"
+        timeout="$2"
+        shift 2 ;;
+      *)
+        die "watch-inbox: unknown argument: $1 (try: dw watch-inbox --help)" ;;
+    esac
+  done
+  case "$timeout" in
+    ''|*[!0-9]*) die "watch-inbox: --timeout must be a positive integer, got '$timeout' (example: dw watch-inbox --timeout 600)" ;;
+  esac
+  [ "$timeout" -ge 1 ] || die "watch-inbox: --timeout must be at least 1 second (example: dw watch-inbox --timeout 600)"
+
+  owner=$(read_trimmed "$BRIDGE/owner")
+  harness=$(read_trimmed "$BRIDGE/harness")
+  gen=$(read_trimmed "$BRIDGE/watch.gen")
+  if [ "$harness" != "antigravity" ] || [ -z "$owner" ] || [ -z "$gen" ]; then
+    echo "watch-inbox: ended (no active Antigravity walkthrough; run 'dw start' first)" >&2
+    return 2
+  fi
+  if [ -f "$DW_HOME/hud.pid" ]; then
+    pid=$(read_trimmed "$DW_HOME/hud.pid")
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      echo "watch-inbox: ended (HUD process exited)" >&2
+      return 2
+    fi
+  fi
+  [ -f "$AGY_BRIDGE_DIST" ] || die "watch-inbox: bridge bundle missing at $AGY_BRIDGE_DIST (run pnpm build)"
+  node_bin=$(find_node) || die "watch-inbox: node is required but was not found on PATH"
+
+  start_ts=$(date +%s)
+  while true; do
+    if [ -f "$DW_HOME/hud.pid" ]; then
+      pid=$(read_trimmed "$DW_HOME/hud.pid")
+      if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+        echo "watch-inbox: ended (HUD process exited)" >&2
+        return 2
+      fi
+    fi
+    now_ts=$(date +%s)
+    remaining=$((timeout - (now_ts - start_ts)))
+    if [ "$remaining" -le 0 ]; then
+      echo "watch-inbox: timed out after ${timeout}s" >&2
+      return 75
+    fi
+    with_bridge_lock_timeout "$remaining" "$node_bin" "$AGY_BRIDGE_DIST" watch-claim --owner "$owner" --gen "$gen"
+    rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      2) return 2 ;;
+      11) ;;
+      75)
+        echo "watch-inbox: timed out after ${timeout}s" >&2
+        return 75 ;;
+      *) return "$rc" ;;
+    esac
+    now_ts=$(date +%s)
+    if [ $((now_ts - start_ts)) -ge "$timeout" ]; then
+      echo "watch-inbox: timed out after ${timeout}s" >&2
+      return 75
+    fi
+    sleep "$poll_interval"
+  done
 }
 
 # ---- windows and focus ---------------------------------------------------------------------------
@@ -2525,12 +2717,27 @@ owner_pid() {
   while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
     comm=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's|.*/||')
     parent=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
-    case "$comm" in claude|codex|opencode|gemini|cursor-agent) echo "$pid"; return ;; esac
+    case "$comm" in claude|codex|opencode|gemini|cursor-agent|antigravity|Antigravity|language_server|language_server_*) echo "$pid"; return ;; esac
     # comm starting with "-" marks a login shell: its direct child is what the user launched
     if [ -z "$fallback" ] && ps -o comm= -p "$parent" 2>/dev/null | grep -q '^-'; then fallback=$pid; fi
     pid=$parent
   done
   echo "$fallback"
+}
+
+# Numeric CGWindowID of the Antigravity GUI window ("" when unavailable or not running).
+window_for_antigravity() {
+  local json wid
+  json=$(agent-desktop list-windows 2>/dev/null) || return 0
+  [ -n "$json" ] || return 0
+  wid=$(printf '%s' "$json" | jq -r '
+    [.data[]? | select(.app_name == "Antigravity" and (.bounds.height // 0) > 100)]
+    | (map(select(.is_focused == true))[0] // map(select(.visible == true))[0] // .[0])
+    | .id // empty
+  ' 2>/dev/null) || return 0
+  wid="${wid#w-}"
+  case "$wid" in ''|*[!0-9]*) return 0 ;; esac
+  printf '%s' "$wid"
 }
 
 # Terminal.app window id whose tab runs on the given tty ("" when unknown or not Terminal.app)
@@ -2587,8 +2794,12 @@ launch_hud() {
   fi
   # The heartbeat a HUD that is gone left behind is not the new one's
   rm -f "$DW_HOME/hud.alive"
-  DW_CLAUDE_WINDOW="$(cat "$DW_HOME/chat_window" 2>/dev/null)" DW_OWNER_PID="$(cat "$DW_HOME/owner.pid" 2>/dev/null)" \
-    nohup "$HUD_BIN" "$DW_HOME" > "$DW_HOME/hud.log" 2>&1 &
+  # Close fd 6 (bridge.lock) in the detached HUD process so the lock ends with cmd_start.
+  DW_CLAUDE_WINDOW="$(cat "$DW_HOME/chat_window" 2>/dev/null)" \
+    DW_OWNER_PID="$(cat "$DW_HOME/owner.pid" 2>/dev/null)" \
+    DW_AGENT_LABEL="$(cat "$DW_HOME/agent_label" 2>/dev/null)" \
+    DW_AGENT_APP="$(cat "$DW_HOME/agent_app" 2>/dev/null)" \
+    nohup "$HUD_BIN" "$DW_HOME" > "$DW_HOME/hud.log" 2>&1 6>&- &
   local launched=$! waited=0
   # Until its first heartbeat, which it writes after layout.json: a dw stage right after dw start then reads
   # this HUD's file. Up to 10 s; a HUD that ended at launch is not waited for
@@ -2601,6 +2812,7 @@ launch_hud() {
 cmd_start() {
   need agent-desktop; need jq
   local owner tty chat session sid i bridge="" name="" record restore=""
+  local harness agent_label agent_app watch_gen now_ms
   while [ $# -gt 0 ]; do
     case "$1" in
       --name) name="${2:?--name needs a value}"; shift 2 ;;
@@ -2609,9 +2821,12 @@ cmd_start() {
       *) shift ;;
     esac
   done
+  # Acquire bridge.lock (fd 6, distinct from explain/record locks on fds 7/8/9) BEFORE dismantling
+  # any running walkthrough so a contended startup leaves the existing HUD and state completely intact.
+  mkdir -p "$BRIDGE"
+  hold_lock "$BRIDGE/bridge.lock" 6 || return 1
   # A previous HUD must not keep running beside the new one
   if hud_alive; then touch "$DW_HOME/quit"; sleep 1.5; hud_alive && kill "$(cat "$DW_HOME/hud.pid")" 2>/dev/null; fi
-  echo off > "$BRIDGE/stop"
   rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/step"
   # A new walkthrough starts with an empty explainer (the HUD would open the previous one's last page)
   rm -rf "$EXPLAIN/pages" "$EXPLAIN/index.json" "$EXPLAIN/rendered.json" "$EXPLAIN/note.json" "$EXPLAIN/note-shown.json" \
@@ -2626,36 +2841,70 @@ cmd_start() {
   end_ad_session
   session=$(agent-desktop session start --cursor --name desktop-walkthrough 2>/dev/null | jq -r '.data.session_id // empty')
   echo "$session" > "$DW_HOME/ad_session"
-  # Claude Code exports its pid and session id to Bash; other agent CLIs fall back to the process tree
+  harness=$(detect_harness)
+  if [ "$harness" = "antigravity" ]; then
+    agent_label="Antigravity"
+    agent_app="Antigravity"
+  else
+    agent_label="Claude"
+    agent_app="Claude Code"
+  fi
+  # Claude Code exports its pid and session id to Bash; Antigravity exports ANTIGRAVITY_CONVERSATION_ID
   owner="${CLAUDE_PID:-$(owner_pid)}"
-  sid="${CLAUDE_CODE_SESSION_ID:-}"
-  tty=$([ -n "$owner" ] && ps -o tty= -p "$owner" | tr -d ' ')
+  sid=$(session_id)
+  tty=$([ -n "$owner" ] && ps -o tty= -p "$owner" 2>/dev/null | tr -d ' ')
   chat=$([ -n "$tty" ] && [ "$tty" != "??" ] && window_for_tty "$tty")
-  # The bridge mod loads in every Claude Code session: name the one this walkthrough belongs to,
-  # and drop the old state so that a fresh one proves this session's mod answered
+  if [ -z "$chat" ] && [ "$harness" = "antigravity" ]; then
+    chat=$(window_for_antigravity)
+  fi
+  watch_gen="$(date +%s)-$$-$RANDOM"
+  # Publish offsets and bridge state before owner/harness while still holding bridge.lock (fd 6).
+  echo off > "$BRIDGE/stop"
+  printf '%s\n' "$(file_line_end_offset "$BRIDGE/inbox.jsonl")" > "$BRIDGE/inbox.offset"
+  printf '%s\n' "$(file_line_end_offset "$BRIDGE/control.jsonl")" > "$BRIDGE/control.offset"
+  rm -f "$BRIDGE/state.json" "$BRIDGE/ack"
+  if [ "$harness" = "antigravity" ] && [ -n "$sid" ] && mod_log_has_session "$sid"; then
+    now_ms=$(($(date +%s) * 1000))
+    jq -nc --arg sid "$sid" --argjson at "$now_ms" '{busy:true,stopped:false,sessionId:$sid,at:$at}' > "$BRIDGE/state.json"
+    bridge=connected
+  fi
+  printf '%s\n' "$watch_gen" > "$BRIDGE/watch.gen"
+  printf '%s\n' "$harness" > "$BRIDGE/harness"
   printf '%s' "$sid" > "$BRIDGE/owner"
-  rm -f "$BRIDGE/state.json"
   echo "準備中…" > "$DW_HOME/status.txt"
   rm -f "$DW_HOME/hud-closed-by-user"
   printf '%s' "${owner:-}" > "$DW_HOME/owner.pid"
   printf '%s' "${chat:-}" > "$DW_HOME/chat_window"
+  printf '%s' "$agent_label" > "$DW_HOME/agent_label"
+  printf '%s' "$agent_app" > "$DW_HOME/agent_app"
   launch_hud
-  if [ -n "$sid" ]; then
-    for i in 1 2 3 4 5 6; do
-      grep -q "\"sessionId\":\"$sid\"" "$BRIDGE/state.json" 2>/dev/null && { bridge=connected; break; }
-      sleep 0.5
-    done
-  fi
   # Every walkthrough is recorded; without a name the folder is named after the time it started
   record="$RECORDS/${name:-$(date +%Y-%m-%d-%H%M)}"
   record_init "$record"
   set_record_dir "$record"
+  # Release bridge.lock (fd 6) only after HUD launch and record initialization complete so a concurrent
+  # cmd_end cannot remove ownership or record_dir mid-startup.
+  release_lock 6
+  if [ "$bridge" != connected ] && [ -n "$sid" ]; then
+    if [ "$harness" = "antigravity" ]; then
+      if state_has_session "$sid" || mod_log_has_session "$sid"; then
+        bridge=connected
+      fi
+    else
+      for i in 1 2 3 4 5 6; do
+        state_has_session "$sid" && { bridge=connected; break; }
+        sleep 0.5
+      done
+    fi
+  fi
   echo "state:    $DW_HOME"
   echo "record:   $record (dw record <name> renames it)"
   echo "hud:      $(hud_alive && echo "running (pid $(cat "$DW_HOME/hud.pid"))" || echo "NOT running: see $DW_HOME/hud.log")"
   echo "session:  ${session:-none (agent-desktop session start failed)}"
   echo "owner:    ${owner:-unknown} ${chat:+chat window w-$chat (never send input there)}"
   if [ "$bridge" = connected ]; then echo "bridge:   connected (mirror, message box and ⏹ are live)"
+  elif [ "$harness" = "antigravity" ] && [ -z "$sid" ]; then echo "bridge:   not connected (ANTIGRAVITY_CONVERSATION_ID is unset). The status bar and its settings work without it; the mirror, the message box and stopping mid-command do not"
+  elif [ "$harness" = "antigravity" ]; then echo "bridge:   not loaded in this session: enable desktop-walkthrough in Antigravity Plugins Manager and start a new conversation. The status bar and its settings work without it; the mirror, the message box and stopping mid-command do not"
   elif [ -n "$sid" ] && grep -q "$sid" "$BRIDGE/mod.log" 2>/dev/null; then echo "bridge:   loaded in this session but not answering yet: check $BRIDGE/state.json in a few seconds"
   else echo "bridge:   not loaded in this session: ask the user to run /reload-plugins (or restart the session). The status bar and its settings work without it; the mirror, the message box and stopping mid-command do not"; fi
   if defaults read com.apple.HIToolbox AppleSelectedInputSources 2>/dev/null | grep -q inputmethod; then
@@ -2730,7 +2979,7 @@ cmd_resume() {
   [ -n "$name" ] || die "usage: dw resume <record name> (dw records lists them)"
   dir="$RECORDS/$name"
   [ -f "$dir/journal.md" ] || die "no such record: $dir (dw records lists them)"
-  cmd_start --name "$name" --pages-of "$dir"
+  cmd_start --name "$name" --pages-of "$dir" || return 1
   journal_writable "$dir" && printf '\n## 再開 %s\n\n' "$(date '+%Y-%m-%d %H:%M')" >> "$dir/journal.md"
   journal "⏯ 再開：解説 ${RESTORED_COUNT} 枚をパネルに戻した（次のページは $((RESTORED_LAST + 1))）"
   echo "resumed:  $RESTORED_COUNT page(s) back in the explainer (open or closed as the user left it); the next page is $((RESTORED_LAST + 1))"
@@ -2739,6 +2988,10 @@ cmd_resume() {
 
 cmd_end() {
   local i
+  # Acquire bridge.lock (fd 6) before dismantling the HUD or removing ownership files so a concurrent
+  # cmd_start cannot have its new harness/watch.gen deleted out from under it.
+  mkdir -p "$BRIDGE"
+  hold_lock "$BRIDGE/bridge.lock" 6 || return 1
   journal "■ ウォークスルーを終了"
   rm -f "$DW_HOME/record_dir"
   if hud_alive; then
@@ -2749,17 +3002,21 @@ cmd_end() {
   rm -f "$DW_HOME/ask.json" "$DW_HOME/ask-answer" "$EXPLAIN/note.json" "$EXPLAIN/note-shown.json"
   rm -f "$DW_HOME/activity-action" "$DW_HOME/activity-narration"
   rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/step" \
-    "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/hud-closed-by-user" "$DW_HOME/hud-hidden"
-  # Without an owner the bridge mod goes dormant in every session
-  rm -f "$BRIDGE/owner"
+    "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/hud-closed-by-user" "$DW_HOME/hud-hidden" \
+    "$DW_HOME/agent_label" "$DW_HOME/agent_app"
+  rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness"
+  # End the agent-desktop session before releasing bridge.lock so a concurrent cmd_start cannot write
+  # a new ad_session that this shutdown would immediately terminate.
   end_ad_session
+  release_lock 6
   echo "ended: HUD closed, agent-desktop session ended (terminals from 'dw term open' stay open: dw term close -n NAME)"
 }
 
 # End the walkthrough and close the terminals it opened; a terminal still running a command is left open
 cmd_clear() {
   local d name
-  cmd_end >/dev/null; echo "ended: HUD closed, agent-desktop session ended"
+  cmd_end >/dev/null || return 1
+  echo "ended: HUD closed, agent-desktop session ended"
   for d in "$DW_HOME"/term/*/; do
     [ -d "$d" ] || continue
     name=$(basename "$d")
@@ -3124,6 +3381,16 @@ cmd_doctor() {
   if command -v swiftc >/dev/null 2>&1; then echo "✓ swiftc (the HUD and the Handout renderer can be built)"; else echo "✗ swiftc missing: install Xcode Command Line Tools"; ok=1; fi
   if [ -f "$HANDOUT_DIST/builder.html" ] && [ -f "$HANDOUT_DIST/purify.js" ]; then echo "✓ handout builder (packages/handout/dist)"; else echo "✗ handout builder missing: run pnpm build in the skill folder"; ok=1; fi
   if command -v python3 >/dev/null 2>&1; then echo "✓ python3 (sound effects can be rendered)"; else echo "• python3 missing: the HUD works, without its sound effects"; fi
+  if [ -f "$AGY_BRIDGE_DIST" ] && find_node >/dev/null 2>&1; then
+    echo "✓ antigravity bridge (packages/agy-bridge/dist/bridge.mjs + node)"
+  else
+    echo "• antigravity bridge not ready (needs node + pnpm build; only required for Antigravity)"
+  fi
+  if command -v agy >/dev/null 2>&1; then
+    echo "✓ agy CLI ($(agy --version 2>/dev/null | head -n 1))"
+  else
+    echo "• agy CLI not installed (only required for Antigravity plugin validation)"
+  fi
   doctor_cleared
   return $ok
 }
@@ -3145,6 +3412,7 @@ case "${1:-}" in
   wait-user) shift; DW_ASK_KIND=wait-user DW_ASK_OK="${DW_ASK_OK:-完了しました}" DW_ASK_NO="${DW_ASK_NO:-できない・中断}" \
                DW_ASK_ICON="${DW_ASK_ICON:-🙋}" DW_ASK_WAIT="${DW_ASK_WAIT:-100}" cmd_ask "$@" ;;
   focus-chat) cmd_focus_chat ;;
+  watch-inbox) shift; cmd_watch_inbox "$@" ;;
   ad)       shift; gate; note_owner; ensure_hud; mark_action
             # A key sent through agent-desktop directly is shown like one sent with `dw press`
             if [ "${1:-}" = press ] && [ -n "${2:-}" ] && [[ "$2" != -* ]]; then keycast "$2"; fi

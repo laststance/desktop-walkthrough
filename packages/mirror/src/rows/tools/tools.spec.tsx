@@ -389,3 +389,93 @@ test('draws nothing for a call whose input has not arrived yet', () => {
   // Assert
   expect(text).toBe('')
 })
+
+test('formats Antigravity run_command with command summary', () => {
+  // Value: protects=Mirror shows readable Run(<cmd>) titles for Antigravity shell calls; fails_when=run_command falls back to raw key:value JSON; no_claim=shell output clipping
+  // Arrange
+  const row = tool('agy-run', 'run_command', { CommandLine: 'pnpm test', WaitMsBeforeAsync: 5000 })
+
+  // Act
+  const { text } = draw(row)
+
+  // Assert
+  expect(text).toBe('⏺Run(pnpm test)')
+})
+
+test('formats Antigravity read_file with display path and line range', () => {
+  // Value: protects=Mirror shows concise Read(path · range) for Antigravity read_file calls including EndLine-only ranges; fails_when=Path or line range is omitted or raw object is dumped; no_claim=file content body rendering
+  // Arrange
+  const readRow = tool('agy-read', 'read_file', {
+    Path: '/Users/dev/project/src/app.ts',
+    StartLine: 10,
+    EndLine: 40,
+  })
+  const startOnly = tool('agy-read-start', 'read_file', {
+    Path: '/Users/dev/project/src/app.ts',
+    StartLine: 25,
+  })
+  const endOnly = tool('agy-read-end', 'read_file', {
+    Path: '/Users/dev/project/src/app.ts',
+    EndLine: 40,
+  })
+
+  // Act & Assert
+  expect(draw(readRow).text).toBe('⏺Read(~/project/src/app.ts · L10-40)')
+  expect(draw(startOnly).text).toBe('⏺Read(~/project/src/app.ts · L25+)')
+  expect(draw(endOnly).text).toBe('⏺Read(~/project/src/app.ts · through L40)')
+})
+
+test('formats Antigravity edit_file and write_file with display paths', () => {
+  // Value: protects=Mirror shows Update/Write titles for Antigravity file edits and writes; fails_when=Path is omitted or raw tool names appear; no_claim=diff body rendering
+  // Arrange
+  const editRow = tool('agy-edit', 'edit_file', { Path: '/Users/dev/project/src/app.ts' })
+  const writeRow = tool('agy-write', 'write_file', { Path: '/Users/dev/project/src/new.ts' })
+
+  // Act & Assert
+  expect(draw(editRow).text).toBe('⏺Update(~/project/src/app.ts)')
+  expect(draw(writeRow).text).toBe('⏺Write(~/project/src/new.ts)')
+})
+
+test('formats Antigravity search_web and invoke_subagent titles', () => {
+  // Value: protects=Mirror renders Antigravity web search and subagent calls with clear names; fails_when=titles fall back to generic raw tool names; no_claim=subagent output formatting
+  // Arrange
+  const webRow = tool('agy-web', 'search_web', { query: 'SwiftUI NSPanel' })
+  const subRow = tool('agy-sub', 'invoke_subagent', {
+    Role: 'Codebase Researcher',
+    TypeName: 'research',
+    Prompt: 'Inspect the HUD layout rules',
+  })
+
+  // Act & Assert
+  expect(draw(webRow).text).toBe('⏺Web Search("SwiftUI NSPanel")')
+  expect(draw(subRow).text).toBe('⏺Codebase Researcher(Inspect the HUD layout rules)')
+})
+
+test('formats Antigravity call_mcp_tool as Server - Tool (MCP) with argument summary', () => {
+  // Value: protects=Mirror formats Antigravity call_mcp_tool the same way as Claude MCP calls; fails_when=call_mcp_tool dumps raw ServerName/ToolName/Arguments keys; no_claim=MCP payload truncation UI
+  // Arrange
+  const mcpRow = tool('agy-mcp', 'call_mcp_tool', {
+    ServerName: 'context7',
+    ToolName: 'query-docs',
+    Arguments: { libraryId: '/apple/swift' },
+  })
+
+  // Act
+  const { text } = draw(mcpRow)
+
+  // Assert
+  expect(text).toBe('⏺context7 - query-docs (MCP)(libraryId: "/apple/swift")')
+})
+
+test('draws no row for Antigravity internal UI and question tools', () => {
+  // Value: protects=Antigravity bookkeeping tools (update_focus, update_steps, ask_question) stay hidden in the Mirror like TodoWrite/AskUserQuestion; fails_when=rowless tools clutter the transcript; no_claim=other Antigravity tools
+  // Arrange
+  const focusRow = tool('agy-focus', 'update_focus', { focus: 'Running tests' })
+  const stepsRow = tool('agy-steps', 'update_steps', { steps: [] })
+  const askRow = tool('agy-ask', 'ask_question', { questions: [] })
+
+  // Act & Assert
+  expect(draw(focusRow).text).toBe('')
+  expect(draw(stepsRow).text).toBe('')
+  expect(draw(askRow).text).toBe('')
+})

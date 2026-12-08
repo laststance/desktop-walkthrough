@@ -1,13 +1,14 @@
 # desktop-walkthrough
 
-A personal Claude Code skill and plugin (macOS): the agent operates real apps the way a person would while an on-screen HUD says what it is doing, so you can learn by watching.
+A personal Claude Code and Antigravity (Gemini) dual-harness skill and plugin (macOS): the agent operates real apps the way a person would while an on-screen HUD says what it is doing, so you can learn by watching.
 
 ## Where things are
 
 | Path | What it is |
 | --- | --- |
-| `SKILL.md` | The operating manual the agent follows: what each HUD surface is for, the steps, how to explain, wait and ask, the rules for acting |
-| `.claude-plugin/plugin.json`, `hooks/` | Makes this folder a plugin; `hooks/register.ts` is the session bridge (messages typed in the HUD, stop switch, the state at the end of the bar), `hooks/mirror.ts` what it reports for the mirror (the conversation as rows, the spinner's figures), `hooks/secrets.ts` the masking of secrets before display; `*.test.ts` their tests |
+| `SKILL.md`, `skills/desktop-walkthrough/SKILL.md` | The operating manual both Claude Code and Antigravity follow (symlinked under `skills/` for plugin discovery and kept <= 24,000 bytes for Antigravity): what each HUD surface is for, the steps, how to explain, wait and ask, the rules for acting |
+| `.claude-plugin/plugin.json`, `hooks/` | Claude Code plugin manifest and in-process session bridge (`hooks/register.ts`, `hooks/mirror.ts`, `hooks/secrets.ts`, `*.test.ts`) |
+| `.antigravity-plugin/plugin.json`, `hooks.json`, `scripts/agy-hook`, `packages/agy-bridge` | Antigravity plugin manifest, lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`), fast-path bash wrapper, and committed Node ESM bridge (`packages/agy-bridge/dist/bridge.mjs`) sharing `hooks/secrets.ts` and `@dw/protocol` |
 | `packages/protocol` | The shape of what the bridge, the HUD and the mirror's page say to each other (zod schemas, types, sample data) |
 | `packages/mirror` | The mirror's page: the conversation redrawn the way Claude Code's terminal draws it (React, built into the one file `dist/index.html`, which is committed and which the HUD loads). `gallery.html` shows every row and state from sample data |
 | `packages/handout` | `dw handout`'s contract (input, messages, codes), its builder (secret scan, render checks, images, sanitizing, assembly, verification) and the Handout's controller, built into the committed `dist/` (`builder.html`, `controller.js`, `purify.js`) |
@@ -39,6 +40,7 @@ A personal Claude Code skill and plugin (macOS): the agent operates real apps th
 | `references/developing.md` | How to change the HUD, the bridge or `dw` and try the change on a scratch HUD |
 | `references/pitfalls.md` | Failures seen in real runs and the rules they produced |
 | `references/this-mac.md` | Facts about the one machine this skill runs on: PhpStorm keymap, screen, shell, projects |
+| `references/antigravity.md`, `references/handout.md`, `references/explainer-markup.md` | Antigravity dual-harness setup, hook/Reactive Wakeup architecture, and limitations; full `dw handout` contract details and explainer markup reference |
 
 Runtime state (built HUD, preferences, logs) lives in `~/.local/state/desktop-walkthrough/`, not in this folder, so the folder is plain source and safe to commit. Recorded walkthroughs (pages, journal, handbook) live in `~/.config/desktop-walkthrough/walkthroughs/`, which the dotfiles repository ignores.
 
@@ -52,6 +54,8 @@ ln -s ~/repository/desktop-walkthrough ~/.agents/skills/desktop-walkthrough
 ```
 
 `npx skills add ~/repository/desktop-walkthrough --skill desktop-walkthrough -g -y` (or `npx skills update`) replaces the link with a copy again. After a change to `hooks/` or `.claude-plugin/`, run `/reload-plugins` in Claude Code (or start a new session). `claude plugin list` shows it as `desktop-walkthrough@skills-dir`.
+
+For Antigravity (Gemini), install or link this folder as a plugin (validates with `agy plugin validate .`) and enable it in **Plugins Manager**. `hooks.json` invokes `scripts/agy-hook` -> committed `packages/agy-bridge/dist/bridge.mjs` (requires Node 22+ on PATH; zero `node_modules` needed at runtime). See [`references/antigravity.md`](references/antigravity.md) for Reactive Wakeup (`dw watch-inbox`), Mirror sync via `transcript_full.jsonl`, and differences from Claude Code.
 
 ## The mirror
 
@@ -82,4 +86,4 @@ A surface whose frame you did not have before then starts at its own first place
 
 ## Use
 
-Ask Claude Code to demonstrate something ("このチュートリアルを実演して"), or invoke `/desktop-walkthrough`. Stop the agent with the red button on the bar or Control-Option-Command-Period. Hide the whole HUD and bring it back by pressing right Command and right Option together and letting go (click the shortcut in the settings to record other keys: a key with modifiers, or modifier keys by themselves, one or several). Close the HUD from its settings (the slider icon on the bar), with `scripts/dw end`, or by ending the session.
+Ask Claude Code or Antigravity to demonstrate something ("このチュートリアルを実演して"), or invoke `/desktop-walkthrough`. Stop the agent with the red button on the bar or Control-Option-Command-Period. Hide the whole HUD and bring it back by pressing right Command and right Option together and letting go (click the shortcut in the settings to record other keys: a key with modifiers, or modifier keys by themselves, one or several). Close the HUD from its settings (the slider icon on the bar), with `scripts/dw end`, or by ending the session.
