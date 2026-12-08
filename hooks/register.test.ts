@@ -1265,3 +1265,77 @@ test('a tool that starts during a HUD heartbeat gap is published to bridge/tool-
   expect(publishedAfterRecovery.class).toBe('other')
   expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
 })
+
+// Value: protects=a JSONL record without a trailing newline waits for the newline before being parsed or delivered;
+//   fails_when=readNewLines parses an unterminated JSON object and delivers or executes it early;
+//   no_claim=none beyond protects
+test('a partial JSONL line without a trailing newline waits until the newline arrives', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-partial')
+  await h.clock.advance(600)
+
+  // Act: write complete-looking JSON without trailing newline, tick, then append newline and tick again
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"途中"}')
+  await h.clock.advance(100)
+  const beforeNewline = [...h.appended]
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(beforeNewline).toEqual([])
+  expect(h.appended).toEqual(['The user sent this message from the HUD while you were working:\n途中'])
+})
+
+// Value: protects=an inbox stat error during initial activation still anchors control.jsonl and enables Stop polling immediately;
+//   fails_when=inbox init failure aborts activation before S.wasActive = true and disables Stop;
+//   no_claim=none beyond protects
+test('Stop polling activates immediately even when inbox.jsonl stat fails during initialization', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/control.jsonl`, '')
+  h.writeFile(`${h.bridge}/inbox.jsonl`, '')
+  await h.setRunningTurn($, 'turn-inbox-init-err')
+  h.statBlocker.set(async path => {
+    if (path === `${h.bridge}/inbox.jsonl`) throw new Error('EACCES: inbox unreadable')
+  })
+
+  // Act: activate while inbox.jsonl fails stat, then append Stop
+  await h.clock.advance(600)
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.aborted).toEqual(['turn-inbox-init-err'])
+})
+
+// Value: protects=if ownership changes during the 5th failed delivery of line 1, pollInbox ends the batch instead of delivering buffered line 2 to the displaced session;
+//   fails_when=the 5th-failure branch uses continue after losing ownership and sends line 2;
+//   no_claim=none beyond protects
+test('losing ownership during a fifth retry ends the inbox batch without delivering the next buffered line', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on, { sessionId: 'sess-first' })
+  await h.setRunningTurn($, 'turn-batch-handoff')
+  await h.clock.advance(600)
+  let attempts = 0
+  h.appendBehavior.set(async text => {
+    if (text.includes('line-1')) {
+      attempts += 1
+      if (attempts === 5) {
+        h.writeFile(`${h.bridge}/owner`, 'sess-second\n', Date.now() + 1000)
+      }
+      return 'denied'
+    }
+    return undefined
+  })
+
+  // Act: buffer two lines, fail line-1 five times with ownership changing on attempt 5
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"line-1"}\n{"text":"line-2"}\n')
+  for (let i = 0; i < 5; i += 1) {
+    await h.clock.advance(100)
+  }
+
+  // Assert: line-2 must NOT be delivered to displaced sess-first
+  expect(attempts).toBe(5)
+  expect(h.appended).toEqual([])
+})

@@ -71,6 +71,8 @@ const S = {
   inboxOffset: -1,
   controlOffset: -1,
   anchoredOwnerKey: undefined as string | undefined,
+  controlAnchoredKey: undefined as string | undefined,
+  inboxAnchoredKey: undefined as string | undefined,
   inboxFailedOffset: -1,
   inboxFailures: 0,
   runningTurn: undefined as string | undefined,
@@ -81,6 +83,8 @@ const S = {
   controlPolling: false,
   inboxPolling: false,
   stopSeq: 0,
+  toolSyncChain: Promise.resolve(),
+  errorWriteChain: Promise.resolve(),
 }
 
 /** Reset in-memory session state on session start or reload. */
@@ -91,6 +95,8 @@ function resetSessionState() {
   S.inboxOffset = -1
   S.controlOffset = -1
   S.anchoredOwnerKey = undefined
+  S.controlAnchoredKey = undefined
+  S.inboxAnchoredKey = undefined
   S.inboxFailedOffset = -1
   S.inboxFailures = 0
   S.runningTurn = undefined
@@ -101,6 +107,8 @@ function resetSessionState() {
   S.controlPolling = false
   S.inboxPolling = false
   S.stopSeq = 0
+  S.toolSyncChain = Promise.resolve()
+  S.errorWriteChain = Promise.resolve()
 }
 
 /**
@@ -199,15 +207,22 @@ async function shouldWait($: EngineInterface): Promise<boolean> {
 }
 
 /** Append one diagnostic line to `bridge/errors.txt` without discarding earlier lines. */
-async function appendError($: EngineInterface, errorPath: string, message: string) {
-  let existing = ''
-  try {
-    existing = String(await $.fs.read(errorPath))
-  } catch {
-    existing = ''
+function appendError($: EngineInterface, errorPath: string, message: string): Promise<void> {
+  const run = async () => {
+    let existing = ''
+    try {
+      existing = String(await $.fs.read(errorPath))
+    } catch (err: unknown) {
+      // Do not overwrite existing diagnostics if reading failed for any reason other than missing file
+      if (!(await isConfirmedMissing($, errorPath, err))) return
+      existing = ''
+    }
+    const prefix = existing === '' || existing.endsWith('\n') ? existing : `${existing}\n`
+    await $.fs.write(errorPath, `${prefix}${new Date().toISOString()} ${message}\n`).catch(() => undefined)
   }
-  const prefix = existing === '' || existing.endsWith('\n') ? existing : `${existing}\n`
-  await $.fs.write(errorPath, `${prefix}${new Date().toISOString()} ${message}\n`).catch(() => undefined)
+  const next = S.errorWriteChain.then(run, run)
+  S.errorWriteChain = next
+  return next
 }
 
 /** End the main loop's running turn, the id taken from memory or from the state file. */
@@ -255,17 +270,27 @@ async function writeState($: EngineInterface) {
   await $.fs.write((await paths($)).state, JSON.stringify(state))
 }
 
-/** Rewrite or remove `bridge/tool-running` to match the currently executing tool calls. */
-async function syncToolRunning($: EngineInterface, p: Paths) {
-  const latest = S.runningTools[S.runningTools.length - 1]
-  if (!latest) {
-    await $.fs.remove(p.toolRunning).catch(() => undefined)
-    return
+/** Serialize updates to `bridge/tool-running` so an older stalled write cannot recreate a removed marker. */
+function syncToolRunning($: EngineInterface, p: Paths, expectedOwnerKey?: string): Promise<void> {
+  const run = async () => {
+    const owned =
+      expectedOwnerKey !== undefined ? await isSameActiveOwner($, p, expectedOwnerKey) : await isActive($)
+    if (!owned) return
+    const latest = S.runningTools[S.runningTools.length - 1]
+    if (!latest) {
+      await $.fs.remove(p.toolRunning).catch(() => undefined)
+      return
+    }
+    await $.fs
+      .write(
+        p.toolRunning,
+        JSON.stringify({ count: S.runningTools.length, class: latest.toolClass, startedAt: latest.startedAt }),
+      )
+      .catch(() => undefined)
   }
-  await $.fs.write(
-    p.toolRunning,
-    JSON.stringify({ count: S.runningTools.length, class: latest.toolClass, startedAt: latest.startedAt }),
-  )
+  const next = S.toolSyncChain.then(run, run)
+  S.toolSyncChain = next
+  return next
 }
 
 /** Tools that only look: a line about them tells the person nothing about what is happening on screen. */
@@ -441,7 +466,8 @@ async function readNewLines($: EngineInterface, path: string, offset: number): P
     cursor = endOffset
     pos = rawEnd
     let parsed: Record<string, unknown> | undefined
-    if (trimmed !== '') {
+    // Wait for the terminating newline before parsing so a half-written JSONL record is never acted on early
+    if (complete && trimmed !== '') {
       try {
         const value: unknown = JSON.parse(trimmed)
         if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
@@ -535,13 +561,16 @@ async function liftStopIfSuperseded(
   }
   if (S.stopSeq !== boundary.stopSeq) return
   const stillOwned = requireLiveHud ? await isSameActiveOwner($, p, ownerKey) : await isSameOwner($, p, ownerKey)
-  if (!stillOwned) return
+  // Re-check stopSeq after the ownership await so a Stop processed during that await is never cleared
+  if (!stillOwned || S.stopSeq !== boundary.stopSeq) return
   await $.fs.write(p.stop, 'off').catch(() => undefined)
   await writeState($).catch(() => undefined)
 }
 
 /** Apply ⏹ stop / resume requests independently of inbox IO and pending prompt submissions. */
 async function pollControl($: EngineInterface) {
+  const ownerKey = S.controlAnchoredKey
+  if (ownerKey === undefined || ownerKey !== S.anchoredOwnerKey) return
   const p = await paths($)
   let control: ReadLinesResult
   try {
@@ -549,18 +578,23 @@ async function pollControl($: EngineInterface) {
   } catch {
     return
   }
+  if (S.controlAnchoredKey !== ownerKey) return
   if (control.lines.length === 0) {
     S.controlOffset = control.offset
     return
   }
-  if (!(await isActive($))) {
+  if (!(await isSameActiveOwner($, p, ownerKey))) {
     S.wasActive = false
-    if (!(await isOwner($))) S.anchoredOwnerKey = undefined
+    if (!(await isOwner($))) {
+      S.anchoredOwnerKey = undefined
+      S.controlAnchoredKey = undefined
+      S.inboxAnchoredKey = undefined
+    }
     return
   }
-  const ownerKey = S.anchoredOwnerKey ?? (await ownerGenerationKey($, p.owner))
 
   for (const item of control.lines) {
+    if (S.controlAnchoredKey !== ownerKey) return
     if (!item.parsed) {
       if (item.complete) S.controlOffset = item.endOffset
       else break
@@ -573,8 +607,8 @@ async function pollControl($: EngineInterface) {
       S.runningTools = []
       // Immediate stop: abort the running turn BEFORE best-effort disk/feed updates so a feed write error cannot block Stop
       await abortRunningTurn($)
+      await syncToolRunning($, p, ownerKey)
       if (await isSameActiveOwner($, p, ownerKey)) {
-        await $.fs.remove(p.toolRunning).catch(() => undefined)
         await pushFeed($, [{ role: 'hud', text: '⏹ 停止ボタンが押されました（処理を中断）', ts: Date.now() }]).catch(() => undefined)
       }
     }
@@ -587,6 +621,8 @@ async function pollControl($: EngineInterface) {
 
 /** Deliver messages typed in the HUD sequentially; runs independently of Stop control polling. */
 async function pollInbox($: EngineInterface) {
+  const ownerKey = S.inboxAnchoredKey
+  if (ownerKey === undefined || ownerKey !== S.anchoredOwnerKey) return
   const p = await paths($)
   let inbox: ReadLinesResult
   try {
@@ -594,6 +630,7 @@ async function pollInbox($: EngineInterface) {
   } catch {
     return
   }
+  if (S.inboxAnchoredKey !== ownerKey) return
   if (inbox.lines.length === 0) {
     S.inboxOffset = inbox.offset
     if (inbox.reset) {
@@ -602,15 +639,19 @@ async function pollInbox($: EngineInterface) {
     }
     return
   }
-  // Re-verify active ownership before delivering or mutating shared files
-  if (!(await isActive($))) {
+  // Re-verify active ownership under the exact generation that read inbox.jsonl
+  if (!(await isSameActiveOwner($, p, ownerKey))) {
     S.wasActive = false
-    if (!(await isOwner($))) S.anchoredOwnerKey = undefined
+    if (!(await isOwner($))) {
+      S.anchoredOwnerKey = undefined
+      S.controlAnchoredKey = undefined
+      S.inboxAnchoredKey = undefined
+    }
     return
   }
-  const ownerKey = S.anchoredOwnerKey ?? (await ownerGenerationKey($, p.owner))
 
   for (const item of inbox.lines) {
+    if (S.inboxAnchoredKey !== ownerKey) return
     if (!item.parsed) {
       if (item.complete) {
         S.inboxOffset = item.endOffset
@@ -649,6 +690,8 @@ async function pollInbox($: EngineInterface) {
         submittedViaPrompt = true
       }
     } catch (err: unknown) {
+      // Do not touch retry/cursor state if ownership moved to a newer generation while delivery was pending
+      if (S.inboxAnchoredKey !== ownerKey) return
       if (S.inboxFailedOffset === item.startOffset) {
         S.inboxFailures += 1
       } else {
@@ -660,23 +703,35 @@ async function pollInbox($: EngineInterface) {
         S.inboxOffset = item.endOffset
         S.inboxFailedOffset = -1
         S.inboxFailures = 0
-        if (await isSameActiveOwner($, p, ownerKey)) {
-          await appendError($, p.errors, `inbox delivery failed after ${MAX_INBOX_RETRIES} attempts: ${String(err)}`)
-          await pushFeed($, [{ role: 'hud', text: '✉️ メッセージを渡せませんでした', ts: Date.now() }]).catch(() => undefined)
+        if (!(await isSameActiveOwner($, p, ownerKey))) {
+          S.wasActive = false
+          if (!(await isOwner($))) {
+            S.anchoredOwnerKey = undefined
+            S.controlAnchoredKey = undefined
+            S.inboxAnchoredKey = undefined
+          }
+          return
         }
+        await appendError($, p.errors, `inbox delivery failed after ${MAX_INBOX_RETRIES} attempts: ${String(err)}`)
+        await pushFeed($, [{ role: 'hud', text: '✉️ メッセージを渡せませんでした', ts: Date.now() }]).catch(() => undefined)
         continue
       }
       // Keep S.inboxOffset before this line and retry on the next fast-timer tick
       break
     }
-    // Commit cursor immediately after the session accepted the message so auxiliary errors or handoff never trigger a duplicate retry
+    // Only commit cursor for the same owner generation (never overwrite a newer generation's EOF anchor)
+    if (S.inboxAnchoredKey !== ownerKey) return
     S.inboxOffset = item.endOffset
     S.inboxFailedOffset = -1
     S.inboxFailures = 0
     // Discard shared-file completion effects if another session took ownership while delivery was pending
     if (!(await isSameActiveOwner($, p, ownerKey))) {
       S.wasActive = false
-      if (!(await isOwner($))) S.anchoredOwnerKey = undefined
+      if (!(await isOwner($))) {
+        S.anchoredOwnerKey = undefined
+        S.controlAnchoredKey = undefined
+        S.inboxAnchoredKey = undefined
+      }
       return
     }
     if (submittedViaPrompt) {
@@ -706,7 +761,7 @@ export const register: Register = on => {
     // control polling runs independently of inbox IO/prompt submissions so Stop always aborts immediately.
     $.clock.every(100, () => {
       if (!S.wasActive) return
-      if (!S.controlPolling) {
+      if (!S.controlPolling && S.controlAnchoredKey !== undefined && S.controlAnchoredKey === S.anchoredOwnerKey) {
         S.controlPolling = true
         void pollControl($)
           .catch(() => undefined)
@@ -714,7 +769,7 @@ export const register: Register = on => {
             S.controlPolling = false
           })
       }
-      if (!S.inboxPolling) {
+      if (!S.inboxPolling && S.inboxAnchoredKey !== undefined && S.inboxAnchoredKey === S.anchoredOwnerKey) {
         S.inboxPolling = true
         void pollInbox($)
           .catch(() => undefined)
@@ -741,28 +796,47 @@ export const register: Register = on => {
         if (!ownerMatch) {
           S.wasActive = false
           S.anchoredOwnerKey = undefined
+          S.controlAnchoredKey = undefined
+          S.inboxAnchoredKey = undefined
           return
         }
         if (!(await isHudAlive($))) {
-          // Keep anchoredOwnerKey so a brief heartbeat hiccup preserves unread offsets on recovery
+          // Keep anchoredOwnerKey/controlAnchoredKey/inboxAnchoredKey so a brief heartbeat hiccup preserves unread offsets
           S.wasActive = false
           return
         }
         const p = await paths($)
         const taking = !S.wasActive
-        if (taking) {
-          // Publish currently executing root tools (or remove any leftover marker from a prior session)
-          await syncToolRunning($, p).catch(() => undefined)
-          const ownerKey = await ownerGenerationKey($, p.owner)
-          // Re-anchor HUD cursors at EOF only on initial activation, takeover, or a fresh `dw start`
-          // generation; preserve unread offsets when the same owner recovers from a heartbeat hiccup.
-          if (S.anchoredOwnerKey !== ownerKey) {
+        const ownerKey = await ownerGenerationKey($, p.owner)
+        if (S.anchoredOwnerKey !== ownerKey) {
+          S.anchoredOwnerKey = ownerKey
+          S.controlAnchoredKey = undefined
+          S.inboxAnchoredKey = undefined
+          S.inboxFailedOffset = -1
+          S.inboxFailures = 0
+        }
+        // Anchor control.jsonl and inbox.jsonl independently so an inbox stat failure never disables Stop polling
+        if (S.controlAnchoredKey !== ownerKey) {
+          try {
             S.controlOffset = (await readNewLines($, p.control, -1)).offset
+            S.controlAnchoredKey = ownerKey
+          } catch {
+            // Retry on the next 600 ms tick
+          }
+        }
+        if (S.inboxAnchoredKey !== ownerKey) {
+          try {
             S.inboxOffset = (await readNewLines($, p.inbox, -1)).offset
             S.inboxFailedOffset = -1
             S.inboxFailures = 0
-            S.anchoredOwnerKey = ownerKey
+            S.inboxAnchoredKey = ownerKey
+          } catch {
+            // Keep inbox polling disabled until inbox.jsonl anchors on a later 600 ms tick
           }
+        }
+        if (taking) {
+          // Publish currently executing root tools (or remove any leftover marker from a prior session)
+          await syncToolRunning($, p, ownerKey)
         }
         S.wasActive = true
         // `dw start` deletes the state file and waits for the owning session to write it back
@@ -801,7 +875,7 @@ export const register: Register = on => {
       S.runningTools = []
       noteTurnComplete()
       if (await isActive($)) {
-        await $.fs.remove((await paths($)).toolRunning).catch(() => undefined)
+        await syncToolRunning($, await paths($))
         await writeState($)
         await syncFeed($).catch(() => undefined)
       }
