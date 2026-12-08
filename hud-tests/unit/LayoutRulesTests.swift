@@ -1,0 +1,338 @@
+// Unit tests of hud/LayoutRules.swift (issue 14): the height of the menu bar's strip (U107 to U110),
+// the Status bar's frame in Default Layout (U111 to U113), a surface moved out from under the bar's
+// strip (U114 to U118), the area left to the other surfaces (U119 and U120), the height of the bar's
+// controls (U121 to U124), when the bar is in the layout and the `top` dw reads (U125 and U126), and
+// how long the surfaces take to move (U127).
+// Each test is named by what the user sees and compares with hard-coded values.
+import Foundation
+
+/// A 1728 × 1117 display with a 32 pt notch and its 38 pt menu bar shown.
+private let notchScreen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+private let notchVisible = CGRect(x: 0, y: 0, width: 1728, height: 1079)
+/// The Status bar in Default Layout on a display without a notch and a 24 pt menu bar, 1117 pt high.
+private let layoutBar = CGRect(x: 0, y: 1069, width: 1728, height: 24)
+
+/// U107 to U110: how high the menu bar's strip is.
+func menuBarHeightTests(_ report: TestReport) {
+    // Value: protects=issue 14, criterion 3: on a display whose menu bar is 38 pt high the strip is 38 pt, so the
+    //   bar sits under it and not over its lower part;
+    //   fails_when=the rule takes the notch's 32 pt or the status bar's 24 pt in place of the visible frame's gap;
+    //   why_new=nothing measured the menu bar before;
+    //   seam=none, a pure function;
+    //   no_claim=that NSScreen reports these numbers on a Mac with a notch (no such display in the VM; references/this-mac.md)
+    report.test("U107", "a menu bar shown 38 pt high above a notch counts as 38 pt") { expect in
+        // Arrange: the visible frame ends 38 pt under the screen's top; the notch is 32 pt, the status bar 24
+        // Act
+        let height = LayoutRule.menuBarHeight(frame: notchScreen, visible: notchVisible, safeTop: 32, statusThickness: 24)
+        // Assert
+        expect.equal(height, 38, "the menu bar's strip")
+    }
+
+    // Value: protects=issue 14, criterion 3: a menu bar that hides itself still has the strip it comes down into, so
+    //   Default Layout does not put the bar at the screen's very top, under the menu bar when it shows;
+    //   fails_when=the rule takes the visible frame's gap alone, which is 0 while the menu bar hides;
+    //   why_new=nothing measured the menu bar before;
+    //   seam=none, a pure function;
+    //   no_claim=what NSStatusBar.system.thickness says on each macOS version
+    report.test("U108", "a hidden menu bar on a display without a notch counts as the status bar's thickness") { expect in
+        // Arrange: no gap, no notch, a status bar 24 pt thick
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        // Act
+        let height = LayoutRule.menuBarHeight(frame: screen, visible: screen, safeTop: 0, statusThickness: 24)
+        // Assert
+        expect.equal(height, 24, "the menu bar's strip")
+    }
+
+    // Value: protects=issue 14, criterion 3: on a display with a notch a hidden menu bar counts as high as the notch,
+    //   so the bar never lies beside the camera housing;
+    //   fails_when=the notch's height is left out of the rule;
+    //   why_new=nothing measured the menu bar before;
+    //   seam=none, a pure function;
+    //   no_claim=that NSScreen.safeAreaInsets.top is the notch's height (the HUD's notchRect reads it the same way)
+    report.test("U109", "a hidden menu bar on a display with a 32 pt notch counts as 32 pt") { expect in
+        // Arrange: no gap, a notch of 32 pt, a status bar 24 pt thick
+        // Act
+        let height = LayoutRule.menuBarHeight(frame: notchScreen, visible: notchScreen, safeTop: 32, statusThickness: 24)
+        // Assert
+        expect.equal(height, 32, "the menu bar's strip")
+    }
+
+    // Value: protects=on a display without a notch the shown menu bar's own height counts when it is more than the
+    //   status bar's thickness;
+    //   fails_when=the rule takes the smallest of the three, or the status bar's thickness alone;
+    //   why_new=U107 has a gap larger than the other two because of a notch; this one has no notch;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U110", "a menu bar shown 24 pt high on a display without a notch counts as 24 pt, more than a 22 pt status bar") { expect in
+        // Arrange
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 876)
+        // Act
+        let height = LayoutRule.menuBarHeight(frame: screen, visible: visible, safeTop: 0, statusThickness: 22)
+        // Assert
+        expect.equal(height, 24, "the menu bar's strip")
+    }
+}
+
+/// U111 to U113: where the Status bar goes in Default Layout.
+func defaultBarFrameTests(_ report: TestReport) {
+    // Value: protects=issue 14, criterion 2: on a screen with a 38 pt menu bar the bar is 38 pt high, directly under
+    //   the menu bar, across the whole screen;
+    //   fails_when=the bar keeps its own height (60), is not full width, or its top edge is not the menu bar's lower edge;
+    //   why_new=the bar's first place was the bottom centre;
+    //   seam=none, a pure function;
+    //   no_claim=the frame the HUD's panel takes (hud-acting-check W35)
+    report.test("U111", "with a 38 pt menu bar the Status bar is 38 pt high, directly under it, across the screen") { expect in
+        // Arrange: the notch display
+        // Act
+        let frame = LayoutRule.defaultBarFrame(frame: notchScreen, visible: notchVisible, safeTop: 32, statusThickness: 24)
+        // Assert
+        expect.equal(frame, CGRect(x: 0, y: 1041, width: 1728, height: 38), "the bar's frame")
+    }
+
+    // Value: protects=issue 14, criterion 3: under a menu bar of 20 pt the bar keeps 24 pt, the least a control can
+    //   be used in, and its top edge stays at the menu bar's lower edge;
+    //   fails_when=the floor of 24 is lost, or the bar is grown upward over the menu bar;
+    //   why_new=nothing placed the bar by the menu bar before;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U112", "under a 20 pt menu bar the Status bar is 24 pt high, its top edge at the menu bar's lower edge") { expect in
+        // Arrange
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 880)
+        // Act
+        let frame = LayoutRule.defaultBarFrame(frame: screen, visible: visible, safeTop: 0, statusThickness: 20)
+        // Assert
+        expect.equal(frame, CGRect(x: 0, y: 856, width: 1440, height: 24), "the bar's frame")
+    }
+
+    // Value: protects=issue 14, criterion 3: under a menu bar of 50 pt the bar is at most 44 pt high, and on a
+    //   screen right of the primary one it starts at that screen's left edge;
+    //   fails_when=the ceiling of 44 is lost, or the bar starts at x 0 whatever the screen;
+    //   why_new=nothing placed the bar by the menu bar before;
+    //   seam=none, a pure function;
+    //   no_claim=a screen arrangement read from NSScreen
+    report.test("U113", "under a 50 pt menu bar of a second screen the Status bar is 44 pt high and spans that screen") { expect in
+        // Arrange: a 1920 × 1080 screen to the right of a 1728 pt wide one
+        let screen = CGRect(x: 1728, y: 0, width: 1920, height: 1080)
+        let visible = CGRect(x: 1728, y: 0, width: 1920, height: 1030)
+        // Act
+        let frame = LayoutRule.defaultBarFrame(frame: screen, visible: visible, safeTop: 0, statusThickness: 24)
+        // Assert
+        expect.equal(frame, CGRect(x: 1728, y: 986, width: 1920, height: 44), "the bar's frame")
+    }
+}
+
+/// U114 to U118: a surface moved out from under the Status bar's strip.
+func clearedTests(_ report: TestReport) {
+    // Value: protects=issue 14, criterion 4: a surface the strip does not touch stays where it is (the HUD then
+    //   rewrites none of its saved frame);
+    //   fails_when=every surface is moved under the bar, or lowered by the bar's height;
+    //   why_new=nothing moved a surface for the bar before;
+    //   seam=none, a pure function;
+    //   no_claim=that the HUD leaves mirror-frame untouched (hud-acting-check W41)
+    report.test("U114", "a surface the Status bar's strip does not touch stays where it is") { expect in
+        // Arrange: a Mirror in the lower half of the screen
+        let mirror = CGRect(x: 864, y: 40, width: 864, height: 500)
+        // Act
+        let frame = LayoutRule.cleared(mirror, of: layoutBar, minHeight: 220)
+        // Assert
+        expect.equal(frame, CGRect(x: 864, y: 40, width: 864, height: 500), "the Mirror's frame")
+    }
+
+    // Value: protects=issue 14, criterion 4 and criterion 6: an Explainer whose top lies under the strip keeps its
+    //   lower edge and loses the part under the bar;
+    //   fails_when=the whole frame is moved down (its lower edge leaves the screen) or the top is left under the bar;
+    //   why_new=nothing moved a surface for the bar before;
+    //   seam=none, a pure function;
+    //   no_claim=the frame the HUD's panel takes and keeps in explain-frame (hud-acting-check W41)
+    report.test("U115", "an Explainer whose top lies under the strip keeps its lower edge and ends at the bar's lower edge") { expect in
+        // Arrange: the Explainer as high as the visible frame under a 24 pt menu bar
+        let explainer = CGRect(x: 1002, y: 0, width: 726, height: 1093)
+        // Act
+        let frame = LayoutRule.cleared(explainer, of: layoutBar, minHeight: 240)
+        // Assert
+        expect.equal(frame, CGRect(x: 1002, y: 0, width: 726, height: 1069), "the Explainer's frame")
+    }
+
+    // Value: protects=issue 14, criterion 4: a surface that would be left under its least height keeps that height,
+    //   its top edge at the bar's lower edge;
+    //   fails_when=the surface is shrunk below its least height, or left under the bar;
+    //   why_new=nothing moved a surface for the bar before;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U116", "a Mirror left with less than 220 pt keeps 220 pt and hangs from the bar's lower edge") { expect in
+        // Arrange: a Mirror 230 pt high whose top is the menu bar's lower edge: 206 pt of it lie under the bar
+        let mirror = CGRect(x: 864, y: 863, width: 864, height: 230)
+        // Act
+        let frame = LayoutRule.cleared(mirror, of: layoutBar, minHeight: 220)
+        // Assert
+        expect.equal(frame, CGRect(x: 864, y: 849, width: 864, height: 220), "the Mirror's frame")
+    }
+
+    // Value: protects=issue 14, criterion 4: clearing the bar wins over staying on screen;
+    //   fails_when=the frame is pushed back onto the screen, over the bar again;
+    //   why_new=nothing moved a surface for the bar before;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U117", "a Prompt card as high as the strip goes under the bar, though its lower edge then passes the screen's") { expect in
+        // Arrange: a screen 60 pt high whose bar lies at 20 to 44, and a card 58 pt high over it
+        let bar = CGRect(x: 0, y: 20, width: 800, height: 24)
+        let card = CGRect(x: 100, y: 2, width: 420, height: 58)
+        // Act
+        let frame = LayoutRule.cleared(card, of: bar, minHeight: 58)
+        // Assert
+        expect.equal(frame, CGRect(x: 100, y: -38, width: 420, height: 58), "the card's frame")
+        expect.isTrue(frame.minY < 0, found: "lower edge at \(frame.minY)", expected: "under the screen's lower edge at 0")
+    }
+
+    // Value: protects=a Status bar left low on the screen (dragged there, or the fixture of the on-screen checks)
+    //   does not push the Explainer's default frame under it: the rule clears a top edge, not a bottom one;
+    //   fails_when=every intersecting surface has its top lowered to the bar's lower edge, which put an Explainer
+    //   reset under a bar at the bottom of the screen, almost all of it off screen;
+    //   why_new=the rule as first written cleared any frame the bar crossed;
+    //   seam=none, a pure function;
+    //   no_claim=a bar dragged across a surface's middle (the halves decide)
+    report.test("U118", "a Status bar across a surface's lower half leaves the surface where it is") { expect in
+        // Arrange: the bar of the on-screen checks, low on the screen, across the Explainer's default frame
+        let bar = CGRect(x: 20, y: 120, width: 1000, height: 60)
+        let explainer = CGRect(x: 1002, y: 0, width: 726, height: 1093)
+        // Act
+        let frame = LayoutRule.cleared(explainer, of: bar, minHeight: 240)
+        // Assert
+        expect.equal(frame, CGRect(x: 1002, y: 0, width: 726, height: 1093), "the Explainer's frame")
+    }
+}
+
+/// U119 and U120: the area left to the other surfaces.
+func usableFrameTests(_ report: TestReport) {
+    // Value: protects=issue 14: in Default Layout every other surface (a Code preview's header first) is placed and
+    //   clamped under the bar's lower edge;
+    //   fails_when=the visible frame is handed on whole, and a preview's header lies under the bar;
+    //   why_new=surfaces were placed in the visible frame;
+    //   seam=none, a pure function;
+    //   no_claim=that every placing in the HUD goes through it (scripts/check reads that) or what a preview does
+    //   (hud-preview-check W43)
+    report.test("U119", "with the Status bar in its layout the other surfaces' area ends at the bar's lower edge") { expect in
+        // Arrange: a visible frame with a Dock of 70 pt and a menu bar of 24
+        let visible = CGRect(x: 0, y: 70, width: 1728, height: 1023)
+        // Act
+        let area = LayoutRule.usable(visible: visible, bar: layoutBar, inLayout: true)
+        // Assert
+        expect.equal(area, CGRect(x: 0, y: 70, width: 1728, height: 999), "the usable frame")
+    }
+
+    // Value: protects=a bar dragged out of its layout covers what it covers, as before: the other surfaces keep the
+    //   whole visible frame;
+    //   fails_when=the area is cut at a bar that is anywhere on the screen;
+    //   why_new=surfaces were placed in the visible frame;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U120", "with the Status bar out of its layout the other surfaces keep the whole visible frame") { expect in
+        // Arrange: the bar dragged 100 pt down
+        let visible = CGRect(x: 0, y: 70, width: 1728, height: 1023)
+        let dragged = CGRect(x: 0, y: 969, width: 1728, height: 24)
+        // Act
+        let area = LayoutRule.usable(visible: visible, bar: dragged, inLayout: false)
+        // Assert
+        expect.equal(area, CGRect(x: 0, y: 70, width: 1728, height: 1023), "the usable frame")
+    }
+}
+
+/// U121 to U124: how high the Status bar's controls are.
+func barControlHeightTests(_ report: TestReport) {
+    // Value: protects=issue 14, criterion 8: on the thinnest bar the handles allow every control is 20 pt high,
+    //   2 pt under the bar's height;
+    //   fails_when=the controls shrink to 14 pt (18 for those with text), or grow past the bar's edges;
+    //   why_new=the heights were worked out inside HUD.layoutBarForHeight, out of the unit build;
+    //   seam=none, a pure function;
+    //   no_claim=the frames AppKit gives the buttons (hud-acting-check W21 and W38)
+    report.test("U121", "on a bar of 22 pt the controls are 20 pt high") { expect in
+        // Arrange and act
+        let height = barControlHeight(22)
+        // Assert
+        expect.equal(height, 20, "control height")
+    }
+
+    // Value: protects=issue 14, criterion 8: on a bar of 24 pt, Default Layout's least, every control is 20 pt high;
+    //   fails_when=a control is under 20 pt there;
+    //   why_new=the heights were worked out inside HUD.layoutBarForHeight;
+    //   seam=none, a pure function;
+    //   no_claim=the frames AppKit gives the buttons (hud-acting-check W38)
+    report.test("U122", "on a bar of 24 pt the controls are 20 pt high") { expect in
+        // Arrange and act
+        let height = barControlHeight(24)
+        // Assert
+        expect.equal(height, 20, "control height")
+    }
+
+    // Value: protects=issue 14, criterion 8: on a bar as high as a 38 pt menu bar the controls are 30 pt high;
+    //   fails_when=the margin of 8 pt changes, or the controls keep 36 pt and touch the bar's edges;
+    //   why_new=the heights were worked out inside HUD.layoutBarForHeight;
+    //   seam=none, a pure function;
+    //   no_claim=the frames AppKit gives the buttons (hud-acting-check W38)
+    report.test("U123", "on a bar of 38 pt the controls are 30 pt high") { expect in
+        // Arrange and act
+        let height = barControlHeight(38)
+        // Assert
+        expect.equal(height, 30, "control height")
+    }
+
+    // Value: protects=a bar of the old default height keeps its 36 pt controls: the trailing end looks as before;
+    //   fails_when=the ceiling of 36 is lost and the controls grow with a tall bar;
+    //   why_new=the heights were worked out inside HUD.layoutBarForHeight;
+    //   seam=none, a pure function;
+    //   no_claim=none beyond protects
+    report.test("U124", "on a bar of 60 pt the controls are 36 pt high, as before") { expect in
+        // Arrange and act
+        let height = barControlHeight(60)
+        // Assert
+        expect.equal(height, 36, "control height")
+    }
+}
+
+/// U125 to U127: when the bar is in the layout, the `top` dw reads, and how long the surfaces move.
+func layoutStateTests(_ report: TestReport) {
+    // Value: protects=issue 14: the bar counts as in Default Layout within 0.5 pt of each of its four numbers, which
+    //   is the test the Layout row's title and checkmark, `top` in layout.json and the usable frame share;
+    //   fails_when=a frame the window server rounded counts as out of the layout, or a bar dragged 1 pt as in it;
+    //   why_new=nothing compared the bar with a layout before;
+    //   seam=none, a pure function;
+    //   no_claim=that the three readers call it (hud-acting-check W34 and W37 read two of them)
+    report.test("U125", "a bar within 0.5 pt of the layout's frame is in the layout, one 0.6 pt away is not") { expect in
+        // Arrange
+        let near = CGRect(x: 0.5, y: 1068.5, width: 1728, height: 24.5)
+        let off = CGRect(x: 0, y: 1068.4, width: 1728, height: 24)
+        // Act
+        let inLayout = [LayoutRule.isIn(near, layout: layoutBar), LayoutRule.isIn(off, layout: layoutBar)]
+        // Assert
+        expect.equal(inLayout, [true, false], "in the layout: within 0.5 pt, 0.6 pt off")
+    }
+
+    // Value: protects=issue 14: `top` is the bar's lower edge under the screen's top, rounded up, so a window dw
+    //   starts there never reaches under the bar;
+    //   fails_when=it is rounded down or measured from the bar's top edge;
+    //   why_new=dw put windows at a fixed 33 pt;
+    //   seam=none, a pure function;
+    //   no_claim=what dw does with it (scripts/dw-check)
+    report.test("U126", "dw's top is the bar's lower edge under the screen's top, rounded up") { expect in
+        // Arrange: a screen 1117 pt high and a bar whose lower edge is 47.6 pt under its top
+        let bar = CGRect(x: 0, y: 1069.4, width: 1728, height: 24)
+        // Act
+        let top = LayoutRule.top(screen: notchScreen, bar: bar)
+        // Assert
+        expect.equal(top, 48, "top")
+    }
+
+    // Value: protects=issue 14: a chosen layout moves the surfaces in 0.25 s, and at once with Reduce motion;
+    //   fails_when=Reduce motion is ignored, or the move is instant for everyone;
+    //   why_new=nothing moved the surfaces on its own before;
+    //   seam=none, a pure function;
+    //   no_claim=the frames the window takes on the way (hud-acting-check W36, in the form this Mac's setting selects)
+    report.test("U127", "a chosen layout moves the surfaces in 0.25 s, at once with Reduce motion") { expect in
+        // Arrange and act
+        let durations = [LayoutRule.moveDuration(reduceMotion: false), LayoutRule.moveDuration(reduceMotion: true)]
+        // Assert
+        expect.equal(durations, [0.25, 0], "seconds without and with Reduce motion")
+    }
+}

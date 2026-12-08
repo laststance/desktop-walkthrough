@@ -66,10 +66,23 @@ final class EdgeResizeHandle: HoverCursorView {
     private var startFrame = NSRect.zero
     private lazy var resizeCursor = frameResizeCursor(for: edges)
     override var hoverCursor: NSCursor { resizeCursor }
+    /// Views the handle leaves the pointer to where it lies over them, nil for none.
+    ///
+    /// Why it exists: the Status bar's height handles lie along its edges, over the edges of its
+    /// buttons on a thin bar, and a press there resized the bar instead of pressing the button. Set
+    /// by {@link HUD.buildStatusBar} to the bar's buttons that show; the panels' handles leave it nil.
+    var yieldsTo: (() -> [NSView])?
     init(_ edges: Edges) { self.edges = edges; super.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError("not used") }
     /// The first click must start the drag: the panel is never the key window.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// Nothing over a view it yields to: the view under the handle takes the press.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        // `point` is in the superview's coordinates, where the buttons' frames are too
+        if let superview, let views = yieldsTo?(), views.contains(where: { $0.convert($0.bounds, to: superview).contains(point) }) { return nil }
+        return hit
+    }
     override func mouseDown(with event: NSEvent) {
         start = NSEvent.mouseLocation
         startFrame = window?.frame ?? .zero
@@ -280,10 +293,16 @@ extension HUD {
     }
 
     /// Top-right quarter below the menu bar: the mirror's place until the user moves it.
+    ///
+    /// Its top edge is 33 points under the screen's top, or lower where the menu bar is taller or the
+    /// Status bar lies under it in Default Layout ({@link HUD.usableFrame}); and it keeps clear of a
+    /// bar left over its top ({@link LayoutRule.cleared}). Called at launch without a saved frame and
+    /// by ミラー → 位置とサイズ → リセット.
     func defaultMirrorFrame(on screen: NSScreen) -> NSRect {
         let f = screen.frame
-        let w = f.width / 2, h = (f.height - 33) / 2
-        return NSRect(x: f.maxX - w, y: f.maxY - 33 - h, width: w, height: h)
+        let top = min(f.maxY - 33, usableFrame(of: screen).maxY)
+        let w = f.width / 2, h = (top - f.minY) / 2
+        return LayoutRule.cleared(NSRect(x: f.maxX - w, y: top - h, width: w, height: h), of: panel.frame, minHeight: 220)
     }
 
     /// The frame saved by the last drag, if it still fits on a connected screen.
@@ -302,13 +321,13 @@ extension HUD {
     }
 
     /// Edge or corner drag: apply the dragged frame, keeping the side opposite the drag in place,
-    /// with a usable minimum size and inside the visible screen area.
+    /// with a usable minimum size and inside the HUD's usable frame of the screen ({@link HUD.usableFrame}).
     func resizeMirror(to proposed: NSRect) {
         var r = proposed
         let old = mirror.frame
         if r.width < 360 { if r.minX != old.minX { r.origin.x = old.maxX - 360 }; r.size.width = 360 }
         if r.height < 220 { if r.minY != old.minY { r.origin.y = old.maxY - 220 }; r.size.height = 220 }
-        if let f = (mirror.screen ?? NSScreen.main)?.visibleFrame { r = r.intersection(f).isNull ? old : r.intersection(f) }
+        if let f = (mirror.screen ?? NSScreen.main).map({ usableFrame(of: $0) }) { r = r.intersection(f).isNull ? old : r.intersection(f) }
         mirror.setFrame(r, display: true)
         saveMirrorFrame()
     }

@@ -16,7 +16,7 @@ enum PopupSide { case above, below, right, left }
 ///
 /// @param size - The size the popup wants.
 /// @param anchor - What it belongs to, in screen coordinates (bottom-left origin).
-/// @param visible - The screen area it must stay inside (`NSScreen.visibleFrame`).
+/// @param visible - The screen area it must stay inside (the HUD's usable frame of the screen, `HUD.usableFrame(of:)`).
 /// @param sides - Sides to try, in order of preference.
 /// @param gap - Distance between anchor and popup.
 /// @param alignEnd - false: the popup's left edge (above/below) or top edge (right/left) lines up with the anchor's; true: the right or bottom edges do.
@@ -24,7 +24,7 @@ enum PopupSide { case above, below, right, left }
 /// @returns The popup's frame.
 ///
 /// @example
-/// popupFrame(size: card, anchor: bar.frame, visible: screen.visibleFrame, sides: [.above, .below])
+/// popupFrame(size: card, anchor: bar.frame, visible: hud.usableFrame(of: screen), sides: [.above, .below])
 func popupFrame(size: NSSize, anchor: NSRect, visible: NSRect, sides: [PopupSide], gap: CGFloat = 10,
                 alignEnd: Bool = false, minHeight: CGFloat = 120) -> NSRect {
     let area = visible.insetBy(dx: 8, dy: 8)

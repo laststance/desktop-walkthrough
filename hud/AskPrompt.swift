@@ -151,6 +151,8 @@ extension HUD {
         guard !askID.isEmpty else { return }
         // Never move the prompt while a mouse button is down: that would fight the user's drag
         if askPanel.isVisible, NSEvent.pressedMouseButtons & 1 == 1 { return }
+        // Nor while a chosen layout moves it: a step of that move is no drag
+        if isMovingSurfaces { return }
         // It is not where it was last placed: the user dragged it, so it stays there for later questions too
         if askPanel.isVisible, let placed = askPlacedOrigin,
            abs(askPanel.frame.origin.x - placed.x) > 1 || abs(askPanel.frame.origin.y - placed.y) > 1 {
@@ -316,7 +318,8 @@ extension HUD {
         let w = ceil(askSize.width), h = ceil(askSize.height)
         var origin = NSPoint(x: bar.midX - w / 2, y: bar.maxY + 8)
         guard let display = panel.screen ?? NSScreen.main else { return NSRect(x: origin.x.rounded(), y: origin.y.rounded(), width: w, height: h) }
-        let screen = display.frame, visible = display.visibleFrame
+        // The card keeps to the usable frame: in Default Layout it hangs under the Status bar, not over it
+        let screen = display.frame, visible = usableFrame(of: display)
         if origin.y + h > visible.maxY { origin.y = bar.minY - h - 8 }
         // True when the place is the user's own: they dragged the card there
         var userPlaced = false

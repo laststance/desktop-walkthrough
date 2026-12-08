@@ -478,6 +478,12 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// A page was loaded (true), or the panel was shown or put away (false): a code preview that
     /// follows a link of the page goes with it (see {@link CodePreviews.explainerChanged}).
     var onChange: ((Bool) -> Void)?
+    /// The area of a screen the panel may take: {@link HUD.usableFrame}, handed over by the HUD
+    /// before {@link Explainer.attach}. The whole screen until then.
+    var usableFrame: (NSScreen) -> NSRect = { $0.frame }
+    /// The Status bar's frame on screen, handed over by the HUD before {@link Explainer.attach}: the
+    /// default frame keeps clear of it ({@link LayoutRule.cleared}).
+    var barFrame: () -> NSRect = { .zero }
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -789,11 +795,13 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
 
     // MARK: frame
 
-    /// Right-hand 42% of the screen, full height: beside the app being demonstrated.
+    /// Right-hand 42% of the screen, full height: beside the app being demonstrated. Under the Status
+    /// bar where the bar lies over its top: in Default Layout ({@link HUD.usableFrame}), or left
+    /// there by a drag ({@link LayoutRule.cleared}).
     private func defaultFrame(on screen: NSScreen) -> NSRect {
-        let v = screen.visibleFrame
+        let v = usableFrame(screen)
         let w = min(max(560, v.width * 0.42), v.width)
-        return NSRect(x: v.maxX - w, y: v.minY, width: w, height: v.height)
+        return LayoutRule.cleared(NSRect(x: v.maxX - w, y: v.minY, width: w, height: v.height), of: barFrame(), minHeight: 240)
     }
 
     /// The frame saved by the last drag, if it still fits on a connected screen.
@@ -805,18 +813,21 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         return NSScreen.screens.contains { $0.frame.intersects(r) } ? r : nil
     }
 
-    private func saveFrame() {
+    /// Keep the panel's frame like a drag: in `explain-frame`, which the next launch reads. Called after
+    /// every move and resize, and by the HUD once a layout has moved the panel.
+    func saveFrame() {
         let r = panel.frame
         try? "\(r.minX),\(r.minY),\(r.width),\(r.height)".write(toFile: explainFramePath, atomically: true, encoding: .utf8)
     }
 
-    /// Edge or corner drag: apply the dragged frame with a usable minimum size, inside the visible screen area.
+    /// Edge or corner drag: apply the dragged frame with a usable minimum size, inside the HUD's usable
+    /// frame of the screen ({@link HUD.usableFrame}).
     private func resize(to proposed: NSRect) {
         var r = proposed
         let old = panel.frame
         if r.width < 380 { if r.minX != old.minX { r.origin.x = old.maxX - 380 }; r.size.width = 380 }
         if r.height < 240 { if r.minY != old.minY { r.origin.y = old.maxY - 240 }; r.size.height = 240 }
-        if let f = (panel.screen ?? NSScreen.main)?.visibleFrame { r = r.intersection(f).isNull ? old : r.intersection(f) }
+        if let f = (panel.screen ?? NSScreen.main).map(usableFrame) { r = r.intersection(f).isNull ? old : r.intersection(f) }
         panel.setFrame(r, display: true)
         saveFrame()
     }

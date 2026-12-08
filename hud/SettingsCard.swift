@@ -13,7 +13,8 @@ final class SettingsCard: NSObject {
     private let panel = KeyablePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     private var recordingObserver: NSObjectProtocol?
     private let watcher = OutsideClickWatcher()
-    private var list: SettingsList!
+    /// The rows of the card. Read by the acting check, which finds the `Layout` row in it.
+    private(set) var list: SettingsList!
     private let root = NSView()
     var isOpen: Bool { panel.isVisible }
 
@@ -68,8 +69,12 @@ final class SettingsCard: NSObject {
         panel.orderFrontRegardless()
     }
 
-    /// Close the card, whoever asks (the HUD being hidden).
+    /// Close the card, whoever asks (the HUD being hidden, a layout being chosen).
     func dismiss() { if isOpen { close() } }
+
+    /// Show what each row stands for now. A `.choice` row names the layout the Status bar is in, which
+    /// changes without a setting changing: the HUD calls this when the bar's frame changed.
+    func syncRows() { list?.syncRows() }
 
     /// Background and outline of the card, and which sliders can be used: opaque while "Reduce
     /// transparency" is on (the see-through sliders then do nothing), a full outline with
@@ -93,6 +98,8 @@ final class SettingsCard: NSObject {
 
     private func open() {
         guard let hud else { return }
+        // The rows say what is true now: the bar may have moved while the card was closed
+        list.syncRows()
         place()
         panel.orderFrontRegardless()
         watcher.start(isInside: { [weak self, weak hud] point in
@@ -119,7 +126,7 @@ final class SettingsCard: NSObject {
         let wanted = list.fittingSize.height + 12 + 22 + 6 + 14
         // The bar's height over the button's span: the card clears the whole bar and lines up with the button
         let anchor = NSRect(x: button.minX, y: bar.minY, width: button.width, height: bar.height)
-        let frame = popupFrame(size: NSSize(width: Self.width, height: wanted), anchor: anchor, visible: screen.visibleFrame,
+        let frame = popupFrame(size: NSSize(width: Self.width, height: wanted), anchor: anchor, visible: hud.usableFrame(of: screen),
                                sides: [.above, .below], gap: 10, alignEnd: true, minHeight: 160)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
     }

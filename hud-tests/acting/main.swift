@@ -78,7 +78,9 @@ guard let screen = NSScreen.main else {
 }
 
 // The fixture: a bar of 1000 by 60 pt low on the main screen, clear of the notch, a fixed status
-// line, and a turn that has ended
+// line, and a turn that has ended. The HUD counts as having applied Default Layout once already
+// (`layout.applied`), so its first launch leaves this bar where the fixture puts it
+settings.set("layout.applied", 1)
 try? "\(screen.frame.minX + 20),\(screen.frame.minY + 120)".write(toFile: positionPath, atomically: true, encoding: .utf8)
 try? "1000".write(toFile: widthPath, atomically: true, encoding: .utf8)
 try? "60".write(toFile: heightPath, atomically: true, encoding: .utf8)

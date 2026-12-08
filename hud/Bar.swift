@@ -160,6 +160,8 @@ extension HUD {
         for handle in [barTopHandle, barBottomHandle] {
             handle.onResize = { [weak self] frame in self?.resizeBarHeight(to: frame) }
             handle.toolTip = "ドラッグでバーの高さを変更"
+            // A press on a button's face reaches the button, though the handle lies over the button's edge
+            handle.yieldsTo = { [unowned self] in self.shownBarButtons }
         }
         gripLabel.font = NSFont.systemFont(ofSize: 22, weight: .bold)
         gripLabel.textColor = NSColor.white.withAlphaComponent(0.8)
@@ -310,16 +312,13 @@ extension HUD {
     /// Called whenever the bar's frame is set.
     func layoutBarForHeight() {
         let h = panel.frame.height
-        let controlHeight = min(36, max(14, h - 8))
-        // The controls that carry a line of text (the stop button, the state badge, and the acting
-        // label, which takes the stop button's height) never get under 18 points: a line of 13 point
-        // type is 16 high, and on the thinnest bar a control of 14 cut the feet off its letters
-        let textControlHeight = max(18, controlHeight)
+        // One height for every control, the stop button, the state badge and the acting label (which
+        // takes the stop button's height) included: 20 points or more on any bar the handles allow,
+        // never more than 2 under the bar's height ({@link barControlHeight})
+        let controlHeight = CGFloat(barControlHeight(Double(h)))
         for (index, constraint) in barControlHeights.enumerated() {
-            let view = constraint.firstItem as? NSView
             // The divider (last) is a hairline 10 points shorter than the buttons
-            constraint.constant = index == barControlHeights.count - 1 ? min(26, max(8, h - 18))
-                : (view === stopButton || view === stateBadge) ? textControlHeight : controlHeight
+            constraint.constant = index == barControlHeights.count - 1 ? min(26, max(8, h - 18)) : controlHeight
         }
         // A capsule while the bar is one line high, like the system's own bars; the controls in it
         // are capsules too, so their corners follow the bar's
@@ -327,7 +326,7 @@ extension HUD {
         box.layer?.cornerRadius = radius
         barMaterial.maskImage = roundedMask(radius: radius)
         for control in [askButton, explainButton, mirrorButton, settingsButton, stopButton, stateBadge] as [NSView] {
-            control.layer?.cornerRadius = (control === stopButton || control === stateBadge ? textControlHeight : controlHeight) / 2
+            control.layer?.cornerRadius = controlHeight / 2
         }
         // Never under 13 points, the system's size for a line of text on the Mac
         label.font = NSFont.systemFont(ofSize: min(17, max(13, (h - 8) * 0.42 + 2)), weight: .bold)
@@ -370,22 +369,29 @@ extension HUD {
         statusIconGap?.constant = symbol == nil ? 0 : 5
     }
 
+    /// Put the bar where its saved files say (`hud-position`, `hud-width`, `hud-height`, as a drag or
+    /// a resize left them), and in Default Layout for whatever they do not say.
+    ///
+    /// Called once at launch by {@link HUD.buildStatusBar}, and by {@link HUD.resetBarFrame} after
+    /// it removed the files: a bar with no saved frame starts in Default Layout.
     func placeStatusBar() {
-        guard !positioned, let screen = NSScreen.main else { return }
+        // The screen the bar is on; at launch, before it has a frame, the main screen
+        guard !positioned, let screen = (panel.frame.isEmpty ? nil : panel.screen) ?? NSScreen.main else { return }
         positioned = true
-        let f = screen.frame
-        var w: CGFloat = min(1240, f.width - 40)
+        let layout = defaultBarFrame(on: screen)
+        var w = layout.width
         if let saved = try? String(contentsOfFile: widthPath, encoding: .utf8), let v = Double(saved.trimmingCharacters(in: .whitespacesAndNewlines)) {
             w = CGFloat(v)
         }
-        var origin = NSPoint(x: f.midX - w / 2, y: f.minY + 22)
+        var h = layout.height
+        if let saved = try? String(contentsOfFile: heightPath, encoding: .utf8), let v = Double(saved.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            h = CGFloat(v)
+        }
+        // Without a saved place the bar's top edge is the layout's, whatever height was saved
+        var origin = NSPoint(x: layout.minX, y: layout.maxY - h)
         if let saved = try? String(contentsOfFile: positionPath, encoding: .utf8) {
             let parts = saved.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             if parts.count == 2 { origin = NSPoint(x: parts[0], y: parts[1]) }
-        }
-        var h = HUD.defaultBarHeight
-        if let saved = try? String(contentsOfFile: heightPath, encoding: .utf8), let v = Double(saved.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            h = CGFloat(v)
         }
         panel.setFrame(NSRect(x: origin.x, y: origin.y, width: w, height: h), display: true)
         layoutBarForHeight()
@@ -414,7 +420,8 @@ extension HUD {
         try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
     }
 
-    /// Settings → bar → reset: back to the bottom centre at the default width and height.
+    /// Settings → ステータスバー → 位置と幅 → リセット: back to Default Layout, under the menu bar of the
+    /// screen the bar is on, and no saved frame.
     func resetBarFrame() {
         try? FileManager.default.removeItem(atPath: positionPath)
         try? FileManager.default.removeItem(atPath: widthPath)
@@ -452,10 +459,31 @@ extension HUD {
         // The stop button takes the pointer only while it shows; the state badge and the acting label let clicks through
         let controls: [NSView] = [explainButton, mirrorButton, settingsButton, resizeHandle, grip]
             + (stopButton.isHidden ? [] : [stopButton]) + (askButton.isHidden ? [] : [askButton])
-        var hot = controls.map { screenRect(of: $0).insetBy(dx: -4, dy: -4) }
+        let hot = controls.map { screenRect(of: $0).insetBy(dx: -4, dy: -4) }
+        return hot.contains { $0.contains(point) } || barHeightHandle(at: point) != nil
+    }
+
+    /// The bar's buttons that show: a height handle leaves the pointer to them.
+    var shownBarButtons: [NSView] {
+        [askButton, explainButton, mirrorButton, settingsButton, stopButton].filter { !$0.isHidden }
+    }
+
+    /// The height handle that takes the pointer at a point on screen.
+    ///
+    /// Why it exists: the handles are thin strips along the top and the bottom edge, and on a bar as
+    /// thin as the menu bar the buttons reach into them; a press 1 point inside a button's edge
+    /// changed the bar's height instead of pressing the button. A press on a button's face reaches
+    /// the button, at every height of the bar (issue 14). Called by {@link HUD.barTakesPointer} and
+    /// {@link HUD.updateClickThrough}; the handles' own hit test asks the same of the buttons' frames.
+    ///
+    /// @param point - A point in screen coordinates.
+    /// @returns The top or the bottom handle within a few points of its edge, outside the frames of the
+    ///   buttons that show; nil elsewhere.
+    func barHeightHandle(at point: NSPoint) -> EdgeResizeHandle? {
+        // Over a button's face the button takes the pointer
+        if shownBarButtons.contains(where: { screenRect(of: $0).contains(point) }) { return nil }
         // The height handles are thin on purpose: only a few points along each edge take the pointer
-        hot += [barTopHandle, barBottomHandle].map { screenRect(of: $0).insetBy(dx: 0, dy: -2) }
-        return hot.contains { $0.contains(point) }
+        return [barTopHandle, barBottomHandle].first { screenRect(of: $0).insetBy(dx: 0, dy: -2).contains(point) }
     }
 
     /// Accept mouse events only over the controls and the handles; everything else clicks through.
@@ -474,7 +502,7 @@ extension HUD {
         // that arrived meanwhile: this polling also shows the cursor of the grip and of the three edges
         let edge: HoverCursorView? = screenRect(of: resizeHandle).contains(mouse) ? resizeHandle
             : screenRect(of: grip).contains(mouse) ? grip
-            : [barTopHandle, barBottomHandle].first { screenRect(of: $0).insetBy(dx: 0, dy: -2).contains(mouse) }
+            : barHeightHandle(at: mouse)
         if let edge, panel.isVisible {
             edge.hoverCursor.set()
             barEdgeHovered = true

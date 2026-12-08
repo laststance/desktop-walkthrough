@@ -51,6 +51,9 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     var currentID: String { noteID }
     /// Title of the note on screen.
     var title: String { titleLabel.stringValue }
+    /// The area of a screen the popup may take: {@link HUD.usableFrame}, handed over by the HUD at
+    /// launch. The whole screen until then.
+    var usableFrame: (NSScreen) -> NSRect = { $0.frame }
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -191,7 +194,7 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// Size the popup to its text and put it beside the anchor, on the first side with room.
     private func place() {
         guard let screen = NSScreen.main else { return }
-        let visible = screen.visibleFrame
+        let visible = usableFrame(screen)
         let size = NSSize(width: width, height: min(Self.headerHeight + contentHeight + 4, max(180, visible.height * 0.62)))
         var frame: NSRect
         if let placed = placedOrigin, abs(panel.frame.minX - placed.x) > 1 || abs(panel.frame.minY - placed.y) > 1 {

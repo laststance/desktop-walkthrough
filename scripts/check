@@ -71,6 +71,29 @@ preview_check_types() {
   swiftc -typecheck "${sources[@]}" hud-tests/support/*.swift hud-tests/preview/*.swift
 }
 
+# Every surface of the HUD is placed and clamped inside HUD.usableFrame(of:), which keeps it clear of the
+# Status bar in Default Layout (issue 14): a screen's visible frame is read in that function's own
+# definition and nowhere else under hud/. Comments are not reads. Prints each other line that reads it
+usable_frame_only() {
+  awk '
+    FNR == 1 { inside = 0 }
+    {
+      code = $0
+      sub(/\/\/.*/, "", code)
+      if (!inside && code ~ /func usableFrame\(of screen: NSScreen/) { inside = 1; depth = 0; opened = 0 }
+      if (!inside && code ~ /visibleFrame/) { print FILENAME ":" FNR ": " $0; hit = 1 }
+      # The definition ends where its braces close
+      if (inside) {
+        opens = gsub(/\{/, "{", code); closes = gsub(/\}/, "}", code)
+        depth += opens - closes
+        if (opens > 0) opened = 1
+        if (opened && depth <= 0) inside = 0
+      }
+    }
+    END { if (hit) print "read a screen through HUD.usableFrame(of:): in Default Layout it ends at the Status bar"; exit hit ? 1 : 0 }
+  ' hud/*.swift
+}
+
 # Manifest and hooks module as the engine reads them; only problems are printed
 validate_plugin() {
   local out status
@@ -171,6 +194,7 @@ else
 fi
 run "bash 3.2: brace a variable followed by a multibyte character" multibyte_after_variable
 run "HUD: swiftc -typecheck" swiftc -typecheck hud/*.swift
+run "HUD: surfaces keep to HUD.usableFrame, which is the one reader of a screen's visible frame" usable_frame_only
 run "HUD acting check: swiftc -typecheck" acting_check_types
 run "HUD preview check: swiftc -typecheck" preview_check_types
 # The rules of the acting UI and of the code preview, and the label's drawing, off screen (the U and V tests)

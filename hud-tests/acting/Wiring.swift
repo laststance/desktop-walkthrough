@@ -619,15 +619,15 @@ final class ActingCheck {
         placeBar(x: home.minX, y: home.minY, width: home.width)
         hud.resizeBarHeight(to: NSRect(x: home.minX, y: home.minY, width: home.width, height: 22))
         hud.box.layoutSubtreeIfNeeded()
-        // Assert: the controls that carry text keep room for their line
+        // Assert: the controls keep 20 pt, room for their line of text and a target for a press (issue 14)
         w21.equal(hud.panel.frame.height, 22, "bar height")
-        w21.equal(hud.stopButton.frame.height, 18, "stop button's height on a bar of 22 pt")
-        w21.equal(hud.actingLabel.frame.height, 18, "plate's height on a bar of 22 pt")
-        w21.equal(hud.stateBadge.frame.height, 18, "state badge's height on a bar of 22 pt")
+        w21.equal(hud.stopButton.frame.height, 20, "stop button's height on a bar of 22 pt")
+        w21.equal(hud.actingLabel.frame.height, 20, "plate's height on a bar of 22 pt")
+        w21.equal(hud.stateBadge.frame.height, 20, "state badge's height on a bar of 22 pt")
         hud.resizeBarHeight(to: NSRect(x: home.minX, y: home.minY, width: home.width, height: home.height))
         hud.box.layoutSubtreeIfNeeded()
         w21.equal(hud.stopButton.frame.height, 36, "stop button's height back on a bar of 60 pt")
-        report.record("W21", "on the thinnest bar the stop button, the badge and the acting label keep 18 points for their line of text", w21)
+        report.record("W21", "on the thinnest bar the stop button, the badge and the acting label keep 20 points for their line of text", w21)
 
         // W26. Arrange: a label that stands still (its setting is off), drawn at the bar's usual height.
         // The clock then moves on, which by itself draws nothing (W8)
@@ -650,7 +650,7 @@ final class ActingCheck {
         let drawnAgain = reach(within: 1) { self.hud.actingLabel.drawn?.at == self.clock.now }
         // Assert: the plate was drawn for its new height, not stretched from its last drawing
         w26.equal(drawnBeforeTheResize == clock.now, false, "the last drawing before the resize is at the clock's present value")
-        w26.equal(hud.actingLabel.frame.height, 18, "plate's height on a bar of 22 pt")
+        w26.equal(hud.actingLabel.frame.height, 20, "plate's height on a bar of 22 pt")
         w26.isTrue(drawnAgain, found: "last drawing at \(hud.actingLabel.drawn?.at ?? -1) on a clock at \(clock.now)", expected: "a drawing after the plate's height changed")
         report.record("W26", "a label that stands still is drawn again when the bar's height changes, not stretched from its last drawing", w26)
         // Back to the usual bar and the label's motion
