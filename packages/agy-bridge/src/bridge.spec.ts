@@ -10,7 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { liveDocumentSchema, transcriptDocumentSchema } from '@dw/protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { classifyAntigravityTool, isGuiToolCall, showsToolOnBar } from './classify'
 import { commitOffset, peekUnreadJsonl } from './cursor'
@@ -29,8 +29,11 @@ import {
   clipText,
   clipValue,
   convertTranscript,
+  parseTranscriptCache,
   parseTranscriptLines,
   syncTranscript,
+  type TranscriptCache,
+  type TranscriptStep,
   unwrapToolArgs,
 } from './transcript'
 import type { BridgePaths } from './types'
@@ -64,6 +67,7 @@ function rejectStdout(): never {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!
     fs.rmSync(dir, { recursive: true, force: true })
@@ -1961,5 +1965,744 @@ describe('CodeRabbit review hardening regressions', () => {
     expect(res).toEqual({ stdout: null, exitCode: 0 })
     // Clean up directory before temp dir cleanup
     fs.rmdirSync(paths.toolRunning)
+  })
+})
+
+describe('Incremental transcript conversion under bridge.lock', () => {
+  it('produces byte-identical mirror-transcript.json, mirror-live.json, and feed.jsonl across incremental appends including split PLANNER_RESPONSE -> GENERIC pairing', () => {
+    // Value: protects=incremental syncTranscript matches fresh convertTranscript byte-for-byte across multi-step tool pairing, errors, task notifications, and turn boundaries; fails_when=split PLANNER_RESPONSE/GENERIC pairing, isRunning, isInterrupted, startedAt, or feed diverges from full rebuild; no_claim=StatusHUD WebView rendering
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    activateOwner(paths, 'conv-inc', 'gen-inc', now)
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-inc', at: now })
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+
+    const allSteps: TranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:00:00.000Z',
+        content: '<USER_REQUEST>first turn</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-08T10:00:01.000Z',
+        output_tokens: 30,
+        content: 'Running two tools.',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '"/tmp/a.ts"' } },
+          { name: 'run_command', args: { CommandLine: '"false"', toolSummary: 'Fail check' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'contents of a.ts',
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Command exited with code 1.\n\nCommand output:\nfailed\n',
+      },
+      // Cancelled planner whose call later receives a DONE result across sync boundary
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'CANCELLED',
+        output_tokens: 10,
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/b.ts"' } }],
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'b.ts arrived anyway',
+      },
+      // Unresolved call followed by task-notification, a later planner, and an ERROR_MESSAGE
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        output_tokens: 5,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 1"' } }],
+      },
+      {
+        step_index: 7,
+        type: 'USER_INPUT',
+        content: '<SYSTEM_MESSAGE>background job done</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        output_tokens: 7,
+        content: 'continuing after notice',
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/c.ts"' } }],
+      },
+      {
+        step_index: 9,
+        type: 'ERROR_MESSAGE',
+        content: 'Transient network failure',
+      },
+      // Stray GENERIC after ERROR_MESSAGE must NOT pair with step 8
+      {
+        step_index: 10,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'stray generic output',
+      },
+      // Turn 2 resets startedAt (omitted when untimed) and responseLength, and ends prior turn
+      {
+        step_index: 11,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>second turn without timestamp</USER_REQUEST>',
+      },
+      {
+        step_index: 12,
+        type: 'PLANNER_RESPONSE',
+        output_tokens: 12,
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/live.ts"' } }],
+      },
+    ]
+
+    // Act & Assert — append one step per sync while toggling busy/idle and verify exact byte parity at every step
+    fs.writeFileSync(transcriptPath, '', 'utf8')
+    for (let idx = 0; idx < allSteps.length; idx += 1) {
+      const step = allSteps[idx]!
+      fs.appendFileSync(transcriptPath, `${JSON.stringify(step)}\n`, 'utf8')
+      const busy = idx % 3 !== 2
+      const synced = syncTranscript(paths, 'conv-inc', transcriptPath, busy, now + idx * 100)
+
+      const fresh = convertTranscript(allSteps.slice(0, idx + 1), 'conv-inc', busy, now + idx * 100)
+      const expectedFeed =
+        fresh.feed.length === 0 ? '' : `${fresh.feed.map((entry) => JSON.stringify(entry)).join('\n')}\n`
+
+      expect(synced).toBe(true)
+      expect(fs.readFileSync(paths.mirrorTranscript, 'utf8')).toBe(JSON.stringify(fresh.transcript))
+      expect(fs.readFileSync(paths.mirrorLive, 'utf8')).toBe(JSON.stringify(fresh.live))
+      expect(fs.readFileSync(paths.feed, 'utf8')).toBe(expectedFeed)
+    }
+
+    // Spot-check key semantic outcomes on the final snapshot
+    const finalDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    const toolRows = finalDoc.rows.filter((r) => r.kind === 'tool')
+    expect(toolRows).toHaveLength(6)
+    expect(toolRows[0]).toMatchObject({
+      id: 'tool-1-0',
+      isRunning: false,
+      isErrored: false,
+      output: 'contents of a.ts',
+    })
+    expect(toolRows[1]).toMatchObject({ id: 'tool-1-1', isRunning: false, isErrored: true })
+    expect(toolRows[2]).toMatchObject({
+      id: 'tool-4-0',
+      isRunning: false,
+      isInterrupted: false,
+      output: 'b.ts arrived anyway',
+    })
+    expect(toolRows[3]).toMatchObject({ id: 'tool-6-0', isRunning: false, isInterrupted: true })
+    expect(toolRows[4]).toMatchObject({ id: 'tool-8-0', isRunning: false, isInterrupted: true })
+    expect(toolRows[5]).toMatchObject({ id: 'tool-12-0', isRunning: true, isInterrupted: false })
+  })
+
+  it('skips reading transcript_full.jsonl and rewriting mirror-transcript.json/feed.jsonl on no-new-bytes sync while updating busy/idle mirror-live.json', () => {
+    // Value: protects=repeated syncs with no new bytes avoid transcript I/O and Mirror redraw churn while keeping busy/idle transitions responsive; fails_when=no-new-bytes sync opens transcriptPath, rewrites unchanged transcript/feed, or stalls mirror-live.json; no_claim=wall-clock timing
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    activateOwner(paths, 'conv-idle', 'gen-idle', now)
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-idle', at: now })
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const initialLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:00:00.000Z',
+        content: '<USER_REQUEST>hello</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        output_tokens: 50,
+        content: 'All done.',
+      }),
+    ]
+    fs.writeFileSync(transcriptPath, `${initialLines.join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-idle', transcriptPath, true, now)).toBe(true)
+
+    const openSpy = vi.spyOn(fs, 'openSync')
+    const readFileSpy = vi.spyOn(fs, 'readFileSync')
+    const renameSpy = vi.spyOn(fs, 'renameSync')
+
+    // Act 1 — Stop transitions busy -> false with zero new transcript bytes
+    const stopSynced = syncTranscript(paths, 'conv-idle', transcriptPath, false, now + 100)
+    const liveIdle = liveDocumentSchema.parse(JSON.parse(fs.readFileSync(paths.mirrorLive, 'utf8')))
+
+    // Act 2 — PreInvocation transitions idle -> busy with zero new transcript bytes
+    const busySynced = syncTranscript(paths, 'conv-idle', transcriptPath, true, now + 200)
+    const liveBusy = liveDocumentSchema.parse(JSON.parse(fs.readFileSync(paths.mirrorLive, 'utf8')))
+
+    // Assert — transcriptPath was never opened or read; mirror-transcript.json and feed.jsonl were never rewritten
+    expect(stopSynced).toBe(true)
+    expect(busySynced).toBe(true)
+    const openedTranscript = openSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)
+    const readTranscript = readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)
+    const renamedTargets = renameSpy.mock.calls.map(([, dest]) => String(dest))
+    expect(openedTranscript).toHaveLength(0)
+    expect(readTranscript).toHaveLength(0)
+    expect(renamedTargets).not.toContain(paths.mirrorTranscript)
+    expect(renamedTargets).not.toContain(paths.feed)
+    expect(renamedTargets).not.toContain(paths.transcriptCache)
+    expect(renamedTargets.filter((dest) => dest === paths.mirrorLive)).toHaveLength(2)
+    expect(liveIdle).toEqual({ v: 1, isBusy: false })
+    expect(liveBusy).toEqual({
+      v: 1,
+      isBusy: true,
+      startedAt: Date.parse('2026-12-08T10:00:00.000Z'),
+      responseLength: 200,
+      spinner: { word: 'Working', suffix: '…', mode: 'responding' },
+    })
+
+    // Arrange (case 2: unresolved running tool call flips isRunning -> false on Stop without re-reading transcriptPath)
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 5"' } }],
+      })}\n`,
+      'utf8',
+    )
+    expect(syncTranscript(paths, 'conv-idle', transcriptPath, true, now + 300)).toBe(true)
+    const beforeStopDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(beforeStopDoc.rows.at(-1)).toMatchObject({ kind: 'tool', id: 'tool-2-0', isRunning: true })
+
+    openSpy.mockClear()
+    readFileSpy.mockClear()
+    renameSpy.mockClear()
+
+    // Act 3 — Stop with no new bytes must clear isRunning without opening transcriptPath or rewriting feed.jsonl
+    expect(syncTranscript(paths, 'conv-idle', transcriptPath, false, now + 400)).toBe(true)
+
+    // Assert 3
+    expect(openSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(renameSpy.mock.calls.map(([, dest]) => String(dest))).not.toContain(paths.feed)
+    const afterStopDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    const freshAfterStop = convertTranscript(
+      parseTranscriptLines(fs.readFileSync(transcriptPath, 'utf8')),
+      'conv-idle',
+      false,
+    )
+    expect(afterStopDoc).toEqual(freshAfterStop.transcript)
+    expect(afterStopDoc.rows.at(-1)).toMatchObject({ kind: 'tool', id: 'tool-2-0', isRunning: false })
+  })
+
+  it('rebuilds cleanly on file truncation (size < offset), inode replacement, corrupt/schema-mismatched cache, and sessionId switch', () => {
+    // Value: protects=truncated, rotated, or session-switched transcripts and corrupt caches self-heal via full rebuild without stale rows; fails_when=truncation/inode replacement keeps stale prefix or corrupt cache crashes sync; no_claim=cross-filesystem device changes
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    activateOwner(paths, 'conv-reset', 'gen-reset', now)
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-reset', at: now })
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const initialSteps = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: `<USER_REQUEST>initial long prompt ${'a'.repeat(200)}</USER_REQUEST>`,
+      },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: `initial reply ${'b'.repeat(200)}` },
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: `second reply ${'c'.repeat(200)}` },
+      { step_index: 3, type: 'PLANNER_RESPONSE', content: `third reply ${'d'.repeat(200)}` },
+    ]
+    fs.writeFileSync(transcriptPath, `${initialSteps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-reset', transcriptPath, true, now)).toBe(true)
+    const origStat = fs.statSync(transcriptPath)
+    expect(readBridgeState(paths)?.syncSeq).toBe(4)
+
+    // Act 1 — In-place truncation (same inode, smaller byte size and fewer steps)
+    const truncatedSteps = [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>after truncate</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'short reply' },
+    ]
+    fs.writeFileSync(transcriptPath, `${truncatedSteps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    const truncStat = fs.statSync(transcriptPath)
+    expect(truncStat.ino).toBe(origStat.ino)
+    expect(truncStat.size).toBeLessThan(origStat.size)
+
+    expect(syncTranscript(paths, 'conv-reset', transcriptPath, false, now + 100)).toBe(true)
+    const afterTruncDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(
+      afterTruncDoc.rows.map((r) => (r.kind === 'prompt' || r.kind === 'reply' ? r.text : r.id)),
+    ).toEqual(['after truncate', 'short reply'])
+    expect(readBridgeState(paths)?.syncSeq).toBe(2)
+
+    // Subsequent append after truncation continues incrementally from the new offset
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: 'appended after truncate' })}\n`,
+      'utf8',
+    )
+    expect(syncTranscript(paths, 'conv-reset', transcriptPath, false, now + 150)).toBe(true)
+    const afterAppendDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(afterAppendDoc.rows).toHaveLength(3)
+    expect(readBridgeState(paths)?.syncSeq).toBe(3)
+
+    // Act 2 — Atomic inode replacement with LARGER byte size and rewritten step 0 (only inode check detects this)
+    const beforeReplaceStat = fs.statSync(transcriptPath)
+    const replacedSteps = [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>replaced inode prompt</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: `replaced reply ${'z'.repeat(300)}` },
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: 'replaced final reply' },
+    ]
+    const tmpPath = path.join(home, 'transcript_replacement.jsonl')
+    fs.writeFileSync(tmpPath, `${replacedSteps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    fs.renameSync(tmpPath, transcriptPath)
+    const replacedStat = fs.statSync(transcriptPath)
+    expect(replacedStat.ino).not.toBe(beforeReplaceStat.ino)
+    expect(replacedStat.size).toBeGreaterThan(beforeReplaceStat.size)
+
+    expect(syncTranscript(paths, 'conv-reset', transcriptPath, false, now + 200)).toBe(true)
+    const afterReplaceDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(afterReplaceDoc.rows[0]).toMatchObject({ kind: 'prompt', text: 'replaced inode prompt' })
+    expect(readJson<TranscriptCache>(paths.transcriptCache)?.ino).toBe(replacedStat.ino)
+
+    // Act 3 — Corrupt JSON, wrong schema version, and invariant-violating cache all trigger clean rebuild
+    fs.writeFileSync(paths.transcriptCache, '{not-valid-json', 'utf8')
+    expect(syncTranscript(paths, 'conv-reset', transcriptPath, false, now + 300)).toBe(true)
+    expect(parseTranscriptCache(readJson<unknown>(paths.transcriptCache))?.v).toBe(1)
+
+    const badVersion = { ...readJson<TranscriptCache>(paths.transcriptCache), v: 99 }
+    fs.writeFileSync(paths.transcriptCache, JSON.stringify(badVersion), 'utf8')
+    expect(syncTranscript(paths, 'conv-reset', transcriptPath, false, now + 350)).toBe(true)
+    expect(readJson<TranscriptCache>(paths.transcriptCache)?.v).toBe(1)
+
+    // Invariant violation: activePlanner pointing at prompt row index 0
+    const badInvariant = {
+      ...readJson<TranscriptCache>(paths.transcriptCache),
+      activePlanner: { totalCalls: 1, pairedCount: 0, calls: [{ rowAbsIdx: 0, toolName: 'read_file' }] },
+      unresolvedTools: [{ rowAbsIdx: 0, hasLaterPlanner: false }],
+    }
+    expect(parseTranscriptCache(badInvariant)).toBeUndefined()
+    fs.writeFileSync(paths.transcriptCache, JSON.stringify(badInvariant), 'utf8')
+    expect(syncTranscript(paths, 'conv-reset', transcriptPath, false, now + 400)).toBe(true)
+    expect(readJson<TranscriptCache>(paths.transcriptCache)?.activePlanner).toBeNull()
+
+    // Act 4 — Session change rebuilds under the new sessionId
+    expect(syncTranscript(paths, 'conv-next-session', transcriptPath, true, now + 500)).toBe(true)
+    const switchedDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(switchedDoc.sessionId).toBe('conv-next-session')
+    expect(readJson<TranscriptCache>(paths.transcriptCache)?.sessionId).toBe('conv-next-session')
+  })
+
+  it('waits on a partial trailing JSONL line without newline (including split multi-byte UTF-8) without advancing offset', () => {
+    // Value: protects=half-written trailing lines and split UTF-8 characters never advance the byte cursor, corrupt text, or duplicate rows; fails_when=offset advances mid-line, UTF-8 breaks, or completed line duplicates; no_claim=filesystem append atomicity
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const line1 = `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>first</USER_REQUEST>' })}\n`
+    const line2Full = `${JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'こんにちは世界' })}\n`
+    const line3Full = `${JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: 'done' })}\n`
+
+    // Split line2 right inside the 3-byte UTF-8 sequence of 'こ' (0xe3 0x81 0x93)
+    const line2Buf = Buffer.from(line2Full, 'utf8')
+    const koStart = line2Buf.indexOf(Buffer.from('こ', 'utf8'))
+    expect(koStart).toBeGreaterThan(0)
+    const line2PartA = line2Buf.subarray(0, koStart + 2)
+    const line2PartB = line2Buf.subarray(koStart + 2)
+
+    const line3Buf = Buffer.from(line3Full, 'utf8')
+    const line3PartA = line3Buf.subarray(0, 20)
+    const line3PartB = line3Buf.subarray(20)
+
+    // Act 1 — Initial file has complete line1 + incomplete line2PartA (split UTF-8, no newline)
+    fs.writeFileSync(transcriptPath, Buffer.concat([Buffer.from(line1, 'utf8'), line2PartA]))
+    expect(syncTranscript(paths, 'conv-partial', transcriptPath, true, now)).toBe(true)
+
+    // Assert 1 — Only line1 consumed; offset sits exactly after line1's newline
+    const cache1 = readJson<TranscriptCache>(paths.transcriptCache)
+    expect(cache1?.offset).toBe(Buffer.byteLength(line1, 'utf8'))
+    expect(readJson<{ rows: unknown[] }>(paths.mirrorTranscript)?.rows).toHaveLength(1)
+
+    // Act 2 — Sync again while line2 is still incomplete (no newline)
+    expect(syncTranscript(paths, 'conv-partial', transcriptPath, false, now + 50)).toBe(true)
+    expect(readJson<TranscriptCache>(paths.transcriptCache)?.offset).toBe(Buffer.byteLength(line1, 'utf8'))
+    expect(readJson<{ isBusy: boolean }>(paths.mirrorLive)?.isBusy).toBe(false)
+
+    // Act 3 — Complete line2 + append partial line3 (no newline)
+    fs.appendFileSync(transcriptPath, Buffer.concat([line2PartB, line3PartA]))
+    expect(syncTranscript(paths, 'conv-partial', transcriptPath, true, now + 100)).toBe(true)
+
+    // Assert 3 — line2 decoded intact without U+FFFD; offset stops before partial line3
+    const cache3 = readJson<TranscriptCache>(paths.transcriptCache)
+    expect(cache3?.offset).toBe(Buffer.byteLength(line1, 'utf8') + line2Buf.length)
+    const doc3 = transcriptDocumentSchema.parse(JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')))
+    expect(doc3.rows).toHaveLength(2)
+    expect(doc3.rows[1]).toEqual({
+      kind: 'reply',
+      id: 'reply-1',
+      text: 'こんにちは世界',
+      isFirstOfReply: true,
+    })
+
+    // Act 4 — Finish line3 with newline
+    fs.appendFileSync(transcriptPath, line3PartB)
+    expect(syncTranscript(paths, 'conv-partial', transcriptPath, false, now + 150)).toBe(true)
+
+    // Assert 4 — Exact byte parity with full conversion and offset at EOF
+    const fresh = convertTranscript(
+      parseTranscriptLines(fs.readFileSync(transcriptPath, 'utf8')),
+      'conv-partial',
+      false,
+    )
+    expect(fs.readFileSync(paths.mirrorTranscript, 'utf8')).toBe(JSON.stringify(fresh.transcript))
+    expect(readJson<TranscriptCache>(paths.transcriptCache)?.offset).toBe(fs.statSync(transcriptPath).size)
+  })
+
+  it('enforces ROW_LIMIT, FEED_LIMIT, dropped count, and secret masking across incremental syncs without persisting raw secrets in cache', () => {
+    // Value: protects=long incremental sessions stay bounded to ROW_LIMIT=400 / FEED_LIMIT=300 and never leak raw credentials to mirror-transcript.json, feed.jsonl, or transcript-cache.json; fails_when=dropped drifts, caps overflow, or secrets survive in any bridge file; no_claim=hooks/secrets.ts pattern completeness
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const secretA = ['sk', 'proj', 'a1b2c3d4e5f6g7h8i9j0'.repeat(2)].join('-')
+    const secretB = ['ghp', `9999999999${'c'.repeat(26)}`].join('_')
+
+    const batch1: TranscriptStep[] = []
+    for (let i = 0; i < 250; i += 1) {
+      batch1.push({
+        step_index: i,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:00:00.000Z',
+        content: `<USER_REQUEST>msg-${i}</USER_REQUEST>`,
+      })
+    }
+    batch1.push({
+      step_index: 250,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-08T10:01:00.000Z',
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: JSON.stringify(`echo ${secretA}`), [secretB]: '"val"' } },
+      ],
+    })
+
+    const batch2: TranscriptStep[] = [
+      {
+        step_index: 251,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `output with ${secretA} and ${secretB}`,
+      },
+    ]
+    for (let i = 252; i < 412; i += 1) {
+      batch2.push({
+        step_index: i,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:02:00.000Z',
+        content: `<USER_REQUEST>msg-${i}</USER_REQUEST>`,
+      })
+    }
+    batch2.push({
+      step_index: 412,
+      type: 'ERROR_MESSAGE',
+      created_at: '2026-12-08T10:03:00.000Z',
+      content: `alert ${secretA}`,
+    })
+
+    // Act — Sync batch 1, then incrementally append batch 2
+    fs.writeFileSync(transcriptPath, `${batch1.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-cap', transcriptPath, true, now)).toBe(true)
+
+    fs.appendFileSync(transcriptPath, `${batch2.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-cap', transcriptPath, false, now + 100)).toBe(true)
+
+    // Assert — Exact match with fresh conversion, strict bounds, and zero raw secrets anywhere on disk
+    const fresh = convertTranscript([...batch1, ...batch2], 'conv-cap', false, now + 100)
+    const rawTranscript = fs.readFileSync(paths.mirrorTranscript, 'utf8')
+    const rawFeed = fs.readFileSync(paths.feed, 'utf8')
+    const rawCache = fs.readFileSync(paths.transcriptCache, 'utf8')
+    const expectedFeed = `${fresh.feed.map((entry) => JSON.stringify(entry)).join('\n')}\n`
+
+    expect(rawTranscript).toBe(JSON.stringify(fresh.transcript))
+    expect(rawFeed).toBe(expectedFeed)
+    const parsedDoc = transcriptDocumentSchema.parse(JSON.parse(rawTranscript))
+    expect(parsedDoc.rows).toHaveLength(400)
+    expect(parsedDoc.dropped).toBe(12)
+    expect(rawFeed.trim().split('\n')).toHaveLength(300)
+    for (const blob of [rawTranscript, rawFeed, rawCache]) {
+      expect(blob).not.toContain(secretA)
+      expect(blob).not.toContain(secretB)
+    }
+  })
+
+  it('reads strictly O(delta) bytes from transcript_full.jsonl on incremental append and 0 bytes when unchanged', () => {
+    // Value: protects=incremental sync avoids O(N) full-file reads under bridge.lock on large transcripts; fails_when=syncTranscript calls readFileSync on transcriptPath or reads more than the appended delta bytes; no_claim=wall-clock OS disk cache timing
+    // Arrange — create a large 500-step (>120 KB) transcript and prime cache with Sync 1
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const filler = 'x'.repeat(200)
+    const initialLines: string[] = []
+    for (let i = 0; i < 500; i += 1) {
+      initialLines.push(
+        JSON.stringify({
+          step_index: i,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00.000Z',
+          content: `step-${i}-${filler}`,
+        }),
+      )
+    }
+    fs.writeFileSync(transcriptPath, `${initialLines.join('\n')}\n`, 'utf8')
+    const baseSize = fs.statSync(transcriptPath).size
+    expect(baseSize).toBeGreaterThan(120_000)
+    expect(syncTranscript(paths, 'conv-perf', transcriptPath, true, now)).toBe(true)
+
+    // Append one small step
+    const deltaLine = `${JSON.stringify({ step_index: 500, type: 'PLANNER_RESPONSE', content: 'delta-step' })}\n`
+    const deltaBytes = Buffer.byteLength(deltaLine, 'utf8')
+    expect(deltaBytes).toBeLessThan(200)
+    fs.appendFileSync(transcriptPath, deltaLine, 'utf8')
+
+    // Track exact fd opens and bytes read for transcriptPath
+    const trackedFds = new Set<number>()
+    let transcriptBytesRead = 0
+    const realOpenSync = fs.openSync.bind(fs)
+    const realReadSync = fs.readSync.bind(fs)
+    const realCloseSync = fs.closeSync.bind(fs)
+
+    const openSpy = vi.spyOn(fs, 'openSync').mockImplementation((...args) => {
+      const fd = realOpenSync(...(args as Parameters<typeof fs.openSync>))
+      if (String(args[0]) === transcriptPath) {
+        trackedFds.add(fd)
+      }
+      return fd
+    })
+    vi.spyOn(fs, 'readSync').mockImplementation((...args) => {
+      const n = realReadSync(...(args as Parameters<typeof fs.readSync>))
+      if (trackedFds.has(args[0])) {
+        transcriptBytesRead += n
+      }
+      return n
+    })
+    vi.spyOn(fs, 'closeSync').mockImplementation((fd) => {
+      trackedFds.delete(fd)
+      return realCloseSync(fd)
+    })
+    const readFileSpy = vi.spyOn(fs, 'readFileSync')
+
+    // Act 1 — Incremental append sync
+    expect(syncTranscript(paths, 'conv-perf', transcriptPath, true, now + 100)).toBe(true)
+
+    // Assert 1 — Read ONLY the exact delta byte length, never readFileSync
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(transcriptBytesRead).toBe(deltaBytes)
+    expect(transcriptBytesRead).toBeLessThan(baseSize / 500)
+
+    // Act 2 — Unchanged sync with busy -> idle transition
+    openSpy.mockClear()
+    readFileSpy.mockClear()
+    transcriptBytesRead = 0
+    expect(syncTranscript(paths, 'conv-perf', transcriptPath, false, now + 200)).toBe(true)
+
+    // Assert 2 — Zero opens and zero bytes read from transcriptPath
+    expect(openSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(transcriptBytesRead).toBe(0)
+  })
+
+  it('restores mirror-transcript.json and feed.jsonl on cache-hit sync after another harness overwrites shared bridge files', () => {
+    // Value: protects=switching Antigravity -> Claude Code -> Antigravity restores Mirror WebView and feed without re-reading transcript_full.jsonl even when transcript-cache.json survived; fails_when=cache-hit sync skips rewriting foreign mirror-transcript.json or feed.jsonl, or opens transcriptPath; no_claim=Claude Code hook write atomicity
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    activateOwner(paths, 'conv-A', 'gen-a', now)
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-A', at: now })
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const convASteps: TranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:00:00.000Z',
+        content: '<USER_REQUEST>hello from conv-A</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-08T10:00:05.000Z',
+        content: 'reply from conv-A',
+      },
+    ]
+    fs.writeFileSync(transcriptPath, `${convASteps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-A', transcriptPath, false, now)).toBe(true)
+    expect(fs.existsSync(paths.transcriptCache)).toBe(true)
+
+    // Simulate Claude Code (claude-B) taking over and overwriting shared bridge files without touching transcript-cache.json.
+    // Include a decoy "sessionId":"conv-A" inside row text so header inspection cannot match inside rows.
+    fs.writeFileSync(
+      paths.mirrorTranscript,
+      JSON.stringify({
+        v: 1,
+        sessionId: 'claude-B',
+        dropped: 0,
+        rows: [{ kind: 'prompt', id: 'p-claude', text: 'decoy {"sessionId":"conv-A"}' }],
+      }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      paths.feed,
+      `${JSON.stringify({ role: 'you', text: 'from claude-B', ts: now + 50 })}\n`,
+      'utf8',
+    )
+
+    const openSpy = vi.spyOn(fs, 'openSync')
+    const readFileSpy = vi.spyOn(fs, 'readFileSync')
+
+    // Act — Cache-hit sync for conv-A with 0 new bytes appended to transcriptPath
+    const restored = syncTranscript(paths, 'conv-A', transcriptPath, false, now + 100)
+
+    // Assert — Restored both mirror-transcript.json and feed.jsonl from cache with zero reads of transcriptPath
+    expect(restored).toBe(true)
+    expect(openSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    const restoredDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(restoredDoc).toEqual({
+      v: 1,
+      sessionId: 'conv-A',
+      dropped: 0,
+      rows: [
+        { kind: 'prompt', id: 'prompt-0', text: 'hello from conv-A', origin: 'composer' },
+        { kind: 'reply', id: 'reply-1', text: 'reply from conv-A', isFirstOfReply: true },
+      ],
+    })
+    const expectedFeed =
+      `${JSON.stringify({ role: 'you', text: 'hello from conv-A', ts: Date.parse('2026-12-08T10:00:00.000Z') })}\n` +
+      `${JSON.stringify({ role: 'agent', text: 'reply from conv-A', ts: Date.parse('2026-12-08T10:00:05.000Z') })}\n`
+    expect(fs.readFileSync(paths.feed, 'utf8')).toBe(expectedFeed)
+
+    // Arrange (fresh state.json without syncSeq after dw start, even if mirror-transcript.json already names conv-A)
+    fs.writeFileSync(
+      paths.feed,
+      `${JSON.stringify({ role: 'you', text: 'stale feed before dw start', ts: now + 150 })}\n`,
+      'utf8',
+    )
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-A', at: now + 150 })
+    openSpy.mockClear()
+    readFileSpy.mockClear()
+    const renameSpy = vi.spyOn(fs, 'renameSync')
+
+    // Act 2 — First cache-hit sync against fresh state.json (syncSeq === undefined)
+    const refreshedOnFreshState = syncTranscript(paths, 'conv-A', transcriptPath, true, now + 200)
+
+    // Assert 2 — Forces refresh of both mirror-transcript.json and feed.jsonl and populates syncSeq without reading transcriptPath
+    expect(refreshedOnFreshState).toBe(true)
+    expect(openSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(renameSpy.mock.calls.map(([, dest]) => String(dest))).toContain(paths.mirrorTranscript)
+    expect(renameSpy.mock.calls.map(([, dest]) => String(dest))).toContain(paths.feed)
+    expect(fs.readFileSync(paths.feed, 'utf8')).toBe(expectedFeed)
+    expect(readBridgeState(paths)?.syncSeq).toBe(2)
+  })
+
+  it('restores both mirror-transcript.json and feed.jsonl when an incremental GENERIC tool result arrives after another harness overwrote shared bridge files', () => {
+    // Value: protects=incremental GENERIC tool results (rowsMutated=true, feedMutated=false) still restore feed.jsonl after a cross-harness overwrite instead of leaving foreign feed entries; fails_when=feed.jsonl stays overwritten by claude-B or transcriptPath is read via readFileSync; no_claim=concurrent non-locked writers
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    activateOwner(paths, 'conv-A', 'gen-a', now)
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-A', at: now })
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const initialSteps: TranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:00:00.000Z',
+        content: '<USER_REQUEST>inspect a.ts</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-08T10:00:02.000Z',
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/a.ts"' } }],
+      },
+    ]
+    fs.writeFileSync(transcriptPath, `${initialSteps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-A', transcriptPath, true, now)).toBe(true)
+
+    // Another harness (claude-B) overwrites mirror-transcript.json and feed.jsonl without deleting transcript-cache.json
+    fs.writeFileSync(
+      paths.mirrorTranscript,
+      JSON.stringify({ v: 1, sessionId: 'claude-B', dropped: 0, rows: [] }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      paths.feed,
+      `${JSON.stringify({ role: 'you', text: 'stale claude-B feed', ts: now + 50 })}\n`,
+      'utf8',
+    )
+
+    // Append only a GENERIC tool result -> rowsMutated=true, feedMutated=false
+    const genericStep: TranscriptStep = {
+      step_index: 2,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'file body from conv-A',
+    }
+    fs.appendFileSync(transcriptPath, `${JSON.stringify(genericStep)}\n`, 'utf8')
+
+    const readFileSpy = vi.spyOn(fs, 'readFileSync')
+
+    // Act
+    const synced = syncTranscript(paths, 'conv-A', transcriptPath, false, now + 100)
+
+    // Assert
+    expect(synced).toBe(true)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+
+    const restoredDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(restoredDoc).toEqual({
+      v: 1,
+      sessionId: 'conv-A',
+      dropped: 0,
+      rows: [
+        { kind: 'prompt', id: 'prompt-0', text: 'inspect a.ts', origin: 'composer' },
+        {
+          kind: 'tool',
+          id: 'tool-1-0',
+          tool: 'read_file',
+          input: { Path: '/tmp/a.ts' },
+          isRunning: false,
+          isErrored: false,
+          isInterrupted: false,
+          output: 'file body from conv-A',
+        },
+      ],
+    })
+    const expectedFeed =
+      `${JSON.stringify({ role: 'you', text: 'inspect a.ts', ts: Date.parse('2026-12-08T10:00:00.000Z') })}\n` +
+      `${JSON.stringify({ role: 'tool', text: 'read_file: /tmp/a.ts', ts: Date.parse('2026-12-08T10:00:02.000Z') })}\n`
+    expect(fs.readFileSync(paths.feed, 'utf8')).toBe(expectedFeed)
   })
 })

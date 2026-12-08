@@ -103,5 +103,6 @@ export interface BridgePaths {
   ack: string
   mirrorTranscript: string
   mirrorLive: string
+  transcriptCache: string
   lock: string
 }

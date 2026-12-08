@@ -48,6 +48,7 @@ function resolvePaths(customHome) {
 		ack: path.join(bridge, "ack"),
 		mirrorTranscript: path.join(bridge, "mirror-transcript.json"),
 		mirrorLive: path.join(bridge, "mirror-live.json"),
+		transcriptCache: path.join(bridge, "transcript-cache.json"),
 		lock: path.join(bridge, "bridge.lock")
 	};
 }
@@ -1212,222 +1213,647 @@ function buildFallbackLive(isBusy) {
 		} } : {}
 	};
 }
-/**
-* Convert parsed Antigravity transcript steps into `@dw/protocol` documents and plain feed entries.
-*
-* Deterministic IDs (`prompt-<S>`, `reply-<S>`, `tool-<S>-<I>`, `notice-<S>`) ensure repeated
-* conversions produce identical rows with zero duplication.
-*
-* @param steps - Ordered transcript steps from `transcript_full.jsonl`.
-* @param sessionId - Owning Antigravity conversation ID.
-* @param isBusy - Whether a turn is currently running.
-* @param now - Current epoch ms used when step timestamps are absent.
-* @returns Schema-valid `TranscriptDocument`, `LiveDocument`, `FeedEntry[]`, and `stepCount`.
-*/
-function convertTranscript(steps, sessionId, isBusy, _now = Date.now()) {
-	const rows = [];
-	const feed = [];
-	let lastTurnStartMs;
-	let turnOutputTokens = 0;
-	let lastTurnStartIdx = -1;
-	const hasLaterErrorInTurn = new Uint8Array(steps.length);
-	const hasLaterPlannerInTurn = new Uint8Array(steps.length);
-	let seenErrorInTurn = false;
-	let seenPlannerInTurn = false;
-	for (let idx = steps.length - 1; idx >= 0; idx -= 1) {
-		hasLaterErrorInTurn[idx] = seenErrorInTurn ? 1 : 0;
-		hasLaterPlannerInTurn[idx] = seenPlannerInTurn ? 1 : 0;
-		const candidate = steps[idx];
-		if (!candidate) continue;
-		if (candidate.type === "USER_INPUT" && typeof candidate.content === "string" && extractUserRequest(candidate.content)?.origin === "composer") {
-			if (lastTurnStartIdx === -1) lastTurnStartIdx = idx;
-			seenErrorInTurn = false;
-			seenPlannerInTurn = false;
-		} else if (candidate.type === "ERROR_MESSAGE") seenErrorInTurn = true;
-		else if (candidate.type === "PLANNER_RESPONSE") seenPlannerInTurn = true;
+/** Current on-disk schema version of `bridge/transcript-cache.json`. */
+var TRANSCRIPT_CACHE_VERSION = 1;
+/** Create a clean empty transcript reducer accumulator. */
+function createEmptyAccumulator() {
+	return {
+		stepCount: 0,
+		dropped: 0,
+		rows: [],
+		feed: [],
+		turnOutputTokens: 0,
+		activePlanner: null,
+		unresolvedTools: []
+	};
+}
+/** Create a clean empty persisted cache anchored to `(sessionId, sourcePath, dev, ino)`. */
+function createEmptyCache(sessionId, sourcePath, dev, ino) {
+	return {
+		v: TRANSCRIPT_CACHE_VERSION,
+		sessionId,
+		sourcePath,
+		dev,
+		ino,
+		offset: 0,
+		...createEmptyAccumulator()
+	};
+}
+/** Build the protocol `TranscriptDocument` view from a reducer accumulator. */
+function buildTranscriptDocument(sessionId, state) {
+	return {
+		v: 1,
+		sessionId,
+		dropped: state.dropped,
+		rows: state.rows
+	};
+}
+/** Build the protocol `LiveDocument` from busy state and current-turn timing/token counters. */
+function buildLiveDocument(isBusy, lastTurnStartMs, turnOutputTokens) {
+	return {
+		v: 1,
+		isBusy,
+		...isBusy && lastTurnStartMs !== void 0 ? { startedAt: lastTurnStartMs } : {},
+		...isBusy && turnOutputTokens > 0 ? { responseLength: turnOutputTokens * 4 } : {},
+		...isBusy ? { spinner: {
+			word: "Working",
+			suffix: "…",
+			mode: "responding"
+		} } : {}
+	};
+}
+/** Serialize `FeedEntry[]` to newline-terminated JSONL (empty string when empty). */
+function formatFeedJsonl(feed) {
+	return feed.length === 0 ? "" : `${feed.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+}
+/** Remove one resolved tool call from `unresolvedTools`. */
+function removeUnresolved(state, rowAbsIdx) {
+	const idx = state.unresolvedTools.findIndex((entry) => entry.rowAbsIdx === rowAbsIdx);
+	if (idx !== -1) state.unresolvedTools.splice(idx, 1);
+}
+/** Clear `isRunning` on every retained unresolved tool row from an ending turn. */
+function clearTurnUnresolvedRunning(state) {
+	let changed = false;
+	for (const entry of state.unresolvedTools) {
+		const idx = entry.rowAbsIdx - state.dropped;
+		if (idx < 0 || idx >= state.rows.length) continue;
+		const row = state.rows[idx];
+		if (row?.kind === "tool" && row.isRunning) {
+			state.rows[idx] = {
+				...row,
+				isRunning: false
+			};
+			changed = true;
+		}
 	}
-	for (let i = 0; i < steps.length; i += 1) {
-		const step = steps[i];
-		if (!step) continue;
-		const stepIdx = typeof step.step_index === "number" ? step.step_index : i;
+	return changed;
+}
+/** Mark every retained unresolved tool call in the current turn as superseded by a later planner step. */
+function markHasLaterPlanner(state) {
+	let changed = false;
+	for (const entry of state.unresolvedTools) {
+		entry.hasLaterPlanner = true;
+		const idx = entry.rowAbsIdx - state.dropped;
+		if (idx < 0 || idx >= state.rows.length) continue;
+		const row = state.rows[idx];
+		if (row?.kind === "tool" && row.isRunning) {
+			state.rows[idx] = {
+				...row,
+				isRunning: false
+			};
+			changed = true;
+		}
+	}
+	return changed;
+}
+/** Mark every retained unresolved tool call in the current turn as interrupted by an `ERROR_MESSAGE`. */
+function markTurnUnresolvedInterrupted(state) {
+	let changed = false;
+	for (const entry of state.unresolvedTools) {
+		const idx = entry.rowAbsIdx - state.dropped;
+		if (idx < 0 || idx >= state.rows.length) continue;
+		const row = state.rows[idx];
+		if (row?.kind === "tool" && (!row.isInterrupted || row.isRunning)) {
+			state.rows[idx] = {
+				...row,
+				isRunning: false,
+				isInterrupted: true
+			};
+			changed = true;
+		}
+	}
+	return changed;
+}
+/**
+* Reconcile `isRunning` on current-turn unresolved tool rows against `isBusy`.
+*
+* Returns true if at least one retained row changed so callers can skip rewriting
+* `mirror-transcript.json` on busy/idle transitions when no tool row flipped.
+*/
+function reconcileRunningFlags(state, isBusy) {
+	let changed = false;
+	for (const entry of state.unresolvedTools) {
+		const idx = entry.rowAbsIdx - state.dropped;
+		if (idx < 0 || idx >= state.rows.length) continue;
+		const row = state.rows[idx];
+		if (row?.kind !== "tool") continue;
+		const nextRunning = isBusy && !row.isInterrupted && !entry.hasLaterPlanner;
+		if (row.isRunning !== nextRunning) {
+			state.rows[idx] = {
+				...row,
+				isRunning: nextRunning
+			};
+			changed = true;
+		}
+	}
+	return changed;
+}
+/**
+* Advance `state` by one ordered batch of newly parsed `TranscriptStep` records.
+*
+* Preserves associative equivalence (`apply(apply(empty, A), B) === apply(empty, A ++ B)`),
+* ordered `PLANNER_RESPONSE` -> contiguous `GENERIC` pairing across batches, secret masking,
+* and `ROW_LIMIT` / `FEED_LIMIT` truncation.
+*/
+function applyTranscriptSteps(state, steps) {
+	let rowsMutated = false;
+	let feedMutated = false;
+	for (const step of steps) {
+		const ordinal = state.stepCount;
+		state.stepCount += 1;
+		if (!step) {
+			state.activePlanner = null;
+			continue;
+		}
+		if (step.type === "GENERIC" && state.activePlanner !== null) {
+			const planner = state.activePlanner;
+			const slot = planner.calls[planner.pairedCount] ?? null;
+			planner.pairedCount += 1;
+			if (planner.pairedCount >= planner.totalCalls) state.activePlanner = null;
+			if (slot !== null) {
+				removeUnresolved(state, slot.rowAbsIdx);
+				const rowIdx = slot.rowAbsIdx - state.dropped;
+				if (rowIdx >= 0 && rowIdx < state.rows.length) {
+					const existing = state.rows[rowIdx];
+					if (existing?.kind === "tool") {
+						const rawOutput = typeof step.content === "string" ? step.content : void 0;
+						const errored = isToolResultError(slot.toolName, step);
+						const interrupted = isInterruptedStatus(step.status);
+						const updated = {
+							kind: "tool",
+							id: existing.id,
+							tool: existing.tool,
+							input: existing.input,
+							isRunning: false,
+							isErrored: errored,
+							isInterrupted: interrupted,
+							...rawOutput === void 0 ? {} : { output: clipText(rawOutput) }
+						};
+						state.rows[rowIdx] = updated;
+						rowsMutated = true;
+					}
+				}
+			}
+			continue;
+		}
+		state.activePlanner = null;
+		const stepIdx = typeof step.step_index === "number" ? step.step_index : ordinal;
 		const parsedTs = parseOptionalTimestamp(step.created_at);
 		const ts = parsedTs ?? stepIdx;
 		if (step.type === "USER_INPUT" && typeof step.content === "string") {
 			const extracted = extractUserRequest(step.content);
 			if (!extracted) continue;
 			if (extracted.origin === "composer") {
-				lastTurnStartMs = parsedTs;
-				turnOutputTokens = 0;
+				if (clearTurnUnresolvedRunning(state)) rowsMutated = true;
+				state.unresolvedTools = [];
+				state.lastTurnStartMs = parsedTs;
+				state.turnOutputTokens = 0;
 			}
 			const text = rowText(extracted.text);
-			rows.push({
+			state.rows.push({
 				kind: "prompt",
 				id: `prompt-${stepIdx}`,
 				text,
 				origin: extracted.origin
 			});
-			feed.push({
+			state.feed.push({
 				role: "you",
 				text,
 				ts
 			});
+			rowsMutated = true;
+			feedMutated = true;
 			continue;
 		}
 		if (step.type === "PLANNER_RESPONSE") {
-			if (typeof step.output_tokens === "number" && Number.isFinite(step.output_tokens)) turnOutputTokens += step.output_tokens;
+			if (markHasLaterPlanner(state)) rowsMutated = true;
+			if (typeof step.output_tokens === "number" && Number.isFinite(step.output_tokens)) state.turnOutputTokens += step.output_tokens;
 			const content = typeof step.content === "string" ? step.content.trim() : "";
 			if (content !== "") {
 				const text = rowText(content);
-				rows.push({
+				state.rows.push({
 					kind: "reply",
 					id: `reply-${stepIdx}`,
 					text,
 					isFirstOfReply: true
 				});
-				feed.push({
+				state.feed.push({
 					role: "agent",
 					text,
 					ts
 				});
+				rowsMutated = true;
+				feedMutated = true;
 			}
 			const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
 			if (calls.length > 0) {
-				const pairedResults = [];
-				for (let offset = 1; offset <= calls.length && i + offset < steps.length; offset += 1) {
-					const candidate = steps[i + offset];
-					if (candidate?.type !== "GENERIC") break;
-					pairedResults.push(candidate);
-				}
-				const inCurrentTurn = i > lastTurnStartIdx;
-				const tailIdx = i + pairedResults.length;
-				const turnInterruptedAfter = hasLaterErrorInTurn[tailIdx] === 1;
-				const hasLaterPlanner = hasLaterPlannerInTurn[tailIdx] === 1;
+				const plannerInterrupted = isInterruptedStatus(step.status);
+				const slots = [];
 				for (let cIdx = 0; cIdx < calls.length; cIdx += 1) {
 					const call = calls[cIdx];
-					if (!call) continue;
+					if (!call) {
+						slots.push(null);
+						continue;
+					}
 					const toolName = typeof call.name === "string" && call.name !== "" ? call.name : "tool";
 					const unwrappedArgs = unwrapToolArgs(call.args);
-					const resultStep = pairedResults[cIdx];
-					const hasResult = resultStep !== void 0;
-					const rawOutput = typeof resultStep?.content === "string" ? resultStep.content : void 0;
-					const errored = isToolResultError(toolName, resultStep);
-					const interrupted = isInterruptedStatus(resultStep?.status) || !hasResult && (isInterruptedStatus(step.status) || turnInterruptedAfter);
-					const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlanner;
-					const toolEntry = {
-						tool: toolName,
-						input: clipValue(unwrappedArgs),
-						isRunning,
-						isErrored: errored,
-						isInterrupted: interrupted,
-						...rawOutput === void 0 ? {} : { output: clipText(rawOutput) }
-					};
-					rows.push({
+					const rowAbsIdx = state.dropped + state.rows.length;
+					const toolRow = {
 						kind: "tool",
 						id: `tool-${stepIdx}-${cIdx}`,
-						...toolEntry
-					});
-					feed.push({
+						tool: toolName,
+						input: clipValue(unwrappedArgs),
+						isRunning: false,
+						isErrored: false,
+						isInterrupted: plannerInterrupted
+					};
+					state.rows.push(toolRow);
+					state.feed.push({
 						role: "tool",
 						text: rowText(formatFeedTool(toolName, unwrappedArgs), HEAD_CHARS),
 						ts
 					});
+					slots.push({
+						rowAbsIdx,
+						toolName
+					});
+					state.unresolvedTools.push({
+						rowAbsIdx,
+						hasLaterPlanner: false
+					});
+					rowsMutated = true;
+					feedMutated = true;
 				}
-				i += pairedResults.length;
+				state.activePlanner = {
+					totalCalls: calls.length,
+					pairedCount: 0,
+					calls: slots
+				};
 			}
 			continue;
 		}
-		if (step.type === "ERROR_MESSAGE" && typeof step.content === "string") {
-			const trimmed = step.content.trim();
-			if (trimmed === "") continue;
-			const text = rowText(trimmed);
-			rows.push({
-				kind: "notice",
-				id: `notice-${stepIdx}`,
-				text,
-				command: null
-			});
-			feed.push({
-				role: "hud",
-				text: `⚠️ ${text}`,
-				ts
-			});
+		if (step.type === "ERROR_MESSAGE") {
+			if (markTurnUnresolvedInterrupted(state)) rowsMutated = true;
+			if (typeof step.content === "string") {
+				const trimmed = step.content.trim();
+				if (trimmed !== "") {
+					const text = rowText(trimmed);
+					state.rows.push({
+						kind: "notice",
+						id: `notice-${stepIdx}`,
+						text,
+						command: null
+					});
+					state.feed.push({
+						role: "hud",
+						text: `⚠️ ${text}`,
+						ts
+					});
+					rowsMutated = true;
+					feedMutated = true;
+				}
+			}
 		}
 	}
-	const dropped = Math.max(0, rows.length - 400);
-	const keptRows = dropped > 0 ? rows.slice(rows.length - 400) : rows;
-	const keptFeed = feed.length > 300 ? feed.slice(feed.length - 300) : feed;
+	if (state.rows.length > 400) {
+		const overflow = state.rows.length - 400;
+		state.rows = state.rows.slice(overflow);
+		state.dropped += overflow;
+		if (state.unresolvedTools.length > 0) state.unresolvedTools = state.unresolvedTools.filter((entry) => entry.rowAbsIdx >= state.dropped);
+	}
+	if (state.feed.length > 300) state.feed = state.feed.slice(state.feed.length - 300);
 	return {
-		transcript: {
-			v: 1,
-			sessionId,
-			dropped,
-			rows: keptRows
-		},
-		live: {
-			v: 1,
-			isBusy,
-			...isBusy && lastTurnStartMs !== void 0 ? { startedAt: lastTurnStartMs } : {},
-			...isBusy && turnOutputTokens > 0 ? { responseLength: turnOutputTokens * 4 } : {},
-			...isBusy ? { spinner: {
-				word: "Working",
-				suffix: "…",
-				mode: "responding"
-			} } : {}
-		},
-		feed: keptFeed,
-		stepCount: steps.length
+		rowsMutated,
+		feedMutated
 	};
 }
+function isPlainObject(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isNonNegativeSafeInt(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function isNonNegativeFinite(value) {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function isValidClipped(value) {
+	return isPlainObject(value) && typeof value.head === "string" && typeof value.lines === "number" && Number.isFinite(value.lines) && typeof value.chars === "number" && Number.isFinite(value.chars);
+}
+function isValidCachedRow(value) {
+	if (!isPlainObject(value) || typeof value.id !== "string") return false;
+	if (value.kind === "prompt") return typeof value.text === "string" && typeof value.origin === "string";
+	if (value.kind === "reply") return typeof value.text === "string" && typeof value.isFirstOfReply === "boolean";
+	if (value.kind === "tool") {
+		if (typeof value.tool !== "string" || !Object.hasOwn(value, "input") || typeof value.isRunning !== "boolean" || typeof value.isErrored !== "boolean" || typeof value.isInterrupted !== "boolean") return false;
+		if (Object.hasOwn(value, "output") && value.output !== void 0) return typeof value.output === "string" || isValidClipped(value.output);
+		return true;
+	}
+	if (value.kind === "notice") return typeof value.text === "string" && (value.command === null || typeof value.command === "string");
+	return false;
+}
+function isValidFeedEntry(value) {
+	return isPlainObject(value) && (value.role === "you" || value.role === "agent" || value.role === "tool" || value.role === "hud") && typeof value.text === "string" && typeof value.ts === "number" && Number.isFinite(value.ts);
+}
 /**
-* Read `transcriptPath` and publish Mirror documents atomically, rejecting stale out-of-order syncs.
+* Validate and narrow a parsed `bridge/transcript-cache.json` payload at the disk boundary.
 *
-* Must be called under `bridge/bridge.lock`. When `overrideBusy` is undefined (e.g. `PostToolUse`),
-* preserves the current `busy` flag in `bridge/state.json` so a delayed hook never overwrites an
-* idle state written by `Stop`.
-*
-* @param p - Resolved bridge paths.
-* @param sessionId - Owning Antigravity conversation ID.
-* @param transcriptPath - Path to Antigravity's `transcript_full.jsonl`.
-* @param overrideBusy - Explicit busy state from `PreInvocation`/`Stop`, or undefined to preserve state.
-* @param now - Current epoch ms.
-* @returns True if Mirror files were updated, false if skipped (missing file or stale revision).
+* Returns `undefined` on any missing field, schema mismatch, or invariant violation so callers
+* cleanly fall back to a full transcript rebuild.
 */
-function syncTranscript(p, sessionId, transcriptPath, overrideBusy, now = Date.now()) {
-	if (!transcriptPath) {
-		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
-		return false;
+function parseTranscriptCache(raw) {
+	if (!isPlainObject(raw)) return void 0;
+	if (raw.v !== TRANSCRIPT_CACHE_VERSION) return void 0;
+	if (typeof raw.sessionId !== "string") return void 0;
+	if (typeof raw.sourcePath !== "string" || raw.sourcePath === "") return void 0;
+	if (!isNonNegativeFinite(raw.dev) || !isNonNegativeFinite(raw.ino)) return void 0;
+	if (!isNonNegativeSafeInt(raw.offset) || !isNonNegativeSafeInt(raw.stepCount) || !isNonNegativeSafeInt(raw.dropped)) return;
+	if (typeof raw.turnOutputTokens !== "number" || !Number.isFinite(raw.turnOutputTokens)) return void 0;
+	if (Object.hasOwn(raw, "lastTurnStartMs") && raw.lastTurnStartMs !== void 0 && (typeof raw.lastTurnStartMs !== "number" || !Number.isFinite(raw.lastTurnStartMs))) return;
+	if (!Array.isArray(raw.rows) || raw.rows.length > 400) return void 0;
+	if (raw.dropped > 0 && raw.rows.length !== 400) return void 0;
+	if (!raw.rows.every(isValidCachedRow)) return void 0;
+	if (!Array.isArray(raw.feed) || raw.feed.length > 300) return void 0;
+	if (!raw.feed.every(isValidFeedEntry)) return void 0;
+	const rows = raw.rows;
+	const dropped = raw.dropped;
+	const totalRowsSeen = dropped + rows.length;
+	if (!Array.isArray(raw.unresolvedTools)) return void 0;
+	const unresolvedTools = [];
+	const unresolvedSet = /* @__PURE__ */ new Set();
+	for (const item of raw.unresolvedTools) {
+		if (!isPlainObject(item) || !isNonNegativeSafeInt(item.rowAbsIdx) || typeof item.hasLaterPlanner !== "boolean") return;
+		if (item.rowAbsIdx < dropped || item.rowAbsIdx >= totalRowsSeen) return void 0;
+		if (rows[item.rowAbsIdx - dropped]?.kind !== "tool") return void 0;
+		if (unresolvedSet.has(item.rowAbsIdx)) return void 0;
+		unresolvedSet.add(item.rowAbsIdx);
+		unresolvedTools.push({
+			rowAbsIdx: item.rowAbsIdx,
+			hasLaterPlanner: item.hasLaterPlanner
+		});
 	}
-	let raw;
+	let activePlanner = null;
+	if (raw.activePlanner !== null) {
+		if (!isPlainObject(raw.activePlanner)) return void 0;
+		const ap = raw.activePlanner;
+		if (!isNonNegativeSafeInt(ap.totalCalls) || ap.totalCalls === 0) return void 0;
+		if (!isNonNegativeSafeInt(ap.pairedCount) || ap.pairedCount >= ap.totalCalls) return void 0;
+		if (!Array.isArray(ap.calls) || ap.calls.length !== ap.totalCalls) return void 0;
+		const calls = [];
+		for (let idx = 0; idx < ap.calls.length; idx += 1) {
+			const slot = ap.calls[idx];
+			if (slot === null) {
+				calls.push(null);
+				continue;
+			}
+			if (!isPlainObject(slot) || !isNonNegativeSafeInt(slot.rowAbsIdx) || typeof slot.toolName !== "string" || slot.toolName === "" || slot.rowAbsIdx >= totalRowsSeen) return;
+			if (slot.rowAbsIdx >= dropped && rows[slot.rowAbsIdx - dropped]?.kind !== "tool") return;
+			if (idx < ap.pairedCount && unresolvedSet.has(slot.rowAbsIdx)) return void 0;
+			if (idx >= ap.pairedCount && slot.rowAbsIdx >= dropped && !unresolvedSet.has(slot.rowAbsIdx)) return;
+			calls.push({
+				rowAbsIdx: slot.rowAbsIdx,
+				toolName: slot.toolName
+			});
+		}
+		activePlanner = {
+			totalCalls: ap.totalCalls,
+			pairedCount: ap.pairedCount,
+			calls
+		};
+	}
+	return {
+		v: TRANSCRIPT_CACHE_VERSION,
+		sessionId: raw.sessionId,
+		sourcePath: raw.sourcePath,
+		dev: raw.dev,
+		ino: raw.ino,
+		offset: raw.offset,
+		stepCount: raw.stepCount,
+		dropped,
+		rows,
+		feed: raw.feed,
+		...typeof raw.lastTurnStartMs === "number" ? { lastTurnStartMs: raw.lastTurnStartMs } : {},
+		turnOutputTokens: raw.turnOutputTokens,
+		activePlanner,
+		unresolvedTools
+	};
+}
+/** Read and validate `bridge/transcript-cache.json`, returning `undefined` when missing or invalid. */
+function readTranscriptCache(cachePath) {
+	return parseTranscriptCache(readJson(cachePath));
+}
+/** Persist `bridge/transcript-cache.json` atomically; log errors without failing an already-published sync. */
+function tryWriteTranscriptCache(p, cache) {
 	try {
-		raw = fs.readFileSync(transcriptPath, "utf8");
-	} catch {
-		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
-		return false;
+		atomicWrite(p.transcriptCache, JSON.stringify(cache));
+	} catch (err) {
+		logBridgeError(p, "syncTranscript writeCache", err);
 	}
-	const steps = parseTranscriptLines(raw);
-	const currentState = readBridgeState(p);
-	const sameSession = currentState?.sessionId === sessionId;
-	const prevSeq = sameSession && typeof currentState?.syncSeq === "number" ? currentState.syncSeq : -1;
-	if (steps.length < prevSeq) {
-		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
-		return false;
+}
+/**
+* Read raw bytes `[startOffset, fileSize)` from an open file descriptor and parse only complete
+* newline-terminated JSONL lines, leaving any trailing partial write unread.
+*/
+function readCompleteDeltaFromFd(fd, startOffset, fileSize) {
+	const length = fileSize - startOffset;
+	if (length <= 0) return {
+		steps: [],
+		nextOffset: startOffset,
+		consumedCompleteBytes: false
+	};
+	const buf = Buffer.allocUnsafe(length);
+	let bytesRead = 0;
+	while (bytesRead < length) {
+		const n = fs.readSync(fd, buf, bytesRead, length - bytesRead, startOffset + bytesRead);
+		if (n <= 0) break;
+		bytesRead += n;
 	}
-	let effectiveBusy = false;
-	if (overrideBusy !== void 0) effectiveBusy = overrideBusy;
-	else if (sameSession) effectiveBusy = currentState?.busy ?? false;
-	const converted = convertTranscript(steps, sessionId, effectiveBusy, now);
-	atomicWrite(p.mirrorTranscript, JSON.stringify(converted.transcript));
-	atomicWrite(p.mirrorLive, JSON.stringify(converted.live));
-	const feedText = converted.feed.length === 0 ? "" : `${converted.feed.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
-	atomicWrite(p.feed, feedText);
+	const slice = buf.subarray(0, bytesRead);
+	const lastNewline = slice.lastIndexOf(10);
+	if (lastNewline === -1) return {
+		steps: [],
+		nextOffset: startOffset,
+		consumedCompleteBytes: false
+	};
+	const completeBytes = slice.subarray(0, lastNewline + 1);
+	return {
+		steps: parseTranscriptLines(completeBytes.toString("utf8")),
+		nextOffset: startOffset + completeBytes.length,
+		consumedCompleteBytes: true
+	};
+}
+/** Update `bridge/state.json.syncSeq` for the active session (monotonic unless the active file was reset/rotated). */
+function updateSyncSeq(p, currentState, sameSession, prevSeq, stepCount, allowReset = false) {
 	if (sameSession && currentState) {
-		const nextSeq = Math.max(prevSeq, converted.stepCount);
+		const nextSeq = allowReset ? stepCount : Math.max(prevSeq, stepCount);
 		if (nextSeq !== currentState.syncSeq) writeBridgeState(p, {
 			...currentState,
 			syncSeq: nextSeq
 		});
 	}
+}
+/** Leading header byte budget for checking `mirror-transcript.json` ownership (matches `hud/MirrorPage.swift`). */
+var MIRROR_HEADER_BYTES = 512;
+/**
+* Check whether `bridge/mirror-transcript.json` exists and belongs to `sessionId` by reading only its leading bytes.
+*
+* Why it exists: Antigravity and Claude Code share `bridge/mirror-transcript.json` and `bridge/feed.jsonl`,
+* while Claude Code never deletes `bridge/transcript-cache.json`. Checking the leading header lets a cache-hit
+* or incremental sync detect cross-harness overwrites without reading hundreds of kilobytes of rows or
+* re-reading `transcript_full.jsonl`.
+*
+* @param mirrorTranscriptPath - Path to `bridge/mirror-transcript.json`.
+* @param sessionId - Expected owning Antigravity conversation ID.
+* @returns True only when the file is readable and its top-level `sessionId` matches `sessionId`.
+*/
+function mirrorBelongsToSession(mirrorTranscriptPath, sessionId) {
+	if (sessionId === "") return false;
+	let fd;
+	try {
+		fd = fs.openSync(mirrorTranscriptPath, "r");
+	} catch {
+		return false;
+	}
+	try {
+		const readLen = Math.max(MIRROR_HEADER_BYTES, Buffer.byteLength(JSON.stringify(sessionId), "utf8") + 64);
+		const buf = Buffer.allocUnsafe(readLen);
+		let bytesRead = 0;
+		while (bytesRead < readLen) {
+			const n = fs.readSync(fd, buf, bytesRead, readLen - bytesRead, bytesRead);
+			if (n <= 0) break;
+			bytesRead += n;
+		}
+		if (bytesRead <= 0) return false;
+		const head = buf.subarray(0, bytesRead).toString("utf8");
+		const match = /^\s*\{(?:\s*"(?:v|dropped)"\s*:\s*\d+\s*,)*\s*"sessionId"\s*:\s*("(?:\\.|[^"\\])*")/.exec(head);
+		if (!match?.[1]) return false;
+		return JSON.parse(match[1]) === sessionId;
+	} catch {
+		return false;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+/**
+* Determine whether both `mirror-transcript.json` and `feed.jsonl` must be rewritten from cache.
+*
+* True on the first sync of a fresh `state.json` (no `syncSeq` yet, e.g. right after `dw start`)
+* or whenever `mirror-transcript.json` is missing or owned by another session (e.g. Claude Code
+* overwrote the shared bridge files without removing `transcript-cache.json`).
+*/
+function needsSessionMirrorRefresh(mirrorTranscriptPath, sessionId, currentState, sameSession) {
+	return sameSession && currentState?.syncSeq === void 0 || !mirrorBelongsToSession(mirrorTranscriptPath, sessionId);
+}
+/** Publish a cache-hit sync when no new complete transcript lines arrived. */
+function publishWithoutNewSteps(p, cache, currentState, sameSession, prevSeq, effectiveBusy, overrideBusy) {
+	if (cache.stepCount < prevSeq) {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
+	const runningChanged = reconcileRunningFlags(cache, effectiveBusy);
+	const forceMirrorRefresh = needsSessionMirrorRefresh(p.mirrorTranscript, cache.sessionId, currentState, sameSession);
+	if (forceMirrorRefresh || runningChanged) atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(cache.sessionId, cache)));
+	if (forceMirrorRefresh || !fs.existsSync(p.feed)) atomicWrite(p.feed, formatFeedJsonl(cache.feed));
+	atomicWrite(p.mirrorLive, JSON.stringify(buildLiveDocument(effectiveBusy, cache.lastTurnStartMs, cache.turnOutputTokens)));
+	if (runningChanged) tryWriteTranscriptCache(p, cache);
+	updateSyncSeq(p, currentState, sameSession, prevSeq, cache.stepCount);
 	return true;
+}
+/** Perform a full rebuild from byte 0 on an open transcript descriptor and publish outputs atomically. */
+function rebuildAndPublishFromFd(p, fd, fdStat, sessionId, transcriptPath, currentState, sameSession, prevSeq, effectiveBusy, overrideBusy, isSameSourceReset) {
+	const delta = readCompleteDeltaFromFd(fd, 0, fdStat.size);
+	const rebuilt = createEmptyCache(sessionId, transcriptPath, fdStat.dev, fdStat.ino);
+	applyTranscriptSteps(rebuilt, delta.steps);
+	reconcileRunningFlags(rebuilt, effectiveBusy);
+	rebuilt.offset = delta.nextOffset;
+	if (!isSameSourceReset && rebuilt.stepCount < prevSeq) {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
+	atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(sessionId, rebuilt)));
+	atomicWrite(p.mirrorLive, JSON.stringify(buildLiveDocument(effectiveBusy, rebuilt.lastTurnStartMs, rebuilt.turnOutputTokens)));
+	atomicWrite(p.feed, formatFeedJsonl(rebuilt.feed));
+	tryWriteTranscriptCache(p, rebuilt);
+	updateSyncSeq(p, currentState, sameSession, prevSeq, rebuilt.stepCount, isSameSourceReset);
+	return true;
+}
+/**
+* Incrementally read `transcriptPath` and publish Mirror documents atomically, rejecting stale syncs.
+*
+* Must be called under `bridge/bridge.lock`. Persists `(sourcePath, dev, ino, offset)` alongside bounded
+* Mirror state in `bridge/transcript-cache.json` so appends read only O(delta) bytes and unchanged files
+* skip reading `transcriptPath` altogether while still publishing `mirror-live.json` transitions. Falls
+* back to a full rebuild whenever the cache is missing/corrupt or the file was replaced, truncated, or
+* switched to a new session.
+*
+* @param p - Resolved bridge paths.
+* @param sessionId - Owning Antigravity conversation ID.
+* @param transcriptPath - Path to Antigravity's `transcript_full.jsonl`.
+* @param overrideBusy - Explicit busy state from `PreInvocation`/`Stop`, or undefined to preserve state.
+* @param _now - Current epoch ms (retained for caller compatibility).
+* @returns True if Mirror files were synced, false if skipped (missing file or stale revision).
+*/
+function syncTranscript(p, sessionId, transcriptPath, overrideBusy, _now = Date.now()) {
+	if (!transcriptPath) {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
+	let stat;
+	try {
+		stat = fs.statSync(transcriptPath);
+	} catch {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
+	if (!stat.isFile()) {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
+	const currentState = readBridgeState(p);
+	const sameSession = currentState?.sessionId === sessionId;
+	const prevSeq = sameSession && typeof currentState?.syncSeq === "number" ? currentState.syncSeq : -1;
+	let effectiveBusy = false;
+	if (overrideBusy !== void 0) effectiveBusy = overrideBusy;
+	else if (sameSession) effectiveBusy = currentState?.busy ?? false;
+	const cached = readTranscriptCache(p.transcriptCache);
+	const isSameSourceCache = cached !== void 0 && cached.sessionId === sessionId && cached.sourcePath === transcriptPath;
+	const canUseCache = isSameSourceCache && cached.dev === stat.dev && cached.ino === stat.ino && stat.size >= cached.offset;
+	if (canUseCache && stat.size === cached.offset) return publishWithoutNewSteps(p, cached, currentState, sameSession, prevSeq, effectiveBusy, overrideBusy);
+	let fd;
+	try {
+		fd = fs.openSync(transcriptPath, "r");
+	} catch {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
+	try {
+		const fdStat = fs.fstatSync(fd);
+		if (!fdStat.isFile()) {
+			if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+			return false;
+		}
+		if (canUseCache && fdStat.dev === cached.dev && fdStat.ino === cached.ino && fdStat.size >= cached.offset) {
+			const delta = readCompleteDeltaFromFd(fd, cached.offset, fdStat.size);
+			if (!delta.consumedCompleteBytes) return publishWithoutNewSteps(p, cached, currentState, sameSession, prevSeq, effectiveBusy, overrideBusy);
+			const mutation = applyTranscriptSteps(cached, delta.steps);
+			const runningChanged = reconcileRunningFlags(cached, effectiveBusy);
+			cached.offset = delta.nextOffset;
+			if (cached.stepCount < prevSeq) {
+				if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+				return false;
+			}
+			const forceMirrorRefresh = needsSessionMirrorRefresh(p.mirrorTranscript, sessionId, currentState, sameSession);
+			if (forceMirrorRefresh || mutation.rowsMutated || runningChanged) atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(sessionId, cached)));
+			if (forceMirrorRefresh || mutation.feedMutated || !fs.existsSync(p.feed)) atomicWrite(p.feed, formatFeedJsonl(cached.feed));
+			atomicWrite(p.mirrorLive, JSON.stringify(buildLiveDocument(effectiveBusy, cached.lastTurnStartMs, cached.turnOutputTokens)));
+			tryWriteTranscriptCache(p, cached);
+			updateSyncSeq(p, currentState, sameSession, prevSeq, cached.stepCount);
+			return true;
+		}
+		const isSameSourceReset = isSameSourceCache && (fdStat.dev !== cached.dev || fdStat.ino !== cached.ino || fdStat.size < cached.offset);
+		return rebuildAndPublishFromFd(p, fd, fdStat, sessionId, transcriptPath, currentState, sameSession, prevSeq, effectiveBusy, overrideBusy, isSameSourceReset);
+	} finally {
+		fs.closeSync(fd);
+	}
 }
 // src/hooks.ts
 /**
