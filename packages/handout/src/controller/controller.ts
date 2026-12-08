@@ -21,6 +21,34 @@ import {
 import type { TocEntry } from '../dom'
 import { HANDOUT_DOM } from '../dom'
 
+/** How a page change updates the browser's session history: replace the current entry, push a jump, or leave it alone. */
+type HistoryUpdate = 'replace' | 'push' | 'none'
+
+/** Active document/window listener controller per Handout document, aborted if re-initialized. */
+const activeControllers = new WeakMap<Document, AbortController>()
+
+/**
+ * Read the page number stored in a history entry's state, if any.
+ *
+ * Why it exists: when a reader jumps from the contents list off a non-page hash (such as an
+ * in-page anchor), the previous entry's state still records which page was showing so Back can
+ * restore it. Called by the controller's `popstate` and `hashchange` handlers.
+ *
+ * @param state - The history entry's state value (`event.state` or `history.state`).
+ * @returns The stored page number, or null when the state holds none.
+ *
+ * @example
+ * ```ts
+ * pageFromState({ page: 2 }) // 2
+ * pageFromState(null)        // null
+ * ```
+ */
+function pageFromState(state: unknown): number | null {
+  if (typeof state !== 'object' || state === null || !('page' in state)) return null
+  const { page } = state
+  return typeof page === 'number' && Number.isFinite(page) ? page : null
+}
+
 /** Where the dragged panel width is remembered; null where the browser refuses storage. */
 export type WidthStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
@@ -167,6 +195,10 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
     : []
   // Not a Handout this controller knows: leave the document as it is
   if (!view || !pagesHolder || pages.length === 0) return
+  // Drop listeners from an earlier initialization on the same document (for example across specs)
+  activeControllers.get(doc)?.abort()
+  const lifecycle = new view.AbortController()
+  activeControllers.set(doc, lifecycle)
   const toc: TocEntry[] = JSON.parse(doc.getElementById(HANDOUT_DOM.tocDataId)?.textContent ?? '[]')
   const total = pages.length
   const entryAt = (index: number): TocEntry => toc[index] ?? { n: index + 1, title: '', section: '' }
@@ -240,9 +272,41 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
   let current = 1
   let zoom = 1
 
+  /** Clamp a requested page number into the Handout's valid 1..total range. */
+  const clampPage = (requested: number): number => Math.min(total, Math.max(1, Math.round(requested) || 1))
+
+  /** The page an address names (`#5`), or null for any other address. */
+  const pageFromHash = (): number | null => {
+    const match = /^#(\d+)$/.exec(view.location.hash)
+    return match ? Number(match[1]) : null
+  }
+
+  /** Read `history.state`, returning null if the browser restricts History access. */
+  const currentHistoryState = (): unknown => {
+    try {
+      return view.history.state
+    } catch {
+      return null
+    }
+  }
+
+  /** Write page `n` to session history; `'push'` records a jump so browser Back returns before it. */
+  const writeHistory = (n: number, mode: 'push' | 'replace', hash = `#${n}`): void => {
+    const state = { page: n }
+    try {
+      if (mode === 'push') view.history.pushState(state, '', hash)
+      else view.history.replaceState(state, '', hash)
+    } catch {
+      // A browser that refuses the History API (a sandboxed preview, a rate limit): updating the
+      // hash still records a jump for Back, while paging keeps working without throwing
+      if (mode === 'push' && view.location.hash !== hash) view.location.hash = hash
+    }
+  }
+
   /** Show page n (1..M): the others hidden, header, TOC and `#n` in step. */
-  function show(requested: number): void {
-    const n = Math.min(total, Math.max(1, Math.round(requested) || 1))
+  const show = (requested: number, historyUpdate: HistoryUpdate = 'replace'): void => {
+    const previous = current
+    const n = clampPage(requested)
     current = n
     // What is lit goes with its page: turned by a key, no pointer leaves it
     links.clear()
@@ -262,14 +326,63 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
       if (Number(item.dataset.page) === n) item.setAttribute('aria-current', 'page')
       else item.removeAttribute('aria-current')
     }
-    // A shared link opens the same page: the address follows the page shown
-    if (view && view.location.hash !== `#${n}`) view.history.replaceState(null, '', `#${n}`)
+    const targetHash = `#${n}`
+    if (historyUpdate === 'push' && n !== previous) {
+      // Anchor the page we are leaving if its address does not name it (e.g. an in-page fragment),
+      // so browser Back restores the page shown before the jump
+      if (pageFromHash() !== previous) writeHistory(previous, 'replace', view.location.hash || `#${previous}`)
+      writeHistory(n, 'push', targetHash)
+    } else if (historyUpdate !== 'none' && view.location.hash !== targetHash) {
+      // A shared link opens the same page: the address follows the page shown
+      writeHistory(n, 'replace', targetHash)
+    }
   }
 
-  /** The page an address names (`#5`), or null for any other address. */
-  const pageFromHash = (): number | null => {
-    const match = /^#(\d+)$/.exec(view.location.hash)
-    return match ? Number(match[1]) : null
+  /** Follow browser Back/Forward or a manual hash change without pushing a new history entry. */
+  const syncFromHistory = (state: unknown): void => {
+    const fromHash = pageFromHash()
+    const fromState = pageFromState(state)
+    const emptyHash = view.location.hash === '' || view.location.hash === '#'
+    const requested = fromHash ?? fromState ?? (emptyHash ? 1 : null)
+    if (requested === null) return
+    const clamped = clampPage(requested)
+    // Preserve a non-page anchor hash when Back/Forward restores a page via history.state
+    const historyMode: HistoryUpdate = fromHash === null && !emptyHash ? 'none' : 'replace'
+    if (clamped !== current) {
+      show(clamped, historyMode)
+    } else if (historyMode === 'replace' && view.location.hash !== `#${clamped}`) {
+      writeHistory(clamped, 'replace', `#${clamped}`)
+    }
+  }
+
+  /** Register a document listener that stops once this Handout panel leaves the DOM. */
+  const onDoc = <Type extends keyof DocumentEventMap>(
+    type: Type,
+    handler: (event: DocumentEventMap[Type]) => void,
+  ): void => {
+    doc.addEventListener(
+      type,
+      (event) => {
+        if (!panel.isConnected) return
+        handler(event)
+      },
+      { signal: lifecycle.signal },
+    )
+  }
+
+  /** Register a window listener that stops once this Handout panel leaves the DOM. */
+  const onView = <Type extends keyof WindowEventMap>(
+    type: Type,
+    handler: (event: WindowEventMap[Type]) => void,
+  ): void => {
+    view.addEventListener(
+      type,
+      (event) => {
+        if (!panel.isConnected) return
+        handler(event)
+      },
+      { signal: lifecycle.signal },
+    )
   }
 
   // The pager under each page: where the previous and next buttons lead, by title
@@ -302,9 +415,10 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
     if (entry.section) label.append(create(doc, 'small', { text: entry.section }))
     label.append(doc.createTextNode(entry.title))
     item.append(create(doc, 'b', { text: String(index + 1) }), label)
-    // The contents close with the choice: the keyboard focus moves to the page chosen
+    // The contents close with the choice: the keyboard focus moves to the page chosen, and the
+    // jump is pushed so browser Back returns to the page shown before it
     item.addEventListener('click', () => {
-      show(index + 1)
+      show(index + 1, 'push')
       setTocOpen(false)
       scroller.focus({ preventScroll: true })
     })
@@ -334,15 +448,15 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
   nextButton.addEventListener('click', () => show(current + 1))
   // The element the reader last pressed the pointer in: arrow keys scroll it when it scrolls sideways
   let pressedIn: Element | null = null
-  doc.addEventListener('pointerdown', (event) => {
+  onDoc('pointerdown', (event) => {
     pressedIn = event.target instanceof view.Element ? event.target : null
   })
   // Focus moved out of the block by keyboard (Tab to a button): the arrow keys turn the page again
-  doc.addEventListener('focusin', (event) => {
+  onDoc('focusin', (event) => {
     const block = pressedIn?.closest(SIDEWAYS_SCROLLERS)
     if (block && event.target instanceof view.Node && !block.contains(event.target)) pressedIn = null
   })
-  doc.addEventListener('keydown', (event) => {
+  onDoc('keydown', (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return
     if (event.key === 'Escape') {
       // Closing the contents from inside them gives the focus back to the button that opened them
@@ -362,9 +476,11 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
     if (target < 1 || target > total) return
     show(target)
   })
-  view.addEventListener('hashchange', () => {
-    const requested = pageFromHash()
-    if (requested !== null && requested !== current) show(requested)
+  onView('popstate', (event) => {
+    syncFromHistory(event.state)
+  })
+  onView('hashchange', () => {
+    syncFromHistory(currentHistoryState())
   })
 
   // ---- code copy ----
@@ -460,7 +576,7 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
       applyWidth()
     })
   }
-  view.addEventListener('resize', applyWidth)
+  onView('resize', applyWidth)
 
   applyWidth()
   setZoom(1)
