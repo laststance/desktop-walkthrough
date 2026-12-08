@@ -23,13 +23,31 @@ export type MountedCodePage = {
   dwCode(request: CodeRequest): void
   /** `window.dwToLines`, as the page defines it. */
   dwToLines(): void
+  /** `window.dwEndDrag`, as the page defines it: the HUD ends a drag whose release never reached the page. */
+  dwEndDrag(reason: string): void
   /** Everything the page posted on the `dw` channel, in order. */
   posted: Posted[]
   /** The animation frames the page asked for and that have not run. */
-  frames: (() => void)[]
-  /** Run the animation frames that are waiting, as the web view does at its next frame. */
-  runFrames(): void
+  frames: ((now: number) => void)[]
+  /**
+   * Run the animation frames that are waiting, as the web view does at its next frame.
+   *
+   * @param now - The frame's time in ms, which the web view hands every frame (0 when not given).
+   */
+  runFrames(now?: number): void
 }
+
+/** A listener the page's scripts added to the document or the window, with what it was added with. */
+type Added = { target: EventTarget; call: Parameters<EventTarget['addEventListener']> }
+
+/**
+ * The listeners the page's scripts added, taken away again by {@link unmountCodePage}.
+ *
+ * Why it exists: the specs share one document and one window, and the page's script adds listeners
+ * to both each time it is mounted. Left there, the listeners of an earlier spec would hear the next
+ * spec's events and post to its channel too.
+ */
+let added: Added[] = []
 
 /** The element the document scrolls with. */
 export function scroller(): Element {
@@ -47,8 +65,9 @@ export function scroller(): Element {
  * @param options.hljs - highlight.js as the page sees it: the real build by default, `null` for a
  *   page whose library did not load.
  * @param options.hud - `false`: no `window.webkit`, as in a plain browser.
- * @returns The page's two entry points and what it posted.
- * @throws When code.html does not hold exactly the two inline scripts.
+ * @returns The page's three entry points and what it posted.
+ * @throws When code.html does not hold exactly the two inline scripts, or they define no
+ *   `window.dwCode`, `window.dwToLines` and `window.dwEndDrag`.
  */
 export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {}): MountedCodePage {
   const page = readText(CODE_PAGE)
@@ -59,7 +78,7 @@ export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {
   document.body.innerHTML = bodyWithoutScripts(page)
 
   const posted: Posted[] = []
-  const frames: (() => void)[] = []
+  const frames: ((now: number) => void)[] = []
   vi.stubGlobal(
     'webkit',
     options.hud === false
@@ -73,32 +92,47 @@ export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {
         },
   )
   vi.stubGlobal('hljs', options.hljs === null ? undefined : (options.hljs ?? realHljs))
-  vi.stubGlobal('requestAnimationFrame', (callback: () => void) => frames.push(callback))
+  vi.stubGlobal('requestAnimationFrame', (callback: (now: number) => void) => frames.push(callback))
 
-  // The rules and the page's own script in one function: the second reads the first's declarations
+  // The rules and the page's own script in one function: the second reads the first's declarations.
+  // The listeners they add are heard on the way, so that unmountCodePage can take them away
+  const onDocument = vi.spyOn(document, 'addEventListener')
+  const onWindow = vi.spyOn(window, 'addEventListener')
   new Function(scripts.join('\n'))()
+  added = [
+    ...onDocument.mock.calls.map((call) => ({ target: document, call })),
+    ...onWindow.mock.calls.map((call) => ({ target: window, call })),
+  ]
+  onDocument.mockRestore()
+  onWindow.mockRestore()
 
   const dwCode = Reflect.get(globalThis, 'dwCode') as MountedCodePage['dwCode']
   const dwToLines = Reflect.get(globalThis, 'dwToLines') as MountedCodePage['dwToLines']
-  if (typeof dwCode !== 'function' || typeof dwToLines !== 'function') {
-    throw new Error('the page defines no window.dwCode and window.dwToLines')
+  const dwEndDrag = Reflect.get(globalThis, 'dwEndDrag') as MountedCodePage['dwEndDrag']
+  if (typeof dwCode !== 'function' || typeof dwToLines !== 'function' || typeof dwEndDrag !== 'function') {
+    throw new Error('the page defines no window.dwCode, window.dwToLines and window.dwEndDrag')
   }
   return {
     dwCode,
     dwToLines,
+    dwEndDrag,
     posted,
     frames,
-    runFrames: () => {
-      for (const frame of frames.splice(0)) frame()
+    runFrames: (now = 0) => {
+      // A frame that asks for the next one leaves it waiting for the next call
+      for (const frame of frames.splice(0)) frame(now)
     },
   }
 }
 
 /** Take the page out of the spec's DOM and give back what it stood in for. */
 export function unmountCodePage(): void {
+  for (const { target, call } of added) target.removeEventListener(call[0], call[1], call[2])
+  added = []
   vi.unstubAllGlobals()
   Reflect.deleteProperty(globalThis, 'dwCode')
   Reflect.deleteProperty(globalThis, 'dwToLines')
+  Reflect.deleteProperty(globalThis, 'dwEndDrag')
   document.head.innerHTML = ''
   document.body.innerHTML = ''
   document.title = ''

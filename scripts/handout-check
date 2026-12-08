@@ -32,7 +32,7 @@ wait_bounded() { # PID SECONDS
     sleep 1
     kill -9 "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
-    waited_status=timeout
+    waited_status="timeout"
     return 1
   fi
   wait "$pid" 2>/dev/null
@@ -115,7 +115,7 @@ export_record() {
     code=$waited_status
     out=$(cat "$scratch/export.out")
   else
-    code=timeout
+    code="timeout"
     out="harness timeout: dw handout still ran after $EXPORT_DEADLINE_S s and was ended. $(cat "$scratch/export.out")"
   fi
 }
@@ -182,9 +182,9 @@ golden_pages=()
 for page in "$golden"/baseline/pages/*.html; do golden_pages+=("pages/$(basename "$page")"); done
 # Each render under a deadline of its own: one that stops answering fails the golden, said as a timeout
 "$BIN" --hud "$golden/baseline" "${golden_pages[@]}" > "$golden/baseline.jsonl" 2> "$golden/baseline.err" &
-if wait_bounded $! 120; then baseline_code=$waited_status; else baseline_code=timeout; fi
+if wait_bounded $! 120; then baseline_code=$waited_status; else baseline_code="timeout"; fi
 "$BIN" --hud "$golden/fresh" "${golden_pages[@]}" > "$golden/fresh.jsonl" 2> "$golden/fresh.err" &
-if wait_bounded $! 120; then fresh_code=$waited_status; else fresh_code=timeout; fi
+if wait_bounded $! 120; then fresh_code=$waited_status; else fresh_code="timeout"; fi
 # Both runs ended well, one report per fixture page, none with an error (a missing marked or mermaid
 # reports one), and the fixture's diagrams drawn
 reports=$(grep -c . "$golden/fresh.jsonl")

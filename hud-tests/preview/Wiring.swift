@@ -4,6 +4,7 @@
 // the explainer's page and the previews; every amount of time below is a step of the check's clock,
 // taken by the HUD's own fast timer. No capture and no permission.
 import AppKit
+import Carbon.HIToolbox
 import WebKit
 
 /// One run of the preview check: the HUD under test, the pointer and the clock the check holds for it.
@@ -46,14 +47,34 @@ final class PreviewCheck {
         self.wantsCaptures = wantsCaptures
     }
 
-    /// Take the previews' pointer and clock, open no link, hear no click of the user's, and say nothing to VoiceOver.
+    /// Take the previews' pointer, clock and mouse buttons, move Command-C to keys no app uses, give the
+    /// copy buttons a pasteboard of the check's own, open no link, hear no click of the user's, and say
+    /// nothing to VoiceOver.
     func hold() {
         point = emptyDesktop
         previews.pointer = { [unowned self] in self.readPointer() }
         previews.clock = { [unowned self] in self.clock.now }
+        // No button is down until a case holds one (Selecting.swift)
+        previews.buttons = { heldButtons }
         previews.open = { [unowned self] in self.opened.append($0) }
         previews.hearsClicks = false
         hud.speak = { _ in }
+        // A selection the cases make can take Command-C from every app (HUD.updateCopyHotKey): the scratch HUD
+        // takes Control-Option-Command-F19 in its place, which nobody presses, and a case can still read it.
+        // A click of the user's, or another app the user brings to the front, would end a selection's ownership
+        // of it (PageSelection.clicked, HUD.anotherAppActivated): neither is heard
+        hud.copyHotKey.setKeys(keyCode: kVK_F19, modifiers: controlKey | optionKey | cmdKey)
+        hud.copyClickWatcher.stop()
+        hud.copyActivationWatcher.stop()
+        // The copy buttons write a pasteboard of the check's own, never the user's clipboard
+        previews.pasteboard = NSPasteboard.withUniqueName()
+    }
+
+    /// Give back the pasteboard of the check's own ({@link PreviewCheck.hold}): a named pasteboard
+    /// outlives the process until it is released. Called once the cases have run, and when the run
+    /// ends before them.
+    func releasePasteboard() {
+        previews.pasteboard.releaseGlobally()
     }
 
     private func readPointer() -> NSPoint {
@@ -67,6 +88,7 @@ final class PreviewCheck {
     ///
     /// @returns Why assertions were not made, or nil when everything was checked.
     func run() -> String? {
+        defer { releasePasteboard() }
         showsBesideTheExplainer()
         showsTheLinkedRows()
         staysAndGoes()
@@ -88,6 +110,20 @@ final class PreviewCheck {
         opensOnTheEdgesOfAFile()
         resizesWithTheTextSize()
         refusesABoxNoPageCanHold()
+        selectsWhileItScrolls()
+        staysWhileADragIsHeldOutside()
+        closesAfterAReleaseWithNothingSelected()
+        ownsCommandCAfterARelease()
+        ownsCommandCAfterAReleaseFromAPinnedPreview()
+        givesCommandCBackWhenAnotherAppComesToTheFront()
+        pinsWhenLetGoWhileMoving()
+        decidesFromWhereTheButtonWasLetGo()
+        refusesCommandCWhenAnotherAppCameBetween()
+        selectsInTheFirstRowWithoutScrolling()
+        selectsInTheSecondRowThatWobbles()
+        endsADragWhoseReleaseIsLost()
+        endsWebKitsAutoscrollWithALostRelease()
+        copiesWithItsButton()
         // Last: it clears the explainer's pages and writes them back
         closesWithTheClearedPages()
         return nil
@@ -149,6 +185,13 @@ final class PreviewCheck {
         return true
     }
 
+    /// Put the held pointer at a place on screen at once, letting nothing of the HUD run: a case that
+    /// must change where the pointer is between an event it handed a page and the page's answer.
+    func movePointerAtOnce(to place: NSPoint) {
+        wanders = false
+        point = place
+    }
+
     /// Take the held pointer off the explainer's page.
     ///
     /// @param place - Where it goes on screen; the empty desktop without one.
@@ -190,7 +233,8 @@ final class PreviewCheck {
         return value as? String ?? ""
     }
 
-    private func views<View: NSView>(_ type: View.Type, in view: NSView?) -> [View] {
+    /// Every view of a type under a view, depth first: the controls and the web view of a panel.
+    func views<View: NSView>(_ type: View.Type, in view: NSView?) -> [View] {
         guard let view else { return [] }
         return view.subviews.flatMap { subview in ((subview as? View).map { [$0] } ?? []) + views(type, in: subview) }
     }

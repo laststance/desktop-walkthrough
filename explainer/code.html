@@ -3,7 +3,15 @@
   Page of the Code preview: the code a link on an Explainer page points at, in a panel of its own beside
   the Explainer. `dw` copies it to <state>/explain/code.html; the HUD's panel loads it once and draws one
   file at a time with `window.dwCode(...)` (described above that function), and takes `{type: 'shown'}`
-  messages from it. Libraries come from <state>/explain/vendor, like the pages and the note.
+  messages from it, and `{type: 'drag'}` messages while a selection is dragged in the code (described
+  above `startDrag`; a release's end message also says where the button was let go and the text it
+  left, above `endDrag`); `window.dwEndDrag(...)` ends a drag whose release the page never heard (a
+  move with no button held stops its scroll but does not end it: the release may come right after).
+  A drag scrolls toward an edge of the code only once it came from farther than 40 px inside that
+  edge (the edge is armed, `dragScrollStep`): a selection made inside the first two or last two
+  visible rows, or among the first characters in view, scrolls nothing until the pointer goes past
+  the edge, and nothing with the pointer on the edge itself.
+  Libraries come from <state>/explain/vendor, like the pages and the note.
 
   The HUD sizes the panel from numbers alone and never measures this page, so its layout is fixed:
   a row is 20 CSS px high, the rows sit between 6 px above and 6 px below them (N rows are N * 20 + 12 px
@@ -220,6 +228,85 @@ function rowsHtml(text, language, hljs) {
   }
   return splitHighlighted(escapeText(source));
 }
+
+/** CSS px of the band along each edge of the code in which a selection drag scrolls the page. */
+const DRAG_BAND = 28;
+/**
+ * CSS px beyond the band's inner line that a drag must have been inside an edge for that edge to be
+ * armed (40 px inside in all). Arming at the band's own line let a selection in the second visible
+ * row, which that line crosses 8 px down, arm the top edge by wobbling 2 px across it. A drag that arms
+ * an edge has then travelled 12 px or more toward it before it reaches the band, which no wobble does.
+ * Read by the page's armEdges.
+ */
+const DRAG_ARM_MARGIN = 12;
+/** CSS px a frame where the band begins, and at the edge and past it (the page never scrolls faster). */
+const DRAG_SLOWEST = 2;
+const DRAG_AT_EDGE = 20;
+
+/**
+ * How far the page scrolls in one frame while a selection is dragged near or past an edge of the code.
+ *
+ * Why it exists: WebKit scrolls a selection drag only while the pointer is outside the view, and the
+ * number cells cover the first 40 px or so of it, so the code under them could not be reached without
+ * leaving the panel (issue 12). The page scrolls itself while the pointer is in a 28 px band along an
+ * edge of the code, and past it. Called by the page's drag loop once a frame.
+ *
+ * Outside the view WebKit's own autoscroll moves the document too, at about 20 px/s for each px of
+ * distance, and the two add up. Measured with the real pointer under the lower edge of a 512 px view
+ * (2026-12-08), WebKit alone: 118 px/s at 5 px outside, 1202 px/s at 60 px; both, with a page that rose
+ * to 40 px a frame: 1697 and 3280 px/s. A page that stopped at the edge (0 outside) would drop from
+ * about 1200 px/s at the edge to 118 px/s just past it. So the page keeps the edge's 20 px a frame
+ * from the edge outward and rises no further: the speed never drops as the pointer moves out, and
+ * WebKit adds the growth with distance (issue 12, engineering decision 2).
+ *
+ * On each axis, `d` is how far the pointer is past the inner line of the band along an edge: 0 at
+ * 28 px inside the edge, 28 at the edge, more outside it. The speed toward that edge is
+ * `min(20, 2 + d * 18 / 28)` px a frame.
+ *
+ * An edge pulls that way only once it is armed: the drag has been farther than 40 px inside from it
+ * (DRAG_BAND + DRAG_ARM_MARGIN), at the press or at a move since (the page's own script keeps that
+ * per drag). The first and the last visible row lie wholly inside the top and bottom bands, and the
+ * first characters in view inside the left one: a drag begun there and kept there is a selection, not
+ * a drag toward the edge (with the real pointer, a drag sideways in the first row of a preview
+ * scrolled it from row 286 to 207 in about 1.4 s; issue 12, decision from the pre-landing review). An
+ * edge that is not armed has its band moved out past the edge: nothing on the edge itself, 2 px a
+ * frame just past it, 20 px a frame from 28 px past it on, so such a drag still scrolls, gently, once
+ * the pointer goes past the edge.
+ *
+ * @param pointer - `{ x, y }`: the pointer, in CSS px of the view (it may lie outside it).
+ * @param area - `{ left, top, right, bottom }`: the code in view. `left` is the right edge of the number
+ *   cells, `top` is under the note row (if any) and the 6 px band, `bottom` is over the lower 6 px band.
+ * @param armed - `{ left, top, right, bottom }`: true for each edge the drag has armed. Every caller
+ *   passes all four; there is no default.
+ * @returns `{ dx, dy }`: CSS px to scroll in one frame of 16.7 ms; 0 on an axis where the pointer is
+ *   short of the band of both its edges.
+ *
+ * @example
+ * const area = { left: 45, top: 6, right: 720, bottom: 500 };
+ * const all = { left: true, top: true, right: true, bottom: true };
+ * dragScrollStep({ x: 380, y: 250 }, area, all) // { dx: 0, dy: 0 }
+ * dragScrollStep({ x: 45, y: 600 }, area, all)  // { dx: -20, dy: 20 }
+ * // A drag begun in the first visible row: the top edge is not armed
+ * const topNot = { left: true, top: false, right: true, bottom: true };
+ * dragScrollStep({ x: 380, y: 16 }, area, topNot) // { dx: 0, dy: 0 }: inside the code, no pull
+ * dragScrollStep({ x: 380, y: 6 }, area, topNot)  // { dx: 0, dy: 0 }: on the edge, no pull
+ * dragScrollStep({ x: 380, y: -8 }, area, topNot) // { dx: 0, dy: -11 }: 14 px above the edge
+ */
+function dragScrollStep(pointer, area, armed) {
+  /** The speed toward an edge for a pointer `d` px past the inner line of its band; 0 short of the line, the edge's past it. */
+  const speed = d => (d < 0 ? 0 : Math.min(DRAG_AT_EDGE, DRAG_SLOWEST + d * (DRAG_AT_EDGE - DRAG_SLOWEST) / DRAG_BAND));
+  /** The pull of one edge. One that is not armed pulls only past the edge: its band begins there, 28 px further out. */
+  const pull = (d, isArmed) => {
+    if (isArmed) return speed(d);
+    // Past the edge only: a pointer on the edge itself (the first pixel row of the first row) pulls nothing
+    return d - DRAG_BAND > 0 ? speed(d - DRAG_BAND) : 0;
+  };
+  // Each axis is the pull of its far edge less the pull of its near one: only one pulls unless the area is under 56 px
+  return {
+    dx: pull(pointer.x - (area.right - DRAG_BAND), armed.right) - pull(area.left + DRAG_BAND - pointer.x, armed.left),
+    dy: pull(pointer.y - (area.bottom - DRAG_BAND), armed.bottom) - pull(area.top + DRAG_BAND - pointer.y, armed.top),
+  };
+}
 </script>
 <!-- code preview: rules end -->
 <script>
@@ -231,6 +318,188 @@ function rowsHtml(text, language, hljs) {
   const rows = document.getElementById('rows');
   /** The rows the panel is sized for, as the last call said: the page opens with the first of them at the top. */
   let open = [1, 1];
+  /** CSS px of the empty bands over the first row and under the last row of the view. */
+  const BAND = 6;
+  /** One frame at 60 Hz, in ms: the speeds of dragScrollStep are per such frame. */
+  const FRAME_MS = 1000 / 60;
+  /**
+   * The most frames one step of a drag stands for: after a pause in painting the page moves on by two
+   * frames' worth at most, and does not jump.
+   */
+  const MOST_FRAMES = 2;
+  /**
+   * CSS px the pointer moves from the press before a drag scrolls: a click on a row near an edge of the
+   * view, or on the first characters of a line, is a press that does not move, and scrolls nothing.
+   */
+  const DRAG_START_DISTANCE = 4;
+  /**
+   * The selection drag that runs, or null: where the pointer is and where it was pressed, in CSS px of
+   * the view, whether it has moved DRAG_START_DISTANCE from the press yet (the page scrolls from then
+   * on), which edges of the code the drag has armed (`armed`: it has been farther than DRAG_BAND +
+   * DRAG_ARM_MARGIN, 40 px, inside from them, at the press or at a move with the button held; see
+   * {@link dragScrollStep}),
+   * whether a move said no primary button is held (`buttonUp`: the page scrolls no more, and waits
+   * for the release or the HUD's dwEndDrag), and the time of the drag's last frame (null before its
+   * first).
+   */
+  let drag = null;
+  /** True while the next frame of the drag loop is asked for: one loop runs at a time. */
+  let frameAsked = false;
+
+  /** The code in view, in CSS px of the view: right of the number cells, between the bands and under the note. */
+  function codeArea() {
+    const num = rows.querySelector('.num');
+    const top = (document.getElementById('note') ? ROW_HEIGHT : 0) + BAND;
+    // The number cells stick to the left, so their right edge is where the code starts in view
+    return { left: num ? num.getBoundingClientRect().right : 0, top, right: innerWidth, bottom: innerHeight - BAND };
+  }
+
+  /**
+   * Start a selection drag where the reader pressed, and tell the HUD.
+   *
+   * Why it exists: while a drag runs the page scrolls toward an edge the pointer is near or past
+   * ({@link dragScrollStep}), and the HUD keeps the preview that follows the pointer on screen while
+   * the button is held (issue 12). The page posts `{type: 'drag', active: true}` on the `dw` channel
+   * here, at the press, and `{type: 'drag', active: false, reason, selected}` when the drag ends
+   * ({@link endDrag}). The page scrolls only once the pointer has moved DRAG_START_DISTANCE from the
+   * press (the mousemove listener starts the drag loop). Called for a primary press on a row, right
+   * of its number cell.
+   *
+   * @param x - Where the press was, in CSS px of the view.
+   * @param y - The same, downwards.
+   */
+  function startDrag(x, y) {
+    drag = {
+      x, y, fromX: x, fromY: y, moved: false, buttonUp: false, lastFrame: null,
+      armed: { left: false, top: false, right: false, bottom: false },
+    };
+    armEdges();
+    post({ type: 'drag', active: true });
+  }
+
+  /**
+   * Arm each edge of the code the drag's pointer is now farther than 40 px inside from: the band and
+   * its margin, so a wobble across the band's inner line arms nothing. An edge stays armed until the
+   * drag ends. Called at the press and at each move with the button held.
+   */
+  function armEdges() {
+    const area = codeArea();
+    const depth = DRAG_BAND + DRAG_ARM_MARGIN;
+    if (drag.x > area.left + depth) drag.armed.left = true;
+    if (drag.y > area.top + depth) drag.armed.top = true;
+    if (drag.x < area.right - depth) drag.armed.right = true;
+    if (drag.y < area.bottom - depth) drag.armed.bottom = true;
+  }
+
+  /**
+   * End the selection drag that runs, and tell the HUD why and whether text is selected.
+   *
+   * `selected` is read now: the page's own selection report comes 60 ms later, and the HUD decides at
+   * the release whether the preview is pinned. A release's message also says where the button was let
+   * go (`x`, `y`, in CSS px of the view) and the text it left selected (`text`): the HUD decides
+   * inside or outside from that place, not from where the pointer is when the message arrives, and
+   * gives the selection Command-C with that text at once (issue 12, decision from the review of the
+   * pull request). The other ends carry no place.
+   *
+   * @param reason - 'up' (the primary button was released), 'blur' (the window lost focus), 'redraw'
+   *   (dwCode drew another file) or 'nobutton' (a lost release: the HUD's dwEndDrag, once the button
+   *   has been up 0.3 s and no release reached the page).
+   * @param at - For 'up': `{ x, y }`, where the button was let go (the mouseup's place in the view).
+   */
+  function endDrag(reason, at) {
+    if (drag === null) return;
+    drag = null;
+    const selection = getSelection();
+    const text = selection === null ? '' : String(selection);
+    const message = { type: 'drag', active: false, reason, selected: text !== '' };
+    // A release says where it happened and what it left selected; no other end has a place
+    if (at) Object.assign(message, { x: at.x, y: at.y, text });
+    post(message);
+  }
+
+  /** Ask for the next frame of the drag loop, unless it is asked for already. */
+  function askFrame() {
+    if (frameAsked || typeof requestAnimationFrame !== 'function') return;
+    frameAsked = true;
+    requestAnimationFrame(dragFrame);
+  }
+
+  /**
+   * Move the focus of the selection to the caret at a place of the view, the place held inside the code in view.
+   *
+   * Why it exists: WebKit extends a selection only as the pointer moves, so a page that scrolls under
+   * a pointer held still would leave the selection where it was. Called by {@link dragFrame} after each scroll.
+   */
+  function extendSelection(x, y, area) {
+    const selection = getSelection();
+    // caretRangeFromPoint is WebKit's; without it, or without a selection, the page leaves the selection as it is
+    if (typeof document.caretRangeFromPoint !== 'function' || selection === null || selection.rangeCount === 0) return;
+    const caret = document.caretRangeFromPoint(
+      Math.min(Math.max(x, area.left + 1), area.right - 1),
+      Math.min(Math.max(y, area.top + 1), area.bottom - 1),
+    );
+    if (caret !== null) selection.extend(caret.startContainer, caret.startOffset);
+  }
+
+  /**
+   * One frame of a selection drag: scroll toward the edge the pointer is near or past, and take the
+   * selection along. Called by requestAnimationFrame while a drag runs, from the pointer's first move
+   * of DRAG_START_DISTANCE or more on, until a move says no primary button is held. A frame asked for
+   * by an earlier drag and run after a new press does nothing until that press has moved too.
+   *
+   * @param now - The frame's time in ms: a step is scaled by the time since the drag's last frame.
+   */
+  function dragFrame(now) {
+    frameAsked = false;
+    // No drag, one whose button is up, or one that has not moved 4 px yet (a frame left from the drag
+    // before it): the loop stops here and asks for no further frame; the first move of 4 px starts it
+    if (drag === null || drag.buttonUp || !drag.moved) return;
+    const frames = drag.lastFrame === null ? 1 : Math.min(MOST_FRAMES, (now - drag.lastFrame) / FRAME_MS);
+    drag.lastFrame = now;
+    const area = codeArea();
+    const step = dragScrollStep({ x: drag.x, y: drag.y }, area, drag.armed);
+    // A frame with no step does nothing: WebKit extends the selection itself as the pointer moves
+    if (step.dx !== 0 || step.dy !== 0) {
+      const scroller = document.scrollingElement || document.documentElement;
+      // The browser clamps both to the scroll range
+      scroller.scrollLeft += step.dx * frames;
+      scroller.scrollTop += step.dy * frames;
+      extendSelection(drag.x, drag.y, area);
+    }
+    askFrame();
+  }
+
+  // A primary press on a row, right of its number, starts a selection drag: the empty part of a short row
+  // too, which its code cell does not reach. Not one on a row number, the note or a notice, not one with
+  // another button, and not a Control-click (it opens the context menu)
+  document.addEventListener('mousedown', event => {
+    if (event.button !== 0 || event.ctrlKey || !(event.target instanceof Element)) return;
+    if (event.target.closest('.row') === null || event.target.closest('.num') !== null) return;
+    startDrag(event.clientX, event.clientY);
+  });
+  document.addEventListener('mousemove', event => {
+    // No drag, or one whose button was seen up: no move changes it any more
+    if (drag === null || drag.buttonUp) return;
+    // No primary button held. WebKit reads the buttons when it hands the page the event, so a move made
+    // before the release reads so too, and the release follows it. The page scrolls no more, takes no
+    // place from this move, and leaves the end to the mouseup ('up') or the HUD's dwEndDrag ('nobutton')
+    if ((event.buttons & 1) === 0) {
+      drag.buttonUp = true;
+      return;
+    }
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    armEdges();
+    // The first move of 4 px or more from the press starts the scroll: a press held still scrolls nothing
+    if (!drag.moved && Math.hypot(drag.x - drag.fromX, drag.y - drag.fromY) >= DRAG_START_DISTANCE) {
+      drag.moved = true;
+      askFrame();
+    }
+  });
+  document.addEventListener('mouseup', event => {
+    if (event.button === 0) endDrag('up', { x: event.clientX, y: event.clientY });
+  });
+  window.addEventListener('blur', () => { endDrag('blur'); });
 
   /** `[a, b]` from two numbers, the smaller first, or null when the value is no such pair. */
   function range(value) {
@@ -300,9 +569,11 @@ function rowsHtml(text, language, hljs) {
    * Draw one file (or a notice) in place of what the page showed, and open it at its linked rows.
    *
    * Why it exists: the HUD keeps one web view for each preview panel and reuses it for another link,
-   * so a call replaces everything. Called by the HUD's CodePreviewPanel when it shows a link. The page
-   * then posts `{type: 'shown', id}` on the `dw` channel (after drawing and scrolling), so the HUD
-   * can put the panel on screen. The HUD adds its own script that reports the selection.
+   * so a call replaces everything. Called by the HUD's CodePreviewPanel when it shows a link. A
+   * selection drag that runs ends first ({@link endDrag}, reason 'redraw'), and nothing is selected
+   * in what the call draws. The page then posts
+   * `{type: 'shown', id}` on the `dw` channel (after drawing and scrolling), so the HUD can put the
+   * panel on screen. The HUD adds its own script that reports the selection.
    *
    * @param request.id - Number echoed back in `shown`.
    * @param request.path - The file's path in its repository; its extension picks the grammar.
@@ -318,11 +589,17 @@ function rowsHtml(text, language, hljs) {
    */
   window.dwCode = request => {
     const { id, path, text, lines, open: openRows, notice, note } = request || {};
+    endDrag('redraw');
     open = range(openRows) || [1, 1];
     document.title = path == null ? '' : String(path);
     if (Array.isArray(notice)) drawNotice(notice);
     else drawCode(path == null ? '' : String(path), text == null ? '' : String(text), range(lines));
     drawNote(note);
+    // Nothing selected in what is now shown. The web view is reused for the next file, and WebKit keeps
+    // a selection whose rows were replaced; the HUD forgets the selection when it shows a file (present),
+    // and a release in the page reads the selection to decide whether the preview is pinned
+    const selection = getSelection();
+    if (selection !== null) selection.removeAllRanges();
     scrollToOpen();
     post({ type: 'shown', id });
     // A web view that is not on screen yet may lay out late: the same scroll once more at the next frame
@@ -331,6 +608,29 @@ function rowsHtml(text, language, hljs) {
 
   /** Scroll back to where the page opened: row `open[0]` at the top, and the view at the left. Called by the header's "L…" control. */
   window.dwToLines = () => { scrollToOpen(); };
+
+  /**
+   * End the selection drag that runs, for the HUD: its release never reached the page.
+   *
+   * Why it exists: a release let go over another app reaches the page as no mouseup, and the drag
+   * loop would scroll on toward the edge the pointer was last near; a move with no button held stops
+   * the scroll but does not end the drag, since WebKit hands the page such a move just before a
+   * release too. The HUD sees the button itself: 0.3 s after it is up while the page still reports a
+   * drag, the HUD's CodePreviewPanel calls this. The page then posts the end as for any other
+   * ({@link endDrag}); only a release ('up') pins the preview. Right after this call the HUD hands the
+   * web view a release, which ends the press WebKit still holds as the reader's own release would
+   * have: WebKit's selection drag ends with the selection as dragged, and its selection autoscroll
+   * (it runs outside the view, and over the scroll bars' strips when they show always) ends too. Its
+   * mouseup finds no drag here, or ends it with 'up' when it arrives first, and the HUD, which forgot
+   * the drag already, pins nothing.
+   *
+   * @param reason - What the end message says ended the drag: 'nobutton' from the HUD.
+   * @returns Nothing; a page with no drag running does nothing.
+   *
+   * @example
+   * dwEndDrag('nobutton');
+   */
+  window.dwEndDrag = reason => { endDrag(String(reason)); };
 })();
 </script>
 </body>

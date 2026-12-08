@@ -31,6 +31,18 @@ final class IconButton: NSButton {
     private let symbol: String
     private let help: String
     private let pointSize: CGFloat
+    /// The SF Symbol the button shows now: its own, `activeSymbol` while it is active, or the one of a flash.
+    ///
+    /// Why it exists: an image made from a symbol does not say which symbol it is, and the preview
+    /// check (hud-tests/preview) asks which one a button shows. Set by `updateLook`.
+    private(set) var shownSymbol = ""
+    /// What the button shows in place of its own look during a flash ({@link IconButton.flash}): a
+    /// symbol and that symbol's colour.
+    private var flashing: (symbol: String, tint: NSColor)?
+    /// The tooltip the button had before the flash: it has it again when the flash ends.
+    private var toolTipBeforeFlash: String?
+    /// Ends the flash; cancelled by a second flash and by {@link IconButton.endFlash}.
+    private var flashTimer: Timer?
     /// True while the mouse button is held on it.
     private var isPressed = false { didSet { if oldValue != isPressed { updateLook() } } }
     private var trackingArea: NSTrackingArea?
@@ -105,6 +117,44 @@ final class IconButton: NSButton {
         updateLook()
     }
 
+    /// Show another symbol and tooltip for a while, on the button's ordinary background.
+    ///
+    /// Why it exists: a press that did something says so on the button itself, as the コピー button
+    /// of a code block on an explainer page says コピーしました. It is no "on" state, so the fill of
+    /// `isActive` is not used. The accessibility label stays: it is the button's name for assistive
+    /// tools and names what a press does, and the caller tells VoiceOver the result once. Called by
+    /// {@link CodePreviewPanel} when its copy button was pressed.
+    ///
+    /// @param symbol - SF Symbol shown meanwhile.
+    /// @param tint - That symbol's colour.
+    /// @param text - Tooltip meanwhile: what the press did.
+    /// @param seconds - How long it shows. A second flash before then starts the time over.
+    ///
+    /// @example
+    /// ```swift
+    /// copyButton.flash(symbol: "checkmark", tint: explainAccent, toolTip: "コピーしました", seconds: 1.2)
+    /// ```
+    func flash(symbol: String, tint: NSColor, toolTip text: String, seconds: TimeInterval) {
+        flashTimer?.invalidate()
+        // A flash over a flash keeps the tooltip from before the first
+        if flashing == nil { toolTipBeforeFlash = toolTip }
+        flashing = (symbol, tint)
+        toolTip = text
+        updateLook()
+        flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.endFlash() }
+    }
+
+    /// End a flash at once: the button shows its own symbol and tooltip again. Called when the flash's
+    /// time is up, and by {@link CodePreviewPanel} when the panel shows another file or none.
+    func endFlash() {
+        flashTimer?.invalidate()
+        flashTimer = nil
+        guard flashing != nil else { return }
+        flashing = nil
+        toolTip = toolTipBeforeFlash
+        updateLook()
+    }
+
     private func updateLook() {
         let contrast = DisplayOptions.increaseContrast
         let white = NSColor.white
@@ -115,9 +165,12 @@ final class IconButton: NSButton {
         // "Increase contrast": the button's outline shows, not only its faint fill
         layer?.borderWidth = contrast ? 1 : 0
         layer?.borderColor = white.withAlphaComponent(0.6).cgColor
-        image = NSImage(systemSymbolName: isActive ? (activeSymbol ?? symbol) : symbol, accessibilityDescription: help)?
+        // A flash's symbol over the button's own, which is the active one while it is active
+        shownSymbol = flashing?.symbol ?? (isActive ? (activeSymbol ?? symbol) : symbol)
+        image = NSImage(systemSymbolName: shownSymbol, accessibilityDescription: help)?
             .withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold))
-        contentTintColor = !isEnabled ? .tertiaryLabelColor : (isActive ? (activeTint ?? .labelColor) : .labelColor)
+        let ownTint: NSColor = isActive ? (activeTint ?? .labelColor) : .labelColor
+        contentTintColor = !isEnabled ? .tertiaryLabelColor : (flashing?.tint ?? ownTint)
     }
 }
 
@@ -605,6 +658,34 @@ final class OutsideClickWatcher {
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         globalMonitor = nil
         localMonitor = nil
+    }
+}
+
+/// Hear another application coming to the front.
+///
+/// Why it exists: a selection let go outside its code preview owns Command-C for a while wherever the
+/// pointer is ({@link PageSelection}). A reader who then goes to another app (Command-Tab, the Dock)
+/// means that app's Command-C, and no click tells the HUD so. Owned by {@link HUD} as
+/// `copyActivationWatcher`, started by {@link HUD.startCopyShortcut}; the preview check stops it, as it
+/// stops `copyClickWatcher`.
+final class AppActivationWatcher {
+    private var observer: NSObjectProtocol?
+
+    /// @param onActivate - Called on the main thread when an application other than the HUD becomes active.
+    func start(onActivate: @escaping () -> Void) {
+        stop()
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
+            // The HUD itself coming to the front (a shortcut being recorded) is no other app
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            onActivate()
+        }
+    }
+
+    func stop() {
+        if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        observer = nil
     }
 }
 

@@ -315,6 +315,20 @@ enum CodePreviewTiming {
     static let stillDistance = 1.0
     /// The most previews that stay pinned: pinning one more closes the oldest.
     static let pinLimit = 4
+    /// Seconds the primary button is up while a page still reports a selection drag before the HUD ends
+    /// that drag: its release never reached the page ({@link dragReleaseLost}).
+    static let lostRelease = 0.3
+    /// Seconds after a selection drag let go outside its preview during which that selection owns
+    /// Command-C without the pointer on the preview ({@link ownsCopyAfterRelease}).
+    static let copyAfterRelease = 10.0
+
+    /// Whole milliseconds between two readings of the clock.
+    ///
+    /// Why it exists: in floating point 100.3 − 100 is just under 0.3, so a rule written in seconds
+    /// showed a preview one tick late. The rules count in these whole numbers.
+    static func milliseconds(from start: TimeInterval, to end: TimeInterval) -> Int {
+        Int(((end - start) * 1000).rounded())
+    }
 }
 
 /// What one tick of the pointer asks of the previews.
@@ -344,14 +358,6 @@ struct CodePreviewHover {
     /// Since when the pointer has been still outside the link and the preview (nil: it is on one of them).
     private var stillSince: TimeInterval?
 
-    /// Whole milliseconds between two readings of the clock.
-    ///
-    /// Why it exists: in floating point 100.3 − 100 is just under 0.3, so a rule written in seconds
-    /// showed a preview one tick late. The rules count in these whole numbers.
-    private static func milliseconds(from start: TimeInterval, to end: TimeInterval) -> Int {
-        Int(((end - start) * 1000).rounded())
-    }
-
     /// One tick.
     ///
     /// @param now - The clock, in seconds.
@@ -360,10 +366,20 @@ struct CodePreviewHover {
     /// @param unpinned - The frame and the link of the unpinned preview, when there is one. The frame
     ///   is null while that preview is not on screen yet.
     /// @param pinned - The links of the pinned previews.
+    /// @param held - True while a selection drag that began in the unpinned preview is still down (a
+    ///   primary press on a row, right of its number, which its page reported). Nothing shows and
+    ///   nothing closes meanwhile: the reader drags the pointer out of the preview to make its code
+    ///   scroll (issue 12).
     /// @returns What to do now.
     mutating func step(now: TimeInterval, point: CGPoint, link: (CodeLink, CGRect)?,
-                       unpinned: (CGRect, CodeLink)?, pinned: [CodeLink]) -> CodePreviewStep {
+                       unpinned: (CGRect, CodeLink)?, pinned: [CodeLink], held: Bool = false) -> CodePreviewStep {
         defer { lastPoint = point }
+        // A held drag: the rest and the link waited on are forgotten, and count again from the release
+        if held {
+            stillSince = nil
+            candidate = nil
+            return .none
+        }
         if let (onLink, anchor) = link {
             // Another link (or the same one again after the pointer left it): its wait starts over
             if candidate != onLink {
@@ -373,7 +389,7 @@ struct CodePreviewHover {
             }
             // A preview that shows this file with these lines is there already: no second copy
             let isShown = unpinned?.1 == onLink || pinned.contains(onLink)
-            if !hasShown, !isShown, Self.milliseconds(from: candidateSince, to: now) >= Int(CodePreviewTiming.dwell * 1000) {
+            if !hasShown, !isShown, CodePreviewTiming.milliseconds(from: candidateSince, to: now) >= Int(CodePreviewTiming.dwell * 1000) {
                 hasShown = true
                 stillSince = nil
                 return .show(onLink, anchor: anchor)
@@ -397,10 +413,223 @@ struct CodePreviewHover {
             stillSince = now
             return .none
         }
-        guard Self.milliseconds(from: since, to: now) >= Int(CodePreviewTiming.rest * 1000) else { return .none }
+        guard CodePreviewTiming.milliseconds(from: since, to: now) >= Int(CodePreviewTiming.rest * 1000) else { return .none }
         stillSince = nil
         return .closeUnpinned
     }
+}
+
+/// Whether the release of a selection drag keeps the selection for Command-C: it pins the preview
+/// when that preview follows the pointer, and the selection owns Command-C for a while
+/// ({@link ownsCopyAfterRelease}), in a preview pinned before as well.
+///
+/// Why it exists: a reader who drags a selection out of a preview to make it scroll lets the button
+/// go outside it. A preview that follows the pointer would close 0.4 s later and take the selection
+/// with it before Command-C could copy it, so such a release keeps the preview, as a press on its pin
+/// does (issue 12, design decision 1); and Command-C, which needs the pointer on the panel, would go to
+/// the app in front of any preview. Called by {@link CodePreviews} when the page reports that a drag
+/// ended with a release of the button (`reason: "up"`).
+///
+/// @param inside - True when the pointer is on the preview's frame at the release.
+/// @param selectionEmpty - True when nothing is selected in its page at the release.
+/// @returns True to keep the selection: a release outside the preview with text selected.
+///
+/// @example
+/// ```swift
+/// pinsOnRelease(inside: false, selectionEmpty: false) // true
+/// pinsOnRelease(inside: true, selectionEmpty: false)  // false: the reader is still on the preview
+/// ```
+func pinsOnRelease(inside: Bool, selectionEmpty: Bool) -> Bool {
+    !inside && !selectionEmpty
+}
+
+/// Where the button was let go at the release of a selection drag, as the page's end message says it.
+///
+/// Why it exists: the HUD decides whether a release outside a preview keeps its selection from where
+/// the button was let go; the place of the pointer when the message arrives may lie across the
+/// panel's edge from it (issue 12, decision from the review of the pull request). What the page says
+/// is data, as for a code link's box ({@link codeLinkPageBox}). Called by {@link CodePreviewPanel}
+/// for a release's end message (`reason: "up"`).
+///
+/// @param x - What the message holds under `x`: CSS px from the view's left edge.
+/// @param y - The same under `y`, downwards from the view's top edge.
+/// @returns The place in CSS px of the view (it may lie outside the view); nil unless both are
+///   numbers no farther from zero than {@link codeLinkBoxLimit}. The caller then reads the pointer.
+///
+/// @example
+/// ```swift
+/// codePreviewReleasePlace(x: NSNumber(value: -100), y: NSNumber(value: 47)) // (-100, 47)
+/// codePreviewReleasePlace(x: nil, y: NSNumber(value: 47))                   // nil
+/// ```
+func codePreviewReleasePlace(x: Any?, y: Any?) -> CGPoint? {
+    guard let x = x as? NSNumber, let y = y as? NSNumber else { return nil }
+    let place = CGPoint(x: x.doubleValue, y: y.doubleValue)
+    // A value that is not a number fails the comparison too
+    guard abs(place.x) <= codeLinkBoxLimit, abs(place.y) <= codeLinkBoxLimit else { return nil }
+    return place
+}
+
+/// Whether a selection drag that a preview's page still reports is over, its release lost.
+///
+/// Why it exists: a release the page never hears (the button let go over another app) would leave the
+/// page's drag open, scrolling toward the edge the pointer was last near unless a move with no button
+/// held stopped it (such a move comes just before a release too, so it does not end the drag).
+/// WebKit's own selection autoscroll, which runs outside the view (and over the scroll bars' strips
+/// when they show always), never got the release either and would scroll on as well. The HUD sees the
+/// button itself, so once it has been up this long it ends the drag in the page
+/// (`dwEndDrag('nobutton')`) and hands the web view a release, which ends the press WebKit still holds
+/// as the reader's own release would have (the selection stays as dragged); neither pins anything.
+/// The wait lets a release that is still on its way from the page's process end the drag the reader's
+/// way. Called by {@link CodePreviews} on every tick while a page reports a drag and the primary
+/// button is up.
+///
+/// @param buttonUpSince - When the HUD first saw the primary button up during the drag, on the
+///   previews' clock.
+/// @param now - The previews' clock now.
+/// @returns True from 0.3 s after the button was first seen up.
+///
+/// @example
+/// ```swift
+/// dragReleaseLost(buttonUpSince: 100.0, now: 100.29) // false
+/// dragReleaseLost(buttonUpSince: 100.0, now: 100.3)  // true
+/// ```
+func dragReleaseLost(buttonUpSince: TimeInterval, now: TimeInterval) -> Bool {
+    CodePreviewTiming.milliseconds(from: buttonUpSince, to: now) >= Int(CodePreviewTiming.lostRelease * 1000)
+}
+
+/// Whether a release outside a preview may give its selection Command-C.
+///
+/// Why it exists: another app may come to the front, or a click may land outside the panel, after the
+/// press and before the page's release message reaches the HUD. Such an activation finds no release
+/// to end yet, and the release would then give the preview's selection Command-C in the app the reader
+/// went to, for up to 10 s. A release takes the key only when nothing took the reader elsewhere since
+/// the drag began; the preview is still pinned, the selection stays to be read (issue 12, decision
+/// from the review of the pull request). Called by {@link PageSelection.ownCopyAfterRelease}.
+///
+/// @param dragBeganAt - When the page reported the drag's start, on the previews' clock; nil when the
+///   selection heard of no start.
+/// @param wentElsewhereAt - When another app last came to the front or a click last landed outside the
+///   panel, on the same clock; nil when neither has happened.
+/// @returns True when nothing took the reader elsewhere at or after the drag began.
+///
+/// @example
+/// ```swift
+/// releaseTakesCopy(dragBeganAt: 100.0, wentElsewhereAt: 99.5)  // true
+/// releaseTakesCopy(dragBeganAt: 100.0, wentElsewhereAt: 100.4) // false
+/// ```
+func releaseTakesCopy(dragBeganAt: TimeInterval?, wentElsewhereAt: TimeInterval?) -> Bool {
+    guard let wentElsewhereAt else { return true }
+    // The reader went elsewhere, and no start of a drag tells whether before it: the key stays where they went
+    guard let dragBeganAt else { return false }
+    return wentElsewhereAt < dragBeganAt
+}
+
+/// Whether a selection let go outside its code preview still owns Command-C, with the pointer off the preview.
+///
+/// Why it exists: a release outside a preview with code selected keeps the selection to be copied
+/// (it pins a preview that follows the pointer: {@link pinsOnRelease}), but Command-C goes to the HUD
+/// only while the pointer is on the panel ({@link PageSelection.canCopy}), and right after such a
+/// release it is not: Command-C went to the app in front. For 10 s after the release the selection
+/// owns the key wherever the pointer is; a click anywhere, another app coming to the front, another
+/// file and a copy end that sooner ({@link PageSelection}). Called by {@link PageSelection.canCopy},
+/// and on the previews' tick to end the ownership.
+///
+/// @param releasedAt - When the selection was let go outside its preview, on the previews' clock; nil
+///   when no such release makes the selection own Command-C (none happened, or something ended that).
+/// @param now - The previews' clock now.
+/// @returns True from the release until 10 s after it.
+///
+/// @example
+/// ```swift
+/// ownsCopyAfterRelease(releasedAt: 100.0, now: 109.99) // true
+/// ownsCopyAfterRelease(releasedAt: 100.0, now: 110.0)  // false
+/// ```
+func ownsCopyAfterRelease(releasedAt: TimeInterval?, now: TimeInterval) -> Bool {
+    guard let releasedAt else { return false }
+    return CodePreviewTiming.milliseconds(from: releasedAt, to: now) < Int(CodePreviewTiming.copyAfterRelease * 1000)
+}
+
+// MARK: copying
+
+/// The text the copy button of a preview puts on the clipboard, or nil when there is none to copy.
+///
+/// Why it exists: a reader takes the code a link points at somewhere else (a chat, an editor, a note)
+/// without dragging over it (issue 13). The button copies what the link names, as plain text with no
+/// row number. Called by {@link CodePreviewPanel.present}, which hides the button for nil, and copies
+/// what it gave when the button is pressed.
+///
+/// @param text - The file's text; "" for a notice.
+/// @param lines - The link's own lines (`CodePreviewContent.link.lines`), not `marked`: `marked` is nil
+///   both for a link without lines and for lines past the file's end, and those two differ here.
+/// @param isNotice - True when the preview shows a notice in place of code.
+/// @returns For lines: those rows of the file that exist, cut as the page cuts them, joined by "\n",
+///   with no line break after the last; a row never carries the "\r" of a CRLF line end. Spaces and
+///   line breaks in it stay as they are. For no lines: the whole file, byte for byte. nil for a
+///   notice, an empty file, lines that all lie past the end of the file, and rows whose text is empty
+///   (a link to one blank row).
+///
+/// @example
+/// ```swift
+/// copyText(text: "a\nb\nc\n", lines: 2...3, isNotice: false) // "b\nc"
+/// copyText(text: "a\nb\nc\n", lines: 9...12, isNotice: false) // nil
+/// copyText(text: "a\n\nc\n", lines: 2...2, isNotice: false)  // nil
+/// ```
+func copyText(text: String, lines: ClosedRange<Int>?, isNotice: Bool) -> String? {
+    guard !isNotice, !text.isEmpty else { return nil }
+    guard let lines else { return text }
+    // Bytes, as codeLineCount counts: Swift takes a carriage return with its line feed as one character
+    var rows = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
+    // The last line feed ends the last row and starts none
+    if text.utf8.last == 10 { rows.removeLast() }
+    guard lines.lowerBound <= rows.count else { return nil }
+    let copied = rows[(lines.lowerBound - 1)..<min(lines.upperBound, rows.count)]
+        .map { row in String(decoding: row.last == 13 ? row.dropLast() : row, as: UTF8.self) }
+        .joined(separator: "\n")
+    // One blank row: a press would put nothing on the clipboard and still say it copied
+    return copied.isEmpty ? nil : copied
+}
+
+/// The tooltip and accessibility label of a preview's copy button: what a press copies. The label
+/// stays during a press's feedback, which shows in the tooltip only ({@link CopyFeedback}).
+///
+/// Why it exists: the button says which rows it puts on the clipboard, in the words of the header's
+/// lines (issue 13, design decision 1), so a reader of a link cut at the file's end knows that the
+/// rows past it are not copied. Called by {@link CodePreviewPanel.present}.
+///
+/// @param lines - The link's own lines; nil when it names none.
+/// @param fileLines - The file's number of lines ({@link codeLineCount}).
+/// @returns "L68–83 をコピー" for rows 68 to 83, the rows that exist for lines cut at the file's end
+///   ("L95–100 をコピー" for 95 to 120 in a file of 100), "ファイル全体をコピー" for a link without lines.
+func copyLabel(lines: ClosedRange<Int>?, fileLines: Int) -> String {
+    guard let lines else { return "ファイル全体をコピー" }
+    // Lines that all lie past the end have no button: their own label then stands
+    return codeLinesLabel(codePreviewMarked(lines: lines, fileLines: fileLines) ?? lines) + " をコピー"
+}
+
+/// What the copy button of a preview shows and says for 1.2 s after a press.
+///
+/// Why it exists: the reader sees, and VoiceOver says once, whether the code is on the clipboard: a
+/// checkmark shows only for a copy that happened, and a failed one shows a warning triangle (issue 13,
+/// design decision 2). Made by {@link CodePreviewPanel} from what the clipboard's write reported; the
+/// button shows its symbol and tooltip.
+enum CopyFeedback: Equatable {
+    /// The write to the clipboard reported success.
+    case copied
+    /// It did not.
+    case failed
+
+    /// Seconds the feedback shows; a second press starts them over.
+    static let seconds = 1.2
+
+    /// @param wrote - True when the write to the clipboard reported success.
+    init(wrote: Bool) { self = wrote ? .copied : .failed }
+
+    /// The symbol shown in place of the button's own: a checkmark for a copy, a warning triangle for a
+    /// write the clipboard refused (the panel draws it in the system's yellow).
+    var symbol: String { self == .copied ? "checkmark" : "exclamationmark.triangle" }
+    /// The tooltip meanwhile, and what VoiceOver is told once. The accessibility label stays what a
+    /// press does ({@link copyLabel}).
+    var label: String { self == .copied ? "コピーしました" : "コピーできませんでした" }
 }
 
 // MARK: rows, size and place

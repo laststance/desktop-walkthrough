@@ -126,7 +126,10 @@ Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
     s4.isTrue(answered, found: "the page reported no code link within 15 s; see \(scratchFolder)/preview.log",
               expected: "the box of the link to Board.tsx#L289-L307 on page 1")
     report.record("S4", "the scratch HUD shows its bar and page 1, holds no system-wide shortcut, and its previews run on the real pointer and clock", s4)
-    guard answered else { endRun() }
+    guard answered else {
+        check.releasePasteboard()
+        endRun()
+    }
     check.leave()
     endRun(notChecked: check.run())
 }

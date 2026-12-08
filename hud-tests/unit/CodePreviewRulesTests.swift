@@ -1,7 +1,12 @@
 // Unit tests of hud/CodePreviewRules.swift: which link is a code link and what it opens (U26 to U29),
 // what dw kept for it (U30 to U33), when a preview shows and goes (U34 to U45), which rows it opens on
 // (U46 to U49), its size (U50 to U54), its place beside the explainer (U55 to U64), the rarer cases of a
-// pointer at rest (U65 to U68) and which box of a link is taken from a page's message (U69 and U70).
+// pointer at rest (U65 to U68), which box of a link is taken from a page's message (U69 and U70), a
+// selection drag held in a preview (U78 to U81), whether its release pins the preview (U82 and U83), when
+// one whose release never reached the page is over (U98 and U99), where a release was let go (U103 and
+// U104), whether such a release may take Command-C (U105 and U106), how long a selection let go outside it
+// owns Command-C (U100 and U101), and what the copy button copies (U84 to U90, U96, U97, U102), says it
+// copies (U91 to U93) and shows after a press (U94, U95).
 // Each test is named by what the reader sees and compares with hard-coded values.
 import Foundation
 
@@ -941,5 +946,468 @@ func codeLinkBoxTests(_ report: TestReport) {
         // Assert
         expect.equal(taken, [], "values taken as a box")
         expect.equal(atTheLimit, [1_000_000, -1_000_000, 1_000_000, 0], "a box exactly at the limit")
+    }
+}
+
+/// U78 to U81: the unpinned preview while a selection drag that began in it is held.
+func codePreviewHoldTests(_ report: TestReport) {
+    let onParserLink = CGPoint(x: 1180, y: 409)
+    let onEmptyDesktop = CGPoint(x: 120, y: 60)
+    /// 100 pt left of the preview's left edge (x 272), level with its middle.
+    let leftOfThePreview = CGPoint(x: 172, y: 445)
+
+    // Value: protects=issue 12, cause 2 and criterion 3: a reader who drags a selection out of the preview to
+    //   make it scroll, and holds the pointer still there, keeps the preview for as long as the button is down;
+    //   fails_when=the rest of 0.4 s outside the link and the preview is counted while the button is held, so the
+    //   preview and the selection in it close under the drag;
+    //   no_claim=that the HUD hands the rule `held` only for a drag the page reported (hud-preview-check W24),
+    //   nor how the page scrolls meanwhile (packages/codepreview)
+    report.test("U78", "a preview stays while a selection drag that began in it is held, however long the pointer rests outside it") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        var asked: [CodePreviewStep] = []
+        // Act: 3 s at rest 100 pt left of the preview, a tick every 0.03 s, the button held
+        for tick in 0...100 {
+            asked.append(hover.step(now: 100.0 + Double(tick) * 0.03, point: leftOfThePreview, link: nil,
+                                    unpinned: (boardFrame, boardLink), pinned: [], held: true))
+        }
+        // Assert
+        expect.equal(asked.filter { $0 != .none }, [], "what the ticks asked for other than nothing")
+    }
+
+    // Value: protects=issue 12, criterion 4: a drag that crosses or rests on another code link of the explainer
+    //   leaves the preview showing the file and rows the selection is made in;
+    //   fails_when=the dwell of 0.3 s on a link is counted while the button is held, so the code being selected
+    //   is replaced by another file's;
+    //   no_claim=what the explainer's page reports about the pointer during a drag (the page's own spec)
+    report.test("U79", "while a selection drag is held, a rest of 1 second on another code link shows nothing in its place") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        var asked: [CodePreviewStep] = []
+        // Act: 1 s on the link to Parser.php, a tick every 0.03 s, the button held
+        for tick in 0...33 {
+            asked.append(hover.step(now: 100.0 + Double(tick) * 0.03, point: onParserLink, link: (parserLink, parserAnchor),
+                                    unpinned: (boardFrame, boardLink), pinned: [], held: true))
+        }
+        // Assert
+        expect.equal(asked.filter { $0 != .none }, [], "what the ticks asked for other than nothing")
+    }
+
+    // Value: protects=issue 12, criterion 3: once the button is released outside the preview, the rules run as
+    //   before, and the 0.4 s of rest are counted from the release, not from when the pointer came to rest;
+    //   fails_when=the rest counted during the hold is kept, so the preview closes at the release, or the hold
+    //   leaves the rule waiting for a move that never comes, so the preview never closes;
+    //   no_claim=that a release with a selection pins the preview first (pinsOnRelease, U82 and U83)
+    report.test("U80", "after the release, a preview the pointer rests outside of closes 0.4 seconds later, not before") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        // Act: 2 s held at rest outside the preview, released at 102.0
+        let steps = [
+            hover.step(now: 100.0, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: true),
+            hover.step(now: 101.0, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: true),
+            hover.step(now: 102.0, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: true),
+            hover.step(now: 102.03, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 102.4, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 102.43, point: leftOfThePreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+        ]
+        // Assert
+        expect.equal(steps, [.none, .none, .none, .none, .none, .closeUnpinned], "what each tick asked for")
+    }
+
+    // Value: protects=issue 12, criterion 5: without a held press the preview shows after 0.3 s on a link and
+    //   closes 0.4 s after the pointer came to rest elsewhere, as before;
+    //   fails_when=`held: false` changes any answer of the rule;
+    //   no_claim=the other rows of the rule, which call it without `held` and pass unchanged (U34 to U45, U65 to U68)
+    report.test("U81", "without a held press a preview shows after 0.3 seconds on its link and closes 0.4 seconds after the pointer came to rest elsewhere") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        // Act
+        let steps = [
+            hover.step(now: 100.0, point: CGPoint(x: 1190, y: 609), link: (boardLink, boardAnchor), unpinned: nil, pinned: [], held: false),
+            hover.step(now: 100.3, point: CGPoint(x: 1190, y: 609), link: (boardLink, boardAnchor), unpinned: nil, pinned: [], held: false),
+            hover.step(now: 100.33, point: onEmptyDesktop, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 100.7, point: onEmptyDesktop, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+            hover.step(now: 100.73, point: onEmptyDesktop, link: nil, unpinned: (boardFrame, boardLink), pinned: [], held: false),
+        ]
+        // Assert
+        expect.equal(steps, [.none, .show(boardLink, anchor: CGRect(x: 1100, y: 600, width: 180, height: 18)), .none, .none, .closeUnpinned],
+                     "what each tick asked for")
+    }
+}
+
+/// U82 and U83: whether the release of a selection drag pins the preview.
+func codePreviewReleaseTests(_ report: TestReport) {
+    // Value: protects=issue 12, design decision 1: a selection dragged out of the preview and let go there is
+    //   kept: the preview is pinned, so the selection is still there for Command-C;
+    //   fails_when=a release outside with text selected leaves the preview to close 0.4 s later, selection and all;
+    //   no_claim=that the HUD asks the rule at the release only, with the page's `selected` (hud-preview-check W24)
+    report.test("U82", "a selection drag let go outside the preview with code selected pins the preview") { expect in
+        // Arrange: the release 100 pt left of the preview, with text selected
+        let inside = false, selectionEmpty = false
+        // Act
+        let pins = pinsOnRelease(inside: inside, selectionEmpty: selectionEmpty)
+        // Assert
+        expect.equal(pins, true, "the preview is pinned")
+    }
+
+    // Value: protects=issue 12, design decision 1: only that release pins; a release on the preview changes
+    //   nothing, and a press that selected nothing does not keep a preview the reader did not ask to keep;
+    //   fails_when=every release pins (a click in a preview would pin it), or a release outside with nothing
+    //   selected pins;
+    //   no_claim=that the preview then closes 0.4 s after the release (U80, hud-preview-check W25)
+    report.test("U83", "a release on the preview, or outside it with nothing selected, does not pin the preview") { expect in
+        // Arrange: on the preview with text selected, on it with none, and outside it with none
+        let releases = [(inside: true, selectionEmpty: false), (inside: true, selectionEmpty: true), (inside: false, selectionEmpty: true)]
+        // Act
+        let pins = releases.map { pinsOnRelease(inside: $0.inside, selectionEmpty: $0.selectionEmpty) }
+        // Assert
+        expect.equal(pins, [false, false, false], "pinned: on the preview with code selected, on it with none, outside with none")
+    }
+}
+
+/// U100 and U101: how long a selection let go outside its preview owns Command-C.
+func codePreviewCopyAfterReleaseTests(_ report: TestReport) {
+    // Value: protects=issue 12, design decision 1: copying is why a preview is kept when a selection dragged out of
+    //   it is let go outside it, so Command-C copies that selection for 10 s after the release though the pointer
+    //   is not on the preview;
+    //   fails_when=Command-C needs the pointer on the preview right after such a release (it goes to the app in
+    //   front), or the ownership ends before 10 s, or lasts past them;
+    //   no_claim=that a click, another app coming to the front, another file or a copy ends it sooner (PageSelection,
+    //   hud-preview-check W33 and W36)
+    report.test("U100", "a selection let go outside its preview owns Command-C from the release until 10 seconds later") { expect in
+        // Arrange: the release at 100.0
+        let releasedAt: TimeInterval? = 100.0
+        // Act: at once, 9.99 s later, 10 s later and 60 s later
+        let owns = [100.0, 109.99, 110.0, 160.0].map { ownsCopyAfterRelease(releasedAt: releasedAt, now: $0) }
+        // Assert
+        expect.equal(owns, [true, true, false, false], "owns Command-C: at once, after 9.99 s, after 10 s, after 60 s")
+    }
+
+    // Value: protects=a selection that no release outside kept (one in a preview the pointer is on, one ended by a
+    //   click, a copy or another file) owns Command-C only with the pointer on its panel, as before;
+    //   fails_when=any selection owns Command-C wherever the pointer is, so the key is taken from the app in front;
+    //   no_claim=the pointer's own rule (PageSelection.canCopy)
+    report.test("U101", "a selection that no release outside its preview kept does not own Command-C without the pointer") { expect in
+        // Arrange
+        let releasedAt: TimeInterval? = nil
+        // Act
+        let owns = [0.0, 100.0].map { ownsCopyAfterRelease(releasedAt: releasedAt, now: $0) }
+        // Assert
+        expect.equal(owns, [false, false], "owns Command-C, at two times")
+    }
+}
+
+/// U103 and U104: where a release in a preview's page was let go, as its message says.
+func codePreviewReleasePlaceTests(_ report: TestReport) {
+    // Value: protects=issue 12, decision from the review of the pull request: the HUD decides whether a release
+    //   outside the preview keeps its selection from where the page says the button was let go, in CSS px of the
+    //   view, a place outside the view included;
+    //   fails_when=the place the page sends is dropped or changed, so the HUD falls back to where the pointer is
+    //   when the message arrives (a pointer that crossed the panel's edge meanwhile pins wrongly or not at all);
+    //   why_new=the page's end message carried no place before;
+    //   seam=none, a pure function of what the message holds;
+    //   no_claim=the conversion to a point on screen (the web view's own, as for the code links' boxes:
+    //   hud-preview-check W41)
+    report.test("U103", "a release's place of two numbers, 100 px left of the view and 47 px down, is taken as it is") { expect in
+        // Arrange: what the page's message holds under x and y
+        let x: Any? = NSNumber(value: -100), y: Any? = NSNumber(value: 47.5)
+        // Act
+        let place = codePreviewReleasePlace(x: x, y: y)
+        // Assert
+        expect.equal(place, CGPoint(x: -100, y: 47.5), "the place")
+    }
+
+    // Value: protects=what the page says is data: a place that is missing, not a number, not finite or farther
+    //   than a page can hold is no place, and the HUD falls back to where the pointer is;
+    //   fails_when=such a place reaches the arithmetic of the panel's frame (an infinite point, an exception from
+    //   AppKit) or is read as zero;
+    //   why_new=U103 reads a place a page can hold;
+    //   seam=none, a pure function;
+    //   no_claim=that the HUD then reads the pointer (CodePreviews.released)
+    report.test("U104", "a release's place that is missing, not a number, not finite or a million and one px away is no place") { expect in
+        // Arrange
+        let cases: [(Any?, Any?)] = [
+            (nil, NSNumber(value: 47)), (NSNumber(value: 10), "47"), (NSNumber(value: Double.nan), NSNumber(value: 47)),
+            (NSNumber(value: Double.infinity), NSNumber(value: 47)), (NSNumber(value: 10), NSNumber(value: 1_000_001)),
+        ]
+        // Act
+        let places = cases.map { codePreviewReleasePlace(x: $0.0, y: $0.1) }
+        // Assert
+        expect.equal(places, [nil, nil, nil, nil, nil], "the places: no x, a text for y, NaN, infinity, a million and one")
+    }
+}
+
+/// U105 and U106: whether a release outside a preview may give its selection Command-C.
+func codePreviewReleaseTakesCopyTests(_ report: TestReport) {
+    // Value: protects=issue 12, decision from the review of the pull request: a release outside a preview gives its
+    //   selection Command-C when the reader went nowhere else since the drag began, another app's activation or a
+    //   click elsewhere before the press included;
+    //   fails_when=any earlier activation or click elsewhere refuses the key, so Command-C after an ordinary drag out
+    //   of a preview goes to the app in front;
+    //   why_new=the activation that comes after a release ends the ownership (W36); none was weighed before it;
+    //   seam=none, a pure function of two moments on the previews' clock;
+    //   no_claim=that PageSelection records the moments (hud-preview-check W42)
+    report.test("U105", "a release takes Command-C when nothing took the reader elsewhere, or only before the drag began") { expect in
+        // Arrange: the drag began at 100.0; nothing elsewhere, or another app came to the front at 99.5
+        let began: TimeInterval? = 100.0
+        // Act
+        let takes = [releaseTakesCopy(dragBeganAt: began, wentElsewhereAt: nil), releaseTakesCopy(dragBeganAt: began, wentElsewhereAt: 99.5)]
+        // Assert
+        expect.equal(takes, [true, true], "takes Command-C: nothing elsewhere, elsewhere before the drag began")
+    }
+
+    // Value: protects=another app that came to the front, or a click that landed outside the panel, after the press
+    //   and before the page's release message reached the HUD keeps Command-C where the reader went: the preview
+    //   is still pinned, its selection does not take the key;
+    //   fails_when=such an activation is lost (it found no release to end yet), and the release then gives the
+    //   preview's selection Command-C in the other app for up to 10 s;
+    //   why_new=U105 weighs moments before the drag;
+    //   seam=none, a pure function;
+    //   no_claim=as U105
+    report.test("U106", "a release takes no Command-C when the reader went elsewhere at or after the drag's start, or when no start is known") { expect in
+        // Arrange: elsewhere at 100.4 and at 100.0 for a drag begun at 100.0; elsewhere at 99.5 with no start reported
+        let cases: [(TimeInterval?, TimeInterval?)] = [(100.0, 100.4), (100.0, 100.0), (nil, 99.5)]
+        // Act
+        let takes = cases.map { releaseTakesCopy(dragBeganAt: $0.0, wentElsewhereAt: $0.1) }
+        // Assert
+        expect.equal(takes, [false, false, false], "takes Command-C: elsewhere after the start, at the start, with no start known")
+    }
+}
+
+/// U98 and U99: when a selection drag whose release never reached its page is over.
+func codePreviewLostReleaseTests(_ report: TestReport) {
+    // Value: protects=a release that reaches the page a moment after the HUD sees the button up (its message on the
+    //   way from the page's process) ends the drag the reader's way: it may pin the preview;
+    //   fails_when=the HUD ends the drag itself as soon as it sees the button up, or before 0.3 s, so a release
+    //   outside with code selected no longer pins the preview;
+    //   no_claim=that the HUD then calls the page's dwEndDrag (hud-preview-check W34)
+    report.test("U98", "a selection drag the page still reports runs on for 0.29 seconds after the button was seen up") { expect in
+        // Arrange: the button was first seen up at 100.0
+        let upSince: TimeInterval = 100.0
+        // Act: at once, and 0.29 s later
+        let lost = [dragReleaseLost(buttonUpSince: upSince, now: 100.0), dragReleaseLost(buttonUpSince: upSince, now: 100.29)]
+        // Assert
+        expect.equal(lost, [false, false], "the release is lost: at once, after 0.29 s")
+    }
+
+    // Value: protects=a selection drag whose release never reached the page (the button let go over another app)
+    //   is over 0.3 s after the button is up, whether or not a move with no button held reached the page;
+    //   fails_when=the page's drag stays open with no button held (scrolling toward the edge, unless a move with
+    //   no button held stopped it) until a blur;
+    //   no_claim=that ending it this way pins nothing (only a release does: CodePreviewPanel, hud-preview-check W34)
+    report.test("U99", "a selection drag the page still reports is over 0.3 seconds after the button was seen up") { expect in
+        // Arrange: the button was first seen up at 100.0
+        let upSince: TimeInterval = 100.0
+        // Act: 0.3 s later, and 5 s later
+        let lost = [dragReleaseLost(buttonUpSince: upSince, now: 100.3), dragReleaseLost(buttonUpSince: upSince, now: 105.0)]
+        // Assert
+        expect.equal(lost, [true, true], "the release is lost: after 0.3 s, after 5 s")
+    }
+}
+
+/// U84 to U90, U96, U97 and U102: what the copy button of a preview puts on the clipboard.
+func copyTextTests(_ report: TestReport) {
+    /// A file of 100 rows, "row 1" to "row 100", with a line break after the last.
+    let hundredRows = (1...100).map { "row \($0)" }.joined(separator: "\n") + "\n"
+
+    // Value: protects=issue 13, criterion 1: a press copies exactly the rows the link names, joined by line breaks,
+    //   with no row number and no line break after the last;
+    //   fails_when=the rows are off by one at either end, a row number or the context rows come along, or a line
+    //   break is left at the end;
+    //   no_claim=that the clipboard receives it (hud-preview-check W26)
+    report.test("U84", "the copy button of a link to rows 10 to 12 of a file of 100 rows copies those three rows and nothing else") { expect in
+        // Arrange: the file above, the link's lines
+        let lines: ClosedRange<Int>? = 10...12
+        // Act
+        let copied = copyText(text: hundredRows, lines: lines, isNotice: false)
+        // Assert
+        expect.equal(copied, "row 10\nrow 11\nrow 12", "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 2: a link that names no lines copies the whole file, byte for byte, its
+    //   line ends and its last line break included;
+    //   fails_when=the file is cut into rows and joined again (a CRLF file loses its carriage returns, the last
+    //   line break is lost), or only the 20 rows the preview opens on are copied;
+    //   no_claim=a file of 1 MiB and more (dw keeps none)
+    report.test("U85", "the copy button of a link without lines copies the whole file as it is") { expect in
+        // Arrange
+        let text = "let a = 1\r\n\tlet b = 2\n\nlet c = 3\n"
+        // Act
+        let copied = copyText(text: text, lines: nil, isNotice: false)
+        // Assert
+        expect.equal(copied, "let a = 1\r\n\tlet b = 2\n\nlet c = 3\n", "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 3: a preview that shows why there is no code has nothing to copy, so it
+    //   has no button;
+    //   fails_when=a notice gets a button that copies an empty text or the notice's own words;
+    //   no_claim=that the button is then hidden and out of the accessibility tree (hud-preview-check W27)
+    report.test("U86", "a preview that shows a notice in place of code has nothing to copy") { expect in
+        // Arrange: a notice's empty text, and a text that a notice would never carry
+        let empty = "", stray = "row 1\n"
+        // Act
+        let copied = [copyText(text: empty, lines: 1...1, isNotice: true), copyText(text: stray, lines: nil, isNotice: true)]
+        // Assert
+        expect.equal(copied, [nil, nil], "the texts copied for a notice")
+    }
+
+    // Value: protects=issue 13, criterion 4, first half: linked rows that run past the file's end copy the rows that
+    //   exist, 95 to 100 of a file of 100 rows;
+    //   fails_when=nothing is copied once the range is longer than the file, or the copy runs out of the file;
+    //   no_claim=what the button says (U92)
+    report.test("U87", "the copy button of a link to rows 95 to 120 of a file of 100 rows copies rows 95 to 100") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = 95...120
+        // Act
+        let copied = copyText(text: hundredRows, lines: lines, isNotice: false)
+        // Assert
+        expect.equal(copied, "row 95\nrow 96\nrow 97\nrow 98\nrow 99\nrow 100", "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 4, second half: a link whose rows all lie past the file's end has nothing
+    //   to copy, so it has no button (the preview shows the file's last rows under a note);
+    //   fails_when=the button copies the rows in view (the file's last 7) or an empty text;
+    //   no_claim=that the button is hidden (hud-preview-check W27)
+    report.test("U88", "a link to rows 200 to 210 of a file of 100 rows has nothing to copy") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = 200...210
+        // Act
+        let copied = copyText(text: hundredRows, lines: lines, isNotice: false)
+        // Assert
+        expect.equal(copied, nil, "the text copied")
+    }
+
+    // Value: protects=issue 13, criterion 5: rows of a file with CRLF line ends are copied without their carriage
+    //   returns, the last row too;
+    //   fails_when=a row keeps its "\r" (a paste shows ^M or doubled line ends), or rows are cut at Swift's
+    //   characters, where a carriage return and its line feed are one and no row is found;
+    //   no_claim=a carriage return inside a row, which is no line end and is kept
+    report.test("U89", "rows copied from a file with CRLF line ends carry no carriage return") { expect in
+        // Arrange
+        let text = "let a = 1\r\nlet b = 2\r\nlet c = 3\r\n"
+        // Act
+        let copied = copyText(text: text, lines: 2...3, isNotice: false)
+        // Assert
+        expect.equal(copied, "let b = 2\nlet c = 3", "the text copied")
+    }
+
+    // Value: protects=the last row of a file with no line break after it is copied, with no line break added;
+    //   fails_when=the last row is dropped (taken for the empty row after a final line break) or a line break is
+    //   added after it;
+    //   why_new=every other copyText test's file ends in a line break; seam=none;
+    //   no_claim=a file with no line break at all copied without lines (U85 copies the whole file as it is)
+    report.test("U102", "the copy button of a link to the last rows of a file with no final line break copies them, with no line break added") { expect in
+        // Arrange: three rows, no line break after the last
+        let text = "let a = 1\nlet b = 2\nlet c = 3"
+        // Act
+        let copied = [copyText(text: text, lines: 3...3, isNotice: false), copyText(text: text, lines: 2...3, isNotice: false)]
+        // Assert
+        expect.equal(copied, ["let c = 3", "let b = 2\nlet c = 3"], "the texts copied for row 3, and for rows 2 and 3")
+    }
+
+    // Value: protects=an empty file has nothing to copy, with or without lines, so its preview has no button;
+    //   fails_when=an empty file gets a button that puts nothing on the clipboard;
+    //   no_claim=how dw treats an empty file (it keeps none: its index says `empty`, a notice)
+    report.test("U90", "an empty file has nothing to copy, with lines or without") { expect in
+        // Arrange
+        let text = ""
+        // Act
+        let copied = [copyText(text: text, lines: 1...3, isNotice: false), copyText(text: text, lines: nil, isNotice: false)]
+        // Assert
+        expect.equal(copied, [nil, nil], "the texts copied, with lines 1 to 3 and without lines")
+    }
+
+    // Value: protects=a link to one blank row has nothing to copy, so its preview has no button: a press would
+    //   put an empty text on the clipboard and say コピーしました;
+    //   fails_when=the empty text of a blank row is copied, with LF or CRLF line ends;
+    //   no_claim=that the button is then hidden (CodePreviewPanel.present hides it for nil, as for U86 and U88)
+    report.test("U96", "a link to one blank row has nothing to copy, with LF or CRLF line ends") { expect in
+        // Arrange: row 2 is blank in both files
+        let lf = "let a = 1\n\nlet b = 2\n", crlf = "let a = 1\r\n\r\nlet b = 2\r\n"
+        // Act
+        let copied = [copyText(text: lf, lines: 2...2, isNotice: false), copyText(text: crlf, lines: 2...2, isNotice: false)]
+        // Assert
+        expect.equal(copied, [nil, nil], "the texts copied for row 2, LF then CRLF")
+    }
+
+    // Value: protects=linked rows that hold only spaces or blank lines, but are not empty, are copied as they are;
+    //   fails_when=the copy is trimmed, or rows of spaces or two blank rows count as nothing to copy;
+    //   no_claim=whether a reader wants such a copy (the link names those rows)
+    report.test("U97", "two blank rows copy one line break, and a row of spaces copies its spaces") { expect in
+        // Arrange: rows 2 and 3 are blank in the first file; row 2 holds two spaces in the second
+        let blankRows = "let a = 1\n\n\nlet b = 2\n", spaces = "let a = 1\n  \nlet b = 2\n"
+        // Act
+        let copied = [copyText(text: blankRows, lines: 2...3, isNotice: false), copyText(text: spaces, lines: 2...2, isNotice: false)]
+        // Assert
+        expect.equal(copied, ["\n", "  "], "the texts copied: rows 2 and 3 of the first file, row 2 of the second")
+    }
+}
+
+/// U91 to U95: what the copy button says it copies, and what it shows after a press.
+func copyFeedbackTests(_ report: TestReport) {
+    // Value: protects=issue 13, design decision 1 and criterion 11: the button names the rows it copies, in the
+    //   words of the header's lines;
+    //   fails_when=the label is a fixed text, lacks the en dash, or names other rows;
+    //   no_claim=that the tooltip and the accessibility label carry it (hud-preview-check W26)
+    report.test("U91", "the copy button of a link to rows 10 to 12 says L10–12 をコピー, and of rows 68 to 83 L68–83 をコピー") { expect in
+        // Arrange
+        let short: ClosedRange<Int>? = 10...12, long: ClosedRange<Int>? = 68...83
+        // Act
+        let labels = [copyLabel(lines: short, fileLines: 100), copyLabel(lines: long, fileLines: 100)]
+        // Assert
+        expect.equal(labels, ["L10–12 をコピー", "L68–83 をコピー"], "labels")
+    }
+
+    // Value: protects=issue 13, criterion 11: a link cut at the file's end names the rows that exist, the ones a
+    //   press copies;
+    //   fails_when=the label names the link's own range (L95–120), which the clipboard will not hold;
+    //   no_claim=what is copied (U87)
+    report.test("U92", "the copy button of a link to rows 95 to 120 of a file of 100 rows says L95–100 をコピー") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = 95...120
+        // Act
+        let label = copyLabel(lines: lines, fileLines: 100)
+        // Assert
+        expect.equal(label, "L95–100 をコピー", "label")
+    }
+
+    // Value: protects=issue 13, criterion 11: a link without lines says that the whole file is copied;
+    //   fails_when=it says " をコピー" with no rows, or names the 20 rows in view;
+    //   no_claim=what is copied (U85)
+    report.test("U93", "the copy button of a link without lines says ファイル全体をコピー") { expect in
+        // Arrange
+        let lines: ClosedRange<Int>? = nil
+        // Act
+        let label = copyLabel(lines: lines, fileLines: 100)
+        // Assert
+        expect.equal(label, "ファイル全体をコピー", "label")
+    }
+
+    // Value: protects=issue 13, criterion 6 and design decision 2: after a copy that happened, the button shows a
+    //   checkmark and says コピーしました for 1.2 s;
+    //   fails_when=the symbol, the words or the time change;
+    //   no_claim=that the button shows them and comes back after 1.2 s (IconButton.flash: hud-preview-check W26)
+    report.test("U94", "after a copy the button shows a checkmark and says コピーしました for 1.2 seconds") { expect in
+        // Arrange: the write to the clipboard reported success
+        let wrote = true
+        // Act
+        let feedback = CopyFeedback(wrote: wrote)
+        // Assert
+        expect.equal([feedback.symbol, feedback.label], ["checkmark", "コピーしました"], "symbol and label")
+        expect.equal(CopyFeedback.seconds, 1.2, "seconds it shows")
+    }
+
+    // Value: protects=issue 13, criterion 12 and design decision 2: a write to the clipboard that failed shows no
+    //   checkmark but a warning triangle, so the failure can be seen, and the button says コピーできませんでした;
+    //   fails_when=a failed copy shows the checkmark, or keeps the button's own symbol (the press looks as if it did
+    //   nothing), or says nothing of the failure;
+    //   no_claim=the triangle's yellow, and that the panel takes the write's own answer (hud-preview-check W28)
+    report.test("U95", "after a copy that failed the button shows a warning triangle and says コピーできませんでした") { expect in
+        // Arrange: the write to the clipboard reported failure
+        let wrote = false
+        // Act
+        let feedback = CopyFeedback(wrote: wrote)
+        // Assert
+        expect.equal([feedback.symbol, feedback.label], ["exclamationmark.triangle", "コピーできませんでした"], "symbol and label")
     }
 }

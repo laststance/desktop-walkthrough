@@ -350,11 +350,14 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Control-Option-Command-Period stops the agent: while the agent moves the pointer, aiming at a
     /// button is hard; a key works wherever the pointer is.
     let stopHotKey = HotKey(id: 1, keyCode: kVK_ANSI_Period, modifiers: controlKey | optionKey | cmdKey)
-    /// Command-C over the explainer or the note, registered only while it would copy something there
+    /// Command-C over the explainer, the note or a code preview, registered only while it would copy something there
     /// (see {@link HUD.updateCopyHotKey}).
     let copyHotKey = HotKey(id: 2, keyCode: kVK_ANSI_C, modifiers: cmdKey)
     /// Sees clicks in other apps: a selection left behind in a page is no longer what Command-C means.
     let copyClickWatcher = OutsideClickWatcher()
+    /// Sees another app coming to the front: Command-C there is that app's, whatever a release outside a
+    /// code preview gave its selection (see {@link HUD.anotherAppActivated}).
+    let copyActivationWatcher = AppActivationWatcher()
     /// Hide and show the whole HUD with the keys of the "hud.toggleKey" setting: the chord while the
     /// setting is modifier keys alone, the hot key while it is a key with modifiers (see {@link HUD.applyToggleKey}).
     let toggleChord = ModifierChord()
@@ -375,6 +378,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         explainer.panel.onMouseDown = { [weak self] in self?.tuckAsk() }
         notePopup.attach()
         codePreviews.attach(to: explainer)
+        // What a copy button of a code preview did is said the way the bar says its changes
+        codePreviews.announce = { [weak self] in self?.announce($0) }
         effects.attach()
         startReading()
         settings.actions["explain.reset"] = { [weak self] in self?.explainer.resetFrame() }

@@ -147,6 +147,20 @@ final class CodeHeaderControl: HoverCursorView {
     }
 }
 
+/// A release that ended a selection drag in a preview's page, as the page's end message says it.
+///
+/// Why it exists: the HUD decides from the release itself, not from the pointer and the selection
+/// report when the message arrives (issue 12, decision from the review of the pull request). Made by
+/// {@link CodePreviewPanel} from the message; read by {@link CodePreviews}.
+struct CodePreviewRelease {
+    /// True when text was selected at the release.
+    let selected: Bool
+    /// Where the button was let go, on screen; nil when the message held no place a page can hold.
+    let place: NSPoint?
+    /// The text the release left selected; nil when the message held no text.
+    let text: String?
+}
+
 /// One code preview: a file's code in a small panel, opened at the lines its link names.
 ///
 /// Why it exists: a page of the explainer names code by a link to its lines, and reading those lines
@@ -182,15 +196,27 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
                                                  breakMode: .byClipping, yields: false)
     private lazy var pinButton = IconButton(symbol: "pin", label: Self.pinLabel, pointSize: 12, target: self, action: #selector(pinTapped))
     private lazy var closeButton = IconButton(symbol: "xmark", label: "コードを閉じる", pointSize: 12, target: self, action: #selector(closeTapped))
+    /// Copies the code the link points at ({@link copyText}); hidden while there is none to copy. Its
+    /// label says what it copies ({@link copyLabel}); `present` sets it. Read by the preview check.
+    private(set) lazy var copyButton = IconButton(symbol: "doc.on.doc", label: "", pointSize: 12, target: self, action: #selector(copyTapped))
+    /// The grip ends at the copy button, or at the pin while the copy button is hidden: a hidden button leaves no gap.
+    private lazy var gripToCopy = grip.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -2)
+    private lazy var gripToPin = grip.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -2)
     private let webView: ReadingWebView
     /// The code's selection, for Command-C (see {@link PageSelection}).
     private(set) lazy var selection = PageSelection(panel: panel, webView: webView)
 
     /// What the panel shows; nil while it is spare.
     private(set) var content: CodePreviewContent?
+    /// What the copy button puts on the clipboard; nil while there is none to copy.
+    private var copyable: String?
     /// True once its page has drawn {@link CodePreviewPanel.content}: until then the panel shows its header over an empty page.
     private(set) var isDrawn = false
     private(set) var isPinned = false
+    /// True from the page's `{type: "drag", active: true}` (a primary press on a row, right of its number) to its end.
+    /// {@link CodePreviews.tick} reads it with the mouse buttons, so a lost end cannot hold a preview open,
+    /// and ends it in the page once the button has been up 0.3 s ({@link CodePreviewPanel.endLostDrag}).
+    private(set) var isDragging = false
     private var page = PageState.none
     /// Number of the content sent to the page last: the page answers with it, and an answer for an older one is dropped.
     private var requestID = 0
@@ -207,6 +233,12 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     var onDragged: ((CodePreviewPanel) -> Void)?
     /// The path was pressed: the link to open.
     var onOpen: ((CodeLink) -> Void)?
+    /// A selection drag in the code ended with the release of the button: what the page says of it.
+    var onRelease: ((CodePreviewPanel, CodePreviewRelease) -> Void)?
+    /// The copy button was pressed: puts the text on the clipboard and says whether that worked.
+    var onCopy: ((String) -> Bool)?
+    /// Says a line to VoiceOver.
+    var onAnnounce: ((String) -> Void)?
 
     var link: CodeLink? { content?.link }
     /// The header's texts, as the reader sees them.
@@ -263,11 +295,15 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         linesControl.toolTip = "リンクの行に戻る"
         linesControl.onPress = { [weak self] in self?.evaluate("window.dwToLines && dwToLines()") }
         pinButton.activeSymbol = "pin.fill"
-        // Both squares are the size their constraints say, whatever their symbol
+        // The three squares are the size their constraints say, whatever their symbol
         pinButton.hasExactFrame = true
         closeButton.hasExactFrame = true
+        copyButton.hasExactFrame = true
+        // Hidden until a file with code to copy is shown
+        copyButton.isHidden = true
+        copyButton.setAccessibilityElement(false)
 
-        for view in [strip, leadGrip, grip, pathControl, linesControl, webView, pinButton, closeButton] as [NSView] {
+        for view in [strip, leadGrip, grip, pathControl, linesControl, webView, copyButton, pinButton, closeButton] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
         }
@@ -304,12 +340,16 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             grip.topAnchor.constraint(equalTo: root.topAnchor),
             grip.heightAnchor.constraint(equalToConstant: header),
             grip.leadingAnchor.constraint(equalTo: linesControl.trailingAnchor),
-            grip.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -2),
+            gripToPin,
             // Never so narrow that a long path leaves nothing to drag the panel by
             grip.widthAnchor.constraint(greaterThanOrEqualToConstant: 12),
 
             // 26 pt squares, 3 pt inside the header's top and bottom and 4 pt inside the panel's
             // edge: clear of the outline, of its rounded corner and of the rule under the header
+            copyButton.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
+            copyButton.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -2),
+            copyButton.widthAnchor.constraint(equalToConstant: Self.buttonSide),
+            copyButton.heightAnchor.constraint(equalToConstant: Self.buttonSide),
             pinButton.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
             pinButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
             pinButton.widthAnchor.constraint(equalToConstant: Self.buttonSide),
@@ -355,11 +395,20 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     ///   that follows a link); false to stay where it is among the windows (a notice whose code arrived).
     func present(_ content: CodePreviewContent, at frame: NSRect, forward: Bool) {
         self.content = content
+        // A drag in the file shown before ends with it (the page says so too, for the redraw)
+        isDragging = false
         selection.reset()
         pathControl.text = content.link.path
         pathControl.toolTip = "GitHub で開く：\(content.link.owner)/\(content.link.repo) @ \(content.link.ref.prefix(12))"
         linesControl.text = codeLinesLabel(content.link.lines)
         linesControl.isHidden = content.link.lines == nil
+        // The copy button: no feedback of the file shown before, what this one copies, and what it says it copies
+        copyButton.endFlash()
+        copyable = copyText(text: content.text, lines: content.link.lines, isNotice: content.notice != nil)
+        let copyName = copyLabel(lines: content.link.lines, fileLines: codeLineCount(content.text))
+        copyButton.toolTip = copyName
+        copyButton.setAccessibilityLabel(copyName)
+        showCopyButton(copyable != nil)
         isDrawn = false
         webView.alphaValue = 0
         place(frame)
@@ -378,6 +427,18 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         panel.setConcealed(exists(mirrorSuspendPath))
         if forward || !panel.isVisible { panel.orderFrontOnActiveSpace() }
         send()
+    }
+
+    /// Show the copy button, or hide it and let the grip reach the pin.
+    ///
+    /// @param shown - False when there is nothing to copy: the button is then neither on screen nor in
+    ///   the accessibility tree.
+    private func showCopyButton(_ shown: Bool) {
+        copyButton.isHidden = !shown
+        copyButton.setAccessibilityElement(shown)
+        // The constraint that goes is let go first: the two together cannot both hold
+        NSLayoutConstraint.deactivate(shown ? [gripToPin] : [gripToCopy])
+        NSLayoutConstraint.activate(shown ? [gripToCopy] : [gripToPin])
     }
 
     /// Move or resize the panel without that counting as a drag by the reader.
@@ -420,10 +481,14 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// Take the panel off the screen and empty it; it is spare from here.
     func dismiss() {
         content = nil
+        copyable = nil
+        // No timer of the copy button outlives what the panel showed
+        copyButton.endFlash()
         request = nil
         // An answer of the page that is still on its way belongs to nothing now
         requestID += 1
         isDrawn = false
+        isDragging = false
         setPinned(false)
         selection.reset()
         panel.orderOut(nil)
@@ -456,8 +521,46 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         webView.evaluateJavaScript(script) { value, _ in completion?(value) }
     }
 
+    /// End the selection drag the page reports, whose release never reached the page: the page stops
+    /// its drag loop (`dwEndDrag('nobutton')`) and says so, the panel forgets the drag at once, and the
+    /// web view is handed a release at the pointer's place. WebKit still holds the reader's press, whose
+    /// release it never got either: that release ends it as the reader's own would have. Its selection
+    /// drag ends and the selection stays as dragged (in the VM on 2026-12-08 the selection had the same
+    /// length at the release, right after it and 0.4 s later), and its selection autoscroll ends, which
+    /// runs while the pointer is outside the view, and over the scroll bars' strips when they show
+    /// always (a Mac with a mouse only, or the setting), and would scroll on until the next mouse event.
+    /// Pins nothing: only a release the page hears while the panel still has the drag does. Called by
+    /// {@link CodePreviews} once the primary button has been up 0.3 s ({@link dragReleaseLost}).
+    ///
+    /// @param point - Where the pointer is on screen ({@link CodePreviews.pointer}).
+    func endLostDrag(at point: NSPoint) {
+        guard isDragging else { return }
+        // Forgotten before the page can answer: the end it reports for the release below ('up') finds no drag here, and pins nothing
+        isDragging = false
+        evaluate("window.dwEndDrag && dwEndDrag('nobutton')")
+        // It ends the press WebKit still holds, as the reader's release would have; a click WebKit may send for it
+        // does nothing, because the page listens for none, and the page's mouseup finds no drag of its own
+        guard let release = NSEvent.mouseEvent(with: .leftMouseUp, location: panel.convertPoint(fromScreen: point), modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                               context: nil, eventNumber: 0, clickCount: 1, pressure: 0) else { return }
+        webView.mouseUp(with: release)
+    }
+
     @objc private func pinTapped() { onPin?(self) }
     @objc private func closeTapped() { onClose?(self) }
+
+    /// The copy button was pressed: the code goes on the clipboard, and for 1.2 s the button shows, and
+    /// its tooltip says, whether it went there ({@link CopyFeedback}). Its accessibility label still names
+    /// what a press copies, and VoiceOver is told the result once. A second press copies again and
+    /// starts the 1.2 s over.
+    @objc private func copyTapped() {
+        guard let copyable else { return }
+        let feedback = CopyFeedback(wrote: onCopy?(copyable) ?? false)
+        // The checkmark in the explainer's accent; the triangle of a failure in the system's yellow
+        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : .systemYellow, toolTip: feedback.label,
+                         seconds: CopyFeedback.seconds)
+        onAnnounce?(feedback.label)
+    }
 
     // MARK: window and page
 
@@ -487,6 +590,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// The page's process ended: the page loads again and draws what the panel shows.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         page = .none
+        // The page that reported the drag is gone and will never report its end
+        isDragging = false
         if content != nil { send() }
     }
 
@@ -496,12 +601,25 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         if content != nil { onClose?(self) }
     }
 
-    /// The page reports that it has drawn a file (`{type: "shown", id}`) and what is selected in it.
+    /// The page reports that it has drawn a file (`{type: "shown", id}`), what is selected in it, and
+    /// when a selection drag in its code starts and ends (`{type: "drag", active, …}`).
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "selection":
             selection.update(text: body["text"] as? String ?? "")
+        case "drag":
+            // What the page says is data: anything but a true `active` ends the drag
+            let wasDragging = isDragging
+            isDragging = content != nil && (body["active"] as? Bool) == true
+            // A drag begins: an activation or a click elsewhere from now on keeps Command-C from its release
+            if isDragging, !wasDragging { selection.dragBegan() }
+            // Only a release ends a drag the way a reader lets go of a selection; a blur, a redraw or a lost release does not
+            guard wasDragging, !isDragging, body["reason"] as? String == "up" else { return }
+            // Where the button was let go, on screen; a place no page can hold is none (the HUD then reads the pointer)
+            let place = codePreviewReleasePlace(x: body["x"], y: body["y"])
+                .flatMap { webView.screenRect(ofPage: NSRect(origin: $0, size: .zero))?.origin }
+            onRelease?(self, CodePreviewRelease(selected: (body["selected"] as? Bool) == true, place: place, text: body["text"] as? String))
         case "shown":
             guard content != nil, (body["id"] as? NSNumber)?.intValue == requestID else { return }
             reveal(requestID)
@@ -527,8 +645,32 @@ final class CodePreviews {
     var pointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// The clock of the previews, in seconds.
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// The mouse buttons held down now, as `NSEvent.pressedMouseButtons` counts them (1 is the primary).
+    ///
+    /// Why it is a property: the preview check replaces it, as it replaces {@link CodePreviews.pointer},
+    /// so that a selection drag it hands the web view holds the button without the user's mouse.
+    /// Read by {@link CodePreviews.tick} beside the page's own report of a drag.
+    var buttons: () -> Int = { NSEvent.pressedMouseButtons }
     /// Opens a link in the browser. A property so that a check opens nothing.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// The pasteboard the copy buttons write to: the system's clipboard.
+    ///
+    /// Why it is a property: the preview check passes a pasteboard of its own
+    /// (`NSPasteboard.withUniqueName()`), so its copy cases never write the user's clipboard. Written
+    /// by {@link CodePreviews.copyToClipboard} as the HUD ships it.
+    var pasteboard: NSPasteboard = .general
+    /// Puts a text on {@link CodePreviews.pasteboard} as plain text, and says whether it took it. Used by
+    /// the copy button of every preview.
+    ///
+    /// Why it is a property: the preview check passes one that fails, to see what a refused write shows.
+    lazy var copyToClipboard: (String) -> Bool = { [weak self] text in
+        guard let board = self?.pasteboard else { return false }
+        board.clearContents()
+        return board.setString(text, forType: .string)
+    }
+    /// Says a line to VoiceOver (what a press of a copy button did). Set by the HUD to its own
+    /// {@link HUD.announce}; says nothing until then.
+    var announce: (String) -> Void = { _ in }
     /// False in the preview check, which presses the button itself ({@link CodePreviews.mouseDown}):
     /// a click the user makes in another app while the check runs then closes nothing.
     var hearsClicks = true
@@ -552,6 +694,9 @@ final class CodePreviews {
     /// The explainer's page and whether its panel was wanted, at the last change it reported.
     private var lastPage = 0
     private var wasWanted = false
+    /// When the primary button was first seen up while a preview's page still reported a selection
+    /// drag, on {@link CodePreviews.clock}; nil while it is down or no page reports a drag.
+    private var buttonUpSince: TimeInterval?
 
     /// The selections of the previews, for Command-C.
     var selections: [PageSelection] { panels.map(\.selection) }
@@ -578,8 +723,13 @@ final class CodePreviews {
         link = (parsed, rect)
     }
 
-    /// One step of the fast timer: show the code of the link the pointer rests on, close the preview it left.
+    /// One step of the fast timer: show the code of the link the pointer rests on, close the preview it
+    /// left, end a selection drag whose release never reached its page, and end a selection's
+    /// ownership of Command-C 10 s after the release that gave it.
     func tick() {
+        // A selection let go outside its preview owns Command-C for 10 s: the HUD hears when they are over
+        for panel in panels { panel.selection.expireCopyAfterRelease() }
+        endLostDrags()
         guard settings.isOn("explain.codePreview") else { return }
         // While the surfaces are out of sight nothing shows and nothing closes; the waits start over afterwards
         guard !isConcealed else {
@@ -587,11 +737,34 @@ final class CodePreviews {
             return
         }
         let following = unpinned.flatMap { panel in panel.link.map { (panel.panel.frame, $0) } }
-        switch hover.step(now: clock(), point: pointer(), link: link, unpinned: following, pinned: pinned.compactMap(\.link)) {
+        // A selection drag in the unpinned preview, as its page reported it, while the primary button is
+        // still down: a lost end of the drag cannot hold the preview open once the button is up
+        let held = unpinned?.isDragging == true && buttons() & 1 == 1
+        switch hover.step(now: clock(), point: pointer(), link: link, unpinned: following, pinned: pinned.compactMap(\.link), held: held) {
         case .none: break
         case let .show(link, anchor): show(link, anchor: anchor)
         case .closeUnpinned: closeUnpinned()
         }
+    }
+
+    /// End the selection drags whose release never reached their page: the primary button has been up
+    /// 0.3 s ({@link dragReleaseLost}) while a page still reports a drag, which would scroll on toward
+    /// the edge the pointer was last near, the page's loop and WebKit's own autoscroll both. Each panel
+    /// ends its page's drag and hands its web view a release at the pointer's place
+    /// ({@link CodePreviewPanel.endLostDrag}). Called on every tick.
+    private func endLostDrags() {
+        let dragging = panels.filter(\.isDragging)
+        // No drag reported, or the button still down: nothing is lost, and the wait starts over
+        guard !dragging.isEmpty, buttons() & 1 == 0 else {
+            buttonUpSince = nil
+            return
+        }
+        let now = clock()
+        let since = buttonUpSince ?? now
+        buttonUpSince = since
+        guard dragReleaseLost(buttonUpSince: since, now: now) else { return }
+        buttonUpSince = nil
+        for panel in dragging { panel.endLostDrag(at: pointer()) }
     }
 
     /// Conceal the previews with the other surfaces, and give a notice its code once `dw` has read it.
@@ -744,7 +917,12 @@ final class CodePreviews {
             // Rebuilt from the link's parts: never the text the page handed over
             if let url = URL(string: link.url) { self?.open(url) }
         }
+        panel.onRelease = { [weak self] panel, release in self?.released(panel, release) }
+        panel.onCopy = { [weak self] text in self?.copyToClipboard(text) ?? false }
+        panel.onAnnounce = { [weak self] line in self?.announce(line) }
         panel.selection.onChange = { [weak self] in self?.onSelectionChange?() }
+        // A selection's ownership of Command-C after a release is timed on the previews' clock, which the check holds
+        panel.selection.clock = { [weak self] in self?.clock() ?? ProcessInfo.processInfo.systemUptime }
         panels.append(panel)
         return panel
     }
@@ -758,6 +936,26 @@ final class CodePreviews {
         panel.setPinned(false)
         unpinned = panel
         hearClicks()
+    }
+
+    /// A selection drag in a preview ended with the release of the button: let go outside the preview
+    /// with text selected ({@link pinsOnRelease}), the preview that follows the pointer is pinned, and
+    /// the selection owns Command-C for 10 s with the pointer where it is, in a pinned preview too
+    /// ({@link PageSelection.ownCopyAfterRelease}). A release inside, or with nothing selected, changes nothing.
+    /// Inside or outside is where the button was let go, as the page says, and the text the release
+    /// left is the selection's at once, before the page's own report of it 60 ms later.
+    ///
+    /// @param release - What the page's end message says of the release.
+    private func released(_ panel: CodePreviewPanel, _ release: CodePreviewRelease) {
+        // Where the button was let go; the pointer only when the page gave no place it can hold
+        let place = release.place ?? pointer()
+        guard pinsOnRelease(inside: panel.panel.frame.contains(place), selectionEmpty: !release.selected) else { return }
+        // The preview that follows the pointer is kept; a pinned one stays as it is
+        if unpinned === panel { pin(panel) }
+        // The text the release left: Command-C can copy it before the page's own report of the selection
+        if let text = release.text, !text.isEmpty { panel.selection.update(text: text) }
+        // Copying is why the selection is kept: Command-C reaches it before the pointer is back on the preview
+        panel.selection.ownCopyAfterRelease()
     }
 
     /// Keep the preview that follows the pointer: it stays until its ✕ is pressed.
