@@ -88,23 +88,23 @@ function main(): void {
     }
   }
 
-  let wroteStdout = false
+  let stdoutStarted = false
   try {
     const response = handleHookEvent(event, payload, p, {
       writeStdout: (text) => {
+        stdoutStarted = true
         writeAllSync(1, text)
-        wroteStdout = true
       },
     })
     if (response.stdout !== null && !response.stdoutWritten) {
+      stdoutStarted = true
       writeAllSync(1, `${JSON.stringify(response.stdout)}\n`)
-      wroteStdout = true
     }
     process.exit(response.exitCode)
   } catch (err) {
     logBridgeError(p, event, err)
-    // Fail open on unexpected bridge errors without emitting a second JSON document if stdout already flushed
-    if (!wroteStdout && event !== 'PreToolUse' && event !== 'PostToolUse') {
+    // Fail open on errors before response output begins; never append `{}` after a partial response write.
+    if (!stdoutStarted && event !== 'PreToolUse' && event !== 'PostToolUse') {
       tryWriteEmptyJson()
     }
     process.exit(0)

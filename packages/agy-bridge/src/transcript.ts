@@ -219,11 +219,20 @@ function formatFeedTool(tool: string, args: Record<string, unknown>): string {
   return `${tool}${detail ? `: ${detail}` : ''}`
 }
 
-/** Parse ISO timestamp to epoch ms, falling back to `fallback`. */
-function parseTimestamp(iso: string | undefined, fallback: number): number {
-  if (!iso) return fallback
+/** Parse ISO timestamp to epoch ms, returning `undefined` when absent or invalid. */
+function parseOptionalTimestamp(iso: string | undefined): number | undefined {
+  if (!iso) return undefined
   const ms = Date.parse(iso)
-  return Number.isFinite(ms) ? ms : fallback
+  return Number.isFinite(ms) ? ms : undefined
+}
+
+/** Minimal `LiveDocument` published when an explicit busy/idle transition occurs without a readable transcript. */
+function buildFallbackLive(isBusy: boolean): LiveDocument {
+  return {
+    v: 1,
+    isBusy,
+    ...(isBusy ? { spinner: { word: 'Working', suffix: '…', mode: 'responding' } } : {}),
+  }
 }
 
 /** Converted Mirror documents and plain feed derived from one Antigravity transcript snapshot. */
@@ -274,13 +283,16 @@ export function convertTranscript(
     const step = steps[i]
     if (!step) continue
     const stepIdx = typeof step.step_index === 'number' ? step.step_index : i
-    const ts = parseTimestamp(step.created_at, now)
+    const parsedTs = parseOptionalTimestamp(step.created_at)
+    const ts = parsedTs ?? now
 
     if (step.type === 'USER_INPUT' && typeof step.content === 'string') {
       const extracted = extractUserRequest(step.content)
       if (!extracted) continue
       if (extracted.origin === 'composer') {
-        lastTurnStartMs = ts
+        // Only publish startedAt when the transcript carries a real timestamp so repeated syncs
+        // never drift the turn start time forward.
+        lastTurnStartMs = parsedTs
         turnOutputTokens = 0
       }
       const text = rowText(extracted.text)
@@ -409,11 +421,20 @@ export function syncTranscript(
   overrideBusy?: boolean,
   now = Date.now(),
 ): boolean {
-  if (!transcriptPath) return false
+  if (!transcriptPath) {
+    if (overrideBusy !== undefined) {
+      atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+    }
+    return false
+  }
   let raw: string
   try {
     raw = fs.readFileSync(transcriptPath, 'utf8')
   } catch {
+    // Still publish explicit idle/busy transitions (e.g. Stop clearing busy) while preserving the last readable transcript.
+    if (overrideBusy !== undefined) {
+      atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+    }
     return false
   }
   const steps = parseTranscriptLines(raw)

@@ -478,7 +478,7 @@ describe('Deterministic 4-step batch precedence (PreInvocation / PostInvocation 
     expect(fs.existsSync(paths.ack)).toBe(false)
     expect(readBridgeState(paths)).toMatchObject({ busy: false, stopped: false })
 
-    // Act (case 2: normal Stop -> consumes inbox and returns decision: "continue")
+    // Act (case 2: normal Stop -> returns fixed decision: "continue" without consuming inbox so PreInvocation injects in user role)
     const continued = handleHookEvent(
       'Stop',
       { conversationId: 'conv-owner', continuationActive: false },
@@ -486,11 +486,26 @@ describe('Deterministic 4-step batch precedence (PreInvocation / PostInvocation 
       { now: () => now + 100 },
     )
 
-    // Assert (case 2)
-    expect(continued).toEqual({
+    // Assert (case 2a: Stop triggers continuation with a fixed system reason and keeps prompt unread)
+    expect(continued.exitCode).toBe(0)
+    expect(continued.stdout).toMatchObject({ decision: 'continue' })
+    expect(String(continued.stdout?.reason ?? '')).not.toContain('do not lose me')
+    expect(readTrimmed(paths.inboxOffset)).toBe('0')
+    expect(fs.existsSync(paths.ack)).toBe(false)
+    expect(readBridgeState(paths)).toMatchObject({ busy: true, stopped: false })
+
+    // Act & Assert (case 2b: continuation PreInvocation delivers the prompt as userMessage and writes ack)
+    const injected = handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-owner', invocationNum: 1 },
+      paths,
+      { now: () => now + 150 },
+    )
+    expect(injected).toEqual({
       stdout: {
-        decision: 'continue',
-        reason: 'The user sent this message from the HUD while you were working:\ndo not lose me',
+        injectSteps: [
+          { userMessage: 'The user sent this message from the HUD while you were working:\ndo not lose me' },
+        ],
       },
       exitCode: 0,
     })
@@ -960,8 +975,134 @@ describe('CodeRabbit review hardening regressions', () => {
     expect(isGuiToolCall('run_command', { CommandLine: '"$DW" press Return' })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: '"${DW}" say "hello"' })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: 'echo ok && ${DW} ad click @e1' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: '/usr/local/bin/dw click e4' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: 'DW_HOME=/tmp scripts/dw say "hi"' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: '/opt/homebrew/bin/agent-desktop snapshot' })).toBe(
+      true,
+    )
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo desktop-walkthrough' })).toBe(false)
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo dw' })).toBe(false)
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo agent-desktop' })).toBe(false)
     expect(isGuiToolCall('run_command', { CommandLine: 'echo $DW_HOME' })).toBe(false)
     expect(isGuiToolCall('run_command', { CommandLine: 'echo "$DW_HOME"' })).toBe(false)
+  })
+
+  it('leaves cursor untouched on non-ENOENT offset read errors instead of skipping to EOF', () => {
+    // Value: protects=transient offset read errors never overwrite inbox.offset with EOF and drop prompts; fails_when=peekUnreadJsonl treats non-ENOENT error as missing offset; no_claim=OS filesystem error injection beyond EISDIR
+    // Arrange — create a directory at inbox.offset so readFileSync fails with EISDIR (non-ENOENT)
+    const { paths } = makeTempHome()
+    fs.writeFileSync(paths.inbox, '{"text":"must not be skipped"}\n', 'utf8')
+    fs.mkdirSync(paths.inboxOffset)
+
+    // Act
+    const batch = peekUnreadJsonl(paths.inbox, paths.inboxOffset)
+
+    // Assert
+    expect(batch).toEqual({
+      records: [],
+      nextOffset: 0,
+      initializedToEnd: false,
+      consumedCompleteBytes: false,
+    })
+  })
+
+  it('still terminates PreInvocation on Stop even when writing bridge/ack fails', () => {
+    // Value: protects=a control ack write failure never cancels HUD Stop termination; fails_when=processControlBatch throws after setting stop=on; no_claim=HUD pending bar display when ack fails
+    // Arrange
+    const now = 1_700_000_000_000
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-owner', 'gen-1', now)
+    commitOffset(paths.controlOffset, 0)
+    fs.writeFileSync(paths.control, '{"cmd":"stop"}\n', 'utf8')
+    fs.mkdirSync(paths.ack)
+
+    // Act
+    const res = handleHookEvent('PreInvocation', { conversationId: 'conv-owner', invocationNum: 0 }, paths, {
+      now: () => now,
+    })
+
+    // Assert
+    expect(res.stdout).toMatchObject({ terminationBehavior: 'terminate' })
+    expect(readTrimmed(paths.stop)).toBe('on')
+    expect(fs.readFileSync(paths.errors, 'utf8')).toContain('processControlBatch writeAck')
+  })
+
+  it('omits startedAt when composer step lacks created_at and clears mirror-live busy state when Stop cannot read transcript', () => {
+    // Value: protects=live.startedAt never drifts forward across syncs and Stop clears Mirror busy spinner even if transcript is unreadable; fails_when=missing created_at substitutes now or unreadable transcript leaves isBusy true; no_claim=WebView animation state
+    // Arrange
+    const { paths } = makeTempHome()
+    const steps = [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>no timestamp</USER_REQUEST>' },
+    ]
+    const first = convertTranscript(steps, 'conv-t', true, 1_700_000_000_000)
+    const second = convertTranscript(steps, 'conv-t', true, 1_700_000_050_000)
+    expect(first.live.startedAt).toBeUndefined()
+    expect(second.live.startedAt).toBeUndefined()
+
+    // Seed existing readable transcript and busy mirror-live, then sync idle with missing transcript path
+    atomicWrite(paths.mirrorTranscript, JSON.stringify({ v: 1, sessionId: 'conv-t', dropped: 0, rows: [] }))
+    atomicWrite(
+      paths.mirrorLive,
+      JSON.stringify({ v: 1, isBusy: true, spinner: { word: 'Working', suffix: '…', mode: 'responding' } }),
+    )
+
+    // Act
+    const synced = syncTranscript(
+      paths,
+      'conv-t',
+      path.join(paths.home, 'missing.jsonl'),
+      false,
+      1_700_000_060_000,
+    )
+
+    // Assert
+    expect(synced).toBe(false)
+    expect(readJson<{ isBusy: boolean }>(paths.mirrorLive)).toEqual({ v: 1, isBusy: false })
+    expect(readJson<{ sessionId: string }>(paths.mirrorTranscript)?.sessionId).toBe('conv-t')
+  })
+
+  it('rechecks Stop under bridge.lock in PreToolUse and denies if Stop arrived while waiting for the lock', async () => {
+    // Value: protects=a Stop pressed while PreToolUse waits for bridge.lock denies the tool instead of allowing it; fails_when=final locked commit ignores stop state; no_claim=real macOS GUI timing
+    // Arrange
+    const now = Date.now()
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-owner', 'gen-1', now)
+    commitOffset(paths.controlOffset, 0)
+
+    // Hold bridge.lock for 150ms, flip stop=on right before releasing the lock
+    const holder = spawn(
+      'perl',
+      [
+        '-MFcntl=:flock',
+        '-e',
+        '$|=1; open(my $l, "+>>", $ARGV[0]) or exit 1; flock($l, LOCK_EX) or exit 1; print "LOCKED\\n"; select(undef,undef,undef,0.15); open(my $s, ">", $ARGV[1]) or exit 1; print {$s} "on"; close($s);',
+        paths.lock,
+        paths.stop,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const holderDone = new Promise<void>((resolve) => holder.once('close', () => resolve()))
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout.once('data', () => resolve())
+      holder.once('error', reject)
+    })
+
+    // Act — PreToolUse sees stop=off initially, blocks on bridge.lock inside commitPreToolHudState,
+    // and must observe stop=on once the lock is acquired.
+    const res = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-owner',
+        rootConversationId: 'conv-owner',
+        toolCall: { name: 'run_command', args: { CommandLine: 'echo after-lock' } },
+      },
+      paths,
+    )
+    await holderDone
+
+    // Assert
+    expect(res.stdout).toMatchObject({ decision: 'deny' })
+    expect(fs.existsSync(paths.toolAt)).toBe(false)
   })
 
   it('writes every UTF-8 byte across partial writes and EAGAIN, and throws on zero-byte write', () => {

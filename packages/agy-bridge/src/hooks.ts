@@ -19,6 +19,7 @@ import {
   isSameOwnership,
   isStopOn,
   logBridgeError,
+  type PreToolCommitResult,
   type PreToolHudWrite,
   readBridgeState,
   readTrimmed,
@@ -38,7 +39,7 @@ export interface HookRuntimeDeps {
   now?: () => number
   sleepMs?: (ms: number) => void
   writeStdout?: (text: string) => void
-  commitPreToolHudState?: (p: BridgePaths, write: PreToolHudWrite) => void
+  commitPreToolHudState?: (p: BridgePaths, write: PreToolHudWrite) => PreToolCommitResult
 }
 
 /** Synchronous sleep using Atomics.wait (zero CPU spin, works cleanly in Node CLI). */
@@ -106,7 +107,12 @@ function processControlBatch(p: BridgePaths, now: number): ControlBatchResult {
   }
   commitOffset(p.controlOffset, batch.nextOffset)
   if (hadControl) {
-    writeAck(p, 'control', batch.nextOffset, now)
+    // Best-effort ack: an ack write failure after committing stop must never cancel Stop termination.
+    try {
+      writeAck(p, 'control', batch.nextOffset, now)
+    } catch (err) {
+      logBridgeError(p, 'processControlBatch writeAck', err)
+    }
   }
   return { freshStop, hadControl }
 }
@@ -270,6 +276,15 @@ const STOP_TERMINATE_MESSAGE =
   '⏹ HUD の停止ボタンが押されたため中断しました。再開するにはチャットまたは HUD ミラーからメッセージを送ってください。'
 
 /**
+ * Fixed system-level reason returned by `Stop` when unread HUD prompts are queued.
+ *
+ * Antigravity injects a `Stop` hook's `reason` in the system role, so the actual user prompt text
+ * stays unread in `inbox.jsonl` until the continuation's `PreInvocation` injects it as `userMessage`.
+ */
+const STOP_CONTINUE_REASON =
+  'desktop-walkthrough: unread HUD prompt pending; continue so PreInvocation injects it as a user message.'
+
+/**
  * Execute one Antigravity lifecycle hook event against the shared state directory `p`.
  *
  * @param event - Hook event name (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`).
@@ -368,22 +383,34 @@ export function handleHookEvent(
         }
       }
     }
-    if (isSameOwnership(p, sid, initialGen) && isHudAlive(p, now())) {
+    if (isSameOwnership(p, sid, initialGen)) {
       const toolClass = classifyAntigravityTool(toolName, args)
       const mayShowStatus = showsToolOnBar(toolName, isGui, fs.existsSync(p.ask))
       const statusText = mayShowStatus ? maskSecrets(describeAntigravityTool(toolName, args)) : undefined
+      let commitOutcome: PreToolCommitResult = 'committed'
       try {
-        // Revalidate owner, generation, and HUD liveness under bridge.lock before stamping HUD state.
-        commitHud(p, {
+        // Revalidate owner, generation, Stop state, and live heartbeat under bridge.lock before stamping HUD state.
+        commitOutcome = commitHud(p, {
           expectedOwner: sid,
           expectedGen: initialGen,
           nowMs: now(),
+          useLiveClock: deps.now === undefined,
           ...(toolClass === undefined ? {} : { toolClass }),
           ...(statusText === undefined ? {} : { statusText }),
           checkAskAbsent: true,
         })
       } catch (err) {
         logBridgeError(p, 'PreToolUse commitHud', err)
+      }
+      if (commitOutcome === 'stopped') {
+        return {
+          stdout: {
+            decision: 'deny',
+            reason:
+              'desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message.',
+          },
+          exitCode: 0,
+        }
       }
     }
     // CRITICAL: empty stdout passes through without overriding Antigravity permission prompts.
@@ -513,26 +540,27 @@ export function handleHookEvent(
   const existing = readBridgeState(p)
   const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
   const canContinue = payload.continuationActive !== true && !isStopOn(p)
-  // Step 3: only consume inbox when Stop is actually allowed to continue; otherwise leave unread for watch-inbox.
+  // Step 3: when Stop is allowed to continue and unread HUD prompts exist, keep the prompts unread
+  // in inbox.jsonl and return a fixed continuation reason so the continuation PreInvocation injects
+  // the user's text in the user role (Antigravity delivers Stop.reason as a system message).
   if (canContinue) {
     const pendingInbox = peekInboxPrompts(p)
     if (pendingInbox) {
-      return publishInboxDelivery(
-        p,
-        event,
-        {
+      writeBridgeState(p, {
+        busy: true,
+        stopped: false,
+        sessionId: sid,
+        at: now(),
+        ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
+      })
+      if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, true, now())
+      return {
+        stdout: {
           decision: 'continue',
-          reason: formatInjectedPrompts(pendingInbox.texts),
+          reason: STOP_CONTINUE_REASON,
         },
-        pendingInbox,
-        sid,
-        prevSeq,
-        payload.transcriptPath,
-        hudUp,
-        false,
-        deps,
-        now,
-      )
+        exitCode: 0,
+      }
     }
   }
 

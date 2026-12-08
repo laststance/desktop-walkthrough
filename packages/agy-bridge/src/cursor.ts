@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs'
 
-import { atomicWrite, readTrimmed } from './fs'
+import { atomicWrite } from './fs'
 
 /** Result of inspecting unread complete JSONL records without advancing the persisted cursor yet. */
 export interface UnreadBatch {
@@ -76,9 +76,21 @@ export function peekUnreadJsonl(filePath: string, offsetPath: string): UnreadBat
     return { records: [], nextOffset: 0, initializedToEnd: false, consumedCompleteBytes: false }
   }
 
-  const rawOffset = readTrimmed(offsetPath)
+  // Distinguish a genuinely missing offset file (ENOENT -> initialize) from a read error
+  // (EACCES/EISDIR/EIO -> leave the existing cursor untouched instead of skipping to EOF).
+  let rawOffset: string
+  try {
+    rawOffset = fs.readFileSync(offsetPath, 'utf8').trim()
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      const boundary = findLastNewlineOffset(filePath, stat.size)
+      return { records: [], nextOffset: boundary, initializedToEnd: true, consumedCompleteBytes: false }
+    }
+    return { records: [], nextOffset: 0, initializedToEnd: false, consumedCompleteBytes: false }
+  }
+
   const parsed = rawOffset === '' ? Number.NaN : Number.parseInt(rawOffset, 10)
-  // First poll (no offset file) or file truncated/replaced: start after the last complete newline
+  // Empty/malformed offset or file truncated/replaced: start after the last complete newline
   // so old lines are never replayed while any in-flight partial trailing write remains unread.
   if (!Number.isFinite(parsed) || parsed < 0 || stat.size < parsed) {
     const boundary = findLastNewlineOffset(filePath, stat.size)

@@ -184,19 +184,26 @@ export interface PreToolHudWrite {
   expectedOwner: string
   expectedGen: string
   nowMs: number
+  /** When true, evaluate heartbeat age against the live clock read AFTER acquiring `bridge.lock`. */
+  useLiveClock: boolean
   toolClass?: string
   statusText?: string
   checkAskAbsent: boolean
 }
 
+/** Result of the final `bridge.lock`-protected `PreToolUse` check and HUD stamp. */
+export type PreToolCommitResult = 'committed' | 'stopped'
+
 const PRETOOL_COMMIT_PERL = `
 use strict;
 use warnings;
 use Fcntl qw(:flock);
-use Time::HiRes qw(stat);
+use JSON::PP qw(decode_json);
+use Time::HiRes qw(stat time);
 binmode(STDIN, ':raw');
-my ($lock_p, $owner_p, $harness_p, $gen_p, $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
-    $exp_owner, $exp_gen, $now_ms, $stale_ms, $tool_class, $has_status, $check_ask) = @ARGV;
+my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
+    $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
+    $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $tool_class, $has_status, $check_ask) = @ARGV;
 sub read_trim {
   my ($f) = @_;
   open(my $fh, '<:raw', $f) or return '';
@@ -206,6 +213,47 @@ sub read_trim {
   return '' unless defined $s;
   $s =~ s/^\\s+|\\s+$//g;
   return $s;
+}
+sub is_stop_active {
+  my ($stop_file, $ctrl_file, $off_file) = @_;
+  my @cst = stat($ctrl_file);
+  if (@cst) {
+    if (open(my $ofh, '<:raw', $off_file)) {
+      local $/;
+      my $raw_off = <$ofh>;
+      close($ofh);
+      if (defined $raw_off) {
+        $raw_off =~ s/^\\s+|\\s+$//g;
+        if ($raw_off =~ /^\\d+$/ && $raw_off < $cst[7]) {
+          if (open(my $cfh, '<:raw', $ctrl_file)) {
+            seek($cfh, $raw_off, 0);
+            local $/;
+            my $tail = <$cfh>;
+            close($cfh);
+            if (defined $tail) {
+              my $nl = rindex($tail, "\\n");
+              if ($nl >= 0) {
+                my $complete = substr($tail, 0, $nl + 1);
+                my $last_cmd = '';
+                for my $line (split /\\n/, $complete) {
+                  $line =~ s/^\\s+|\\s+$//g;
+                  next if $line eq '';
+                  my $obj = eval { decode_json($line) };
+                  if (ref($obj) eq 'HASH' && defined $obj->{cmd}) {
+                    if ($obj->{cmd} eq 'stop' || $obj->{cmd} eq 'resume') {
+                      $last_cmd = $obj->{cmd};
+                    }
+                  }
+                }
+                return $last_cmd eq 'stop' ? 1 : 0 if $last_cmd ne '';
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return read_trim($stop_file) eq 'on' ? 1 : 0;
 }
 sub atomic_write {
   my ($dest, $content) = @_;
@@ -230,10 +278,12 @@ my $harness = read_trim($harness_p);
 my $owner = read_trim($owner_p);
 my $gen = read_trim($gen_p);
 exit 0 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
+exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
 my @st = stat($alive_p);
 exit 0 unless @st;
+my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
 my $mtime_ms = $st[9] * 1000;
-exit 0 unless ($now_ms - $mtime_ms) < $stale_ms;
+exit 0 unless ($age_now_ms - $mtime_ms) < $stale_ms;
 atomic_write($tool_at_p, $now_ms);
 atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
 if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
@@ -246,43 +296,55 @@ exit 0;
 `
 
 /**
- * Revalidate ownership, generation, and HUD liveness under kernel `flock(2)` on `bridge.lock`,
- * then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
+ * Revalidate ownership, generation, stop state, and heartbeat age under kernel `flock(2)` on
+ * `bridge.lock`, then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
  *
- * Why it exists: `PreToolUse` runs its typing wait outside `bridge.lock`; revalidating inside a
- * short locked section ensures a concurrent `dw start` takeover by another conversation cannot
- * have its HUD state stamped by the previous owner.
+ * Returns `'stopped'` when Stop is active for the still-owning conversation so `PreToolUse` can
+ * deny the tool even if Stop arrived while waiting on `bridge.lock`, while returning `'committed'`
+ * (without writing) after a takeover by another conversation.
  */
-export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): void {
+export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): PreToolCommitResult {
   fs.mkdirSync(p.bridge, { recursive: true })
   const hasStatus = write.statusText !== undefined
-  execFileSync(
-    'perl',
-    [
-      '-e',
-      PRETOOL_COMMIT_PERL,
-      p.lock,
-      p.owner,
-      p.harness,
-      p.watchGen,
-      p.alive,
-      p.ask,
-      p.toolAt,
-      p.toolClass,
-      p.status,
-      write.expectedOwner,
-      write.expectedGen,
-      String(write.nowMs),
-      String(HUD_STALE_MS),
-      write.toolClass ?? '',
-      hasStatus ? '1' : '0',
-      write.checkAskAbsent ? '1' : '0',
-    ],
-    {
-      input: hasStatus ? Buffer.from(write.statusText!, 'utf8') : Buffer.alloc(0),
-      stdio: ['pipe', 'ignore', 'pipe'],
-    },
-  )
+  try {
+    execFileSync(
+      'perl',
+      [
+        '-e',
+        PRETOOL_COMMIT_PERL,
+        p.lock,
+        p.owner,
+        p.harness,
+        p.watchGen,
+        p.stop,
+        p.control,
+        p.controlOffset,
+        p.alive,
+        p.ask,
+        p.toolAt,
+        p.toolClass,
+        p.status,
+        write.expectedOwner,
+        write.expectedGen,
+        String(write.nowMs),
+        String(HUD_STALE_MS),
+        write.useLiveClock ? '1' : '0',
+        write.toolClass ?? '',
+        hasStatus ? '1' : '0',
+        write.checkAskAbsent ? '1' : '0',
+      ],
+      {
+        input: hasStatus ? Buffer.from(write.statusText!, 'utf8') : Buffer.alloc(0),
+        stdio: ['pipe', 'ignore', 'pipe'],
+      },
+    )
+    return 'committed'
+  } catch (err) {
+    if ((err as { status?: number } | null)?.status === 42) {
+      return 'stopped'
+    }
+    throw err
+  }
 }
 
 /** Read current `bridge/state.json` if present and valid. */

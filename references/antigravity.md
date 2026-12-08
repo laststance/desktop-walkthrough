@@ -23,7 +23,7 @@ Unlike Claude Code's in-process TypeScript hook module (`hooks/register.ts`), An
    - `PreToolUse` and `PostToolUse` emit **empty stdout with exit `0`** on passthrough so Antigravity's own permission policy is never overridden or blocked.
 2. **Bridge bundle (`packages/agy-bridge/dist/bridge.mjs`)**: committed single-file Node ESM bundle (no `node_modules` needed at runtime) that shares `hooks/secrets.ts` (`maskSecrets`) and `@dw/protocol` schemas:
    - Gates GUI commands during `typing` and denies tools (`decision: "deny"`) when `bridge/stop` is `on`.
-   - Applies `bridge/control.jsonl` and `bridge/inbox.jsonl` under kernel `flock(2)` (`bridge/bridge.lock`), injecting mid-turn HUD messages and feedback button presses via `PreInvocation` / `PostInvocation` `injectSteps` and `Stop` `decision: "continue"`.
+   - Applies `bridge/control.jsonl` and `bridge/inbox.jsonl` under kernel `flock(2)` (`bridge/bridge.lock`), injecting mid-turn HUD messages and feedback button presses in the user role via `PreInvocation` / `PostInvocation` `injectSteps` (with `Stop` returning a fixed `decision: "continue"` reason so the continuation `PreInvocation` delivers the prompt as a user message).
    - Converts Antigravity's `transcript_full.jsonl` into `@dw/protocol` `mirror-transcript.json`, `mirror-live.json`, and `feed.jsonl` (atomic renames; secrets masked).
    - Skips subagents (`conversationId !== rootConversationId`).
 3. **Idle HUD prompts (`dw watch-inbox`)**:

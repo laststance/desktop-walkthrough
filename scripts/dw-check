@@ -4639,12 +4639,13 @@ else
   fail "cmd_focus_chat: ok=($fc_ok_code:$fc_ok) fb=($fc_fb_code:$fc_fb) claude=($fc_claude_code:$fc_claude)"
 fi
 
-# Value: protects=cmd_start refuses to activate a new owner when bridge.lock cannot be acquired;
-#   fails_when=contended start overwrites owner/watch.gen while leaving stale offsets;
+# Value: protects=cmd_start refuses to dismantle the running walkthrough or activate a new owner when bridge.lock cannot be acquired;
+#   fails_when=contended start deletes explainer pages, kills HUD, or overwrites owner/watch.gen;
 #   no_claim=real StatusHUD binary launch
 # Arrange
 lock_home="$scratch/agy-lock-fail"
-mkdir -p "$lock_home/bridge"
+mkdir -p "$lock_home/bridge" "$lock_home/explain/pages"
+printf 'existing page' > "$lock_home/explain/pages/01.md"
 printf 'conv-existing' > "$lock_home/bridge/owner"
 printf 'gen-existing\n' > "$lock_home/bridge/watch.gen"
 printf '0\n' > "$lock_home/bridge/inbox.offset"
@@ -4664,28 +4665,40 @@ lock_out=$(
     bash -c '
       source "$1"
       need() { :; }
-      hud_alive() { return 1; }
-      end_ad_session() { :; }
+      hud_alive() { echo "WRONG_HUD_CHECK" >&2; return 1; }
+      end_ad_session() { echo "WRONG_END_SESSION" >&2; }
       owner_pid() { echo 99999; }
       window_for_tty() { :; }
       window_for_antigravity() { :; }
       launch_hud() { echo "WRONG_HUD_LAUNCH" >&2; }
-      agent-desktop() { printf "{\"data\":{\"session_id\":\"s-lock\"}}"; }
+      agent-desktop() { echo "WRONG_AD_START" >&2; }
       cmd_start
     ' _ "$scratch/dwlib" 2>&1
 )
 lock_code=$?
+# Act (also verify cmd_end refuses to remove ownership files while bridge.lock is contended)
+end_lock_out=$(
+  DW_HOME="$lock_home" DW_LOCK_WAIT=0 bash -c '
+    source "$1"
+    hud_alive() { return 1; }
+    end_ad_session() { :; }
+    cmd_end
+  ' _ "$scratch/dwlib" 2>&1
+)
+end_lock_code=$?
 kill "$lock_holder_pid" 2>/dev/null || true
 wait "$lock_holder_pid" 2>/dev/null || true
 # Assert
 if [ "$lock_code" != 0 ] \
+  && [ "$end_lock_code" != 0 ] \
+  && [ -f "$lock_home/explain/pages/01.md" ] \
   && [ "$(cat "$lock_home/bridge/owner")" = "conv-existing" ] \
   && [ "$(tr -d '\r\n' < "$lock_home/bridge/watch.gen")" = "gen-existing" ] \
   && [ "$(tr -d '\r\n' < "$lock_home/bridge/inbox.offset")" = "0" ] \
-  && ! printf '%s' "$lock_out" | grep -q 'WRONG_HUD_LAUNCH'; then
-  pass "cmd_start fails without changing owner or offsets when bridge.lock is contended"
+  && ! printf '%s' "$lock_out" | grep -q 'WRONG_'; then
+  pass "cmd_start and cmd_end fail without dismantling state or removing ownership when bridge.lock is contended"
 else
-  fail "cmd_start lock contention: code=$lock_code owner=$(cat "$lock_home/bridge/owner") out=$lock_out"
+  fail "bridge.lock contention: start=$lock_code end=$end_lock_code owner=$(cat "$lock_home/bridge/owner" 2>/dev/null) page=$(test -f "$lock_home/explain/pages/01.md" && echo ok) out=$lock_out end_out=$end_lock_out"
 fi
 
 if (source "$scratch/dwlib" && find_node >/dev/null 2>&1); then
@@ -4723,20 +4736,33 @@ if (source "$scratch/dwlib" && find_node >/dev/null 2>&1); then
     with_bridge_lock "$node_bin" "$2" watch-claim --owner "conv-wi-1" --gen "gen-wi-1"
   ' _ "$scratch/dwlib" "$PWD/packages/agy-bridge/dist/bridge.mjs" >/dev/null 2>&1
   wi_gen_code=$?
-  # Act (case 4: owner removed -> cmd_watch_inbox exits 2)
+  # Act (case 4: watch-inbox --timeout 1 bounds lock wait when another process holds bridge.lock)
+  perl -MFcntl=:flock -e '$|=1; open(my $l, "+>>", $ARGV[0]) or exit 1; flock($l, LOCK_EX) or exit 1; print "LOCKED\n"; sleep 5;' "$wi_home/bridge/bridge.lock" > "$wi_home/lock.ready" 2>/dev/null &
+  wi_lock_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$wi_home/lock.ready" ] && break
+    sleep 0.05
+  done
+  wi_lock_t0=$(date +%s)
+  DW_HOME="$wi_home" DW_WATCH_POLL_INTERVAL=0.05 scripts/dw watch-inbox --timeout 1 >/dev/null 2>&1
+  wi_lock_code=$?
+  wi_lock_elapsed=$(($(date +%s) - wi_lock_t0))
+  kill "$wi_lock_pid" 2>/dev/null || true
+  wait "$wi_lock_pid" 2>/dev/null || true
+  # Act (case 5: owner removed -> cmd_watch_inbox exits 2)
   rm -f "$wi_home/bridge/owner"
   DW_HOME="$wi_home" scripts/dw watch-inbox --timeout 1 >/dev/null 2>&1
   wi_end_code=$?
   # Assert
   if [ "$wi_code" = 0 ] && [ "$wi_out" = "wake up antigravity" ] && [ "$wi_stop" = "off" ] && [ "$wi_ack" = "inbox" ] \
-    && [ "$wi_busy_code" = 75 ] && [ "$wi_gen_code" = 2 ] && [ "$wi_end_code" = 2 ]; then
-    pass "dw watch-inbox delivers idle prompts with ack/stop-off, defers while busy (75), and exits 2 on gen change/end"
+    && [ "$wi_busy_code" = 75 ] && [ "$wi_gen_code" = 2 ] && [ "$wi_lock_code" = 75 ] && [ "$wi_lock_elapsed" -le 3 ] && [ "$wi_end_code" = 2 ]; then
+    pass "dw watch-inbox delivers idle prompts with ack/stop-off, defers while busy (75), bounds lock waits (75), and exits 2 on gen change/end"
   else
-    fail "dw watch-inbox: deliver=($wi_code:$wi_out stop=$wi_stop ack=$wi_ack) busy=$wi_busy_code gen=$wi_gen_code end=$wi_end_code"
+    fail "dw watch-inbox: deliver=($wi_code:$wi_out stop=$wi_stop ack=$wi_ack) busy=$wi_busy_code gen=$wi_gen_code lock=($wi_lock_code:${wi_lock_elapsed}s) end=$wi_end_code"
   fi
 
-  # Value: protects=dw watch-inbox and scripts/agy-hook Stop share bridge.lock and never double-consume a queued inbox prompt;
-  #   fails_when=both watch-inbox and Stop deliver the same inbox line;
+  # Value: protects=dw watch-inbox and scripts/agy-hook Stop/PreInvocation share bridge.lock and never double-consume a queued inbox prompt;
+  #   fails_when=both watch-inbox and the Stop->PreInvocation continuation deliver the same inbox line;
   #   no_claim=kernel scheduling order between the two winners
   # Arrange
   race_home="$scratch/agy-race"
@@ -4751,7 +4777,7 @@ if (source "$scratch/dwlib" && find_node >/dev/null 2>&1); then
   printf '%s\n' "$(date +%s)" > "$race_home/hud.alive"
   printf '{"text":"single-delivery-race"}\n' > "$race_home/bridge/inbox.jsonl"
   # Act: run watch-inbox and Stop concurrently against the same queued message
-  DW_HOME="$race_home" DW_WATCH_POLL_INTERVAL=0.05 scripts/dw watch-inbox --timeout 2 > "$race_home/wi.out" 2>/dev/null &
+  DW_HOME="$race_home" DW_WATCH_POLL_INTERVAL=0.05 scripts/dw watch-inbox --timeout 1 > "$race_home/wi.out" 2>/dev/null &
   race_wi_pid=$!
   DW_HOME="$race_home" scripts/agy-hook Stop <<< '{"conversationId":"conv-race-1","rootConversationId":"conv-race-1"}' > "$race_home/stop.out" 2>/dev/null &
   race_stop_pid=$!
@@ -4759,12 +4785,16 @@ if (source "$scratch/dwlib" && find_node >/dev/null 2>&1); then
   wait "$race_stop_pid"; race_stop_rc=$?
   race_deliveries=0
   [ "$race_wi_rc" = 0 ] && grep -q 'single-delivery-race' "$race_home/wi.out" && race_deliveries=$((race_deliveries + 1))
-  grep -q 'single-delivery-race' "$race_home/stop.out" && race_deliveries=$((race_deliveries + 1))
+  if grep -q '"decision":"continue"' "$race_home/stop.out"; then
+    # Stop won the lock and kept the prompt for the continuation PreInvocation (user role).
+    DW_HOME="$race_home" scripts/agy-hook PreInvocation <<< '{"conversationId":"conv-race-1","rootConversationId":"conv-race-1","invocationNum":1}' > "$race_home/pre.out" 2>/dev/null
+    grep -q 'single-delivery-race' "$race_home/pre.out" && race_deliveries=$((race_deliveries + 1))
+  fi
   # Assert
   if [ "$race_stop_rc" = 0 ] && [ "$race_deliveries" = 1 ]; then
-    pass "dw watch-inbox and scripts/agy-hook Stop racing on one inbox message deliver it exactly once"
+    pass "dw watch-inbox and scripts/agy-hook Stop/PreInvocation racing on one inbox message deliver it exactly once"
   else
-    fail "concurrent race: deliveries=$race_deliveries wi=($race_wi_rc:$(cat "$race_home/wi.out")) stop=($race_stop_rc:$(cat "$race_home/stop.out"))"
+    fail "concurrent race: deliveries=$race_deliveries wi=($race_wi_rc:$(cat "$race_home/wi.out")) stop=($race_stop_rc:$(cat "$race_home/stop.out")) pre=$(cat "$race_home/pre.out" 2>/dev/null)"
   fi
 else
   unchecked "dw watch-inbox idle delivery, busy deferral, and rotation exits (node is not installed)"

@@ -158,10 +158,12 @@ var PRETOOL_COMMIT_PERL = `
 use strict;
 use warnings;
 use Fcntl qw(:flock);
-use Time::HiRes qw(stat);
+use JSON::PP qw(decode_json);
+use Time::HiRes qw(stat time);
 binmode(STDIN, ':raw');
-my ($lock_p, $owner_p, $harness_p, $gen_p, $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
-    $exp_owner, $exp_gen, $now_ms, $stale_ms, $tool_class, $has_status, $check_ask) = @ARGV;
+my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
+    $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
+    $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $tool_class, $has_status, $check_ask) = @ARGV;
 sub read_trim {
   my ($f) = @_;
   open(my $fh, '<:raw', $f) or return '';
@@ -171,6 +173,47 @@ sub read_trim {
   return '' unless defined $s;
   $s =~ s/^\\s+|\\s+$//g;
   return $s;
+}
+sub is_stop_active {
+  my ($stop_file, $ctrl_file, $off_file) = @_;
+  my @cst = stat($ctrl_file);
+  if (@cst) {
+    if (open(my $ofh, '<:raw', $off_file)) {
+      local $/;
+      my $raw_off = <$ofh>;
+      close($ofh);
+      if (defined $raw_off) {
+        $raw_off =~ s/^\\s+|\\s+$//g;
+        if ($raw_off =~ /^\\d+$/ && $raw_off < $cst[7]) {
+          if (open(my $cfh, '<:raw', $ctrl_file)) {
+            seek($cfh, $raw_off, 0);
+            local $/;
+            my $tail = <$cfh>;
+            close($cfh);
+            if (defined $tail) {
+              my $nl = rindex($tail, "\\n");
+              if ($nl >= 0) {
+                my $complete = substr($tail, 0, $nl + 1);
+                my $last_cmd = '';
+                for my $line (split /\\n/, $complete) {
+                  $line =~ s/^\\s+|\\s+$//g;
+                  next if $line eq '';
+                  my $obj = eval { decode_json($line) };
+                  if (ref($obj) eq 'HASH' && defined $obj->{cmd}) {
+                    if ($obj->{cmd} eq 'stop' || $obj->{cmd} eq 'resume') {
+                      $last_cmd = $obj->{cmd};
+                    }
+                  }
+                }
+                return $last_cmd eq 'stop' ? 1 : 0 if $last_cmd ne '';
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return read_trim($stop_file) eq 'on' ? 1 : 0;
 }
 sub atomic_write {
   my ($dest, $content) = @_;
@@ -195,10 +238,12 @@ my $harness = read_trim($harness_p);
 my $owner = read_trim($owner_p);
 my $gen = read_trim($gen_p);
 exit 0 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
+exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
 my @st = stat($alive_p);
 exit 0 unless @st;
+my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
 my $mtime_ms = $st[9] * 1000;
-exit 0 unless ($now_ms - $mtime_ms) < $stale_ms;
+exit 0 unless ($age_now_ms - $mtime_ms) < $stale_ms;
 atomic_write($tool_at_p, $now_ms);
 atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
 if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
@@ -210,43 +255,53 @@ if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
 exit 0;
 `;
 /**
-* Revalidate ownership, generation, and HUD liveness under kernel `flock(2)` on `bridge.lock`,
-* then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
+* Revalidate ownership, generation, stop state, and heartbeat age under kernel `flock(2)` on
+* `bridge.lock`, then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
 *
-* Why it exists: `PreToolUse` runs its typing wait outside `bridge.lock`; revalidating inside a
-* short locked section ensures a concurrent `dw start` takeover by another conversation cannot
-* have its HUD state stamped by the previous owner.
+* Returns `'stopped'` when Stop is active for the still-owning conversation so `PreToolUse` can
+* deny the tool even if Stop arrived while waiting on `bridge.lock`, while returning `'committed'`
+* (without writing) after a takeover by another conversation.
 */
 function commitPreToolHudState(p, write) {
 	fs.mkdirSync(p.bridge, { recursive: true });
 	const hasStatus = write.statusText !== void 0;
-	execFileSync("perl", [
-		"-e",
-		PRETOOL_COMMIT_PERL,
-		p.lock,
-		p.owner,
-		p.harness,
-		p.watchGen,
-		p.alive,
-		p.ask,
-		p.toolAt,
-		p.toolClass,
-		p.status,
-		write.expectedOwner,
-		write.expectedGen,
-		String(write.nowMs),
-		String(HUD_STALE_MS),
-		write.toolClass ?? "",
-		hasStatus ? "1" : "0",
-		write.checkAskAbsent ? "1" : "0"
-	], {
-		input: hasStatus ? Buffer.from(write.statusText, "utf8") : Buffer.alloc(0),
-		stdio: [
-			"pipe",
-			"ignore",
-			"pipe"
-		]
-	});
+	try {
+		execFileSync("perl", [
+			"-e",
+			PRETOOL_COMMIT_PERL,
+			p.lock,
+			p.owner,
+			p.harness,
+			p.watchGen,
+			p.stop,
+			p.control,
+			p.controlOffset,
+			p.alive,
+			p.ask,
+			p.toolAt,
+			p.toolClass,
+			p.status,
+			write.expectedOwner,
+			write.expectedGen,
+			String(write.nowMs),
+			String(HUD_STALE_MS),
+			write.useLiveClock ? "1" : "0",
+			write.toolClass ?? "",
+			hasStatus ? "1" : "0",
+			write.checkAskAbsent ? "1" : "0"
+		], {
+			input: hasStatus ? Buffer.from(write.statusText, "utf8") : Buffer.alloc(0),
+			stdio: [
+				"pipe",
+				"ignore",
+				"pipe"
+			]
+		});
+		return "committed";
+	} catch (err) {
+		if (err?.status === 42) return "stopped";
+		throw err;
+	}
 }
 /** Read current `bridge/state.json` if present and valid. */
 function readBridgeState(p) {
@@ -492,14 +547,16 @@ function maskSecrets(text) {
 * Why it exists: the HUD decides whether the bar shows `<Agent> using Mac`, `スキル更新中`,
 * `待機中`, or `その他作業中`, and whether an un-narrated tool replaces the status line.
 */
+/** Command-position prefix: start of command or shell separator followed by optional env assignments. */
+var CMD_PREFIX = /(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)\s+)*/;
 /** Shell commands that drive the GUI: these wait while the person is typing in the HUD. */
-var GUI_COMMAND = /agent-desktop|desktop-walkthrough|(^|[\s;&|(])(?:dw|"?\$\{?DW\}?"?)\s/;
+var GUI_COMMAND = new RegExp(`${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?(?:agent-desktop|dw)"?|"?\\$\\{?DW\\}?"?)(?=$|[\\s;&|)\\n])`);
 /** Files belonging to this skill's own source or private notes. */
 var SKILL_FILE = /(skills|plugins|repository)\/desktop-walkthrough\/|\.config\/desktop-walkthrough\/notes\.md/;
 /** Shell commands that edit, build, or test this skill rather than running a walkthrough with it. */
 var SKILL_COMMAND = /desktop-walkthrough\/(hud|hooks|packages|explainer|references|\.claude-plugin|\.antigravity-plugin|hooks\.json|SKILL\.md|README\.md|scripts\/(check|agy-hook|hud-unit|hud-acting-check|hud-preview-check|dw-check|handout-check))|cd\s+\S*(skills|plugins|repository)\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/;
 /** Shell commands that block until the user answers a HUD prompt card. */
-var WAIT_COMMAND = /(^|[\s;&|(/])dw["']?\s+(wait-user|ask)\b|\$\{?DW\}?["']?\s+(wait-user|ask)\b/;
+var WAIT_COMMAND = new RegExp(`${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?dw"?|"?\\$\\{?DW\\}?"?)\\s+(?:wait-user|ask)\\b`);
 /** Antigravity tools that exist solely to wait for the user or a timer. */
 var WAITING_TOOLS = /* @__PURE__ */ new Set(["ask_question", "schedule"]);
 /** Antigravity tools that only read or update internal chat UI state: never overwrite the bar narration. */
@@ -646,7 +703,23 @@ function peekUnreadJsonl(filePath, offsetPath) {
 			consumedCompleteBytes: false
 		};
 	}
-	const rawOffset = readTrimmed(offsetPath);
+	let rawOffset;
+	try {
+		rawOffset = fs.readFileSync(offsetPath, "utf8").trim();
+	} catch (err) {
+		if (err?.code === "ENOENT") return {
+			records: [],
+			nextOffset: findLastNewlineOffset(filePath, stat.size),
+			initializedToEnd: true,
+			consumedCompleteBytes: false
+		};
+		return {
+			records: [],
+			nextOffset: 0,
+			initializedToEnd: false,
+			consumedCompleteBytes: false
+		};
+	}
 	const parsed = rawOffset === "" ? NaN : Number.parseInt(rawOffset, 10);
 	if (!Number.isFinite(parsed) || parsed < 0 || stat.size < parsed) return {
 		records: [],
@@ -872,11 +945,23 @@ function formatFeedTool(tool, args) {
 	const detail = pick("Path") ?? pick("query") ?? pick("Role") ?? pick("ToolName") ?? "";
 	return `${tool}${detail ? `: ${detail}` : ""}`;
 }
-/** Parse ISO timestamp to epoch ms, falling back to `fallback`. */
-function parseTimestamp(iso, fallback) {
-	if (!iso) return fallback;
+/** Parse ISO timestamp to epoch ms, returning `undefined` when absent or invalid. */
+function parseOptionalTimestamp(iso) {
+	if (!iso) return void 0;
 	const ms = Date.parse(iso);
-	return Number.isFinite(ms) ? ms : fallback;
+	return Number.isFinite(ms) ? ms : void 0;
+}
+/** Minimal `LiveDocument` published when an explicit busy/idle transition occurs without a readable transcript. */
+function buildFallbackLive(isBusy) {
+	return {
+		v: 1,
+		isBusy,
+		...isBusy ? { spinner: {
+			word: "Working",
+			suffix: "…",
+			mode: "responding"
+		} } : {}
+	};
 }
 /**
 * Convert parsed Antigravity transcript steps into `@dw/protocol` documents and plain feed entries.
@@ -906,12 +991,13 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 		const step = steps[i];
 		if (!step) continue;
 		const stepIdx = typeof step.step_index === "number" ? step.step_index : i;
-		const ts = parseTimestamp(step.created_at, now);
+		const parsedTs = parseOptionalTimestamp(step.created_at);
+		const ts = parsedTs ?? now;
 		if (step.type === "USER_INPUT" && typeof step.content === "string") {
 			const extracted = extractUserRequest(step.content);
 			if (!extracted) continue;
 			if (extracted.origin === "composer") {
-				lastTurnStartMs = ts;
+				lastTurnStartMs = parsedTs;
 				turnOutputTokens = 0;
 			}
 			const text = rowText(extracted.text);
@@ -1054,11 +1140,15 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 * @returns True if Mirror files were updated, false if skipped (missing file or stale revision).
 */
 function syncTranscript(p, sessionId, transcriptPath, overrideBusy, now = Date.now()) {
-	if (!transcriptPath) return false;
+	if (!transcriptPath) {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
 	let raw;
 	try {
 		raw = fs.readFileSync(transcriptPath, "utf8");
 	} catch {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
 		return false;
 	}
 	const steps = parseTranscriptLines(raw);
@@ -1146,7 +1236,11 @@ function processControlBatch(p, now) {
 		hadControl = true;
 	}
 	commitOffset(p.controlOffset, batch.nextOffset);
-	if (hadControl) writeAck(p, "control", batch.nextOffset, now);
+	if (hadControl) try {
+		writeAck(p, "control", batch.nextOffset, now);
+	} catch (err) {
+		logBridgeError(p, "processControlBatch writeAck", err);
+	}
 	return {
 		freshStop,
 		hadControl
@@ -1262,6 +1356,13 @@ function formatInjectedPrompts(texts) {
 /** Standard stop-termination message displayed in Antigravity when ⏹ Stop halts a loop. */
 var STOP_TERMINATE_MESSAGE = "⏹ HUD の停止ボタンが押されたため中断しました。再開するにはチャットまたは HUD ミラーからメッセージを送ってください。";
 /**
+* Fixed system-level reason returned by `Stop` when unread HUD prompts are queued.
+*
+* Antigravity injects a `Stop` hook's `reason` in the system role, so the actual user prompt text
+* stays unread in `inbox.jsonl` until the continuation's `PreInvocation` injects it as `userMessage`.
+*/
+var STOP_CONTINUE_REASON = "desktop-walkthrough: unread HUD prompt pending; continue so PreInvocation injects it as a user message.";
+/**
 * Execute one Antigravity lifecycle hook event against the shared state directory `p`.
 *
 * @param event - Hook event name (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`).
@@ -1338,14 +1439,16 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				exitCode: 0
 			};
 		}
-		if (isSameOwnership(p, sid, initialGen) && isHudAlive(p, now())) {
+		if (isSameOwnership(p, sid, initialGen)) {
 			const toolClass = classifyAntigravityTool(toolName, args);
 			const statusText = showsToolOnBar(toolName, isGui, fs.existsSync(p.ask)) ? maskSecrets(describeAntigravityTool(toolName, args)) : void 0;
+			let commitOutcome = "committed";
 			try {
-				commitHud(p, {
+				commitOutcome = commitHud(p, {
 					expectedOwner: sid,
 					expectedGen: initialGen,
 					nowMs: now(),
+					useLiveClock: deps.now === void 0,
 					...toolClass === void 0 ? {} : { toolClass },
 					...statusText === void 0 ? {} : { statusText },
 					checkAskAbsent: true
@@ -1353,6 +1456,13 @@ function handleHookEvent(event, payload, p, deps = {}) {
 			} catch (err) {
 				logBridgeError(p, "PreToolUse commitHud", err);
 			}
+			if (commitOutcome === "stopped") return {
+				stdout: {
+					decision: "deny",
+					reason: "desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message."
+				},
+				exitCode: 0
+			};
 		}
 		return {
 			stdout: null,
@@ -1444,11 +1554,23 @@ function handleHookEvent(event, payload, p, deps = {}) {
 	const existing = readBridgeState(p);
 	const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
 	if (payload.continuationActive !== true && !isStopOn(p)) {
-		const pendingInbox = peekInboxPrompts(p);
-		if (pendingInbox) return publishInboxDelivery(p, event, {
-			decision: "continue",
-			reason: formatInjectedPrompts(pendingInbox.texts)
-		}, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, false, deps, now);
+		if (peekInboxPrompts(p)) {
+			writeBridgeState(p, {
+				busy: true,
+				stopped: false,
+				sessionId: sid,
+				at: now(),
+				...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
+			});
+			if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, true, now());
+			return {
+				stdout: {
+					decision: "continue",
+					reason: STOP_CONTINUE_REASON
+				},
+				exitCode: 0
+			};
+		}
 	}
 	writeBridgeState(p, {
 		busy: false,
@@ -1598,20 +1720,20 @@ function main() {
 		if (event !== "PreToolUse" && event !== "PostToolUse") tryWriteEmptyJson();
 		process.exit(0);
 	}
-	let wroteStdout = false;
+	let stdoutStarted = false;
 	try {
 		const response = handleHookEvent(event, payload, p, { writeStdout: (text) => {
+			stdoutStarted = true;
 			writeAllSync(1, text);
-			wroteStdout = true;
 		} });
 		if (response.stdout !== null && !response.stdoutWritten) {
+			stdoutStarted = true;
 			writeAllSync(1, `${JSON.stringify(response.stdout)}\n`);
-			wroteStdout = true;
 		}
 		process.exit(response.exitCode);
 	} catch (err) {
 		logBridgeError(p, event, err);
-		if (!wroteStdout && event !== "PreToolUse" && event !== "PostToolUse") tryWriteEmptyJson();
+		if (!stdoutStarted && event !== "PreToolUse" && event !== "PostToolUse") tryWriteEmptyJson();
 		process.exit(0);
 	}
 }

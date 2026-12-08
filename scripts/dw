@@ -206,16 +206,30 @@ find_node() {
   return 1
 }
 
-# Execute "$@" while holding kernel flock(2) on $BRIDGE/bridge.lock (shared with scripts/agy-hook).
-with_bridge_lock() {
+# Execute "$@" while holding kernel flock(2) on $BRIDGE/bridge.lock with an optional lock wait
+# timeout in seconds ($1; 0 = wait indefinitely, >0 = exit 75 if the lock is not acquired in time).
+with_bridge_lock_timeout() {
+  local limit="$1"
+  shift
   mkdir -p "$BRIDGE" 2>/dev/null || true
   perl -MFcntl=:flock,F_SETFD -e '
+    my $limit = shift @ARGV;
     open(my $lock, "+>>", $ARGV[0]) or exit 1;
+    if ($limit > 0) {
+      $SIG{ALRM} = sub { exit 75 };
+      alarm($limit);
+    }
     flock($lock, LOCK_EX) or exit 1;
+    alarm(0);
     fcntl($lock, F_SETFD, 0) or exit 1;
     shift @ARGV;
     exec @ARGV or exit 127;
-  ' "$BRIDGE/bridge.lock" "$@"
+  ' "$limit" "$BRIDGE/bridge.lock" "$@"
+}
+
+# Execute "$@" while holding kernel flock(2) on $BRIDGE/bridge.lock (shared with scripts/agy-hook).
+with_bridge_lock() {
+  with_bridge_lock_timeout 0 "$@"
 }
 
 # The agent CLI/app can restart under the same session (model or effort change, update) with a new pid.
@@ -1204,7 +1218,7 @@ OSA
 # Shares kernel flock(2) on $BRIDGE/bridge.lock and raw-byte $BRIDGE/inbox.offset with scripts/agy-hook.
 cmd_watch_inbox() {
   local timeout=600 poll_interval="${DW_WATCH_POLL_INTERVAL:-0.5}"
-  local owner harness gen node_bin start_ts now_ts rc pid
+  local owner harness gen node_bin start_ts now_ts remaining rc pid
   while [ $# -gt 0 ]; do
     case "$1" in
       -h|--help)
@@ -1251,12 +1265,21 @@ cmd_watch_inbox() {
         return 2
       fi
     fi
-    with_bridge_lock "$node_bin" "$AGY_BRIDGE_DIST" watch-claim --owner "$owner" --gen "$gen"
+    now_ts=$(date +%s)
+    remaining=$((timeout - (now_ts - start_ts)))
+    if [ "$remaining" -le 0 ]; then
+      echo "watch-inbox: timed out after ${timeout}s" >&2
+      return 75
+    fi
+    with_bridge_lock_timeout "$remaining" "$node_bin" "$AGY_BRIDGE_DIST" watch-claim --owner "$owner" --gen "$gen"
     rc=$?
     case "$rc" in
       0) return 0 ;;
       2) return 2 ;;
       11) ;;
+      75)
+        echo "watch-inbox: timed out after ${timeout}s" >&2
+        return 75 ;;
       *) return "$rc" ;;
     esac
     now_ts=$(date +%s)
@@ -2797,6 +2820,10 @@ cmd_start() {
       *) shift ;;
     esac
   done
+  # Acquire bridge.lock (fd 6, distinct from explain/record locks on fds 7/8/9) BEFORE dismantling
+  # any running walkthrough so a contended startup leaves the existing HUD and state completely intact.
+  mkdir -p "$BRIDGE"
+  hold_lock "$BRIDGE/bridge.lock" 6 || return 1
   # A previous HUD must not keep running beside the new one
   if hud_alive; then touch "$DW_HOME/quit"; sleep 1.5; hud_alive && kill "$(cat "$DW_HOME/hud.pid")" 2>/dev/null; fi
   rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/step"
@@ -2830,13 +2857,7 @@ cmd_start() {
     chat=$(window_for_antigravity)
   fi
   watch_gen="$(date +%s)-$$-$RANDOM"
-  # Serialize ownership, generation token, harness, and cursor initialization under bridge.lock so
-  # any running watch-inbox or hook sees a clean handoff without replaying earlier inbox messages.
-  # Never activate a new owner if the lock cannot be acquired: stale offsets would expose old prompts.
-  if ! hold_lock "$BRIDGE/bridge.lock" 9; then
-    end_ad_session
-    return 1
-  fi
+  # Publish offsets and bridge state before owner/harness while still holding bridge.lock (fd 6).
   echo off > "$BRIDGE/stop"
   printf '%s\n' "$(file_line_end_offset "$BRIDGE/inbox.jsonl")" > "$BRIDGE/inbox.offset"
   printf '%s\n' "$(file_line_end_offset "$BRIDGE/control.jsonl")" > "$BRIDGE/control.offset"
@@ -2849,7 +2870,7 @@ cmd_start() {
   printf '%s\n' "$watch_gen" > "$BRIDGE/watch.gen"
   printf '%s\n' "$harness" > "$BRIDGE/harness"
   printf '%s' "$sid" > "$BRIDGE/owner"
-  release_lock 9
+  release_lock 6
   echo "準備中…" > "$DW_HOME/status.txt"
   rm -f "$DW_HOME/hud-closed-by-user"
   printf '%s' "${owner:-}" > "$DW_HOME/owner.pid"
@@ -2964,6 +2985,10 @@ cmd_resume() {
 
 cmd_end() {
   local i
+  # Acquire bridge.lock (fd 6) before dismantling the HUD or removing ownership files so a concurrent
+  # cmd_start cannot have its new harness/watch.gen deleted out from under it.
+  mkdir -p "$BRIDGE"
+  hold_lock "$BRIDGE/bridge.lock" 6 || return 1
   journal "■ ウォークスルーを終了"
   rm -f "$DW_HOME/record_dir"
   if hud_alive; then
@@ -2976,14 +3001,8 @@ cmd_end() {
   rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/step" \
     "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/hud-closed-by-user" "$DW_HOME/hud-hidden" \
     "$DW_HOME/agent_label" "$DW_HOME/agent_app"
-  # Clear ownership, generation token, and harness atomically under bridge.lock so any active
-  # watch-inbox exits immediately and hooks go dormant across every session.
-  if hold_lock "$BRIDGE/bridge.lock" 9; then
-    rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness"
-    release_lock 9
-  else
-    rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness"
-  fi
+  rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness"
+  release_lock 6
   end_ad_session
   echo "ended: HUD closed, agent-desktop session ended (terminals from 'dw term open' stay open: dw term close -n NAME)"
 }
@@ -2991,7 +3010,8 @@ cmd_end() {
 # End the walkthrough and close the terminals it opened; a terminal still running a command is left open
 cmd_clear() {
   local d name
-  cmd_end >/dev/null; echo "ended: HUD closed, agent-desktop session ended"
+  cmd_end >/dev/null || return 1
+  echo "ended: HUD closed, agent-desktop session ended"
   for d in "$DW_HOME"/term/*/; do
     [ -d "$d" ] || continue
     name=$(basename "$d")

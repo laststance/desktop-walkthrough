@@ -5,8 +5,13 @@
  * `待機中`, or `その他作業中`, and whether an un-narrated tool replaces the status line.
  */
 
+/** Command-position prefix: start of command or shell separator followed by optional env assignments. */
+const CMD_PREFIX = /(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)\s+)*/
+
 /** Shell commands that drive the GUI: these wait while the person is typing in the HUD. */
-export const GUI_COMMAND = /agent-desktop|desktop-walkthrough|(^|[\s;&|(])(?:dw|"?\$\{?DW\}?"?)\s/
+export const GUI_COMMAND = new RegExp(
+  `${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?(?:agent-desktop|dw)"?|"?\\$\\{?DW\\}?"?)(?=$|[\\s;&|)\\n])`,
+)
 
 /** Files belonging to this skill's own source or private notes. */
 const SKILL_FILE =
@@ -17,7 +22,9 @@ const SKILL_COMMAND =
   /desktop-walkthrough\/(hud|hooks|packages|explainer|references|\.claude-plugin|\.antigravity-plugin|hooks\.json|SKILL\.md|README\.md|scripts\/(check|agy-hook|hud-unit|hud-acting-check|hud-preview-check|dw-check|handout-check))|cd\s+\S*(skills|plugins|repository)\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/
 
 /** Shell commands that block until the user answers a HUD prompt card. */
-const WAIT_COMMAND = /(^|[\s;&|(/])dw["']?\s+(wait-user|ask)\b|\$\{?DW\}?["']?\s+(wait-user|ask)\b/
+const WAIT_COMMAND = new RegExp(
+  `${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?dw"?|"?\\$\\{?DW\\}?"?)\\s+(?:wait-user|ask)\\b`,
+)
 
 /** Antigravity tools that exist solely to wait for the user or a timer. */
 const WAITING_TOOLS: ReadonlySet<string> = new Set(['ask_question', 'schedule'])
