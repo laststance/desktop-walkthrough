@@ -183,6 +183,10 @@ extension HUD {
         askButton.activeTint = .systemOrange
         askButton.activeFill = NSColor.systemOrange.withAlphaComponent(0.35)
         askButton.isHidden = true
+        // Each button is as high as the bar's rule makes it (barControlHeight), its symbol's alignment
+        // insets left out: on a bar as thin as the menu bar they made a button's fill reach past the
+        // bar's edges, and each symbol a button of another height
+        for button in [askButton, explainButton, mirrorButton, settingsButton] { button.hasExactFrame = true }
         statusIcon.imageScaling = .scaleNone
         // The two labels read the HUD's clock and follow its settings; the acting label shows only while
         // the agent has the Mac, the preparing label only between two stretches of a walkthrough
