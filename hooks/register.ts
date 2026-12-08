@@ -21,7 +21,7 @@ export { maskSecrets } from './secrets'
  * - `bridge/mod.log`       mod → dw   one line per load: time and session id
  * - `bridge/state.json`    mod → HUD  `{ busy, turnId, stopped, sessionId, at, tools }`
  * - `bridge/inbox.jsonl`   HUD → mod  `{"text": "..."}` lines typed in the HUD's message box
- * - `bridge/control.jsonl` HUD → mod  `{"cmd": "stop" | "resume"}` lines from the stop button or shortcut
+ * - `bridge/control.jsonl` HUD → mod  `{"cmd": "stop", "turnId"?: "..."}` | `{"cmd": "resume"}` lines from the stop button or shortcut
  * - `bridge/stop`          both       "on" / "off": the one source of truth for stop
  * - `bridge/tool-class`    mod → HUD  what the newest tool call of the running turn is: "skill", "waiting" or "other"
  * - `bridge/tool-running`  mod → HUD  present while one or more tool calls run: `{ count, class, startedAt }`
@@ -579,6 +579,29 @@ async function liftStopIfSuperseded(
   await writeState($).catch(() => undefined)
 }
 
+/**
+ * True when a `control.jsonl` stop record belongs to an ended turn after `bridge/stop` is already off.
+ *
+ * Why it exists: the HUD attaches `turnId` from `state.json` to stop records and may re-send stop when
+ * the first request goes unacknowledged. Once `bridge/stop` is off and another turn begins (or the
+ * session goes idle), a delayed stop for an older turn must be dropped so it never aborts the newer turn.
+ * Records without `turnId` or arriving while `bridge/stop` is still on are never dropped.
+ *
+ * @param cmdTurnId - Optional `turnId` field from the `control.jsonl` record.
+ * @param runningTurn - Current `S.runningTurn` (undefined when idle).
+ * @param stopOn - True when `bridge/stop` is currently `"on"`.
+ * @returns True when the stop record is stale and must be ignored.
+ */
+export function isStaleStopCommand(
+  cmdTurnId: unknown,
+  runningTurn: string | undefined,
+  stopOn: boolean,
+): boolean {
+  if (stopOn) return false
+  if (typeof cmdTurnId !== 'string' || cmdTurnId.trim() === '') return false
+  return cmdTurnId !== runningTurn
+}
+
 /** Apply ⏹ stop / resume requests independently of inbox IO and pending prompt submissions. */
 async function pollControl($: EngineInterface) {
   const ownerKey = S.controlAnchoredKey
@@ -610,6 +633,16 @@ async function pollControl($: EngineInterface) {
     S.controlOffset = item.endOffset
     const c = item.parsed
     if (c.cmd === 'stop') {
+      // Only check bridge/stop when a turnId is present and differs from the running turn so matching or legacy stops add zero I/O
+      const hasTurnId = typeof c.turnId === 'string' && c.turnId.trim() !== ''
+      if (hasTurnId && c.turnId !== S.runningTurn) {
+        const stopOn = await isStopOn($)
+        if (S.controlAnchoredKey !== ownerKey) return
+        if (isStaleStopCommand(c.turnId, S.runningTurn, stopOn)) {
+          continue
+        }
+        if (!(await isSameActiveOwner($, p, ownerKey))) return
+      }
       S.stopSeq += 1
       S.runningTools = []
       // Immediate stop: abort the running turn BEFORE best-effort disk/feed updates so a feed write error cannot block Stop

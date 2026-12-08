@@ -211,7 +211,7 @@ use Fcntl qw(:flock);
 use JSON::PP qw(decode_json encode_json);
 use Time::HiRes qw(stat time);
 binmode(STDIN, ':raw');
-my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
+my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p, $state_p,
     $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $tool_running_p, $status_p,
     $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $check_typing,
     $write_hud, $lock_timeout_sec, $tool_call_id, $tool_class, $has_status, $check_ask) = @ARGV;
@@ -225,8 +225,24 @@ sub read_trim {
   $s =~ s/^\\s+|\\s+$//g;
   return $s;
 }
+sub read_running_turn_id {
+  my ($state_file, $owner) = @_;
+  open(my $sfh, '<:raw', $state_file) or return undef;
+  local $/;
+  my $raw = <$sfh>;
+  close($sfh);
+  return undef unless defined $raw;
+  my $obj = eval { decode_json($raw) };
+  return undef unless ref($obj) eq 'HASH';
+  return undef unless $obj->{busy};
+  return undef unless defined $obj->{sessionId} && $obj->{sessionId} eq $owner;
+  my $tid = $obj->{turnId};
+  return (defined $tid && !ref($tid) && $tid =~ /\\S/) ? $tid : undef;
+}
 sub is_stop_active {
-  my ($stop_file, $ctrl_file, $off_file) = @_;
+  my ($stop_file, $ctrl_file, $off_file, $state_file, $owner) = @_;
+  my $stop_on = read_trim($stop_file) eq 'on' ? 1 : 0;
+  my $running_turn = read_running_turn_id($state_file, $owner);
   my @cst = stat($ctrl_file);
   if (@cst) {
     if (open(my $ofh, '<:raw', $off_file)) {
@@ -251,8 +267,17 @@ sub is_stop_active {
                   next if $line eq '';
                   my $obj = eval { decode_json($line) };
                   if (ref($obj) eq 'HASH' && defined $obj->{cmd}) {
-                    if ($obj->{cmd} eq 'stop' || $obj->{cmd} eq 'resume') {
-                      $last_cmd = $obj->{cmd};
+                    if ($obj->{cmd} eq 'stop') {
+                      my $tid = $obj->{turnId};
+                      my $has_tid = (defined $tid && !ref($tid) && $tid =~ /\\S/) ? 1 : 0;
+                      if (!$stop_on && $has_tid && (!defined $running_turn || $tid ne $running_turn)) {
+                        next;
+                      }
+                      $stop_on = 1;
+                      $last_cmd = 'stop';
+                    } elsif ($obj->{cmd} eq 'resume') {
+                      $stop_on = 0;
+                      $last_cmd = 'resume';
                     }
                   }
                 }
@@ -264,7 +289,7 @@ sub is_stop_active {
       }
     }
   }
-  return read_trim($stop_file) eq 'on' ? 1 : 0;
+  return $stop_on;
 }
 sub atomic_write {
   my ($dest, $content) = @_;
@@ -294,7 +319,7 @@ my $harness = read_trim($harness_p);
 my $owner = read_trim($owner_p);
 my $gen = read_trim($gen_p);
 exit 45 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
-exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
+exit 42 if is_stop_active($stop_p, $control_p, $control_off_p, $state_p, $exp_owner);
 exit 0 if $write_hud ne '1';
 my @st = stat($alive_p);
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
@@ -368,6 +393,7 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
         p.stop,
         p.control,
         p.controlOffset,
+        p.state,
         p.alive,
         p.typing,
         p.ask,

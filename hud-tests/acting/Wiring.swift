@@ -580,6 +580,99 @@ final class ActingCheck {
         w23.equal(hud.stopButton.isHidden, true, "stop button hidden during other work after a cleared stop")
         w23.equal(Array(spoken[spokenBeforeTheStopCleared...]), ["The acting check is running"], "lines spoken when the stop was cleared during other work")
         report.record("W23", "a stop cleared while the agent does other work leaves the Mac with the user: the badge その他作業中, no border, no plate, no takeover said", w23)
+
+        // W70. Value: protects=issue #7: pressing Stop writes turnId from state.json into control.jsonl, and
+        //   pressing Stop shortcut or button again while bridge/stop is on, the turn still runs, and nothing
+        //   acknowledged the first stop re-sends {"cmd":"stop","turnId":...} instead of resuming or ignoring;
+        //   fails_when=turnId is missing, shortcut ignores the second press, or button clears stop before ack;
+        //   no_claim=real Carbon hot key event dispatch (HUD.requestStop and HUD.toggleStop are invoked directly)
+        var w70 = Expectation()
+        func readControlRecords() -> [[String: String]] {
+            guard let text = try? String(contentsOfFile: controlPath, encoding: .utf8) else { return [] }
+            return text.split(separator: "\n").compactMap { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return nil }
+                return obj
+            }
+        }
+        try? FileManager.default.removeItem(atPath: controlPath)
+        try? FileManager.default.removeItem(atPath: bridgeAckPath)
+        Session.stop(false)
+        Session.busy(true, turnId: "turn-w70")
+        reach { self.hud.modBusy == true && self.hud.modTurnId == "turn-w70" }
+        // Act: first stop, then shortcut and button again while still running and unacknowledged
+        let activationsBeforeW70 = mirrorActivations
+        hud.requestStop()
+        let afterFirst = readControlRecords()
+        let pendingAfterFirst = hud.pendingInput
+        hud.requestStop()
+        let afterShortcutResend = readControlRecords()
+        hud.toggleStop()
+        let afterButtonResend = readControlRecords()
+        let activationsAfterW70 = mirrorActivations
+        // Assert
+        let expectedStop = ["cmd": "stop", "turnId": "turn-w70"]
+        w70.equal(afterFirst, [expectedStop], "first stop record in control.jsonl carries turnId")
+        w70.equal(pendingAfterFirst?.route == .stop && pendingAfterFirst?.delivered == nil, true, "first stop is pending and unacknowledged")
+        w70.equal(afterShortcutResend, [expectedStop, expectedStop], "Stop shortcut re-sends stop with turnId while unacknowledged")
+        w70.equal(afterButtonResend, [expectedStop, expectedStop, expectedStop], "Stop button re-sends stop with turnId instead of resuming while unacknowledged")
+        w70.equal(isStopOn(), true, "bridge/stop stays on across unacknowledged stop re-sends")
+        w70.equal(activationsAfterW70, activationsBeforeW70 + 3, "Stop and unacknowledged re-sends each focus the Mirror")
+        report.record("W70", "unacknowledged Stop shortcut and button re-send stop with turnId from state.json while the turn still runs", w70)
+
+        // W71. Value: protects=issue #7: once the stop is acknowledged (bridge/ack) or the turn becomes idle,
+        //   the Stop button resumes (writes resume and clears bridge/stop) while the shortcut ignores;
+        //   fails_when=button cannot resume after ack or idle, or shortcut clears stop;
+        //   no_claim=real bridge process polling (bridge/ack and state.json stand in for the bridge)
+        var w71 = Expectation()
+        // Case 1: bridge acknowledges the stop while the turn still runs
+        Session.ack("control")
+        let acked = reach { self.hud.pendingInput?.route == .stop && self.hud.pendingInput?.delivered != nil }
+        let countBeforeAckShortcut = readControlRecords().count
+        let activationsBeforeAckNoFocus = mirrorActivations
+        hud.requestStop()
+        let countAfterAckShortcut = readControlRecords().count
+        let stopStillOnAfterAckShortcut = isStopOn()
+        hud.toggleStop()
+        let afterAckButton = readControlRecords()
+        let stopOffAfterAckButton = !isStopOn()
+        let activationsAfterAckNoFocus = mirrorActivations
+        // Case 2: stopped again, then turn ends (idle)
+        hud.toggleStop()
+        Session.busy(false)
+        reach { self.hud.modBusy == false }
+        let countBeforeIdleShortcut = readControlRecords().count
+        let activationsBeforeIdleNoFocus = mirrorActivations
+        hud.requestStop()
+        let countAfterIdleShortcut = readControlRecords().count
+        let stopStillOnAfterIdleShortcut = isStopOn()
+        hud.toggleStop()
+        let afterIdleButton = readControlRecords()
+        let stopOffAfterIdleButton = !isStopOn()
+        let activationsAfterIdleNoFocus = mirrorActivations
+        // Assert
+        w71.equal(acked, true, "pending stop marked delivered after bridge/ack")
+        w71.equal(countAfterAckShortcut, countBeforeAckShortcut, "Stop shortcut writes no line once stop was acknowledged")
+        w71.equal(stopStillOnAfterAckShortcut, true, "Stop shortcut keeps bridge/stop on after ack")
+        w71.equal(afterAckButton.last, ["cmd": "resume"], "Stop button appends resume once stop was acknowledged")
+        w71.equal(stopOffAfterAckButton, true, "Stop button clears bridge/stop once stop was acknowledged")
+        w71.equal(activationsAfterAckNoFocus, activationsBeforeAckNoFocus, "ignored shortcut and resume after ack do not focus Mirror")
+        w71.equal(countAfterIdleShortcut, countBeforeIdleShortcut, "Stop shortcut writes no line when turn is idle")
+        w71.equal(stopStillOnAfterIdleShortcut, true, "Stop shortcut keeps bridge/stop on when turn is idle")
+        w71.equal(afterIdleButton.last, ["cmd": "resume"], "Stop button appends resume when turn is idle")
+        w71.equal(stopOffAfterIdleButton, true, "Stop button clears bridge/stop when turn is idle")
+        w71.equal(activationsAfterIdleNoFocus, activationsBeforeIdleNoFocus, "ignored shortcut and resume when idle do not focus Mirror")
+        report.record("W71", "once the stop is acknowledged or the turn is idle, the Stop button resumes and the shortcut keeps stop on", w71)
+
+        // Restore the acting check's clean fixture state before the next phase
+        settings.set("mirror.visible", 0)
+        hud.mirror.makeFirstResponder(nil)
+        try? FileManager.default.removeItem(atPath: controlPath)
+        try? FileManager.default.removeItem(atPath: bridgeAckPath)
+        Session.stop(false)
+        Session.busy(true)
+        hud.clearPendingStop()
+        reach { !self.hud.mirror.isVisible && self.hud.modBusy == true }
         // The next step: dw acts again
         Session.act()
         reach { self.hud.lastActivity == .performing && !self.hud.actingLabel.isHidden && self.hud.borderTarget == 1 }

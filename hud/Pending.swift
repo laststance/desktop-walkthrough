@@ -74,6 +74,14 @@ extension HUD {
         refresh()
     }
 
+    /// Drop an in-flight stop progress bar when the user explicitly clears the stop.
+    func clearPendingStop() {
+        guard pendingInput?.route == .stop else { return }
+        pendingInput = nil
+        pendingBar.removeAllAnimations()
+        pendingBar.removeFromSuperlayer()
+    }
+
     /// Status line while an input is on its way or waits for the agent's reaction, with the symbol
     /// that goes before it (nil = nothing pending, or a stop: the stopped bar says it all).
     func pendingStatus() -> (symbol: String?, tint: NSColor, text: String)? {

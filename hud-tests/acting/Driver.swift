@@ -33,11 +33,23 @@ func reach(within limit: TimeInterval = 3, _ condition: () -> Bool) -> Bool {
 
 /// The files a session writes, written here in its place (paths from hud/HUD.swift).
 enum Session {
-    /// `bridge/state.json`: whether a turn runs, and whether the Bridge writes `bridge/tool-running`.
-    static func busy(_ value: Bool, tools: Bool = false) {
+    /// `bridge/state.json`: whether a turn runs, whether the Bridge writes `bridge/tool-running`, and optional `turnId`.
+    static func busy(_ value: Bool, tools: Bool = false, turnId: String? = nil) {
         try? FileManager.default.createDirectory(atPath: bridgeDir, withIntermediateDirectories: true)
-        let body = tools ? "{\"busy\": \(value), \"tools\": true}\n" : "{\"busy\": \(value)}\n"
-        try? body.write(toFile: statePath, atomically: true, encoding: .utf8)
+        var obj: [String: Any] = ["busy": value]
+        if tools { obj["tools"] = true }
+        if let turnId { obj["turnId"] = turnId }
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let body = String(data: data, encoding: .utf8) {
+            try? (body + "\n").write(toFile: statePath, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// `bridge/ack`: simulate the bridge acknowledging a HUD inbox or control line.
+    static func ack(_ kind: String) {
+        try? FileManager.default.createDirectory(atPath: bridgeDir, withIntermediateDirectories: true)
+        let ms = Int(Date().timeIntervalSince1970 * 1000)
+        try? "{\"kind\":\"\(kind)\",\"at\":\(ms)}\n".write(toFile: bridgeAckPath, atomically: true, encoding: .utf8)
     }
 
     /// Remove `bridge/state.json` so the HUD runs without a bridge (`modBusy == nil`).

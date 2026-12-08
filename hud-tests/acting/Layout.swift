@@ -359,13 +359,15 @@ extension ActingCheck {
                     let face = hud.screenRect(of: button)
                     let point = NSPoint(x: face.midX, y: edge == "top" ? face.maxY - 1 : face.minY + 1)
                     let hit = hud.panel.contentView?.hitTest(hud.panel.convertPoint(fromScreen: point))
-                    let stoppedBefore = isStopOn(), openBefore = hud.settingsCard.isOpen
+                    let controlLinesBefore = ((try? String(contentsOfFile: controlPath, encoding: .utf8)) ?? "").split(separator: "\n").count
+                    let openBefore = hud.settingsCard.isOpen
                     w38.equal(hud.barHeightHandle(at: point) == nil, true, "no height handle 1 pt inside the \(edge) edge of \(name) on a bar of \(height) pt")
                     w38.equal(hud.barTakesPointer(at: point), true, "the bar takes the pointer 1 pt inside the \(edge) edge of \(name)")
                     w38.isTrue(hit.map { $0 === button || $0.isDescendant(of: button) } ?? false,
                                found: "the view there: \(hit.map { String(describing: type(of: $0)) } ?? "none")", expected: "\(name) 1 pt inside its \(edge) edge on a bar of \(height) pt")
                     pressBar(at: point)
-                    let pressed = name == "停止" ? isStopOn() != stoppedBefore : hud.settingsCard.isOpen != openBefore
+                    let controlLinesAfter = ((try? String(contentsOfFile: controlPath, encoding: .utf8)) ?? "").split(separator: "\n").count
+                    let pressed = name == "停止" ? controlLinesAfter > controlLinesBefore : hud.settingsCard.isOpen != openBefore
                     w38.isTrue(pressed, found: "\(name) did nothing for a press 1 pt inside its \(edge) edge on a bar of \(height) pt", expected: "the button pressed")
                     w38.equal(hud.panel.frame.height, height, "the bar's height after the press inside the \(edge) edge of \(name)")
                 }

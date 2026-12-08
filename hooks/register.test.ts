@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { classifyTool, maskSecrets, showsToolOnBar } from './register'
+import { classifyTool, isStaleStopCommand, maskSecrets, showsToolOnBar } from './register'
 
 // Fake credentials are assembled at run time so secret scanners (gitleaks, gstack-redact) do not
 // flag this public file; each one has the shape of the real thing.
@@ -335,6 +335,7 @@ type TestHarness = {
   toolRunBehavior: { set: (fn: ((e: Record<string, unknown>) => Promise<unknown>) | undefined) => void }
   toolCallBehavior: { set: (fn: ((e: Record<string, unknown>) => Promise<unknown>) | undefined) => void }
   setRunningTurn: ($: HarnessEngine, turnId: string) => Promise<void>
+  completeRunningTurn: ($: HarnessEngine, turnId: string) => Promise<void>
 }
 
 type GlobalTimers = {
@@ -404,7 +405,7 @@ async function setupBridgeHarness(
   const hook = on as unknown as (event: string, fn: (...args: any[]) => unknown) => void
   hook('session.start', (_: unknown, e: unknown) => e)
   hook('turn.start', (_: unknown, e: unknown) => e)
-  hook('turn.complete', (_: unknown, e: unknown) => e)
+  hook('turn.complete', (_: unknown, e: { answer?: string }) => ({ text: e.answer ?? '' }))
   hook('session.id', () => ({ value: sessionId }))
   hook('session.messages', () => ({ value: [] }))
   hook('fs.exists', (_: unknown, e: { path: string }) => {
@@ -493,6 +494,9 @@ async function setupBridgeHarness(
     toolCallBehavior: { set: fn => { onToolCall = fn } },
     setRunningTurn: async (engine, turnId) => {
       await engine.turn.start({ turnId } as never)
+    },
+    completeRunningTurn: async (engine, turnId) => {
+      await engine.turn.complete({ turnId, answer: '' } as never)
     },
   }
 }
@@ -1386,4 +1390,122 @@ test('a partial control.jsonl write while prompt.submit is pending keeps Stop on
   // Assert
   expect(h.submitted).toEqual(['部分書き込み中'])
   expect(h.readFile(`${h.bridge}/stop`)).toBe('on')
+})
+
+// Value: protects=isStaleStopCommand marks a stop stale only when bridge/stop is off and a non-empty turnId mismatches runningTurn;
+//   fails_when=legacy stop without turnId is dropped, matching turnId is dropped, or stop while bridge/stop is on is dropped;
+//   no_claim=pollControl IO wiring (covered by the integration tests below)
+test('isStaleStopCommand drops only mismatched turnId stops once bridge/stop is off', () => {
+  // Arrange & Act
+  const staleForNewTurn = isStaleStopCommand('turn-1', 'turn-2', false)
+  const staleWhenIdle = isStaleStopCommand('turn-1', undefined, false)
+  const matchingWhileFlagOff = isStaleStopCommand('turn-2', 'turn-2', false)
+  const mismatchedWhileFlagOn = isStaleStopCommand('turn-1', 'turn-2', true)
+  const legacyNoTurnId = isStaleStopCommand(undefined, 'turn-2', false)
+  const blankTurnId = isStaleStopCommand('   ', 'turn-2', false)
+
+  // Assert
+  expect(staleForNewTurn).toBe(true)
+  expect(staleWhenIdle).toBe(true)
+  expect(matchingWhileFlagOff).toBe(false)
+  expect(mismatchedWhileFlagOn).toBe(false)
+  expect(legacyNoTurnId).toBe(false)
+  expect(blankTurnId).toBe(false)
+})
+
+// Value: protects=a delayed stop record from an ended turn is dropped once bridge/stop is off so a newer turn is never aborted;
+//   fails_when=pollControl aborts turn-2, writes a control ack, or logs a stop feed notice for a stale turn-1 stop;
+//   no_claim=real HUD write latency
+test('a delayed stop with a stale turnId is dropped once bridge/stop is off and never aborts a newer turn', async ($, on) => {
+  // Arrange: turn-1 finishes, bridge/stop is off, and turn-2 is now running
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-1')
+  await h.clock.advance(600)
+  await h.completeRunningTurn($, 'turn-1')
+  h.writeFile(`${h.bridge}/stop`, 'off')
+  await h.setRunningTurn($, 'turn-2')
+
+  // Act: delayed stop for turn-1 arrives, followed later by a real stop for turn-2
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop","turnId":"turn-1"}\n')
+  await h.clock.advance(100)
+  const abortedAfterStale = [...h.aborted]
+  const ackAfterStale = h.readFile(`${h.bridge}/ack`)
+  const feedAfterStale = h.readFile(`${h.bridge}/feed.jsonl`) ?? ''
+
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop","turnId":"turn-2"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(abortedAfterStale).toEqual([])
+  expect(ackAfterStale).toBeUndefined()
+  expect(feedAfterStale.includes('停止ボタンが押されました')).toBe(false)
+  expect(h.aborted).toEqual(['turn-2'])
+  const ackAfterFresh = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string }
+  expect(ackAfterFresh.kind).toBe('control')
+})
+
+// Value: protects=a delayed stop record from an ended turn is dropped when idle once bridge/stop is off without clobbering ack or feed;
+//   fails_when=idle pollControl writes a bogus stop notice or control ack for a stale stop;
+//   no_claim=none beyond protects
+test('a delayed stop with a stale turnId is dropped when idle once bridge/stop is off', async ($, on) => {
+  // Arrange: turn-1 ended and bridge/stop is off while session is idle
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-1')
+  await h.clock.advance(600)
+  await h.completeRunningTurn($, 'turn-1')
+  h.writeFile(`${h.bridge}/stop`, 'off')
+
+  // Act
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop","turnId":"turn-1"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.aborted).toEqual([])
+  expect(h.readFile(`${h.bridge}/ack`)).toBeUndefined()
+  expect((h.readFile(`${h.bridge}/feed.jsonl`) ?? '').includes('停止ボタンが押されました')).toBe(false)
+})
+
+// Value: protects=a stop record carrying an older turnId still aborts the running turn while bridge/stop is on;
+//   fails_when=pollControl drops a stop record because of turnId mismatch even though bridge/stop is still on;
+//   no_claim=none beyond protects
+test('a stop with a mismatched turnId still aborts the running turn while bridge/stop is on', async ($, on) => {
+  // Arrange: bridge/stop is on while turn-2 is running
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.setRunningTurn($, 'turn-2')
+  await h.clock.advance(600)
+
+  // Act
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop","turnId":"turn-1"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.aborted).toEqual(['turn-2'])
+  const ack = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string }
+  expect(ack.kind).toBe('control')
+})
+
+// Value: protects=a delayed stop written for turn-1 before a new HUD inbox message lifted bridge/stop never aborts the new turn started by that message;
+//   fails_when=delayed stop from turn-1 aborts turn-2 or overwrites the inbox ack;
+//   no_claim=real Claude Code turn transition scheduling
+test('a delayed turn-1 stop does not abort turn-2 after an inbox message lifts bridge/stop', async ($, on) => {
+  // Arrange: turn-1 ended while stopped; user sends a new HUD message which lifts stop and starts turn-2
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-1')
+  await h.clock.advance(600)
+  await h.completeRunningTurn($, 'turn-1')
+  h.writeFile(`${h.bridge}/stop`, 'on')
+
+  // Act: inbox prompt delivers, lifts bridge/stop to off, and turn-2 starts before the delayed turn-1 stop is read
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"新しい指示"}\n')
+  await h.clock.advance(100)
+  await h.setRunningTurn($, 'turn-2')
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop","turnId":"turn-1"}\n')
+  await h.clock.advance(100)
+
+  // Assert: turn-2 stays alive and bridge/ack remains the inbox ack
+  expect(h.readFile(`${h.bridge}/stop`)).toBe('off')
+  expect(h.aborted).toEqual([])
+  const ack = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string }
+  expect(ack.kind).toBe('inbox')
 })
