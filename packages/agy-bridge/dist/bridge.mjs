@@ -1599,9 +1599,10 @@ function handleHookEvent(event, payload, p, deps = {}) {
 			return Math.max(1, Math.min(15, Math.ceil(remainingMs / 1e3)));
 		};
 		/** Confirm ownership, generation, and Stop atomically under bridge.lock before ever returning deny. */
-		const confirmStopUnderLock = () => {
+		const checkStopUnderLock = (denyReason) => {
+			let stopCheck;
 			try {
-				return commitHud(p, {
+				stopCheck = commitHud(p, {
 					expectedOwner: sid,
 					expectedGen: initialGen,
 					nowMs: now(),
@@ -1613,22 +1614,30 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				});
 			} catch (err) {
 				logBridgeError(p, "PreToolUse confirmStop", err);
-				return "committed";
+				return;
 			}
-		};
-		if (isStopActiveForPreTool(p)) {
-			const stopCheck = confirmStopUnderLock();
 			if (stopCheck === "stale_owner") return {
 				stdout: null,
 				exitCode: 0
 			};
+			if (stopCheck === "timeout") {
+				logBridgeError(p, "PreToolUse confirmStop", "bridge.lock wait timed out");
+				return {
+					stdout: null,
+					exitCode: 0
+				};
+			}
 			if (stopCheck === "stopped") return {
 				stdout: {
 					decision: "deny",
-					reason: "desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message."
+					reason: denyReason
 				},
 				exitCode: 0
 			};
+		};
+		if (isStopActiveForPreTool(p)) {
+			const result = checkStopUnderLock("desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message.");
+			if (result) return result;
 		}
 		const toolName = payload.toolCall?.name ?? "";
 		const args = payload.toolCall?.args ?? {};
@@ -1642,18 +1651,8 @@ function handleHookEvent(event, payload, p, deps = {}) {
 						exitCode: 0
 					};
 					if (isStopActiveForPreTool(p)) {
-						const stopCheck = confirmStopUnderLock();
-						if (stopCheck === "stale_owner") return {
-							stdout: null,
-							exitCode: 0
-						};
-						if (stopCheck === "stopped") return {
-							stdout: {
-								decision: "deny",
-								reason: "desktop-walkthrough: stopped from the HUD while waiting."
-							},
-							exitCode: 0
-						};
+						const result = checkStopUnderLock("desktop-walkthrough: stopped from the HUD while waiting.");
+						if (result) return result;
 					}
 					if (now() - started >= TYPING_WAIT_LIMIT_MS) break;
 					sleepMs(TYPING_POLL_MS);
@@ -1663,18 +1662,8 @@ function handleHookEvent(event, payload, p, deps = {}) {
 					exitCode: 0
 				};
 				if (isStopActiveForPreTool(p)) {
-					const stopCheck = confirmStopUnderLock();
-					if (stopCheck === "stale_owner") return {
-						stdout: null,
-						exitCode: 0
-					};
-					if (stopCheck === "stopped") return {
-						stdout: {
-							decision: "deny",
-							reason: "desktop-walkthrough: stopped from the HUD while waiting."
-						},
-						exitCode: 0
-					};
+					const result = checkStopUnderLock("desktop-walkthrough: stopped from the HUD while waiting.");
+					if (result) return result;
 				}
 			}
 			if (!isSameOwnership(p, sid, initialGen)) return {

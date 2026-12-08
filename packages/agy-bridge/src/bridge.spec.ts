@@ -1637,6 +1637,32 @@ describe('CodeRabbit review hardening regressions', () => {
     expect(checkedUnderLock).toBe(true)
     expect(takeoverRes).toEqual({ stdout: null, exitCode: 0 })
 
+    // Arrange (case 1b: locked Stop confirmation times out -> logs once and fails open without repeating waits)
+    const { paths: pTimeout } = makeTempHome()
+    activateOwner(pTimeout, 'conv-to', 'gen-to', now)
+    atomicWrite(pTimeout.stop, 'on')
+    atomicWrite(pTimeout.typing, '')
+    let timeoutCalls = 0
+    const timeoutRes = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-to',
+        rootConversationId: 'conv-to',
+        toolCall: { name: 'run_command', args: { CommandLine: '$DW click @e1' } },
+      },
+      pTimeout,
+      {
+        now: () => now,
+        commitPreToolHudState: () => {
+          timeoutCalls += 1
+          return 'timeout'
+        },
+      },
+    )
+    expect(timeoutCalls).toBe(1)
+    expect(timeoutRes).toEqual({ stdout: null, exitCode: 0 })
+    expect(fs.readFileSync(pTimeout.errors, 'utf8')).toContain('PreToolUse confirmStop')
+
     // Arrange (case 2: bridge.lock held past 1s lockTimeoutSec -> commitPreToolHudState returns 'timeout' promptly)
     const { paths: pLock } = makeTempHome()
     activateOwner(pLock, 'conv-lock', 'gen-lock', now)
