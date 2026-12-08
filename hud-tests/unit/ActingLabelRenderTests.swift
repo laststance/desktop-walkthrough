@@ -394,7 +394,8 @@ func actingLabelRenderTests(_ report: TestReport) {
     }
 }
 
-/// U240: Increase contrast skips invisible shimmer redraws, and CompactOwnershipMark draws the dark pill with blue dot.
+/// U240 and U241: Increase contrast skips invisible shimmer redraws, CompactOwnershipMark draws the
+/// dark pill with blue dot, and hide/unhide restarts shownAt without leaking extra redraws while still.
 func actingLabelFollowupRenderTests(_ report: TestReport) {
     // Value: protects=under Increase contrast, advance() redraws only on dot steps (not every 30 ms shimmer tick)
     //   and CompactOwnershipMark draws the #409CFF dot inside the dark capsule;
@@ -431,5 +432,50 @@ func actingLabelFollowupRenderTests(_ report: TestReport) {
         expect.equal([platePixel.red, platePixel.green, platePixel.blue, platePixel.alpha],
                      [25, 31, 47, 255], "pill background around the dot matches the acting plate")
         expect.equal(mark.accessibilityLabel() ?? "", "状態：Claude が Mac を操作中", "compact mark VoiceOver label")
+    }
+
+    // Value: protects=hiding and unhiding ActingLabel restarts shownAt and keeps a hidden or still
+    //   label (Reduce Motion / bar.shimmer off) from requesting further redraws as the clock moves on;
+    //   fails_when=advance() requests redraws while hidden or still, or unhide forgets to restart shownAt;
+    //   no_claim=AppKit window display scheduling (covered by W24 and W8 in hud-acting-check)
+    report.test("U241", "hide and unhide restarts shownAt, and hidden or still labels never request redraws from advance()") { expect in
+        // Arrange: animated label and still (Reduce Motion / shimmer off) label both start at t=100
+        let animated = makeLabel(animates: true)
+        animated.clock.value = 100
+        animated.label.restart()
+        _ = draw(animated, at: 100)
+
+        let still = makeLabel(animates: false)
+        still.clock.value = 100
+        still.label.restart()
+        _ = draw(still, at: 100)
+
+        // Act 1: hide both, step the clock, verify neither asks for a redraw while hidden
+        animated.label.isHidden = true
+        still.label.isHidden = true
+        animated.clock.value = 103.2
+        still.clock.value = 103.2
+        let animatedWhileHidden = animated.label.advance()
+        let stillWhileHidden = still.label.advance()
+
+        // Act 2: unhide both at t=103.2 (restarting shownAt), flush one draw, then move clock to 103.6
+        animated.label.isHidden = false
+        still.label.isHidden = false
+        let animatedShownAt = animated.label.shownAt
+        let stillShownAt = still.label.shownAt
+        _ = draw(animated, at: 103.2)
+        _ = draw(still, at: 103.2)
+        still.clock.value = 103.6
+        let stillAfterUnhide = still.label.advance()
+        animated.clock.value = 103.6
+        let animatedAfterUnhide = animated.label.advance()
+
+        // Assert
+        expect.equal(animatedWhileHidden, false, "animated label does not advance while hidden")
+        expect.equal(stillWhileHidden, false, "still label does not advance while hidden")
+        expect.near(animatedShownAt, 103.2, within: 1e-9, "animated label restarts shownAt on unhide")
+        expect.near(stillShownAt, 103.2, within: 1e-9, "still label restarts shownAt on unhide")
+        expect.equal(stillAfterUnhide, false, "still label never requests another redraw after unhide draw")
+        expect.equal(animatedAfterUnhide, true, "animated label advances once the clock moves past unhide")
     }
 }

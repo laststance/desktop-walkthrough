@@ -375,6 +375,12 @@ final class ActingCheck {
         w24.equal(hud.borderOpacity, 1, "opacity the moment the HUD came back (the clock stands)")
         w24.equal(bordersOnScreen, NSScreen.screens.count, "border windows on screen after the HUD came back")
         w24.equal(borders.map { Double($0.alphaValue) }, borders.map { _ in 1 }, "the windows' opacity after the HUD came back")
+        // Unhiding the HUD unhides actingLabel (restarting shownAt and scheduling one redraw): wait for
+        // that redraw to finish here so W8 never observes W24's pending draw after advancing the clock
+        let redrewAfterUnhide = reach(within: 1) { self.hud.actingLabel.drawn?.at == self.clock.now }
+        w24.equal(hud.actingLabel.shownAt, clock.now, "label clock restarted when the HUD came back")
+        w24.isTrue(redrewAfterUnhide, found: "last drawing at \(String(describing: hud.actingLabel.drawn?.at))",
+                   expected: "a fresh drawing at \(clock.now) after the HUD came back")
         report.record("W24", "hidden with its shortcut while the agent acts, the HUD takes the border away at once and brings it back at once, and draws no label meanwhile", w24)
     }
 
@@ -383,8 +389,16 @@ final class ActingCheck {
     private func phaseSettings() {
         // W8. Act: the label's setting, changed the way the settings card changes it
         var w8 = Expectation()
+        let animatesBefore = hud.actingLabel.animates
+        // Step the clock slightly before flipping animates true -> false so the redraw scheduled by
+        // animates.didSet is distinguishable even when the prior frame already had (3 dots, band nil)
+        if animatesBefore { clock.now += 0.01 }
         settings.set("bar.shimmer", 0)
-        reach(within: 1) { !self.hud.actingLabel.animates && self.labelDrew(dots: 3, centre: nil) }
+        reach(within: 1) {
+            !self.hud.actingLabel.animates
+                && self.labelDrew(dots: 3, centre: nil)
+                && (!animatesBefore || self.hud.actingLabel.drawn?.at == self.clock.now)
+        }
         // Assert: three still dots, and no new drawing when the clock moves on
         w8.equal(hud.actingLabel.animates, false, "label animates with the setting off")
         w8.isTrue(labelDrew(dots: 3, centre: nil), found: "drawn with the setting off: \(labelDrawing)", expected: "3 dots, band at none")

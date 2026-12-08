@@ -93,7 +93,7 @@ A line reads `  ✓ <id> <name>` (passed), `  ✗ <id> <name>: <found>, expected
 
 | Id | What | When it fails or is not checked |
 | --- | --- | --- |
-| U | the plain functions (U1 to U25, U71 to U77, U138 to U151, U230 to U240 for the acting UI and follow-ups) | a rule or its number changed: change the function and its test together, on purpose, or put the constant back |
+| U | the plain functions (U1 to U25, U71 to U77, U138 to U151, U230 to U241 for the acting UI and follow-ups) | a rule or its number changed: change the function and its test together, on purpose, or put the constant back |
 | V | the label as drawn off screen | the drawing no longer follows the rules |
 | S1 | `swiftc` is installed (printed only when it fails) | `xcode-select --install` |
 | S2 | the check builds (printed only when it fails) | the compiler's errors follow the line |
