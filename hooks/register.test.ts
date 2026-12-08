@@ -337,6 +337,23 @@ type TestHarness = {
   setRunningTurn: ($: HarnessEngine, turnId: string) => Promise<void>
 }
 
+type GlobalTimers = {
+  setTimeout?: (fn: () => void, ms: number) => unknown
+  clearTimeout?: (id: unknown) => void
+}
+
+function withTimerDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  const timers = globalThis as unknown as GlobalTimers
+  if (typeof timers.setTimeout !== 'function') return promise
+  let timerId: unknown
+  const deadline = new Promise<never>((_, reject) => {
+    timerId = timers.setTimeout!(() => reject(new Error(message)), ms)
+  })
+  return Promise.race([promise, deadline]).finally(() => {
+    if (timerId !== undefined && typeof timers.clearTimeout === 'function') timers.clearTimeout(timerId)
+  })
+}
+
 async function setupBridgeHarness(
   $: HarnessEngine,
   on: HarnessOn,
@@ -551,6 +568,8 @@ test('an inbox message while idle reaches prompt.submit at the next 100 ms tick 
 test('an idle 100 ms fast-timer tick makes exactly two fs.stat calls', async ($, on) => {
   // Arrange
   const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/control.jsonl`, '')
+  h.writeFile(`${h.bridge}/inbox.jsonl`, '')
   await h.clock.advance(600)
   h.fsCalls.length = 0
 
@@ -564,12 +583,14 @@ test('an idle 100 ms fast-timer tick makes exactly two fs.stat calls', async ($,
   ])
 })
 
-// Value: protects=a slow fast-timer tick never overlaps the next due tick and does not stall the timer afterwards;
-//   fails_when=a second tick starts while the first is still awaiting fs.stat, or fastPolling stays stuck true;
+// Value: protects=a slow fast-timer tick never overlaps the next due tick for the same loop and does not stall the timer afterwards;
+//   fails_when=a second control poll starts while the first is still awaiting fs.stat, or controlPolling stays stuck true;
 //   no_claim=real disk stall timing
 test('a running fast-timer tick skips overlapping ticks and resumes on the next tick after settling', async ($, on) => {
   // Arrange
   const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/control.jsonl`, '')
+  h.writeFile(`${h.bridge}/inbox.jsonl`, '')
   await h.setRunningTurn($, 'turn-overlap')
   await h.clock.advance(600)
   let releaseStat!: () => void
@@ -583,14 +604,14 @@ test('a running fast-timer tick skips overlapping ticks and resumes on the next 
     }
   })
 
-  // Act: first tick starts and stalls on empty control file; second tick 100 ms later must skip.
+  // Act: first tick starts and stalls on empty control file; second tick 100 ms later must skip control polling.
   // Release stalled tick while control file is still empty, verify first tick did not abort anything,
-  // then append Stop and verify the NEXT tick aborts turn-overlap (proving fastPolling cleared).
+  // then append Stop and verify the NEXT tick aborts turn-overlap (proving controlPolling cleared).
   h.fsCalls.length = 0
   await h.clock.advance(100)
-  const callsDuringStall = h.fsCalls.length
+  const controlCallsDuringStall = h.fsCalls.filter(c => c.op === 'stat' && c.path === `${h.bridge}/control.jsonl`).length
   await h.clock.advance(100)
-  const callsAfterSkippedTick = h.fsCalls.length
+  const controlCallsAfterSkippedTick = h.fsCalls.filter(c => c.op === 'stat' && c.path === `${h.bridge}/control.jsonl`).length
   releaseStat()
   await Promise.resolve()
   await Promise.resolve()
@@ -599,8 +620,8 @@ test('a running fast-timer tick skips overlapping ticks and resumes on the next 
   await h.clock.advance(100)
 
   // Assert
-  expect(callsDuringStall).toBe(1)
-  expect(callsAfterSkippedTick).toBe(1)
+  expect(controlCallsDuringStall).toBe(1)
+  expect(controlCallsAfterSkippedTick).toBe(1)
   expect(abortedAfterEmptyFirstTick).toEqual([])
   expect(h.aborted).toEqual(['turn-overlap'])
 })
@@ -747,16 +768,45 @@ test('two overlapping tool.run calls report count 2 and revert to the earlier ca
   // Arrange
   const h = await setupBridgeHarness($, on)
   const resolvers: (() => void)[] = []
+  let notifyReady: (() => void) | undefined
   h.toolRunBehavior.set(async () => {
     await new Promise<void>(resolve => {
       resolvers.push(resolve)
+      notifyReady?.()
     })
     return { result: 'ok' }
   })
+  const waitForResolver = (count: number, dispatch: Promise<unknown>) =>
+    withTimerDeadline(
+      Promise.race([
+        new Promise<void>(resolve => {
+          if (resolvers.length >= count) {
+            resolve()
+            return
+          }
+          notifyReady = () => {
+            if (resolvers.length >= count) {
+              notifyReady = undefined
+              resolve()
+            }
+          }
+        }),
+        dispatch.then(
+          () => {
+            throw new Error(`tool.run settled before reaching resolver #${count}`)
+          },
+          err => {
+            throw err
+          },
+        ),
+      ]),
+      2000,
+      `timed out waiting for resolver #${count}`,
+    )
 
   // Act: start call 1 (other), then call 2 (skill)
   const call1 = $.tool.run({ tool: 'Bash', command: 'git status' } as never)
-  while (resolvers.length < 1) await Promise.resolve()
+  await waitForResolver(1, call1)
   const afterFirst = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
     count: number
     class: string
@@ -766,7 +816,7 @@ test('two overlapping tool.run calls report count 2 and revert to the earlier ca
     tool: 'Edit',
     file_path: '/Users/someone/repository/desktop-walkthrough/hud/Bar.swift',
   } as never)
-  while (resolvers.length < 2) await Promise.resolve()
+  await waitForResolver(2, call2)
   const duringBoth = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
     count: number
     class: string
@@ -802,21 +852,50 @@ test('two overlapping tool.run calls keep the newer call when the earlier call e
   // Arrange
   const h = await setupBridgeHarness($, on)
   const resolvers: (() => void)[] = []
+  let notifyReady: (() => void) | undefined
   h.toolRunBehavior.set(async () => {
     await new Promise<void>(resolve => {
       resolvers.push(resolve)
+      notifyReady?.()
     })
     return { result: 'ok' }
   })
+  const waitForResolver = (count: number, dispatch: Promise<unknown>) =>
+    withTimerDeadline(
+      Promise.race([
+        new Promise<void>(resolve => {
+          if (resolvers.length >= count) {
+            resolve()
+            return
+          }
+          notifyReady = () => {
+            if (resolvers.length >= count) {
+              notifyReady = undefined
+              resolve()
+            }
+          }
+        }),
+        dispatch.then(
+          () => {
+            throw new Error(`tool.run settled before reaching resolver #${count}`)
+          },
+          err => {
+            throw err
+          },
+        ),
+      ]),
+      2000,
+      `timed out waiting for resolver #${count}`,
+    )
 
   // Act: start call 1 (other), then call 2 (skill), finish call 1 first
   const call1 = $.tool.run({ tool: 'Bash', command: 'git status' } as never)
-  while (resolvers.length < 1) await Promise.resolve()
+  await waitForResolver(1, call1)
   const call2 = $.tool.run({
     tool: 'Edit',
     file_path: '/Users/someone/repository/desktop-walkthrough/hud/Bar.swift',
   } as never)
-  while (resolvers.length < 2) await Promise.resolve()
+  await waitForResolver(2, call2)
   const duringBoth = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
     count: number
     class: string
@@ -1020,4 +1099,169 @@ test('same-owner heartbeat recovery preserves unread inbox offset and delivers m
   expect(ack.kind).toBe('inbox')
   expect(ack.startOffset).toBe(0)
   expect(ack.offset).toBe(expectedBytes)
+})
+
+// Value: protects=a Stop processed by pollControl while prompt.submit is still pending aborts immediately AND is not cleared when prompt.submit later resolves;
+//   fails_when=fastPolling blocks pollControl during prompt.submit or liftStopIfSuperseded uses S.controlOffset and wipes the newer Stop;
+//   no_claim=none beyond protects
+test('Stop processed while prompt.submit is pending aborts immediately and stays on after submission resolves', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-pending-submit')
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.clock.advance(600)
+  let releaseSubmit: (() => void) | undefined
+  h.submitBehavior.set(async () => {
+    await new Promise<void>(resolve => {
+      releaseSubmit = resolve
+    })
+    return false
+  })
+
+  // Act: kick off HUD prompt delivery, press Stop while submit is still pending, then let submit settle
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"送信中に停止処理済み"}\n')
+  await h.clock.advance(100)
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+  await h.clock.advance(100)
+  const abortedBeforeSubmitSettled = [...h.aborted]
+  releaseSubmit?.()
+  await Promise.resolve()
+  await h.clock.advance(100)
+
+  // Assert
+  expect(abortedBeforeSubmitSettled).toEqual(['turn-pending-submit'])
+  expect(h.submitted).toEqual(['送信中に停止処理済み'])
+  expect(h.readFile(`${h.bridge}/stop`)).toBe('on')
+})
+
+// Value: protects=a feed write failure on Stop never prevents abortRunningTurn, and a stalled inbox read never delays Stop;
+//   fails_when=pushFeed throws before abortRunningTurn or pollControl waits for inbox IO;
+//   no_claim=none beyond protects
+test('Stop aborts immediately even when feed writes fail and inbox read stalls', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-stall-and-feed-err')
+  await h.clock.advance(600)
+  let releaseInboxRead: (() => void) | undefined
+  h.readBlocker.set(async path => {
+    if (path === `${h.bridge}/inbox.jsonl`) {
+      await new Promise<void>(resolve => {
+        releaseInboxRead = resolve
+      })
+    }
+  })
+  h.writeBlocker.set(async path => {
+    if (path === `${h.bridge}/feed.jsonl`) throw new Error('EIO')
+  })
+
+  // Act
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"stalled"}\n')
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+  await h.clock.advance(100)
+  const abortedWhileInboxStalled = [...h.aborted]
+  releaseInboxRead?.()
+  await Promise.resolve()
+
+  // Assert
+  expect(abortedWhileInboxStalled).toEqual(['turn-stall-and-feed-err'])
+})
+
+// Value: protects=a transient non-ENOENT stat failure preserves committed inboxOffset instead of rewinding to 0 and replaying old messages;
+//   fails_when=readNewLines resets offset to 0 on non-ENOENT stat errors;
+//   no_claim=none beyond protects
+test('a transient non-ENOENT stat error on inbox.jsonl preserves the committed cursor without replaying', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-stat-err')
+  await h.clock.advance(600)
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"最初のメッセージ"}\n')
+  await h.clock.advance(100)
+  expect(h.appended.length).toBe(1)
+
+  // Act: fail stat once with EACCES, then recover
+  let failOnce = true
+  h.statBlocker.set(async path => {
+    if (path === `${h.bridge}/inbox.jsonl` && failOnce) {
+      failOnce = false
+      throw new Error('EACCES: permission denied')
+    }
+  })
+  await h.clock.advance(100)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.appended.length).toBe(1)
+})
+
+// Value: protects=if another session takes ownership while prompt.submit is in flight, the displaced session commits its own offset without clobbering the new owner's shared files;
+//   fails_when=completion writes overwrite stop/feed/ack belonging to the new owner;
+//   no_claim=none beyond protects
+test('a displaced owner discards shared-file completion writes after prompt.submit resolves', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on, { sessionId: 'sess-old' })
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.clock.advance(600)
+  let releaseSubmit: (() => void) | undefined
+  h.submitBehavior.set(async () => {
+    await new Promise<void>(resolve => {
+      releaseSubmit = resolve
+    })
+    return false
+  })
+
+  // Act: start submit under sess-old, hand ownership to sess-new with its own ack, then resolve submit
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"交代前の送信"}\n')
+  await h.clock.advance(100)
+  h.writeFile(`${h.bridge}/owner`, 'sess-new\n', Date.now() + 1000)
+  h.writeFile(`${h.bridge}/ack`, '{"kind":"control","owner":"sess-new"}')
+  releaseSubmit?.()
+  await Promise.resolve()
+  await h.clock.advance(100)
+
+  // Assert: sess-old accepted once, did NOT clear sess-new's stop or overwrite sess-new's ack
+  expect(h.submitted).toEqual(['交代前の送信'])
+  expect(h.readFile(`${h.bridge}/stop`)).toBe('on')
+  expect(h.readFile(`${h.bridge}/ack`)).toBe('{"kind":"control","owner":"sess-new"}')
+})
+
+// Value: protects=a root tool that starts during a brief HUD heartbeat gap is tracked in memory and published to bridge/tool-running as soon as the heartbeat recovers;
+//   fails_when=tool.run skips tracking while inactive and heartbeat recovery leaves bridge/tool-running absent;
+//   no_claim=none beyond protects
+test('a tool that starts during a HUD heartbeat gap is published to bridge/tool-running on recovery', async ($, on) => {
+  // Arrange: activate, then expire hud.alive
+  const h = await setupBridgeHarness($, on)
+  await h.clock.advance(600)
+  h.writeFile(`${h.home}/hud.alive`, '0', Date.now() - 20_000)
+  await h.clock.advance(600)
+
+  let releaseTool: (() => void) | undefined
+  let readyResolve: (() => void) | undefined
+  const toolReady = new Promise<void>(resolve => {
+    readyResolve = resolve
+  })
+  h.toolRunBehavior.set(async () => {
+    await new Promise<void>(resolve => {
+      releaseTool = resolve
+      readyResolve?.()
+    })
+    return { result: 'ok' }
+  })
+
+  // Act: start tool while HUD heartbeat is expired, then recover heartbeat before tool finishes
+  const call = $.tool.run({ tool: 'Bash', command: 'sleep 1' } as never)
+  await toolReady
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
+  h.writeFile(`${h.home}/hud.alive`, String(Date.now() / 1000), Date.now())
+  await h.clock.advance(600)
+  const publishedAfterRecovery = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
+    count?: number
+    class?: string
+  }
+  releaseTool?.()
+  await call
+
+  // Assert
+  expect(publishedAfterRecovery.count).toBe(1)
+  expect(publishedAfterRecovery.class).toBe('other')
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
 })
