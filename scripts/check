@@ -296,6 +296,9 @@ if [ "$(uname)" = Darwin ] && command -v jq >/dev/null 2>&1; then
   fi
 else
   echo "== dw plumbing cases: skipped (they need macOS and jq)"
+  if [ "$strict" = 1 ]; then
+    not_checked="${not_checked:+$not_checked and }scripts/dw-check (needs macOS and jq)"
+  fi
 fi
 # WebKit lays out only for the user logged in at the screen: elsewhere (CI, another user over ssh) the renderer cannot run
 if [ "$(uname)" = Darwin ] && [ "$(stat -f %Su /dev/console 2>/dev/null)" = "$(id -un)" ] && command -v jq >/dev/null 2>&1; then
