@@ -1,5 +1,5 @@
-// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W47, read from
-// the HUD's own objects and files. W41 to W43, W46, W47 and the second half of W39 start this program once more
+// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W49, read from
+// the HUD's own objects and files. W41 to W43, W46 to W49 and the second half of W39 start this program once more
 // as a first launch of the HUD on scratch folders of their own (FirstLaunch.swift). The phase moves
 // the bar to the top of the screen, so it runs last.
 import AppKit
@@ -74,7 +74,7 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, then the first launches (W41 to W43, W46, W47).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, then the first launches (W41 to W43, W46 to W49).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
@@ -340,8 +340,10 @@ extension ActingCheck {
 
     private func resetPutsTheBarInTheLayout() {
         // Value: protects=issue 14: ステータスバー → 位置と幅 → リセット puts the bar in Default Layout (it
-        //   went to the bottom centre), and a HUD with no saved frame at all starts there;
-        //   fails_when=resetBarFrame or placeStatusBar keeps the bottom centre, or a reset leaves the saved files;
+        //   went to the bottom centre) and keeps that frame in all three of the bar's files, as a chosen layout is kept,
+        //   and a HUD with no saved frame at all starts there;
+        //   fails_when=resetBarFrame or placeStatusBar keeps the bottom centre, or the reset leaves hud-position alone
+        //   (which the next launch reads as an earlier version's place, 1240 by 60);
         //   why_new=the reset and the first place were the bottom centre;
         //   seam=settings.perform, as the card's リセット button calls it; a first launch of this program on a folder of
         //   its own (FirstLaunch.swift) for the HUD with no saved frame, its settings saying the layout was applied;
@@ -353,7 +355,8 @@ extension ActingCheck {
             let reset = hud.panel.frame
             // Assert
             expect.isTrue(same(reset, layoutFrame), found: "the bar at \(reset) after the reset", expected: "Default Layout's frame \(layoutFrame)")
-            expect.equal([exists(widthPath), exists(heightPath)], [false, false], "hud-width and hud-height after the reset")
+            expect.isTrue(same(savedBarFrame(in: stateDir), reset), found: "the bar's files after the reset: \(savedBarFrame(in: stateDir))",
+                          expected: "hud-position, hud-width and hud-height holding the bar's frame \(reset)")
             // Act: a first launch with no saved frame
             let folder = firstLaunchFolder("no-saved-frame", appliedBefore: true, frames: [:])
             let launched = firstLaunch(in: folder)
@@ -364,6 +367,18 @@ extension ActingCheck {
                               expected: "Default Layout's frame \(launched.layoutBar) on a launch with no saved frame")
             }
         }
+    }
+
+    /// The frame the bar's three files hold in a state folder (`hud-position`, `hud-width`, `hud-height`);
+    /// .zero when one of them is missing or holds no number.
+    func savedBarFrame(in folder: String) -> NSRect {
+        func numbers(_ name: String) -> [Double] {
+            ((try? String(contentsOfFile: "\(folder)/\(name)", encoding: .utf8)) ?? "").split(separator: ",")
+                .compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        let place = numbers("hud-position"), width = numbers("hud-width"), height = numbers("hud-height")
+        guard place.count == 2, width.count == 1, height.count == 1 else { return .zero }
+        return NSRect(x: place[0], y: place[1], width: width[0], height: height[0])
     }
 }
 

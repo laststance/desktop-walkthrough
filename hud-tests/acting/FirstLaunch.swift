@@ -2,7 +2,7 @@
 // once more on a scratch folder of its own (`hud-acting-check <folder> --first-launch`), which starts the
 // real HUD as hud/main.swift does, writes what that HUD shows into `first-launch.json` and ends. The
 // HUD of the check itself cannot start a second time: its state folder is fixed for its process.
-// W41 to W43, W46, W47 and the second half of W39 read those reports and the files the HUD left in the folder.
+// W41 to W43, W46 to W49 and the second half of W39 read those reports and the files the HUD left in the folder.
 import AppKit
 
 /// What one first launch reported: the HUD's own objects a moment after it started.
@@ -40,6 +40,12 @@ func runFirstLaunch(folder: String) -> Never {
         reach(within: 10) { hud.panel.isVisible && hud.box.frame.width > 0 }
         // The first refreshes: the status line, and what the launch said
         spin(0.6)
+        // A setting's action the check asked for after the launch (`first-launch-then`), as the card's button calls it
+        if let action = (try? String(contentsOfFile: "\(folder)/first-launch-then", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !action.isEmpty {
+            settings.perform(action)
+            spin(0.6)
+        }
         let screen = hud.panel.screen ?? NSScreen.main
         func numbers(_ rect: NSRect?) -> [Double] { rect.map { [$0.minX, $0.minY, $0.width, $0.height].map { Double($0) } } ?? [] }
         let report: [String: Any] = [
@@ -97,10 +103,17 @@ extension ActingCheck {
     /// wrote to standard error goes to `hud.log` in the folder, as `dw` sends it there.
     ///
     /// @param folder - A folder made by {@link ActingCheck.firstLaunchFolder}.
+    /// @param action - A setting's action that HUD performs once it has started (`bar.reset`), as the settings
+    ///   card's button calls it; the report is read after it. None without one.
     /// @returns The report, or nil when the launch wrote none within 30 s.
-    func firstLaunch(in folder: String) -> FirstLaunchReport? {
+    func firstLaunch(in folder: String, then action: String? = nil) -> FirstLaunchReport? {
         let run = ProcessInfo.processInfo.environment["HUD_ACTING_CHECK_RUN"] ?? ""
         try? "\(run)\n".write(toFile: "\(folder)/.hud-acting-check", atomically: true, encoding: .utf8)
+        if let action {
+            try? action.write(toFile: "\(folder)/first-launch-then", atomically: true, encoding: .utf8)
+        } else {
+            try? FileManager.default.removeItem(atPath: "\(folder)/first-launch-then")
+        }
         try? FileManager.default.removeItem(atPath: "\(folder)/first-launch.json")
         FileManager.default.createFile(atPath: "\(folder)/first-launch.out", contents: nil)
         FileManager.default.createFile(atPath: "\(folder)/hud.log", contents: nil)
@@ -139,10 +152,11 @@ extension ActingCheck {
         ]
     }
 
-    /// W41 to W43, W46 and W47: a first launch applies Default Layout once and keeps what was there; a
+    /// W41 to W43 and W46 to W49: a first launch applies Default Layout once and keeps what was there; a
     /// later launch leaves a dragged bar where it is; a launch that cannot keep what was there applies
     /// nothing, and a bar with a saved place alone then starts as before layouts; README.md's way back
-    /// gives the next launch the bar from before the layout.
+    /// gives the next launch the bar from before the layout; a bar the HUD placed by itself, at a launch
+    /// or by 位置と幅 → リセット, is in Default Layout at the next launch too.
     func firstLaunches() {
         let earlier = earlierFrames()
         let folder = firstLaunchFolder("first-launch", appliedBefore: false, frames: earlier)
@@ -297,6 +311,57 @@ extension ActingCheck {
             expect.equal(launched.bar, before, "the bar's frame at the next launch")
             expect.equal(launched.statusLine == Self.noticeLine, false, "the status line says the layout was applied")
             expect.equal(launched.spoken.contains("Default Layout を適用しました"), false, "VoiceOver heard Default Layout を適用しました")
+        }
+
+        // Value: protects=issue 14: a HUD that has applied the layout once and has no saved frame starts in Default
+        //   Layout, and its next launch does too: a bar this version placed by itself is kept in all three of its files;
+        //   fails_when=the bar placed by itself is not kept in all three files: a move that keeps its size (a drag, or a
+        //   programmatic one: AppKit posts windowDidMove then) leaves hud-position alone, which the next launch reads as an
+        //   earlier version's place and gives 1240 by 60 there, its top over the menu bar;
+        //   why_new=W39's launch with no saved frame is a single launch, and nothing started a HUD twice on one folder;
+        //   seam=two first launches of this program on one folder of its own (FirstLaunch.swift);
+        //   no_claim=a launch by dw (the same startHUD, dw's own build); a screen whose menu bar is 38 pt (the VM's is smaller)
+        report.test("W48", "a HUD with the layout applied once and no saved frame starts in Default Layout, keeps it in the bar's three files, and starts there again") { expect in
+            // Arrange: settings that say the layout was applied, and no frame file
+            let folder = firstLaunchFolder("no-frame-twice", appliedBefore: true, frames: [:])
+            // Act
+            let first = firstLaunch(in: folder)
+            let kept = savedBarFrame(in: folder)
+            let second = firstLaunch(in: folder)
+            // Assert
+            guard let first, let second else { return expect.isTrue(false, found: "a launch wrote no report (see \(folder))", expected: "both reports") }
+            expect.isTrue(same(first.bar, first.layoutBar), found: "the bar at \(first.bar) at the first launch", expected: "Default Layout's frame \(first.layoutBar)")
+            expect.isTrue(same(kept, first.layoutBar), found: "the bar's files after the first launch: \(kept)", expected: "the layout's frame \(first.layoutBar) in all three")
+            expect.isTrue(same(second.bar, second.layoutBar), found: "the bar at \(second.bar) at the second launch", expected: "Default Layout's frame \(second.layoutBar)")
+        }
+
+        // Value: protects=issue 14: ステータスバー → 位置と幅 → リセット puts the bar in Default Layout for the next launches
+        //   too: the HUD started again on the same state folder starts there, and layout.json has `top` for dw;
+        //   fails_when=the reset leaves hud-position alone (windowDidMove writes it after the files were removed, for a bar
+        //   whose size the reset keeps), so the next launch gives 1240 by 60 at the layout's corner, over the menu bar, and
+        //   dw stage loses its top;
+        //   why_new=W39 reads the reset in the check's own HUD, which is never started again;
+        //   seam=a first launch of this program that performs bar.reset as the card's リセット button does
+        //   (`first-launch-then`), then a second launch on the same folder (FirstLaunch.swift);
+        //   no_claim=the press on the card's button itself (W34 chooses in the same card); a launch by dw
+        report.test("W49", "after 位置と幅 → リセット the HUD started again starts in Default Layout, and layout.json has top") { expect in
+            // Arrange: the layout applied once, and the bar of the layout's size dragged 100 pt down: the reset then keeps
+            // its size, and AppKit tells the HUD of the move (windowDidMove)
+            let layout = layoutFrame
+            let folder = firstLaunchFolder("reset-then-launch", appliedBefore: true,
+                                           frames: ["hud-position": "\(layout.minX),\(layout.minY - 100)", "hud-width": "\(layout.width)", "hud-height": "\(layout.height)"])
+            // Act: 位置と幅 → リセット, the HUD ended, and started again
+            let reset = firstLaunch(in: folder, then: "bar.reset")
+            let kept = savedBarFrame(in: folder)
+            let again = firstLaunch(in: folder)
+            let file = (try? JSONSerialization.jsonObject(with: FileManager.default.contents(atPath: "\(folder)/layout.json") ?? Data())) as? [String: Any]
+            // Assert
+            guard let reset, let again else { return expect.isTrue(false, found: "a launch wrote no report (see \(folder))", expected: "both reports") }
+            expect.isTrue(same(reset.bar, reset.layoutBar), found: "the bar at \(reset.bar) after the reset", expected: "Default Layout's frame \(reset.layoutBar)")
+            expect.isTrue(same(again.bar, again.layoutBar), found: "the bar at \(again.bar) at the next launch", expected: "Default Layout's frame \(again.layoutBar)")
+            expect.isTrue(same(kept, reset.layoutBar), found: "the bar's files after the reset: \(kept)", expected: "the layout's frame \(reset.layoutBar) in all three")
+            expect.equal(file?["pid"] as? Int, again.pid, "layout.json's pid (the second launch's)")
+            expect.equal(file?["top"] as? Int, Int((again.screen.maxY - again.layoutBar.minY).rounded(.up)), "layout.json's top")
         }
     }
 

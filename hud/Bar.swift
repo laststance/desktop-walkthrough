@@ -393,6 +393,23 @@ extension HUD {
         panel.setFrame(LayoutRule.launchFrame(screen: screen.frame, layout: defaultBarFrame(on: screen), place: place,
                                               width: number(widthPath), height: number(heightPath)), display: true)
         layoutBarForHeight()
+        // A bar the HUD placed by itself (no saved place: a new state folder, or the reset) is kept as a chosen
+        // layout is, in all three files: a place alone is then only ever an earlier version's, which launchFrame
+        // keeps as that version placed it. A move that keeps the bar's size writes hud-position alone (windowDidMove)
+        if place == nil { saveBarFrame() }
+    }
+
+    /// Keep the bar's frame in its three files: `hud-position`, `hud-width` and `hud-height`.
+    ///
+    /// Why it exists: a place saved without a width and a height is read at launch as an earlier
+    /// version's ({@link LayoutRule.launchFrame}), so a frame this version chose by itself is kept
+    /// whole. Called by {@link HUD.placeStatusBar} for a bar with no saved place, and once a chosen
+    /// layout has moved the bar ({@link HUD.applyLayout}).
+    func saveBarFrame() {
+        let frame = panel.frame
+        try? "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
+        try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
+        try? "\(frame.height)".write(toFile: heightPath, atomically: true, encoding: .utf8)
     }
 
     /// Change the bar's height from its top or bottom edge (the opposite edge stays put) and remember it.
@@ -419,7 +436,7 @@ extension HUD {
     }
 
     /// Settings → ステータスバー → 位置と幅 → リセット: back to Default Layout, under the menu bar of the
-    /// screen the bar is on, and no saved frame.
+    /// screen the bar is on, kept in the bar's three files as a chosen layout is.
     func resetBarFrame() {
         try? FileManager.default.removeItem(atPath: positionPath)
         try? FileManager.default.removeItem(atPath: widthPath)

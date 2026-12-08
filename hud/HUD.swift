@@ -391,7 +391,7 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     override init() {
         super.init()
-        // Before anything is placed (placing the bar rewrites hud-position): the first launch of a HUD with
+        // Before anything is placed (placing the bar may write its files): the first launch of a HUD with
         // layouts keeps the frames an earlier version saved, as that version left them
         let framesKept = settings.value("layout.applied") < 0.5 && keepFramesBeforeLayout()
         buildStatusBar()
@@ -821,11 +821,8 @@ extension HUD {
         }
         moveSurfaces(moves, animated: animated) { [weak self] in
             guard let self else { return }
-            // Kept like a drag: the next launch reads these
-            let frame = self.panel.frame
-            try? "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
-            try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
-            try? "\(frame.height)".write(toFile: heightPath, atomically: true, encoding: .utf8)
+            // Kept like a drag and a resize together: the next launch reads these
+            self.saveBarFrame()
             if explainMoves { self.explainer.saveFrame() }
             if mirrorMoves { self.saveMirrorFrame() }
             self.layoutBarForHeight()
