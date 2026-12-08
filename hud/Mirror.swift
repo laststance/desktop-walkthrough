@@ -14,6 +14,11 @@ private var activationObserver: NSObjectProtocol?
 /// Start remembering which app the person was using, so the message box can hand focus back.
 /// Called once at launch.
 func startActivationObserver() {
+    // Seed with the currently frontmost external app so Stop works even before the user switches apps
+    if let front = NSWorkspace.shared.frontmostApplication,
+       front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+        lastOtherApp = front
+    }
     activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
         forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
     ) { note in
@@ -24,6 +29,18 @@ func startActivationObserver() {
     }
 }
 
+/// The most recently active non-HUD app while it is still running, or nil if none is available.
+///
+/// Why it exists: Stop focus and direct clicks in both Mirror inputs must refresh from the latest
+/// live external app without duplicating termination checks. Called by {@link MessageField.becomeFirstResponder},
+/// {@link HUD.buildMirror} (`mirrorPage.onFocus`), and {@link HUD.focusMirrorInput}.
+///
+/// @returns `lastOtherApp` when present and not terminated, otherwise `nil`.
+private func currentOtherApp() -> NSRunningApplication? {
+    guard let app = lastOtherApp, !app.isTerminated else { return nil }
+    return app
+}
+
 /// Message box that makes the HUD the frontmost app while focused, so dictation tools (Aqua Voice etc.)
 /// that insert into the frontmost app's focused element reach it; the previous app gets focus back afterwards.
 final class MessageField: NSTextField {
@@ -32,7 +49,8 @@ final class MessageField: NSTextField {
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted, previousApp == nil, let last = lastOtherApp, !last.isTerminated { previousApp = last }
+        // Refresh from lastOtherApp so returning to the box after switching apps never restores a stale app
+        if accepted { previousApp = currentOtherApp() }
         return accepted
     }
 
@@ -241,9 +259,11 @@ extension HUD {
         }
         mirrorPage.onRelease = { [weak self] in self?.returnMirrorFocus() }
         mirrorPage.onFocus = { [weak self] focused in
-            guard let self, focused, self.mirrorPreviousApp == nil, let last = lastOtherApp, !last.isTerminated else { return }
-            self.mirrorPreviousApp = last
+            // Refresh from lastOtherApp on every focus gain so switching apps without Esc/Enter never restores a stale app
+            guard let self, focused else { return }
+            self.mirrorPreviousApp = currentOtherApp()
         }
+        mirrorPage.canFocusPendingInput = { [weak self] in self?.canFocusMirror() ?? false }
 
         mirrorGrip.toolTip = "ドラッグでミラーを移動"
         // Invisible 6pt borders on every side and 14pt corners: drag any of them to resize
@@ -358,19 +378,77 @@ extension HUD {
         mirrorRoot.layer?.borderWidth = surfaceBorderWidth
     }
 
+    /// True when the terminal window hosting the agent's chat is the frontmost normal window.
+    ///
+    /// Called by {@link HUD.updateMirrorVisibility}, {@link HUD.isMirrorConcealed}, and {@link HUD.toggleStop}.
+    func isClaudeInFront() -> Bool {
+        guard claudeWindowID != 0,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let normal = list.first { ($0[kCGWindowLayer as String] as? Int) == 0 }
+        return (normal?[kCGWindowNumber as String] as? Int).map { CGWindowID($0) == claudeWindowID } ?? false
+    }
+
+    /// True when the Mirror is concealed (HUD hidden, suspended for a click, or chat window in front).
+    func isMirrorConcealed() -> Bool {
+        MirrorFocusRule.isConcealed(
+            hudHidden: hudHidden,
+            mirrorSuspended: exists(mirrorSuspendPath),
+            claudeInFront: isClaudeInFront()
+        )
+    }
+
+    /// True when the Mirror is switched on and not concealed, so it may take keyboard focus.
+    func canFocusMirror() -> Bool {
+        MirrorFocusRule.canFocus(
+            mirrorVisible: settings.isOn("mirror.visible"),
+            hudHidden: hudHidden,
+            mirrorSuspended: exists(mirrorSuspendPath),
+            claudeInFront: isClaudeInFront()
+        )
+    }
+
+    /// Bring the Mirror forward on the active Space, activate the HUD, and focus the active Input box
+    /// (the Mirror page's textarea when available, otherwise the fallback AppKit message field).
+    ///
+    /// Why it exists: pressing Stop means the user wants to redirect the agent right away via keyboard
+    /// or dictation without clicking into the Mirror first. Called by {@link HUD.toggleStop}.
+    func focusMirrorInput() {
+        guard canFocusMirror() else {
+            mirrorPage.cancelPendingFocus()
+            return
+        }
+        // Select web page vs fallback feed first so only the active input records the previous app
+        let paged = updateMirrorPage()
+        // Refresh only the active input's previous app before activating the HUD so Esc/Enter returns
+        // to the app the user was just in, never a stale app from an earlier Stop or mode switch
+        let previousApp = currentOtherApp()
+        if paged {
+            mirrorPreviousApp = previousApp
+        } else {
+            input.previousApp = previousApp
+        }
+        activateMirror()
+        if paged {
+            mirrorPage.focusInput()
+        } else {
+            mirror.makeFirstResponder(input)
+        }
+    }
+
     /// Show the mirror unless it is switched off; conceal it while it is suspended for a click or the
     /// real chat window is in front (it comes back on the desktop it was on, not on the one the user
     /// went to next).
     func updateMirrorVisibility() {
         let off = !settings.isOn("mirror.visible")
-        var claudeInFront = false
-        if claudeWindowID != 0,
-           let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            let normal = list.first { ($0[kCGWindowLayer as String] as? Int) == 0 }
-            claudeInFront = (normal?[kCGWindowNumber as String] as? Int).map { CGWindowID($0) == claudeWindowID } ?? false
-        }
+        let claudeInFront = isClaudeInFront()
+        let suspended = exists(mirrorSuspendPath)
         // Concealed before it is ordered in: a mirror that opens while the HUD is hidden never shows
-        mirror.setConcealed(claudeInFront || exists(mirrorSuspendPath))
+        mirror.setConcealed(claudeInFront || suspended)
+        if off || MirrorFocusRule.isConcealed(hudHidden: hudHidden, mirrorSuspended: suspended, claudeInFront: claudeInFront) {
+            mirrorPage.cancelPendingFocus()
+        }
         if off {
             if mirror.isVisible { mirror.orderOut(nil) }
         } else if !mirror.isVisible {
@@ -383,7 +461,7 @@ extension HUD {
     ///
     /// Why it exists: the page needs a Bridge that writes the Transcript, and a session keeps the
     /// Bridge it loaded until its plugins are reloaded; until then the older feed keeps the Mirror
-    /// useful. Called by {@link HUD.reloadFeed} on its timer.
+    /// useful. Called by {@link HUD.reloadFeed} on its timer and {@link HUD.focusMirrorInput}.
     ///
     /// @returns True while the page is what the Mirror shows.
     func updateMirrorPage() -> Bool {
@@ -391,6 +469,8 @@ extension HUD {
         if mirrorPage.webView.isHidden == paged {
             mirrorPage.webView.isHidden = !paged
             for view in [scroll, input, sendButton] as [NSView] { view.isHidden = paged }
+            // Clear the now-hidden input's remembered app so switching modes never leaves stale focus state behind
+            if paged { input.previousApp = nil } else { mirrorPreviousApp = nil }
         }
         if paged { mirrorPage.refresh(zoom: zoom) }
         return paged

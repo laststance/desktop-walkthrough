@@ -270,6 +270,16 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         NSAccessibility.post(element: self.panel, notification: .announcementRequested,
                              userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
+    /// Bring the Mirror forward on the active Space, activate the HUD app, and make the Mirror key.
+    ///
+    /// Why it is a property: the acting check replaces it so a scratch HUD never steals focus from the
+    /// user's frontmost app during Stop tests, while still recording activation requests.
+    lazy var activateMirror: () -> Void = { [unowned self] in
+        // Move to the active desktop if open on another Space, then activate the HUD and make Mirror key
+        self.mirror.orderFrontOnActiveSpace()
+        NSApp.activate(ignoringOtherApps: true)
+        self.mirror.makeKeyAndOrderFront(nil)
+    }
     /// When the walkthrough was last seen acting, since the last wait or stop: the state holds for a
     /// moment after that, and other work after the hold is preparing (see {@link ActivityRule.step}).
     var lastPerformingAt: Date?
@@ -611,10 +621,12 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     // MARK: stop and lifecycle
 
-    /// Stop: the mod aborts the running turn; the flag file also stops the agent's shell helpers.
-    /// Pressed again, it only clears the red state (sending a message clears it too).
+    /// Stop: the mod aborts the running turn; the flag file also stops the agent's shell helpers,
+    /// opens the Mirror if closed, and focuses its Input box unless concealed.
+    /// Pressed again, it only clears the red state without force-focusing the Mirror (sending a message clears it too).
     @objc func toggleStop() {
-        if isStopOn() {
+        let wasStopped = isStopOn()
+        if wasStopped {
             appendLine(controlPath, ["cmd": "resume"])
             setStop(false)
         } else {
@@ -625,10 +637,24 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
             appendLine(controlPath, ["cmd": "stop"])
             setStop(true)
             notePending("停止", route: .stop, at: sentAt)
-            // The next thing the person does is tell the agent what to do instead
+        }
+        // The next thing the person does after Stop is tell the agent what to do instead
+        let plan = MirrorFocusRule.stopPlan(
+            wasStopped: wasStopped,
+            hudHidden: hudHidden,
+            mirrorSuspended: exists(mirrorSuspendPath),
+            claudeInFront: isClaudeInFront()
+        )
+        if plan.openMirror {
             settings.set("mirror.visible", 1)
         }
+        if plan.cancelPendingFocus {
+            mirrorPage.cancelPendingFocus()
+        }
         refresh()
+        if plan.focusInput {
+            focusMirrorInput()
+        }
     }
 
     func windowDidMove(_ notification: Notification) {

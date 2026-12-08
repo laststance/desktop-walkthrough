@@ -109,10 +109,15 @@ Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
     report.record("S4", "the scratch HUD draws its bar, holds no system-wide shortcut, and runs on the system's clock", s4)
     guard drawn else { endRun() }
 
-    // From here on the check holds the HUD's clock and its voice: a scratch HUD says nothing to VoiceOver
+    // From here on the check holds the HUD's clock, voice, and Mirror activation: a scratch HUD says nothing to
+    // VoiceOver and never steals OS focus from the user's frontmost app during Stop checks
     let check = ActingCheck(hud: hud, report: report, scratch: scratchFolder, wantsCaptures: !flags.contains("--no-screen"))
     hud.actingClock = { check.clock.now }
     hud.speak = { check.spoken.append($0) }
+    hud.activateMirror = {
+        check.mirrorActivations += 1
+        hud.mirror.orderFrontOnActiveSpace()
+    }
     // The fade's next step starts from the check's clock
     spin(0.1)
     endRun(notChecked: check.run())
