@@ -314,6 +314,151 @@ func holds(_ descriptor: Int32, size: Int, digest expected: SHA256.Digest) -> Bo
     return contentDigest(descriptor) == expected
 }
 
+/// Lowercase 64-character hex string for a SHA-256 digest, matching Perl's `Digest::SHA::hexdigest`.
+func digestHexString(_ digest: SHA256.Digest) -> String {
+    digest.map { String(format: "%02x", $0) }.joined()
+}
+
+/// Whether `length` bytes starting at `offset` in `descriptor` have SHA-256 `expected`. Used by
+/// `publishWithoutRenames` before subsequent chunks on large exports so a same-size in-place edit
+/// within FAT's coarse timestamp granularity stops the next chunk from appending to the editor's file.
+func holdsRange(_ descriptor: Int32, offset start: off_t, length: Int, digest expected: SHA256.Digest) -> Bool {
+    var hasher = SHA256()
+    var buffer = [UInt8](repeating: 0, count: min(publishChunkBytes, max(length, 1)))
+    var remaining = length
+    var cursor = start
+    while remaining > 0 {
+        let want = min(buffer.count, remaining)
+        let count = buffer.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, want, cursor) }
+        if count <= 0 { return false }
+        hasher.update(data: buffer[0..<count])
+        cursor += off_t(count)
+        remaining -= count
+    }
+    return hasher.finalize() == expected
+}
+
+/// Device, inode, size, and nanosecond modification timestamp of a target file at export start.
+struct TargetIdentity {
+    let dev: dev_t
+    let ino: ino_t
+    let size: off_t
+    let mtimeSec: Int
+    let mtimeNsec: Int
+
+    init(_ info: stat) {
+        dev = info.st_dev
+        ino = info.st_ino
+        size = info.st_size
+        mtimeSec = info.st_mtimespec.tv_sec
+        mtimeNsec = info.st_mtimespec.tv_nsec
+    }
+
+    init(dev: dev_t, ino: ino_t, size: off_t, mtimeSec: Int, mtimeNsec: Int) {
+        self.dev = dev
+        self.ino = ino
+        self.size = size
+        self.mtimeSec = mtimeSec
+        self.mtimeNsec = mtimeNsec
+    }
+
+    func matches(_ info: stat) -> Bool {
+        info.st_dev == dev && info.st_ino == ino && info.st_size == size
+            && info.st_mtimespec.tv_sec == mtimeSec && info.st_mtimespec.tv_nsec == mtimeNsec
+    }
+}
+
+/// State of the target path when the export began (either supplied by `dw` in `input.json` before
+/// page build, or captured by `Renderer.start()` before WebKit renders). Comparing the displaced
+/// Handout against this baseline ensures edits saved while the export ran are preserved beside the
+/// new Handout instead of being mistaken for the pre-export file and deleted.
+struct TargetSnapshot {
+    let hadTarget: Bool
+    let identity: TargetIdentity?
+    /// Lowercase hex SHA-256 of the target's content when first seen; nil when absent, not a
+    /// Handout, larger than `digestLimit`, or modified while being read.
+    let digestHex: String?
+
+    /// Parse the optional `targetSnapshot` object written by `dw` in `input.json`.
+    static func fromJSON(_ raw: Any?) -> TargetSnapshot? {
+        guard let dict = raw as? [String: Any], let existed = dict["existed"] as? Bool else { return nil }
+        guard existed else { return TargetSnapshot(hadTarget: false, identity: nil, digestHex: nil) }
+        func parseInt64(_ key: String) -> Int64? {
+            if let text = dict[key] as? String { return Int64(text) }
+            if let num = dict[key] as? NSNumber { return num.int64Value }
+            return nil
+        }
+        func parseUInt64(_ key: String) -> UInt64? {
+            if let text = dict[key] as? String { return UInt64(text) }
+            if let num = dict[key] as? NSNumber { return num.uint64Value }
+            return nil
+        }
+        var identity: TargetIdentity?
+        if let devRaw = parseInt64("dev"), let dev = Int32(exactly: devRaw),
+           let ino = parseUInt64("ino"), let size = parseInt64("size"),
+           let mtimeSecRaw = parseInt64("mtimeSec"), let mtimeSec = Int(exactly: mtimeSecRaw),
+           let mtimeNsecRaw = parseInt64("mtimeNsec"), let mtimeNsec = Int(exactly: mtimeNsecRaw) {
+            identity = TargetIdentity(dev: dev, ino: ino, size: size, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec)
+        }
+        var digestHex: String?
+        if let rawDigest = dict["digest"] as? String {
+            let lowered = rawDigest.lowercased()
+            if lowered.count == 64, lowered.allSatisfy({ $0.isHexDigit }) { digestHex = lowered }
+        }
+        return TargetSnapshot(hadTarget: true, identity: identity, digestHex: digestHex)
+    }
+
+    /// Capture a baseline snapshot directly from disk when `dw` did not supply one.
+    static func capture(atPath target: String, digestLimit: Int, keepGoing: () -> Bool) -> TargetSnapshot {
+        var present = stat()
+        guard lstat(target, &present) == 0 else {
+            // Only ENOENT means the path was absent; any other error fails closed so an existing
+            // file is never silently unlinked later.
+            return errno == ENOENT
+                ? TargetSnapshot(hadTarget: false, identity: nil, digestHex: nil)
+                : TargetSnapshot(hadTarget: true, identity: nil, digestHex: nil)
+        }
+        let identity = TargetIdentity(present)
+        guard (present.st_mode & S_IFMT) == S_IFREG, isHandout(atPath: target),
+              present.st_size <= off_t(digestLimit) else {
+            return TargetSnapshot(hadTarget: true, identity: identity, digestHex: nil)
+        }
+        let digest = stableDigest(atPath: target, expected: present, keepGoing: keepGoing)
+        return TargetSnapshot(hadTarget: true, identity: identity, digestHex: digest.map(digestHexString))
+    }
+}
+
+/// Whether the volume containing a folder advertises `RENAME_EXCL` and `RENAME_SWAP` support.
+/// Nil means the filesystem did not report that capability (caller tries `renamex_np` and falls back).
+struct RenameCapabilities {
+    let exclusive: Bool?
+    let swap: Bool?
+}
+
+/// Query macOS volume rename capabilities before staging so volumes without atomic renames (FAT,
+/// exFAT) go straight to `publishWithoutRenames` instead of writing a full staged copy first (which
+/// would waste IO and require free space for two copies).
+func volumeRenameCapabilities(in folder: String) -> RenameCapabilities {
+    struct VolCapBuf {
+        var length: UInt32 = 0
+        var capabilities: vol_capabilities_attr_t = vol_capabilities_attr_t()
+    }
+    var alist = attrlist()
+    alist.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+    alist.volattr = attrgroup_t(UInt32(ATTR_VOL_INFO) | UInt32(ATTR_VOL_CAPABILITIES))
+    var buf = VolCapBuf()
+    guard getattrlist(folder, &alist, &buf, MemoryLayout<VolCapBuf>.size, 0) == 0 else {
+        return RenameCapabilities(exclusive: nil, swap: nil)
+    }
+    let valid = buf.capabilities.valid.1
+    let caps = buf.capabilities.capabilities.1
+    let exclusive: Bool? = (valid & UInt32(VOL_CAP_INT_RENAME_EXCL)) != 0
+        ? (caps & UInt32(VOL_CAP_INT_RENAME_EXCL)) != 0 : nil
+    let swap: Bool? = (valid & UInt32(VOL_CAP_INT_RENAME_SWAP)) != 0
+        ? (caps & UInt32(VOL_CAP_INT_RENAME_SWAP)) != 0 : nil
+    return RenameCapabilities(exclusive: exclusive, swap: swap)
+}
+
 /// What a message says before it names a file at the target for removal, where the Handout is written
 /// at the target itself (a volume without exclusive renames): another program may have saved its own
 /// file there since, and the run cannot tell once it has stopped.
@@ -374,13 +519,16 @@ func isAtPath(_ path: String, _ written: stat) -> Bool {
     return lstat(path, &now) == 0 && sameFile(now, written)
 }
 
-/// Whether the file at `path` is still the one written (same device and inode) holding exactly `data`.
-/// Only then may cleanup remove it: anything else is a save another program made into it, and stays.
-func isUntouched(_ path: String, written: stat, data: Data) -> Bool {
-    var now = stat()
-    guard lstat(path, &now) == 0, now.st_dev == written.st_dev, now.st_ino == written.st_ino,
-          now.st_size == off_t(data.count) else { return false }
-    return FileManager.default.contents(atPath: path) == data
+/// Whether the file at `path` is still the one open at `descriptor` (`written`), holding exactly
+/// `size` bytes matching `digest` with unchanged stamps before and after reading. Checked by
+/// descriptor so cleanup never duplicates `data` in memory or reads a file swapped in by path.
+func isUntouched(_ path: String, descriptor: Int32, written: stat, size: Int, digest: SHA256.Digest) -> Bool {
+    var before = stat()
+    guard fstat(descriptor, &before) == 0, sameFile(before, written), isAtPath(path, written),
+          holds(descriptor, size: size, digest: digest) else { return false }
+    var after = stat()
+    return fstat(descriptor, &after) == 0 && sameContentStamp(after, before)
+        && sameChangeTime(after, before) && isAtPath(path, written)
 }
 
 /// Publish the Handout at `target` without ever destroying a file that is not a Handout (eng D7).
@@ -407,38 +555,54 @@ func isUntouched(_ path: String, written: stat, data: Data) -> Bool {
 /// there meanwhile, or a save it made into the new file, stays and is never reported as the Handout
 /// (the file must still hold the bytes that were checked). On a volume without exclusive
 /// renames (exFAT, some network shares) only a new file can be published, created exclusively.
-func publish(_ data: Data, to target: String, staging: Staging, writePauseMs: Int = 0,
-             digestLimit: Int = digestLimitBytes, keepGoing: () -> Bool = { true },
+func publish(_ data: Data, to target: String, staging: Staging, initialSnapshot: TargetSnapshot? = nil,
+             writePauseMs: Int = 0, digestLimit: Int = digestLimitBytes, keepGoing: () -> Bool = { true },
              mayContinue: (Int) -> Bool, mayPublish: () -> Bool, commitEnded: () -> Void,
              writingInPlace: (String) -> Void) -> Publication {
-    var isDirectory: ObjCBool = false
-    if FileManager.default.fileExists(atPath: target, isDirectory: &isDirectory), isDirectory.boolValue {
-        return .isFolder
+    // Use lstat rather than FileManager.fileExists so a symlink to a folder reports .notAHandout.
+    var current = stat()
+    let existsNow = lstat(target, &current) == 0
+    if existsNow {
+        if (current.st_mode & S_IFMT) == S_IFDIR { return .isFolder }
+        if !isHandout(atPath: target) { return .notAHandout }
     }
-    var present = stat()
-    let hadTarget = lstat(target, &present) == 0
-    if hadTarget, !isHandout(atPath: target) { return .notAHandout }
-    // What the earlier Handout held when first looked at, read while it stays that file with those
-    // stamps (else unknown): the file swapped out is removed only when it holds exactly this
-    let firstDigest = hadTarget && present.st_size <= off_t(digestLimit)
-        ? stableDigest(atPath: target, expected: present, keepGoing: keepGoing) : nil
     let folder = (target as NSString).deletingLastPathComponent
+    // Check volume capabilities before creating a staging copy: FAT/exFAT volumes lack RENAME_EXCL,
+    // so writing a staged copy first would waste IO and require space for two full copies.
+    let capabilities = volumeRenameCapabilities(in: folder)
+    if capabilities.exclusive == false {
+        return publishWithoutRenames(data, to: target, writePauseMs: writePauseMs, writingInPlace: writingInPlace,
+                                     mayContinue: mayContinue, mayPublish: mayPublish)
+    }
+    if existsNow, capabilities.swap == false {
+        return .failed("the volume of \(target) cannot replace a file safely (it has no atomic rename): remove the earlier Handout first, or choose an --out on another volume")
+    }
+    // Baseline snapshot of target from export start (or captured now when called directly without
+    // one): the file swapped out is unlinked only when it still matches this pre-export state.
+    let snapshot = initialSnapshot ?? TargetSnapshot.capture(atPath: target, digestLimit: digestLimit, keepGoing: keepGoing)
     let staged = staging.staged
     if let reason = makeOwnedFolder(staging.folder) {
         return .failed("could not prepare the Handout in \(folder): \(reason)")
     }
     // Its folder hands down no ACL, and 0600 stays until the final permissions are known
-    let descriptor = open(staged, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    guard descriptor >= 0 else {
+    var openDescriptor = open(staged, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard openDescriptor >= 0 else {
         let reason = errnoText()
         rmdir(staging.folder)
         return .failed("could not write in \(folder): \(reason)")
     }
+    func closeStaged() {
+        if openDescriptor >= 0 {
+            close(openDescriptor)
+            openDescriptor = -1
+        }
+    }
     // The descriptor stays open across the renames: permissions are set on this file, wherever it is
-    defer { close(descriptor) }
+    defer { closeStaged() }
     var written = stat()
-    guard fstat(descriptor, &written) == 0 else {
+    guard fstat(openDescriptor, &written) == 0 else {
         let reason = errnoText()
+        closeStaged()
         unlink(staged)
         rmdir(staging.folder)
         return .failed("could not write in \(folder): \(reason)")
@@ -449,7 +613,7 @@ func publish(_ data: Data, to target: String, staging: Staging, writePauseMs: In
         rmdir(staging.folder)
     }
     // A chunk at a time: between two, a stop (the run's time, dw gone) ends the write and removes it
-    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+    let handle = FileHandle(fileDescriptor: openDescriptor, closeOnDealloc: false)
     var offset = 0
     while offset < data.count {
         guard mayContinue(offset) else {
@@ -472,7 +636,7 @@ func publish(_ data: Data, to target: String, staging: Staging, writePauseMs: In
         discard()
         return .cancelled
     }
-    guard fstat(descriptor, &written) == 0 else {
+    guard fstat(openDescriptor, &written) == 0 else {
         let reason = errnoText()
         discard()
         return .failed("could not write in \(folder): \(reason)")
@@ -493,7 +657,7 @@ func publish(_ data: Data, to target: String, staging: Staging, writePauseMs: In
     /// `kept` is where the file that was there before still lies, when it does.
     func takenOver(earlierKeptAt kept: String? = nil) -> Publication? {
         let earlier = kept.map { ", and the Handout that was there before is kept at \($0)" } ?? ""
-        let whole = holds(descriptor, size: data.count, digest: writtenDigest)
+        let whole = holds(openDescriptor, size: data.count, digest: writtenDigest)
         guard isAtPath(target, written) else {
             return .failed("another program replaced or removed \(target) right after the Handout was put there: what is there now stays (it is not the Handout of this export)\(earlier)")
         }
@@ -507,175 +671,219 @@ func publish(_ data: Data, to target: String, staging: Staging, writePauseMs: In
     func pauseAfterRename() {
         if writePauseMs > 0 { Thread.sleep(forTimeInterval: Double(writePauseMs) / 1000) }
     }
-    guard isAtPath(staged, written) else { return replacedMeanwhile() }
-    // dw may have ended, or the run's time may be up, while the file was written or looked at (a slow
-    // volume): asked last, right before the rename
-    guard mayPublish() else {
-        discard()
-        return .cancelled
-    }
-    // Nothing there yet: create it, failing if something appeared in the meantime
-    if renamex_np(staged, target, UInt32(RENAME_EXCL)) == 0 {
-        rmdir(staging.folder)
-        pauseAfterRename()
-        // What any new file there gets: the ACL its folder hands down, then the usual permissions. An
-        // ACL that cannot be read or given may have denied someone: the file then stays its owner's alone
-        var aclProblem: String?
-        switch aclForNewFile(in: folder) {
-        case .none:
-            break
-        case .entries(let acl):
-            if acl_set_fd(descriptor, acl) != 0 {
-                aclProblem = "the ACL \(folder) gives its files could not be given to the Handout (\(errnoText()))"
-            }
-            acl_free(UnsafeMutableRawPointer(acl))
-        case .unreadable(let reason):
-            aclProblem = "the ACL of \(folder) could not be read (\(reason))"
+    // Bounded retry handles a target that disappears between RENAME_EXCL (EEXIST) and RENAME_SWAP (ENOENT).
+    let maxRenameAttempts = 3
+    for attempt in 0..<maxRenameAttempts {
+        guard isAtPath(staged, written) else { return replacedMeanwhile() }
+        // dw may have ended, or the run's time may be up, while the file was written or looked at (a slow
+        // volume): asked last, right before the rename
+        guard mayPublish() else {
+            discard()
+            return .cancelled
         }
-        // Restrictive (0600) without it: never wider than intended. Published only while the target
-        // still names this file: asked last, after the looks above
-        guard let aclProblem else {
-            fchmod(descriptor, newFileMode())
-            return takenOver() ?? .published(warnings: [])
-        }
-        return takenOver() ?? .published(warnings: ["\(aclProblem): only you can read it"])
-    }
-    let exclusiveError = errno
-    if exclusiveError == ENOTSUP || exclusiveError == ENOSYS {
-        discard()
-        return publishWithoutRenames(data, to: target, writePauseMs: writePauseMs, writingInPlace: writingInPlace,
-                                     mayContinue: mayContinue, mayPublish: mayPublish)
-    }
-    guard exclusiveError == EEXIST else {
-        discard()
-        return .failed("could not create \(target): \(String(cString: strerror(exclusiveError)))")
-    }
-    // That rename did not happen: its grace ends here, and the swap below asks for one of its own
-    commitEnded()
-    // A Handout is there. Looked at once more right before the swap: a save into the earlier Handout
-    // while this one was written changed its change time, which nothing else here touches until the
-    // swap renames it
-    var beforeSwap = stat()
-    let lookedAgain = lstat(target, &beforeSwap) == 0
-    guard isAtPath(staged, written) else { return replacedMeanwhile() }
-    // dw may have ended, or the run's time may be up, while those looks waited on the volume: asked
-    // last, right before the swap
-    guard mayPublish() else {
-        discard()
-        return .cancelled
-    }
-    // Swap, then look at what was swapped out: it lands in the run's own folder
-    guard renamex_np(staged, target, UInt32(RENAME_SWAP)) == 0 else {
-        let reason = errnoText()
-        discard()
-        return .failed("could not replace \(target): \(reason)")
-    }
-    pauseAfterRename()
-    let theirs = open(staged, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-    var replaced = stat()
-    if theirs >= 0, fstat(theirs, &replaced) == 0, startsAsHandout(theirs) {
-        defer { close(theirs) }
-        if carryPermissions(from: theirs, to: descriptor) {
-            // The earlier Handout's Finder tags go with its permissions. One that cannot be carried
-            // stops nothing: the Handout is published and the export says its tags are missing
-            let tagWarnings = carryFinderTags(from: theirs, to: descriptor).map {
-                ["the Finder tags of the earlier Handout could not be carried over (\($0)): tag \(target) again"]
-            } ?? []
-            // A save another program made into the earlier Handout meanwhile stays where it is: the file
-            // swapped out must be the one looked at before anything was written (`present`), unchanged
-            // since, and unchanged while its permissions were read
-            // A Handout that appeared there while this one was written (another export) stays too
-            // Each result below is asked last whether the target still names this run's file
-            // (`takenOver`): another program may have saved over it during these looks
-            guard hadTarget else {
-                return takenOver(earlierKeptAt: staged)
-                    ?? .published(warnings: ["a Handout appeared at \(target) while this one was written: it is kept at \(staged)"] + tagWarnings)
-            }
-            var now = stat()
-            // The same file with the same size and modification time from the first look to the look
-            // before the swap and to the file swapped out (the swap changes the change time)
-            let stampsKept = lookedAgain && sameFile(present, beforeSwap) && sameContentStamp(present, beforeSwap)
-                && sameFile(beforeSwap, replaced) && sameContentStamp(beforeSwap, replaced)
-            // The content decides: the file swapped out must hold what the first look read (a save that
-            // kept size and modification time changes it, a metadata change does not), and nothing may
-            // change it after that read (its change time would move: no rename follows the swap)
-            guard firstDigest != nil else {
-                return takenOver(earlierKeptAt: staged)
-                    ?? .published(warnings: ["the earlier Handout could not be checked for a save made while it was replaced: it is kept at \(staged)"] + tagWarnings)
-            }
-            let displacedDigest = stampsKept ? contentDigest(theirs) : nil
-            let unchanged = displacedDigest != nil && displacedDigest == firstDigest
-                && fstat(theirs, &now) == 0 && sameContentStamp(now, replaced) && sameChangeTime(now, replaced)
-            // Removed only while its name still holds it: a save swapped in there since (a program that
-            // followed the file into the folder) stays too
-            if !unchanged || !isAtPath(staged, replaced) {
-                return takenOver(earlierKeptAt: staged)
-                    ?? .published(warnings: ["the earlier Handout was saved while it was replaced: that save is kept at \(staged)"] + tagWarnings)
-            }
-            // Asked before the earlier Handout goes: when another program put its file at the target
-            // while the looks above read the earlier one, both stay
-            // The new Handout's stamps from before that check reads it: a save made into it after the
-            // read moves them (nothing of this run's touches the file from here)
-            var checked = stat()
-            let stamped = fstat(descriptor, &checked) == 0
-            if let conflict = takenOver(earlierKeptAt: staged) { return conflict }
+        // Nothing there yet: create it, failing if something appeared in the meantime
+        if renamex_np(staged, target, UInt32(RENAME_EXCL)) == 0 {
+            rmdir(staging.folder)
             pauseAfterRename()
-            // Both looked at once more right before it goes: that check read the whole new Handout, and
-            // a save made into the earlier one meanwhile (through a descriptor opened before the swap)
-            // moved its change time. Such a save stays, where it is; and while the target no longer
-            // names this run's file, or that file was saved into since it was read, the earlier Handout
-            // stays too (said by `takenOver`)
-            var newest = stat()
-            guard fstat(theirs, &now) == 0, sameContentStamp(now, replaced), sameChangeTime(now, replaced),
-                  isAtPath(staged, replaced) else {
-                return takenOver(earlierKeptAt: staged)
-                    ?? .published(warnings: ["the earlier Handout was saved while it was replaced: that save is kept at \(staged)"] + tagWarnings)
+            // Verify target before widening permissions so another program's save is never chmodded
+            if let conflict = takenOver() { return conflict }
+            // What any new file there gets: the ACL its folder hands down, then the usual permissions. An
+            // ACL that cannot be read or given may have denied someone: the file then stays its owner's alone
+            var aclProblem: String?
+            switch aclForNewFile(in: folder) {
+            case .none:
+                break
+            case .entries(let acl):
+                if acl_set_fd(openDescriptor, acl) != 0 {
+                    aclProblem = "the ACL \(folder) gives its files could not be given to the Handout (\(errnoText()))"
+                }
+                acl_free(UnsafeMutableRawPointer(acl))
+            case .unreadable(let reason):
+                aclProblem = "the ACL of \(folder) could not be read (\(reason))"
             }
-            // The new Handout was touched since it was read (it may hold the same bytes again, which
-            // `takenOver` then finds): the earlier one stays, and the warning says why
-            guard isAtPath(target, written), stamped, fstat(descriptor, &newest) == 0,
-                  sameContentStamp(newest, checked), sameChangeTime(newest, checked) else {
-                return takenOver(earlierKeptAt: staged)
-                    ?? .published(warnings: ["another program touched \(target) while the earlier Handout was replaced (it still holds the Handout that was checked): the earlier Handout is kept at \(staged)"] + tagWarnings)
+            // Restrictive (0600) without it: never wider than intended. Published only while the target
+            // still names this file: asked last, after the looks above
+            guard let aclProblem else {
+                fchmod(openDescriptor, newFileMode())
+                return takenOver() ?? .published(warnings: [])
             }
-            // The earlier Handout goes, as the export was asked to replace it: a copy kept beside would
-            // keep what a new export may have been made to remove (a page taken out). A write through a
-            // descriptor opened before and landing after the look right above is lost, as with any
-            // file replaced by a rename
+            return takenOver() ?? .published(warnings: ["\(aclProblem): only you can read it"])
+        }
+        let exclusiveError = errno
+        if exclusiveError == ENOTSUP || exclusiveError == ENOSYS {
+            // Close before unlinking so the staged file's disk blocks are freed before writing in place
+            closeStaged()
+            discard()
+            return publishWithoutRenames(data, to: target, writePauseMs: writePauseMs, writingInPlace: writingInPlace,
+                                         mayContinue: mayContinue, mayPublish: mayPublish)
+        }
+        guard exclusiveError == EEXIST else {
+            discard()
+            return .failed("could not create \(target): \(String(cString: strerror(exclusiveError)))")
+        }
+        // That rename did not happen: its grace ends here, and the swap below asks for one of its own
+        commitEnded()
+        // Re-check target right before RENAME_SWAP: refuse a folder, symlink, non-Handout, or another
+        // account's file before swapping so we never transiently displace a file we cannot replace.
+        var beforeSwap = stat()
+        guard lstat(target, &beforeSwap) == 0 else {
+            let lookError = errno
+            if lookError == ENOENT, attempt + 1 < maxRenameAttempts { continue }
+            discard()
+            return .failed("could not look at \(target) before replacing it: \(String(cString: strerror(lookError)))")
+        }
+        if (beforeSwap.st_mode & S_IFMT) == S_IFDIR {
+            discard()
+            return .isFolder
+        }
+        guard isHandout(atPath: target) else {
+            discard()
+            return .notAHandout
+        }
+        guard beforeSwap.st_uid == geteuid() else {
+            discard()
+            return .failed("the permissions of the earlier Handout at \(target) could not be carried over (it may belong to another account, or they kept changing while they were read): it was left as it was")
+        }
+        guard isAtPath(staged, written) else { return replacedMeanwhile() }
+        // dw may have ended, or the run's time may be up, while those looks waited on the volume: asked
+        // last, right before the swap
+        guard mayPublish() else {
+            discard()
+            return .cancelled
+        }
+        // Swap, then look at what was swapped out: it lands in the run's own folder
+        if renamex_np(staged, target, UInt32(RENAME_SWAP)) != 0 {
+            let swapError = errno
+            if swapError == ENOENT, attempt + 1 < maxRenameAttempts {
+                commitEnded()
+                continue
+            }
+            discard()
+            return .failed("could not replace \(target): \(String(cString: strerror(swapError)))")
+        }
+        pauseAfterRename()
+        var theirs = open(staged, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        func closeTheirs() {
+            if theirs >= 0 {
+                close(theirs)
+                theirs = -1
+            }
+        }
+        defer { closeTheirs() }
+        var replaced = stat()
+        if theirs >= 0, fstat(theirs, &replaced) == 0, startsAsHandout(theirs) {
+            // Check before carrying permissions/tags so another program's save or replacement right
+            // after the swap never has its permissions or tags overwritten.
+            if let conflict = takenOver(earlierKeptAt: staged) { return conflict }
+            if carryPermissions(from: theirs, to: openDescriptor) {
+                // The earlier Handout's Finder tags go with its permissions. One that cannot be carried
+                // stops nothing: the Handout is published and the export says its tags are missing
+                let tagWarnings = carryFinderTags(from: theirs, to: openDescriptor).map {
+                    ["the Finder tags of the earlier Handout could not be carried over (\($0)): tag \(target) again"]
+                } ?? []
+                // A save another program made into the earlier Handout meanwhile stays where it is: the file
+                // swapped out must be the one seen when the export began (`snapshot`), unchanged
+                // since, and unchanged while its permissions were read.
+                // A Handout that appeared there while this one was exported stays too.
+                guard snapshot.hadTarget else {
+                    return takenOver(earlierKeptAt: staged)
+                        ?? .published(warnings: ["a Handout appeared at \(target) while this one was written: it is kept at \(staged)"] + tagWarnings)
+                }
+                var now = stat()
+                // The same file with the same size and modification time from export start to the look
+                // before the swap and to the file swapped out (the swap changes the change time)
+                let stampsKept = (snapshot.identity?.matches(beforeSwap) ?? false)
+                    && sameFile(beforeSwap, replaced) && sameContentStamp(beforeSwap, replaced)
+                // The content decides: the file swapped out must hold what the export-start look read (a save
+                // that kept size and modification time changes it, a metadata change does not), and nothing
+                // may change it after that read (its change time would move: no rename follows the swap)
+                guard let firstDigest = snapshot.digestHex else {
+                    return takenOver(earlierKeptAt: staged)
+                        ?? .published(warnings: ["the earlier Handout could not be checked for a save made while it was replaced: it is kept at \(staged)"] + tagWarnings)
+                }
+                let displacedDigest = stampsKept ? contentDigest(theirs).map(digestHexString) : nil
+                let unchanged = displacedDigest != nil && displacedDigest == firstDigest
+                    && fstat(theirs, &now) == 0 && sameContentStamp(now, replaced) && sameChangeTime(now, replaced)
+                // Removed only while its name still holds it: a save swapped in there since (a program that
+                // followed the file into the folder) stays too
+                if !unchanged || !isAtPath(staged, replaced) {
+                    return takenOver(earlierKeptAt: staged)
+                        ?? .published(warnings: ["the earlier Handout was saved while it was replaced: that save is kept at \(staged)"] + tagWarnings)
+                }
+                // Asked before the earlier Handout goes: when another program put its file at the target
+                // while the looks above read the earlier one, both stay
+                // The new Handout's stamps from before that check reads it: a save made into it after the
+                // read moves them (nothing of this run's touches the file from here)
+                var checked = stat()
+                let stamped = fstat(openDescriptor, &checked) == 0
+                if let conflict = takenOver(earlierKeptAt: staged) { return conflict }
+                pauseAfterRename()
+                // Both looked at once more right before it goes: that check read the whole new Handout, and
+                // a save made into the earlier one meanwhile (through a descriptor opened before the swap)
+                // moved its change time. Such a save stays, where it is; and while the target no longer
+                // names this run's file, or that file was saved into since it was read, the earlier Handout
+                // stays too (said by `takenOver`)
+                var newest = stat()
+                guard fstat(theirs, &now) == 0, sameContentStamp(now, replaced), sameChangeTime(now, replaced),
+                      isAtPath(staged, replaced) else {
+                    return takenOver(earlierKeptAt: staged)
+                        ?? .published(warnings: ["the earlier Handout was saved while it was replaced: that save is kept at \(staged)"] + tagWarnings)
+                }
+                // The new Handout was touched since it was read (it may hold the same bytes again, which
+                // `takenOver` then finds): the earlier one stays, and the warning says why
+                guard isAtPath(target, written), stamped, fstat(openDescriptor, &newest) == 0,
+                      sameContentStamp(newest, checked), sameChangeTime(newest, checked) else {
+                    return takenOver(earlierKeptAt: staged)
+                        ?? .published(warnings: ["another program touched \(target) while the earlier Handout was replaced (it still holds the Handout that was checked): the earlier Handout is kept at \(staged)"] + tagWarnings)
+                }
+                // The earlier Handout goes, as the export was asked to replace it: a copy kept beside would
+                // keep what a new export may have been made to remove (a page taken out). A write through a
+                // descriptor opened before and landing after the look right above is lost, as with any
+                // file replaced by a rename
+                unlink(staged)
+                rmdir(staging.folder)
+                return takenOver() ?? .published(warnings: tagWarnings)
+            }
+            closeTheirs()
+            // Who may read it could not be kept: the earlier Handout goes back, the new file goes. Only
+            // over this run's own untouched file: one another program put or saved at target stays.
+            guard isAtPath(target, written) else {
+                return .failed("the permissions of the earlier Handout could not be carried over, and another program replaced \(target) meanwhile: that file stays, and the earlier Handout is at \(staged)")
+            }
+            guard holds(openDescriptor, size: data.count, digest: writtenDigest) else {
+                return .failed("the permissions of the earlier Handout could not be carried over, and another program saved into \(target) meanwhile: that save stays, and the earlier Handout is at \(staged)")
+            }
+            guard renamex_np(staged, target, UInt32(RENAME_SWAP)) == 0 else {
+                return .failed("the permissions of the earlier Handout could not be kept, and it could not be put back at \(target): it is at \(staged)")
+            }
+            guard isUntouched(staged, descriptor: openDescriptor, written: written, size: data.count, digest: writtenDigest) else {
+                return .failed("the permissions of the earlier Handout could not be carried over: it is back at \(target), and a newer save made there meanwhile is kept at \(staged)")
+            }
             unlink(staged)
             rmdir(staging.folder)
-            return takenOver() ?? .published(warnings: tagWarnings)
+            return .failed("the permissions of the earlier Handout at \(target) could not be carried over (it may belong to another account, or they kept changing while they were read): it was left as it was")
         }
-        // Who may read it could not be kept: the earlier Handout goes back, the new file goes. Only
-        // over this run's own file: one another program put at the target meanwhile stays
+        closeTheirs()
+        // Not a Handout (TOCTOU between pre-swap check and RENAME_SWAP): put it back where it was;
+        // only over this run's own untouched file.
         guard isAtPath(target, written) else {
-            return .failed("the permissions of the earlier Handout could not be carried over, and another program replaced \(target) meanwhile: that file stays, and the earlier Handout is at \(staged)")
+            return .failed("another program replaced \(target) while the earlier file was being put back: that file stays, and the earlier file is at \(staged)")
+        }
+        guard holds(openDescriptor, size: data.count, digest: writtenDigest) else {
+            return .failed("another program saved into \(target) while the earlier file was being put back: that save stays, and the earlier file is at \(staged)")
         }
         guard renamex_np(staged, target, UInt32(RENAME_SWAP)) == 0 else {
-            return .failed("the permissions of the earlier Handout could not be kept, and it could not be put back at \(target): it is at \(staged)")
+            return .failed("could not put the earlier file back at \(target) (\(errnoText())): it is at \(staged)")
         }
-        guard isUntouched(staged, written: written, data: data) else {
-            return .failed("the permissions of the earlier Handout could not be carried over: it is back at \(target), and a newer save made there meanwhile is kept at \(staged)")
+        guard isUntouched(staged, descriptor: openDescriptor, written: written, size: data.count, digest: writtenDigest) else {
+            return .failed("\(target) was saved again while the earlier file was put back: it holds the earlier file, and the newer save is kept at \(staged)")
         }
         unlink(staged)
         rmdir(staging.folder)
-        return .failed("the permissions of the earlier Handout at \(target) could not be carried over (it may belong to another account, or they kept changing while they were read): it was left as it was")
+        return .notAHandout
     }
-    if theirs >= 0 { close(theirs) }
-    // Not a Handout: put it back where it was; the staged path then holds the new file again. Only over
-    // this run's own file: one another program put at the target meanwhile stays
-    guard isAtPath(target, written) else {
-        return .failed("another program replaced \(target) while the earlier file was being put back: that file stays, and the earlier file is at \(staged)")
-    }
-    guard renamex_np(staged, target, UInt32(RENAME_SWAP)) == 0 else {
-        return .failed("could not put the earlier file back at \(target) (\(errnoText())): it is at \(staged)")
-    }
-    guard isUntouched(staged, written: written, data: data) else {
-        return .failed("\(target) was saved again while the earlier file was put back: it holds the earlier file, and the newer save is kept at \(staged)")
-    }
-    unlink(staged)
-    rmdir(staging.folder)
-    return .notAHandout
+    discard()
+    return .failed("could not replace \(target): the target kept changing while publishing")
 }
 
 /// Where the Handout for a target is written before it is published: `folder`, beside the target,
@@ -886,6 +1094,20 @@ func publishWithoutRenames(_ data: Data, to target: String, writePauseMs: Int, w
     let created = open(target, O_RDWR | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0o600)
     guard created >= 0 else { return .failed("could not create \(target): \(errnoText())") }
     defer { close(created) }
+    // Advisory lock for cooperating processes; volumes without flock still use per-chunk guards below
+    if flock(created, LOCK_EX | LOCK_NB) != 0, errno != ENOTSUP, errno != EOPNOTSUPP {
+        return .failed("another program holds a lock on \(target): nothing was published")
+    }
+    // Read live fstat(created) whenever comparing against `target`: on MS-DOS FAT, a 0-byte file
+    // gets its cluster-backed inode on the first write, so caching fstat from open() goes stale.
+    func stillAtTarget() -> Bool {
+        var live = stat()
+        return fstat(created, &live) == 0 && isAtPath(target, live)
+    }
+    var lastStat = stat()
+    guard fstat(created, &lastStat) == 0 else {
+        return .failed("could not look at \(target) once created: \(errnoText())")
+    }
     // What the folder hands down, given back once the file is whole. None to give back without an ACL
     // (or on a volume without ACLs); any other failure to read it keeps the file its owner's alone
     let inherited = acl_get_fd(created)
@@ -897,8 +1119,8 @@ func publishWithoutRenames(_ data: Data, to target: String, writePauseMs: Int, w
     // removal only as something to look at first: another program may put its own file there, now
     // (said as such) or after this look
     func endWithout(stopped: Bool, whole: Bool = false, _ what: String) -> Publication {
-        var ours = stat()
-        let replaced = fstat(created, &ours) == 0 && !isAtPath(target, ours)
+        var live = stat()
+        let replaced = fstat(created, &live) == 0 && !isAtPath(target, live)
         let remains = whole ? "the Handout written at \(target) was not published: it remains, readable by you alone"
                             : "a partly written Handout may remain at \(target)"
         let left = replaced
@@ -913,13 +1135,54 @@ func publishWithoutRenames(_ data: Data, to target: String, writePauseMs: Int, w
     }
     let handle = FileHandle(fileDescriptor: created, closeOnDealloc: false)
     var offset = 0
+    var prefixHasher = SHA256()
+    // Re-hash the full written prefix before subsequent chunks up to 8 MiB to catch same-size in-place
+    // edits within FAT's 2-second mtime resolution; beyond 8 MiB verify fstat plus the last chunk, and
+    // verify the entire file via `holds` before widening permissions.
+    let fullPrefixVerifyLimit = 8 << 20
+    var lastChunkOffset: off_t = 0
+    var lastChunkDigest: SHA256.Digest?
     while offset < data.count {
         guard mayContinue(offset) else { return endWithout(stopped: true, "the export stopped while \(target) was written") }
+        if offset > 0 {
+            // Stop before writing the next chunk if another program replaced or edited the target
+            // so subsequent chunks are never appended onto an editor's save.
+            guard stillAtTarget() else {
+                return .failed("another program replaced \(target) while the Handout was written there: that file stays, and nothing was published")
+            }
+            var now = stat()
+            guard fstat(created, &now) == 0 else {
+                return endWithout(stopped: false, "could not look at \(target) while writing: \(errnoText())")
+            }
+            guard now.st_size == off_t(offset), sameContentStamp(now, lastStat), sameChangeTime(now, lastStat) else {
+                return .failed("another program saved into \(target) while the Handout was written there: that save stays, and nothing was published")
+            }
+            if offset <= fullPrefixVerifyLimit {
+                let prefixCopy = prefixHasher
+                guard holds(created, size: offset, digest: prefixCopy.finalize()) else {
+                    return .failed("another program saved into \(target) while the Handout was written there: that save stays, and nothing was published")
+                }
+            } else if let expectedTail = lastChunkDigest,
+                      !holdsRange(created, offset: lastChunkOffset, length: offset - Int(lastChunkOffset), digest: expectedTail) {
+                return .failed("another program saved into \(target) while the Handout was written there: that save stays, and nothing was published")
+            }
+        }
         let end = min(offset + publishChunkBytes, data.count)
+        let chunk = data.subdata(in: offset..<end)
         do {
-            try handle.write(contentsOf: data.subdata(in: offset..<end))
+            try handle.write(contentsOf: chunk)
         } catch {
             return endWithout(stopped: false, "could not write \(target): \(describe(error))")
+        }
+        if end <= fullPrefixVerifyLimit { prefixHasher.update(data: chunk) }
+        lastChunkOffset = off_t(offset)
+        lastChunkDigest = SHA256.hash(data: chunk)
+        guard fstat(created, &lastStat) == 0 else {
+            return endWithout(stopped: false, "could not look at \(target) while writing: \(errnoText())")
+        }
+        // Size diverged during this chunk write: another writer truncated or appended concurrently
+        if lastStat.st_size != off_t(end) {
+            return .failed("another program saved into \(target) while the Handout was written there: that save stays, and nothing was published")
         }
         offset = end
         // Test only (input.json limits.writePauseMs): a pause standing in for a slow volume
@@ -928,16 +1191,13 @@ func publishWithoutRenames(_ data: Data, to target: String, writePauseMs: Int, w
     guard mayContinue(offset) else { return endWithout(stopped: true, "the export stopped while \(target) was written") }
     // Written by descriptor: the path must still name this file, or another program's file would be
     // reported as the Handout. One put in its place stays as it is
-    var ours = stat()
-    guard fstat(created, &ours) == 0 else {
-        return endWithout(stopped: false, "could not look at \(target) once written: \(errnoText())")
-    }
-    guard isAtPath(target, ours) else {
+    guard stillAtTarget() else {
         return .failed("another program replaced \(target) while the Handout was written there: that file stays, and nothing was published")
     }
     // The file lay at the target all the while: it must still hold exactly what was written, or a save
     // another program made into it would be reported as the Handout. Such a save stays as it is
-    guard holds(created, size: data.count, digest: SHA256.hash(data: data)) else {
+    let writtenDigest = SHA256.hash(data: data)
+    guard holds(created, size: data.count, digest: writtenDigest) else {
         return .failed("another program saved into \(target) while the Handout was written there: that save stays, and nothing was published")
     }
     // Test only (input.json limits.writePauseMs): a pause standing in for a volume slow to answer that read
@@ -947,15 +1207,23 @@ func publishWithoutRenames(_ data: Data, to target: String, writePauseMs: Int, w
     guard mayPublish() else {
         return endWithout(stopped: true, whole: true, "the export stopped once \(target) was written")
     }
+    // Re-check before widening permissions so a save or replacement made during the read-back never
+    // gets its ACL or mode changed
+    guard holds(created, size: data.count, digest: writtenDigest) else {
+        return .failed("another program saved into \(target) while the Handout was written there: that save stays, and nothing was published")
+    }
+    guard stillAtTarget() else {
+        return .failed("another program replaced \(target) while the Handout was written there: that file stays, and nothing was published")
+    }
     // Whole: what any new file there gets, the ACL its folder hands down and the usual permissions
     let aclRestored = !inheritedUnread && (inherited.map { acl_set_fd(created, $0) == 0 } ?? true)
     if aclRestored { fchmod(created, newFileMode()) }
     // Read once more, then the name looked at last: a save made into the file, or a file put there,
     // during the steps above is not the Handout that was checked. Either stays as it is
-    guard holds(created, size: data.count, digest: SHA256.hash(data: data)) else {
+    guard holds(created, size: data.count, digest: writtenDigest) else {
         return .failed("another program saved into \(target) while the Handout was written there: that save stays, and nothing was published")
     }
-    guard isAtPath(target, ours) else {
+    guard stillAtTarget() else {
         return .failed("another program replaced \(target) while the Handout was written there: that file stays, and nothing was published")
     }
     return .published(warnings: aclRestored ? [] : ["the ACL its folder gives its files could not be given to \(target): only you can read it"])
@@ -1000,6 +1268,7 @@ struct PendingRender {
     let probe: String
     let reply: (Any?, String?) -> Void
     let timer: DispatchWorkItem
+    var probing = false
 }
 
 /// A verification the builder is waiting for.
@@ -1051,6 +1320,11 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
     /// Why a watchdog stopped the run while the worker wrote: what the run says once the worker
     /// reports that it stopped (`report`), however the clock reads by then.
     var stopReason: String?
+    /// Baseline snapshot of `out` taken at export start (provided by `dw` in `input.json`, else
+    /// captured off the main queue in `start()` before WebKit finishes rendering).
+    private let initialSnapshotLock = NSLock()
+    private var initialSnapshot: TargetSnapshot?
+    private let initialSnapshotGroup = DispatchGroup()
     /// When the run started: publication looks at the run's time itself (`pastDeadline`).
     let startedAt = Date()
 
@@ -1069,6 +1343,7 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
         self.digestLimit = digestLimit
         self.endPageProcessAt = endPageProcessAt
         self.builtPages = builtPages
+        self.initialSnapshot = TargetSnapshot.fromJSON(input["targetSnapshot"])
         // Ordered in, so WebKit lays out; invisible and click-through, so nobody sees or hits it
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 1000),
                           styleMask: [.borderless], backing: .buffered, defer: false)
@@ -1138,7 +1413,29 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
         log("start: \(builtPages.count) page(s), limits \(pageLimitMs) ms per page, \(runLimitMs) ms per run")
         _ = schedule(after: runLimitMs) { self.enforceRunLimit() }
         watchParent()
+        // When invoked directly without a dw targetSnapshot, snapshot `out` now on a background
+        // queue so edits made during WebKit rendering are detected and kept beside on publish.
+        if currentInitialSnapshot() == nil {
+            let target = out
+            let limit = digestLimit
+            initialSnapshotGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let captured = TargetSnapshot.capture(atPath: target, digestLimit: limit, keepGoing: {
+                    !self.publicationGate.isStopped() && self.parentIsAlive() && !self.pastDeadline()
+                })
+                self.initialSnapshotLock.lock()
+                self.initialSnapshot = captured
+                self.initialSnapshotLock.unlock()
+                self.initialSnapshotGroup.leave()
+            }
+        }
         builderView.loadFileURL(distDir.appendingPathComponent("builder.html"), allowingReadAccessTo: distDir)
+    }
+
+    private func currentInitialSnapshot() -> TargetSnapshot? {
+        initialSnapshotLock.lock()
+        defer { initialSnapshotLock.unlock() }
+        return initialSnapshot
     }
 
     /// Stop without publishing once dw's process (input.json parentPid) is gone: dw was killed or its
@@ -1277,7 +1574,14 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
         publicationStarted = true
         DispatchQueue.global(qos: .userInitiated).async {
             let stillWanted = { self.parentIsAlive() && !self.pastDeadline() }
-            let publication = publish(data, to: target, staging: staging, writePauseMs: pause, digestLimit: limit,
+            self.initialSnapshotGroup.wait()
+            guard !self.publicationGate.isStopped(), stillWanted() else {
+                DispatchQueue.main.async { self.report(.cancelled, outcome: outcome) }
+                return
+            }
+            let snapshot = self.currentInitialSnapshot()
+            let publication = publish(data, to: target, staging: staging, initialSnapshot: snapshot,
+                                      writePauseMs: pause, digestLimit: limit,
                                       keepGoing: { !self.publicationGate.isStopped() && stillWanted() },
                                       mayContinue: { self.publicationGate.mayContinue(written: $0, stillWanted) },
                                       mayPublish: { self.publicationGate.allowCommit(stillWanted) },
@@ -1400,7 +1704,8 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.webView === pageView, let report = message.body as? [String: Any],
               report["type"] as? String == "rendered", let pending = pendingRender,
-              report["page"] as? Int == pending.page else { return }
+              !pending.probing, report["page"] as? Int == pending.page else { return }
+        pendingRender?.probing = true
         log("page \(pending.page) reported: \(report["diagrams"] ?? 0) diagram(s), \((report["errors"] as? [Any])?.count ?? 0) error(s)")
         pageView.callAsyncJavaScript(pending.probe, arguments: [:], in: nil, in: .page) { result in
             switch result {

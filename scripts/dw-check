@@ -2627,6 +2627,127 @@ else
   fail "--out symlink (exit $code): $out"
 fi
 
+# Concurrent exports of the same Record serialize cleanly on the per-record lock (no overlapping
+# renderer runs, both succeed); when lock wait expires, the second stops with HANDOUT_RECORD.
+cat > "$scratch/serial-renderer" <<'EOF'
+#!/bin/bash
+out_path=$(jq -r '.out' "$1")
+printf 'enter %s\n' "$$" >> "$DW_CHECK_TRACE"
+sleep "${DW_CHECK_HOLD:-0.6}"
+printf 'leave %s\n' "$$" >> "$DW_CHECK_TRACE"
+printf '{"v":1,"ok":true,"path":"%s","pages":2,"diagrams":0,"warnings":[]}\n' "$out_path"
+EOF
+chmod +x "$scratch/serial-renderer"
+run_serial_export() { # TRACE HOLD OUTFILE ARGS...
+  local trace="$1" hold="$2" outfile="$3"
+  shift 3
+  (
+    # shellcheck source=/dev/null
+    source "$scratch/dwlib"
+    gate() { :; }; note_owner() { :; }; ensure_hud() { :; }; explain_vendor() { :; }; handout_renderer() { :; }
+    # shellcheck disable=SC2034
+    EXPLAIN_VENDOR=""
+    # shellcheck disable=SC2034
+    HANDOUT_BIN="$scratch/serial-renderer"
+    DW_CHECK_TRACE="$trace" DW_CHECK_HOLD="$hold" cmd_handout "$@" > "$outfile" 2>&1
+  )
+}
+dir=$(two_page_record serial-rec)
+: > "$scratch/serial-rec.trace"
+run_serial_export "$scratch/serial-rec.trace" 0.6 "$scratch/serial-rec-1.out" serial-rec &
+p1=$!
+run_serial_export "$scratch/serial-rec.trace" 0.6 "$scratch/serial-rec-2.out" serial-rec &
+p2=$!
+wait "$p1"; c1=$?
+wait "$p2"; c2=$?
+trace_order=$(awk '{print $1}' "$scratch/serial-rec.trace" | tr '\n' ' ')
+if [ "$c1" = 0 ] && [ "$c2" = 0 ] && [ "$trace_order" = "enter leave enter leave " ]; then
+  pass "two concurrent exports of the same Record serialize cleanly without overlapping"
+else
+  fail "concurrent same-Record exports (exits $c1/$c2, trace: $trace_order): $(cat "$scratch/serial-rec-1.out") / $(cat "$scratch/serial-rec-2.out")"
+fi
+
+# Contended same-Record export stops with HANDOUT_RECORD when DW_LOCK_WAIT expires
+dir=$(two_page_record busy-rec)
+: > "$scratch/busy-rec.trace"
+run_serial_export "$scratch/busy-rec.trace" 3 "$scratch/busy-rec-1.out" busy-rec &
+p1=$!
+waited=0
+until [ -s "$scratch/busy-rec.trace" ] || [ "$waited" -ge 100 ]; do sleep 0.05; waited=$((waited + 1)); done
+rm -f "$DW_CHECK_SEEN"
+DW_LOCK_WAIT=1 in_dw cmd_handout busy-rec
+wait "$p1" 2>/dev/null
+if [ "$code" = 1 ] && grep -q 'HANDOUT_RECORD another export of busy-rec is already running' <<< "$out" && [ ! -e "$DW_CHECK_SEEN" ]; then
+  pass "a concurrent export of a busy Record times out with HANDOUT_RECORD before starting the renderer"
+else
+  fail "contended same-Record export (exit $code): $out"
+fi
+
+# Concurrent exports of two different Records to the same --out (even via a symlinked parent dir)
+# serialize cleanly on the canonical target lock, and time out with HANDOUT_OUT_EXISTS under contention.
+dir_a=$(two_page_record target-a)
+dir_b=$(two_page_record target-b)
+mkdir -p "$scratch/real-target-dir"
+ln -s "$scratch/real-target-dir" "$scratch/link-target-dir"
+: > "$scratch/target.trace"
+run_serial_export "$scratch/target.trace" 0.6 "$scratch/target-1.out" target-a --out "$scratch/real-target-dir/shared.html" &
+p1=$!
+run_serial_export "$scratch/target.trace" 0.6 "$scratch/target-2.out" target-b --out "$scratch/link-target-dir/shared.html" &
+p2=$!
+wait "$p1"; c1=$?
+wait "$p2"; c2=$?
+trace_order=$(awk '{print $1}' "$scratch/target.trace" | tr '\n' ' ')
+if [ "$c1" = 0 ] && [ "$c2" = 0 ] && [ "$trace_order" = "enter leave enter leave " ]; then
+  pass "concurrent exports of different Records to the same --out (via symlinked parent) serialize cleanly"
+else
+  fail "concurrent same-target exports (exits $c1/$c2, trace: $trace_order): $(cat "$scratch/target-1.out") / $(cat "$scratch/target-2.out")"
+fi
+: > "$scratch/target-busy.trace"
+run_serial_export "$scratch/target-busy.trace" 3 "$scratch/target-busy-1.out" target-a --out "$scratch/real-target-dir/busy.html" &
+p1=$!
+waited=0
+until [ -s "$scratch/target-busy.trace" ] || [ "$waited" -ge 100 ]; do sleep 0.05; waited=$((waited + 1)); done
+rm -f "$DW_CHECK_SEEN"
+DW_LOCK_WAIT=1 in_dw cmd_handout target-b --out "$scratch/link-target-dir/busy.html"
+wait "$p1" 2>/dev/null
+if [ "$code" = 1 ] && grep -q 'HANDOUT_OUT_EXISTS another export is already writing' <<< "$out" && [ ! -e "$DW_CHECK_SEEN" ]; then
+  pass "a concurrent export to a busy --out path stops with HANDOUT_OUT_EXISTS before starting the renderer"
+else
+  fail "contended same-target export (exit $code): $out"
+fi
+[ -n "$dir_a" ] && [ -n "$dir_b" ]
+
+# Export-start targetSnapshot in input.json: records existed=false for a new path, and captures the
+# pre-export SHA-256 of an existing Handout BEFORE page build so edits made during the export keep
+# the original digest in input.json for HandoutRenderer to detect.
+dir=$(two_page_record snap-rec)
+rm -f "$DW_CHECK_SEEN"
+in_dw cmd_handout snap-rec
+new_existed=$(jq -r '.targetSnapshot.existed' "$DW_CHECK_SEEN" 2>/dev/null)
+{ handout_head; printf '\n</head><body>original</body></html>\n'; } > "$dir/handout.html"
+orig_sha=$(shasum -a 256 "$dir/handout.html" | cut -d' ' -f1)
+edit_target_during_build() {
+  eval "original_$(declare -f explain_build)"
+  explain_build() {
+    original_explain_build "$@"
+    local status=$?
+    { handout_head; printf '\n</head><body>edited-during-build</body></html>\n'; } > "$RECORDS/snap-rec/handout.html"
+    return "$status"
+  }
+  "$@"
+}
+rm -f "$DW_CHECK_SEEN"
+in_dw edit_target_during_build cmd_handout snap-rec
+snap_existed=$(jq -r '.targetSnapshot.existed' "$DW_CHECK_SEEN" 2>/dev/null)
+snap_digest=$(jq -r '.targetSnapshot.digest' "$DW_CHECK_SEEN" 2>/dev/null)
+snap_log=$(jq -r '.log' "$DW_CHECK_SEEN" 2>/dev/null)
+if [ "$new_existed" = false ] && [ "$snap_existed" = true ] && [ "$snap_digest" = "$orig_sha" ] \
+  && [ "$snap_log" != "$DW_HOME/handout.log" ]; then
+  pass "input.json carries targetSnapshot from export start (pre-edit digest) and an isolated per-run log"
+else
+  fail "targetSnapshot/log (new=$new_existed, existed=$snap_existed, digest=$snap_digest vs $orig_sha, log=$snap_log)"
+fi
+
 echo "== HUD golden capture"
 # The committed baseline is what dw built before the Handout work: its template differs on purpose,
 # the data each page carries (number, title, section, Markdown) does not
