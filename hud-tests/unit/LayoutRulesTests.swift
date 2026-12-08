@@ -1,9 +1,9 @@
 // Unit tests of hud/LayoutRules.swift (issue 14): the height of the menu bar's strip (U107 to U110),
 // the Status bar's frame in Default Layout (U111 to U113), a surface moved out from under the bar's
 // strip (U114 to U118), the area left to the other surfaces (U119 and U120), the height of the bar's
-// controls (U121 to U124), when the bar is in the layout and the `top` dw reads (U125 and U126), how
-// long the surfaces take to move (U127), and where the bar starts at launch from its saved files
-// (U128 to U133).
+// controls (U121 to U124), when the bar is in the layout and the `top` dw reads (U125, U126 and U134),
+// how long the surfaces take to move (U127), and where the bar starts at launch from its saved files
+// (U128 to U133 and U135).
 // Each test is named by what the user sees and compares with hard-coded values.
 import Foundation
 
@@ -292,7 +292,7 @@ func barControlHeightTests(_ report: TestReport) {
     }
 }
 
-/// U125 to U127: when the bar is in the layout, the `top` dw reads, and how long the surfaces move.
+/// U125 to U127 and U134: when the bar is in the layout, the `top` dw reads, and how long the surfaces move.
 func layoutStateTests(_ report: TestReport) {
     // Value: protects=issue 14: the bar counts as in Default Layout within 0.5 pt of each of its four numbers, which
     //   is the test the Layout row's title and checkmark, `top` in layout.json and the usable frame share;
@@ -336,9 +336,26 @@ func layoutStateTests(_ report: TestReport) {
         // Assert
         expect.equal(durations, [0.25, 0], "seconds without and with Reduce motion")
     }
+
+    // Value: protects=issue 14: a bar 1 pt off Default Layout in its left edge, width or height is out of the layout
+    //   for the Layout row, `top` in layout.json and the usable frame;
+    //   fails_when=isIn stops comparing one of those three numbers;
+    //   why_new=U125 tells the lower edge apart only: the other three numbers are equal or within 0.5 pt there;
+    //   seam=none, a pure function;
+    //   no_claim=the lower edge (U125) and the readers of isIn (hud-acting-check W34 and W37)
+    report.test("U134", "a bar 1 pt off Default Layout in its left edge, its width or its height is out of the layout") { expect in
+        // Arrange: the layout's bar is (0, 1069, 1728, 24); each of these differs from it in one number
+        let moved = CGRect(x: 1, y: 1069, width: 1728, height: 24)
+        let narrowed = CGRect(x: 0, y: 1069, width: 1727, height: 24)
+        let raised = CGRect(x: 0, y: 1069, width: 1728, height: 25)
+        // Act
+        let inLayout = [moved, narrowed, raised].map { LayoutRule.isIn($0, layout: layoutBar) }
+        // Assert
+        expect.equal(inLayout, [false, false, false], "in the layout: left edge 1 pt right, width 1 pt less, height 1 pt more")
+    }
 }
 
-/// U128 to U133: where the Status bar starts at launch, from the frame files a drag or a resize saved.
+/// U128 to U133 and U135: where the Status bar starts at launch, from the frame files a drag or a resize saved.
 func launchFrameTests(_ report: TestReport) {
     // Value: protects=issue 14: a bar with a saved place and nothing else, the usual files of an install made before
     //   layouts, starts where the version before put it: 1240 pt wide and 60 high at that place, its stop button on
@@ -423,5 +440,19 @@ func launchFrameTests(_ report: TestReport) {
                                            place: nil, width: 1000, height: nil)
         // Assert
         expect.equal(frame, CGRect(x: 0, y: 1069, width: 1000, height: 24), "the bar's frame")
+    }
+
+    // Value: protects=issue 14: a saved height with no saved place starts the bar at the layout's left edge, that high,
+    //   its top edge on the menu bar's lower edge;
+    //   fails_when=the bar keeps the layout's lower edge whatever its height, so a taller bar reaches up over the menu bar;
+    //   why_new=U132 and U133 use the layout's own height, where lower edge and top edge give the same y;
+    //   seam=none, a pure function;
+    //   no_claim=how placeStatusBar reads hud-height (hud-acting-check W48 and W49)
+    report.test("U135", "a bar with a saved height alone starts at Default Layout's left edge that high, its top edge under the menu bar") { expect in
+        // Arrange and act: the layout's bar has its top edge at 1093; a bar of 44 pt hangs from there
+        let frame = LayoutRule.launchFrame(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), layout: layoutBar,
+                                           place: nil, width: nil, height: 44)
+        // Assert
+        expect.equal(frame, CGRect(x: 0, y: 1049, width: 1728, height: 44), "the bar's frame")
     }
 }

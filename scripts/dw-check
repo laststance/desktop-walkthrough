@@ -3911,6 +3911,36 @@ if [ "$under" = "0|layout: w-41 | w-42 (864pt each)||move-window --window-id w-4
 else
   fail "dw layout: with a top of 76 $under / without a top $without"
 fi
+
+# The Dock stays on screen at the bottom (it does not hide itself) with tiles of 64 pt: dw stage keeps 84 pt for it. Then "$@"
+with_dock_on_screen() {
+  defaults() {
+    case "${3:-}" in
+      autohide) echo 0 ;;
+      tilesize) echo 64 ;;
+      orientation) echo bottom ;;
+    esac
+  }
+  "$@"
+}
+
+# Value: protects=issue 14: under a Status bar in Default Layout dw stage still ends the app and the Explainer 84 pt
+#   above the screen's bottom for a Dock that stays on screen;
+#   fails_when=the branch of dw stage for a bar in the layout forgets the Dock, so the app's lower part and the Explainer's
+#   lie behind it;
+#   why_new=the cases above hide the Dock (autohide), where its room is 0;
+#   seam=stage_with_stand_ins (ad, defaults) with defaults answering for a Dock that stays; in_dw's no-op gate;
+#   no_claim=what `defaults` prints on a real Mac, or a Dock on the left or the right (its room is not kept there, as before)
+layout_file 76 "$$" true
+# Act
+in_dw stage_with_stand_ins with_dock_on_screen cmd_stage w-42
+# Assert
+result=$(stage_result)
+if [ "$result" = "0|stage: w-42 1003pt wide on the left | explainer 725pt on the right | status bar under the menu bar|{\"explain\":[1003,84,725,957]}|move-window --window-id w-42 --x 0 --y 76;resize-window --window-id w-42 --width 1003 --height 957;" ]; then
+  pass "dw stage under a Status bar in Default Layout keeps the room of a Dock that stays on screen"
+else
+  fail "dw stage with a top of 76 and a Dock on screen: $result"
+fi
 rm -f "$DW_HOME/layout.json" "$DW_HOME/hud.pid" "$DW_HOME/place.json"
 
 # A stand-in for the HUD's binary: it writes hud.pid at once and, 2 s later, layout.json with its own pid and then
@@ -3964,6 +3994,114 @@ else
 fi
 sleep 0.5
 rm -rf "${DW_HOME:?}/bin" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/layout.json" "$DW_HOME/hud.log"
+
+# A stand-in for the HUD's binary that ends at once, as one does that cannot start: it writes hud.pid and exits with 1
+cat > "$scratch/dying-hud" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$$" > "$1/hud.pid"
+exit 1
+EOF
+chmod +x "$scratch/dying-hud"
+
+# Value: protects=issue 14: dw start does not wait 10 s for the heartbeat of a HUD that ended at launch: launch_hud
+#   gives up at once and reports that no HUD lives;
+#   fails_when=the wait stops asking whether the new HUD's process is still there, so a HUD that cannot start holds
+#   dw start for 10 s;
+#   why_new=the case above starts a HUD that lives and beats; launch_hud waited a fixed 1.2 s before;
+#   seam=HUD_BIN (the binary dw starts) is the stand-in script above; with_real_sleep gives launch_hud its real sleep
+#   and no assets; in_dw's no-op gate;
+#   no_claim=the 10 s limit for a HUD that lives and never beats (no case waits that long), or why a real HUD ends
+mkdir -p "$DW_HOME/bin"
+cp "$scratch/dying-hud" "$DW_HOME/bin/StatusHUD"
+rm -f "$DW_HOME/hud.alive" "$DW_HOME/hud.pid" "$DW_HOME/quit"
+launch_began=$(date +%s)
+# Act
+in_dw with_real_sleep launch_hud
+launch_took=$(($(date +%s) - launch_began))
+# Assert
+if [ "$code" = 1 ] && [ "$launch_took" -lt 5 ]; then
+  pass "dw start's HUD launch gives up at once on a HUD that ended at launch, without waiting for its heartbeat"
+else
+  fail "launch_hud with a HUD that ended at launch (exit $code: $out): took $launch_took s, expected exit 1 in under 5 s"
+fi
+rm -rf "${DW_HOME:?}/bin" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log"
+
+echo "== scripts/check: HUD.usableFrame is the one reader of a screen's visible frame"
+# usable_frame_only, the check of scripts/check that no file under hud/ reads a screen's visible frame outside
+# HUD.usableFrame(of:)'s own definition, cut out of scripts/check (from its first line to the line that closes it) and run
+# in the folder $1, whose hud/ holds the files to read. Prints what the check printed, then "exit" and its status
+usable_frame_lint() {
+  # shellcheck source=/dev/null
+  (cd "$1" && source "$scratch/usable-frame-only.sh" && usable_frame_only 2>&1; printf 'exit %s' "$?")
+}
+sed -n '/^usable_frame_only() {$/,/^}$/p' scripts/check > "$scratch/usable-frame-only.sh"
+mkdir -p "$scratch/lint-clean/hud" "$scratch/lint-stray/hud" "$scratch/lint-after/hud"
+# HUD.swift as it should be: its definition of usableFrame reads the visible frame; comments name it
+cat > "$scratch/lint-clean/hud/HUD.swift" <<'EOF'
+final class HUD {
+    // usableFrame is the one reader of screen.visibleFrame
+    func usableFrame(of screen: NSScreen, ignoringBar: Bool = false) -> NSRect {
+        let visible = screen.visibleFrame
+        guard !ignoringBar else { return visible }
+        return visible
+    }
+}
+EOF
+cat > "$scratch/lint-clean/hud/Other.swift" <<'EOF'
+final class Other {
+    // The area is not screen.visibleFrame: it is asked of HUD.usableFrame
+    func place(_ screen: NSScreen) -> NSRect { hud.usableFrame(of: screen) } // not screen.visibleFrame
+}
+EOF
+# Another file reads the visible frame
+cp "$scratch/lint-clean/hud/HUD.swift" "$scratch/lint-stray/hud/HUD.swift"
+cat > "$scratch/lint-stray/hud/Other.swift" <<'EOF'
+final class Other {
+    func place(_ screen: NSScreen) -> NSRect {
+        let area = screen.visibleFrame
+        return area
+    }
+}
+EOF
+# The file of the definition reads it again after the definition ended
+cat > "$scratch/lint-after/hud/HUD.swift" <<'EOF'
+final class HUD {
+    func usableFrame(of screen: NSScreen, ignoringBar: Bool = false) -> NSRect {
+        let visible = screen.visibleFrame
+        return visible
+    }
+    func later(_ screen: NSScreen) -> NSRect {
+        return screen.visibleFrame
+    }
+}
+EOF
+
+# Value: protects=issue 14: scripts/check's reader of a screen's visible frame passes HUD.usableFrame(of:)'s definition
+#   and comments, and names a read elsewhere or after it;
+#   fails_when=the awk's brace count or comment cut breaks: the check then passes whatever hud/ reads, or fails on the
+#   definition itself;
+#   why_new=scripts/check runs the check on hud/ as it is: green says it found no other read, never that it can find one;
+#   seam=usable_frame_only cut out of scripts/check by sed and run over a hud/ of the case's own: scripts/check is as it is;
+#   no_claim=that every placing of a surface goes through HUD.usableFrame (the check reads text, not calls), or the
+#   closures the HUD's init hands to each surface
+usable_message="read a screen through HUD.usableFrame(of:): in Default Layout it ends at the Status bar"
+# Act
+clean_lint=$(usable_frame_lint "$scratch/lint-clean")
+stray_lint=$(usable_frame_lint "$scratch/lint-stray")
+after_lint=$(usable_frame_lint "$scratch/lint-after")
+# Assert
+if [ -s "$scratch/usable-frame-only.sh" ] \
+  && [ "$clean_lint" = "exit 0" ] \
+  && [ "$stray_lint" = "hud/Other.swift:3:         let area = screen.visibleFrame
+$usable_message
+exit 1" ] \
+  && [ "$after_lint" = "hud/HUD.swift:7:         return screen.visibleFrame
+$usable_message
+exit 1" ]; then
+  pass "scripts/check's reader of a screen's visible frame passes the definition and comments, and names a read in another file and one after the definition"
+else
+  fail "usable_frame_only: clean '$clean_lint' / another file '$stray_lint' / after the definition '$after_lint' (function cut out: $(wc -l < "$scratch/usable-frame-only.sh") lines)"
+fi
 
 echo "== The checks' arguments"
 # Written by the coverage audit of /gstack-ship.
