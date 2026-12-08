@@ -40,6 +40,11 @@ enum Session {
         try? body.write(toFile: statePath, atomically: true, encoding: .utf8)
     }
 
+    /// Remove `bridge/state.json` so the HUD runs without a bridge (`modBusy == nil`).
+    static func noBridge() {
+        try? FileManager.default.removeItem(atPath: statePath)
+    }
+
     /// `activity-action`: `dw` has just acted on the screen.
     static func act() {
         FileManager.default.createFile(atPath: actionStampPath, contents: Data())
@@ -48,6 +53,17 @@ enum Session {
     /// `activity-narration`: `dw` has just narrated (`dw say`).
     static func narrate() {
         FileManager.default.createFile(atPath: narrationStampPath, contents: Data())
+    }
+
+    /// Backdate `activity-action` and `activity-narration` so the no-bridge recency window (15 s)
+    /// expires immediately and the check waits only for the real 6 s hold.
+    ///
+    /// @param seconds - How many seconds in the past to stamp both files (when present).
+    static func ageActivityStamps(by seconds: TimeInterval) {
+        let past = Date().addingTimeInterval(-seconds)
+        for path in [actionStampPath, narrationStampPath] where exists(path) {
+            try? FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: path)
+        }
     }
 
     /// `bridge/tool-running`: present while a tool call executes; removed when none runs.
