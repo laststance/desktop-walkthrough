@@ -799,7 +799,30 @@ extension HUD {
         guard let screen = panel.screen ?? NSScreen.main else { return }
         settingsCard.dismiss()
         let bar = defaultBarFrame(on: screen)
-        var moves: [(window: NSWindow, frame: NSRect)] = [(panel, bar)]
+        clearSurfaces(of: bar, movingBar: true, animated: animated) { [weak self] in
+            guard let self else { return }
+            // Kept like a drag and a resize together: the next launch reads these
+            self.saveBarFrame()
+            self.layoutBarForHeight()
+            self.writeLayoutFile()
+        }
+    }
+
+    /// Move the Explainer, the Mirror and a Prompt card the user placed out from under a bar's strip
+    /// ({@link LayoutRule.cleared}: the Explainer keeps 240 pt at least, the Mirror 220, the card its
+    /// own height), and keep each new frame like a drag. A surface the strip does not touch is neither
+    /// moved nor saved again; a card that follows the bar follows it by itself.
+    ///
+    /// Why it exists: the bar's window lies above the other surfaces, so a surface left under its strip
+    /// has its header under the bar. One step for every way the bar comes to Default Layout: choosing
+    /// it ({@link HUD.applyLayout}) and 位置と幅 → リセット ({@link HUD.resetBarFrame}).
+    ///
+    /// @param bar - The bar's frame the surfaces keep clear of: where it goes, or where it is.
+    /// @param movingBar - True: the bar's own window goes to `bar` in the same move.
+    /// @param animated - True: in {@link LayoutRule.moveDuration}; false: at once.
+    /// @param done - Called once every window is at its frame and the moved surfaces are saved.
+    func clearSurfaces(of bar: NSRect, movingBar: Bool, animated: Bool, then done: @escaping () -> Void) {
+        var moves: [(window: NSWindow, frame: NSRect)] = movingBar ? [(panel, bar)] : []
         let explainTarget = LayoutRule.cleared(explainer.panel.frame, of: bar, minHeight: 240)
         let explainMoves = explainTarget != explainer.panel.frame
         if explainMoves { moves.append((explainer.panel, explainTarget)) }
@@ -821,12 +844,10 @@ extension HUD {
         }
         moveSurfaces(moves, animated: animated) { [weak self] in
             guard let self else { return }
-            // Kept like a drag and a resize together: the next launch reads these
-            self.saveBarFrame()
+            // Kept like a drag: the next launch reads these
             if explainMoves { self.explainer.saveFrame() }
             if mirrorMoves { self.saveMirrorFrame() }
-            self.layoutBarForHeight()
-            self.writeLayoutFile()
+            done()
         }
     }
 

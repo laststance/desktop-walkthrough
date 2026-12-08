@@ -1,4 +1,4 @@
-// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W49, read from
+// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W50, read from
 // the HUD's own objects and files. W41 to W43, W46 to W49 and the second half of W39 start this program once more
 // as a first launch of the HUD on scratch folders of their own (FirstLaunch.swift). The phase moves
 // the bar to the top of the screen, so it runs last.
@@ -74,7 +74,7 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, then the first launches (W41 to W43, W46 to W49).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, W50, then the first launches (W41 to W43, W46 to W49).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
@@ -82,6 +82,7 @@ extension ActingCheck {
         mirrorResetUnderTheBar()
         pressesAtTheEdges()
         resetPutsTheBarInTheLayout()
+        resetClearsTheOtherSurfaces()
         firstLaunches()
     }
 
@@ -407,6 +408,39 @@ extension ActingCheck {
                 expect.isTrue(same(launched.bar, launched.layoutBar), found: "the bar at \(launched.bar)",
                               expected: "Default Layout's frame \(launched.layoutBar) on a launch with no saved frame")
             }
+        }
+    }
+
+    private func resetClearsTheOtherSurfaces() {
+        // Value: protects=issue 14: 位置と幅 → リセット, which puts the bar in Default Layout, also moves the Explainer out
+        //   from under the bar's strip as choosing the layout does (its upper edge to the bar's lower edge, its lower edge
+        //   where it was, kept in explain-frame), and leaves a surface the strip does not touch and its file alone;
+        //   fails_when=the reset moves the bar only, so an Explainer at its full height keeps its header (previous, next,
+        //   zoom, close) under the bar while the Layout row reads Default Layout; or the Mirror's file is written again;
+        //   why_new=W39 reads the bar alone after the reset;
+        //   seam=settings.perform, as the card's リセット button calls it; explain.reset gives the Explainer its default frame;
+        //   no_claim=the Explainer on screen (the check keeps it hidden: its frame is read), a Prompt card the user placed
+        //   (the same step moves it: W41 and U117 cover the rule), and a display with a 38 pt menu bar
+        report.test("W50", "位置と幅 → リセット clears the Explainer of the bar as choosing Default Layout does, and leaves the Mirror's file alone") { expect in
+            // Arrange: the bar low on the screen, the Explainer at its full-height default frame, a Mirror the bar's strip
+            // does not touch, its file written by hand
+            placeBar(x: home.minX, y: home.minY, width: home.width)
+            settings.perform("explain.reset")
+            let explainBefore = hud.explainer.panel.frame
+            let screen = NSScreen.main?.frame ?? .zero
+            hud.mirror.setFrame(NSRect(x: screen.minX + 40, y: screen.minY + 120, width: 700, height: 400), display: true)
+            try? "40,120,700,400".write(toFile: mirrorFramePath, atomically: true, encoding: .utf8)
+            // Act
+            settings.perform("bar.reset")
+            let bar = hud.panel.frame, explain = hud.explainer.panel.frame
+            let saved = (try? String(contentsOfFile: explainFramePath, encoding: .utf8))?.split(separator: ",").compactMap { Double($0) } ?? []
+            // Assert
+            expect.isTrue(same(bar, layoutFrame), found: "the bar at \(bar) after the reset", expected: "Default Layout's frame \(layoutFrame)")
+            expect.isTrue(explain.maxY <= bar.minY + 0.5, found: "the Explainer's upper edge at \(explain.maxY), the bar's lower edge at \(bar.minY)",
+                          expected: "at or under the bar's lower edge")
+            expect.equal(explain.minY, explainBefore.minY, "the Explainer's lower edge after the reset (it was \(explainBefore))")
+            expect.equal(saved.map { CGFloat($0) }, [explain.minX, explain.minY, explain.width, explain.height], "explain-frame after the reset")
+            expect.equal(try? String(contentsOfFile: mirrorFramePath, encoding: .utf8), "40,120,700,400", "mirror-frame, byte for byte")
         }
     }
 

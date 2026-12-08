@@ -436,13 +436,17 @@ extension HUD {
     }
 
     /// Settings → ステータスバー → 位置と幅 → リセット: back to Default Layout, under the menu bar of the
-    /// screen the bar is on, kept in the bar's three files as a chosen layout is.
+    /// screen the bar is on, kept in the bar's three files as a chosen layout is, and the Explainer, the
+    /// Mirror and a placed Prompt card out from under it ({@link HUD.clearSurfaces}).
     func resetBarFrame() {
         try? FileManager.default.removeItem(atPath: positionPath)
         try? FileManager.default.removeItem(atPath: widthPath)
         try? FileManager.default.removeItem(atPath: heightPath)
         positioned = false
         placeStatusBar()
+        // The other surfaces leave the bar's strip as when the layout is chosen; the settings card, whose row
+        // this is, stays open, and nothing moves in steps
+        clearSurfaces(of: panel.frame, movingBar: false, animated: false) {}
     }
 
     func screenRect(of view: NSView) -> NSRect { panel.convertToScreen(view.convert(view.bounds, to: nil)) }
