@@ -1,4 +1,4 @@
-// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W52, read from
+// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W54, read from
 // the HUD's own objects and files. W41 to W43, W46 to W49, W51, W52 and the second half of W39 start this program once more
 // as a first launch of the HUD on scratch folders of their own (FirstLaunch.swift). The phase moves
 // the bar to the top of the screen, so it runs last.
@@ -74,7 +74,7 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, W50, then the first launches (W41 to W43, W51, W52, W46 to W49).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, W50, W54, W53, then the first launches (W41 to W43, W51, W52, W46 to W49).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
@@ -83,6 +83,8 @@ extension ActingCheck {
         pressesAtTheEdges()
         resetPutsTheBarInTheLayout()
         resetClearsTheOtherSurfaces()
+        noteLeavesTheStrip()
+        placedCardStaysUnderTheBar()
         firstLaunches()
     }
 
@@ -441,6 +443,85 @@ extension ActingCheck {
             expect.equal(explain.minY, explainBefore.minY, "the Explainer's lower edge after the reset (it was \(explainBefore))")
             expect.equal(saved.map { CGFloat($0) }, [explain.minX, explain.minY, explain.width, explain.height], "explain-frame after the reset")
             expect.equal(try? String(contentsOfFile: mirrorFramePath, encoding: .utf8), "40,120,700,400", "mirror-frame, byte for byte")
+        }
+    }
+
+    private func noteLeavesTheStrip() {
+        // Value: protects=issue 14: a Note that is open when Default Layout is chosen is placed again, so its header and
+        //   close button are not left under the bar's strip;
+        //   fails_when=the Note is placed only when its own content changes, and keeps its upper edge under the bar;
+        //   why_new=no case had a Note open while the layout was chosen;
+        //   seam=a note page of the check's own in the scratch folder's explain/ (it reports its height to the HUD as dw's
+        //   page does, `{type: "size"}`), note.json written as `dw note` writes it; the layout chosen through the
+        //   setting's action, as the Layout row chooses it;
+        //   no_claim=dw's own note page and its text (the page stands in for it), a Note the user dragged (it keeps its
+        //   top-left corner, under the usable frame's top), and the reset's path into the layout (the same step moves it)
+        report.test("W54", "a Note open at the top of the screen when Default Layout is chosen is placed again under the bar") { expect in
+            // Arrange: the bar low on the screen, and a Note beside a line near the top of the screen
+            placeBar(x: home.minX, y: home.minY, width: home.width)
+            try? FileManager.default.createDirectory(atPath: explainDir, withIntermediateDirectories: true)
+            let page = """
+            <!doctype html><meta charset="utf-8"><body style="margin:0;background:#222"><div style="height:120px"></div>
+            <script>window.webkit.messageHandlers.dw.postMessage({type: 'size', id: 'layout-note', height: 120});</script>
+            """
+            try? page.write(toFile: notePagePath, atomically: true, encoding: .utf8)
+            try? "{\"id\": \"layout-note\", \"title\": \"Note\", \"width\": 360, \"anchor\": [120, 40, 200, 20]}"
+                .write(toFile: notePath, atomically: true, encoding: .utf8)
+            let shown = reach(within: 10) { self.hud.notePopup.panel.isVisible }
+            let before = hud.notePopup.panel.frame
+            // Act: Default Layout chosen, as the Layout row chooses it
+            settings.set("layout.name", 0)
+            settings.perform("layout.name")
+            let inLayout = reachLayout()
+            spin(0.3)
+            let bar = hud.panel.frame, note = hud.notePopup.panel.frame
+            // Assert
+            expect.equal([shown, inLayout], [true, true], "the Note shown, and the bar in the layout")
+            expect.isTrue(before.maxY > bar.minY, found: "the Note's upper edge at \(before.maxY) before, the bar's lower edge at \(bar.minY)",
+                          expected: "a Note whose upper edge the bar's strip covers once the layout is chosen")
+            expect.isTrue(note.maxY <= bar.minY + 0.5, found: "the Note's upper edge at \(note.maxY), the bar's lower edge at \(bar.minY)",
+                          expected: "at or under the bar's lower edge")
+            // The Note goes, as it goes when dw note --clear removes its file
+            try? FileManager.default.removeItem(atPath: notePath)
+            reach { !self.hud.notePopup.panel.isVisible }
+        }
+    }
+
+    private func placedCardStaysUnderTheBar() {
+        // Value: protects=issue 14: a Prompt card the user placed right under the bar keeps its upper edge at or under the
+        //   bar's lower edge when a longer question makes it taller (it grows down, keeping its side);
+        //   fails_when=askFrame takes a saved ask-position as it is, so the taller card keeps its lower edge and grows up
+        //   into the bar's strip;
+        //   why_new=the cases of the layout placed cards of one height only;
+        //   seam=ask.json written as `dw ask` writes it, ask-position as a drag leaves it; the HUD's own refresh places the card;
+        //   no_claim=a card parked past the screen's edge (it is left there, as before), and the drag itself
+        report.test("W53", "a Prompt card placed right under the bar keeps its upper edge there when a longer question makes it taller") { expect in
+            // Arrange: the bar in the layout, a one-line question, and the card dragged right under the bar
+            if !hud.isInDefaultLayout {
+                settings.perform("layout.name")
+                reachLayout()
+            }
+            let bar = hud.panel.frame
+            try? "{\"id\": \"layout-1\", \"text\": \"短い質問\"}".write(toFile: askPath, atomically: true, encoding: .utf8)
+            reach(within: 5) { self.hud.askPanel.isVisible }
+            let short = hud.askPanel.frame.height
+            let place = NSPoint(x: bar.minX + 200, y: bar.minY - short)
+            try? "\(place.x),\(place.y)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
+            let placed = reach { self.hud.askPanel.frame.origin == place }
+            // Act: a question three lines long
+            let long = String(repeating: "長い質問の文が三行に折り返されるまで続きます。", count: 5)
+            try? "{\"id\": \"layout-2\", \"text\": \"\(long)\"}".write(toFile: askPath, atomically: true, encoding: .utf8)
+            let grew = reach(within: 5) { self.hud.askPanel.frame.height > short + 20 }
+            let card = hud.askPanel.frame
+            // Assert
+            expect.equal([placed, grew], [true, true], "the card placed under the bar, and taller for the longer question")
+            expect.isTrue(card.maxY <= bar.minY + 0.5, found: "the card's upper edge at \(card.maxY), the bar's lower edge at \(bar.minY)",
+                          expected: "at or under the bar's lower edge")
+            expect.equal(card.minX, place.x, "the card's left edge (its side kept)")
+            // The question goes, and the card follows the bar again
+            try? FileManager.default.removeItem(atPath: askPath)
+            try? FileManager.default.removeItem(atPath: askPositionPath)
+            reach { !self.hud.askPanel.isVisible }
         }
     }
 

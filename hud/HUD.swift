@@ -817,7 +817,8 @@ extension HUD {
     /// Move the Explainer, the Mirror and a Prompt card the user placed out from under a bar's strip
     /// ({@link LayoutRule.cleared}: the Explainer keeps 240 pt at least, the Mirror 220, the card its
     /// own height), and keep each new frame like a drag. A surface the strip does not touch is neither
-    /// moved nor saved again; a card that follows the bar follows it by itself.
+    /// moved nor saved again; a card that follows the bar follows it by itself; an open Note is placed
+    /// again once they have moved ({@link NotePopup.placeAgain}).
     ///
     /// Why it exists: the bar's window lies above the other surfaces, so a surface left under its strip
     /// has its header under the bar. One step for every way the bar comes to Default Layout: choosing
@@ -853,6 +854,8 @@ extension HUD {
             // Kept like a drag: the next launch reads these
             if explainMoves { self.explainer.saveFrame() }
             if mirrorMoves { self.saveMirrorFrame() }
+            // A Note open meanwhile is placed again, in the area now under the bar
+            self.notePopup.placeAgain()
             done()
         }
     }

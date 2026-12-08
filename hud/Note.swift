@@ -198,8 +198,8 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         let size = NSSize(width: width, height: min(Self.headerHeight + contentHeight + 4, max(180, visible.height * 0.62)))
         var frame: NSRect
         if let placed = placedOrigin, abs(panel.frame.minX - placed.x) > 1 || abs(panel.frame.minY - placed.y) > 1 {
-            // The user dragged it: keep its top-left corner where they put it
-            frame = NSRect(x: panel.frame.minX, y: panel.frame.maxY - size.height, width: size.width, height: size.height)
+            // The user dragged it: keep its top-left corner where they put it, under the usable frame's top
+            frame = NSRect(x: panel.frame.minX, y: min(panel.frame.maxY, visible.maxY) - size.height, width: size.width, height: size.height)
         } else if let anchor {
             // Beside the code first (nothing is covered), else under it, else over it
             frame = popupFrame(size: size, anchor: anchor, visible: visible, sides: [.right, .below, .above, .left], gap: 10)
@@ -209,6 +209,16 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
             placedOrigin = frame.origin
         }
         panel.setFrame(frame, display: true)
+    }
+
+    /// Place a shown popup again in the usable frame as it is now.
+    ///
+    /// Why it exists: the popup is placed when its text changes; when Default Layout is chosen or the bar
+    /// is reset into it, an open Note could keep its header and close button under the bar's strip.
+    /// Called by {@link HUD.clearSurfaces} once the other surfaces have moved.
+    func placeAgain() {
+        guard panel.isVisible, contentHeight > 0 else { return }
+        place()
     }
 
     @objc private func closeTapped() {

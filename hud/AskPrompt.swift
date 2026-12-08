@@ -334,6 +334,9 @@ extension HUD {
         let strip: CGFloat = 44
         var frame = NSRect(x: min(max(screen.minX - w + strip, origin.x), screen.maxX - strip),
                            y: min(max(screen.minY - h + strip, origin.y), screen.maxY - strip), width: w, height: h)
+        // A card the user placed under the usable frame's top keeps its upper edge there: a taller question grows it
+        // down, keeping its side, never up into the Status bar's strip. One parked over the top edge stays parked
+        if userPlaced, origin.y < visible.maxY, frame.maxY > visible.maxY { frame.origin.y = visible.maxY - h }
         let parked = !screen.contains(frame)
         if parked {
             // Parked: show the whole card while the pointer is on its strip (or, once shown, on the card)
