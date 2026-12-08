@@ -216,12 +216,14 @@ printf '%s\n' "$HUD_PREVIEW_CHECK_RUN" > "$scratch/.hud-preview-check"
 # explainer shows, in its default frame: no explain-frame is written
 cat > "$scratch/settings.json" <<'JSON'
 {
+  "ask.notify": 0,
   "ask.sound": 0,
   "explain.visible": 1,
   "feedback.effects": 0,
   "feedback.sound": 0,
   "hud.toggleKey": 0,
   "keycast.show": 0,
+  "mirror.summonKey": 0,
   "mirror.visible": 0,
   "stop.hotkey": 0
 }

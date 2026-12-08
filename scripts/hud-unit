@@ -9,7 +9,7 @@
 # what it draws, and when and where a code preview opens are rules a check can read without a screen.
 # This script compiles the files that hold them (hud/ActingRules.swift, hud/BorderGlow.swift,
 # hud/ActingLabel.swift, hud/PopupFrame.swift, hud/CodePreviewRules.swift, hud/LayoutRules.swift,
-# hud/MirrorFocusRules.swift) with the tests in hud-tests/unit and runs the result: the U tests
+# hud/MirrorFocusRules.swift, hud/HIGRules.swift) with the tests in hud-tests/unit and runs the result: the U tests
 # call the plain functions, the V tests draw the label off screen. It needs no screen and no
 # permission, so it runs in CI and over ssh too.
 # references/developing.md, "Checks for the acting UI" and "Checks for the code preview", says what
@@ -54,7 +54,7 @@ if ! scratch=$(mktemp -d) || [ ! -d "$scratch" ]; then
 fi
 trap 'rm -rf "$scratch"' EXIT
 if ! swiftc -swift-version 5 hud/ActingRules.swift hud/BorderGlow.swift hud/ActingLabel.swift \
-  hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift hud/MirrorFocusRules.swift \
+  hud/PopupFrame.swift hud/CodePreviewRules.swift hud/LayoutRules.swift hud/MirrorFocusRules.swift hud/HIGRules.swift \
   hud-tests/support/*.swift hud-tests/unit/*.swift -o "$scratch/hud-unit" 2> "$scratch/build.log"; then
   echo "  ✗ S2 build: swiftc failed, expected the tests to compile; the compiler's errors follow"
   cat "$scratch/build.log"

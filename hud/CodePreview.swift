@@ -222,7 +222,7 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     private let icon = NSImageView()
     private let pathControl = CodeHeaderControl(font: .monospacedSystemFont(ofSize: 12, weight: .regular), colour: CodePreviewPalette.path,
                                                 breakMode: .byTruncatingMiddle, yields: true)
-    private let linesControl = CodeHeaderControl(font: .monospacedSystemFont(ofSize: 12, weight: .semibold), colour: explainAccent,
+    private let linesControl = CodeHeaderControl(font: .monospacedSystemFont(ofSize: 12, weight: .semibold), colour: explainDarkAccent,
                                                  breakMode: .byClipping, yields: false)
     private lazy var pinButton = IconButton(symbol: "pin", label: Self.pinLabel, pointSize: 12, target: self, action: #selector(pinTapped))
     private lazy var closeButton = IconButton(symbol: "xmark", label: "コードを閉じる", pointSize: 12, target: self, action: #selector(closeTapped))
@@ -298,9 +298,11 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
 
     private func build() {
         panel.delegate = self
-        // Like the note: above the app it lies beside, on that app's desktop only
+        // Like the note: above the app it lies beside, on that app's desktop only.
+        // Pinned dark to match explainer/code.html's fixed dark GitHub code theme.
         panel.level = .floating
         panel.collectionBehavior = stageCollectionBehavior
+        panel.appearance = hudDarkAppearance
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -421,17 +423,18 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         applyLook()
     }
 
-    /// Outline and accents of the panel: the explainer's green, since the preview belongs to its
-    /// pages; stronger with "Increase contrast". Called when the panel is made and when a display
-    /// setting changes.
+    /// Outline and accents of the panel: the explainer's dark green (to stay legible over `#161b22`),
+    /// stronger with "Increase contrast". Called when the panel is made and when a display setting changes.
     func applyLook() {
-        root.layer?.borderColor = explainAccent.hudCG
+        panel.appearance = hudDarkAppearance
+        let accentColour = explainDarkAccent
+        root.layer?.borderColor = accentColour.resolvedCG(for: hudDarkAppearance)
         root.layer?.borderWidth = surfaceBorderWidth
-        rule.layer?.backgroundColor = CodePreviewPalette.rule.hudCG
+        rule.layer?.backgroundColor = CodePreviewPalette.rule.resolvedCG(for: hudDarkAppearance)
         repoRefLabel.textColor = CodePreviewPalette.muted
-        icon.contentTintColor = explainAccent
-        linesControl.colour = explainAccent
-        pinButton.activeTint = explainAccent
+        icon.contentTintColor = accentColour
+        linesControl.colour = accentColour
+        pinButton.activeTint = accentColour
     }
 
     // MARK: showing
@@ -681,8 +684,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     @objc private func copyTapped() {
         guard let copyable else { return }
         let feedback = CopyFeedback(wrote: onCopy?(copyable) ?? false)
-        // The checkmark in the explainer's accent; the triangle of a failure in the system's yellow
-        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : .systemYellow, toolTip: feedback.label,
+        // The checkmark in the explainer's dark accent; the triangle of a failure in the system's yellow
+        copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainDarkAccent : .systemYellow, toolTip: feedback.label,
                          seconds: CopyFeedback.seconds, keepToolTip: feedback == .failed)
         onAnnounce?(feedback.label)
     }

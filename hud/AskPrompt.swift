@@ -7,17 +7,91 @@
 // Methods of the HUD class; its stored views are in HUD.swift.
 import AppKit
 
-/// Panel of the prompt card: reports a click anywhere on it.
+/// Panel of the prompt card: reports a click anywhere on it, and turns a click on a collapsed
+/// 44 pt parked strip into an open-in-full action (while still allowing a 3 pt+ drag to move it).
 ///
 /// Why it exists: a card that went behind the explainer ({@link HUD.tuckAsk}) comes back when the
-/// part of it that still shows is clicked, whichever control is under the pointer.
+/// part of it that still shows is clicked, and a card parked at the left edge exposes only its
+/// disabled button area; intercepting the strip click at the panel catches both left- and right-edge
+/// strips without accidentally triggering an answer button.
 final class AskPanel: NSPanel {
     /// Called on every click in the card, before the control under the pointer gets it.
     var onMouseDown: (() -> Void)?
+    /// True while the card is parked at a screen edge and collapsed to its 44 pt strip.
+    var isCollapsedParkedStrip: () -> Bool = { false }
+    /// Called when the user clicks (without dragging) the collapsed 44 pt strip.
+    var onStripClick: (() -> Void)?
+
+    private var stripPress: NSEvent?
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown { onMouseDown?() }
+        if event.type == .leftMouseDown {
+            onMouseDown?()
+            if isCollapsedParkedStrip() {
+                stripPress = event
+                return
+            }
+        }
+        if let down = stripPress {
+            switch event.type {
+            case .leftMouseDragged:
+                let dx = event.locationInWindow.x - down.locationInWindow.x
+                let dy = event.locationInWindow.y - down.locationInWindow.y
+                if hypot(dx, dy) >= 3 {
+                    stripPress = nil
+                    performDrag(with: down)
+                }
+                return
+            case .leftMouseUp:
+                stripPress = nil
+                if contentView?.bounds.contains(event.locationInWindow) == true {
+                    onStripClick?()
+                }
+                return
+            default:
+                break
+            }
+        }
         super.sendEvent(event)
+    }
+}
+
+/// Drag handle of the Prompt card: drags the card on movement, and pins a parked card open on a
+/// stationary click (showing a pointing-hand cursor over a parked strip).
+final class AskGrip: HoverCursorView {
+    /// True while the card is parked and not yet pinned open.
+    var canPinParked: () -> Bool = { false }
+    /// Called on a click (< 3 pt movement) while `canPinParked()` is true.
+    var onPinClick: (() -> Void)?
+    private var pressed: NSEvent?
+
+    override var hoverCursor: NSCursor { canPinParked() ? .pointingHand : .openHand }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if canPinParked() {
+            pressed = event
+        } else {
+            window?.performDrag(with: event)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let down = pressed else { return }
+        let dx = event.locationInWindow.x - down.locationInWindow.x
+        let dy = event.locationInWindow.y - down.locationInWindow.y
+        if hypot(dx, dy) >= 3 {
+            pressed = nil
+            window?.performDrag(with: down)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard pressed != nil else { return }
+        pressed = nil
+        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onPinClick?()
+        }
     }
 }
 
@@ -38,6 +112,11 @@ extension HUD {
         askPanel.onMouseDown = { [weak self] in
             if self?.askTucked == true { self?.raiseAsk() }
         }
+        askPanel.isCollapsedParkedStrip = { [weak self] in
+            guard let self else { return false }
+            return self.askParked && !ParkedPromptRule.isShownInFull(parked: self.askParked, hoverRevealed: self.askRevealed, pinnedOpen: self.askPinnedOpen)
+        }
+        askPanel.onStripClick = { [weak self] in self?.revealParkedAsk() }
         let root = NSView()
         root.wantsLayer = true
         root.layer?.cornerRadius = surfaceCornerRadius
@@ -54,8 +133,14 @@ extension HUD {
         askNo.action = #selector(askNoTapped)
         askOK.target = self
         askOK.action = #selector(askOKTapped)
-        // The whole card is a drag handle under the buttons: it can be moved off whatever it covers
-        askGrip.toolTip = "ドラッグで移動"
+        // The whole card is a drag handle under the buttons: it can be moved off whatever it covers,
+        // and clicking the parked strip (or grip of a hover-revealed parked card) pins it open in full
+        askGrip.toolTip = "ドラッグで移動（端に寄っているときはクリックで開く）"
+        askGrip.canPinParked = { [weak self] in
+            guard let self else { return false }
+            return self.askParked && !self.askPinnedOpen
+        }
+        askGrip.onPinClick = { [weak self] in self?.revealParkedAsk() }
         askGripMark.font = NSFont.systemFont(ofSize: 17, weight: .bold)
         askGripMark.textColor = .secondaryLabelColor
         askExtras.orientation = .horizontal
@@ -64,11 +149,12 @@ extension HUD {
         for v in [askGripMark, askIcon, askLabel] as [NSView] { askGrip.addSubview(v) }
     }
 
-    /// Background and outline of the card: opaque while "Reduce transparency" is on, a stronger
-    /// outline with "Increase contrast". Called at launch and when a display setting changes.
+    /// Background and outline of the card: follows system Light/Dark appearance, opaque while
+    /// "Reduce transparency" is on, a stronger outline with "Increase contrast".
     func applyAskLook() {
         guard let layer = askPanel.contentView?.layer else { return }
-        layer.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: surfaceAlpha(0.96)).cgColor
+        let bg = AppearanceRule.askBackground(isDark: isDarkAppearance, reduceTransparency: DisplayOptions.reduceTransparency)
+        layer.backgroundColor = NSColor(rgba: bg).cgColor
         layer.borderColor = NSColor.systemOrange.hudCG
         layer.borderWidth = surfaceBorderWidth
     }
@@ -99,6 +185,8 @@ extension HUD {
     /// Show the pending question (if any); hide it once answered or withdrawn.
     func updateAsk() {
         guard exists(askPath) else {
+            let oldID = askID
+            if !oldID.isEmpty { askNotifier.cancel(askID: oldID) }
             if askPanel.isVisible { askPanel.orderOut(nil) }
             askID = ""; askStamp = nil
             askSummoned = false
@@ -106,6 +194,12 @@ extension HUD {
             // Keep askUnparkedOrigin across question dismissal (dw removes ask.json after each answer) so a
             // taller follow-up question at the same saved ask-position grows downward under the bar instead of
             // parking. Cleared only on user drag, reset, or when ask-position is absent / moved to a parked spot.
+            askParked = false
+            askPinnedOpen = false
+            askRevealed = false
+            askArrivedAt = nil
+            askOutOfSightSince = nil
+            askNotifiedID = nil
             raiseAsk()
             setAskButton(shown: false)
             return
@@ -119,8 +213,12 @@ extension HUD {
             // A new question is on top again, whatever the last one was sent behind or put away, and
             // no longer on the desktop the last one was called to
             if id != askID {
+                if !askID.isEmpty { askNotifier.cancel(askID: askID) }
                 raiseAsk()
                 askPutAway = false
+                askPinnedOpen = false
+                askArrivedAt = Date()
+                askOutOfSightSince = nil
                 if askSummoned {
                     askSummoned = false
                     if askPanel.isVisible { askPanel.orderOut(nil) }
@@ -130,9 +228,9 @@ extension HUD {
             // A question that stands alone appears where the user is looking; a card still open on
             // another desktop comes along. One with a page goes where the page is (see below)
             if askStage == nil, askPanel.isOnAnotherSpace { askPanel.orderOut(nil) }
-            // dw ask uses OK / キャンセル; dw wait-user asks for a hand-off with its own labels
-            askOK.label = (obj["ok"] as? String) ?? "OK"
-            askNo.label = (obj["no"] as? String) ?? "キャンセル"
+            // dw ask defaults to a verb for the outcome ("続ける" / "キャンセル", never bare "OK")
+            askOK.label = AskNotificationRule.resolvedLabel(obj["ok"] as? String, fallback: AskNotificationRule.defaultOKLabel)
+            askNo.label = AskNotificationRule.resolvedLabel(obj["no"] as? String, fallback: AskNotificationRule.defaultNoLabel)
             let icon = (obj["icon"] as? String) ?? "❓"
             askIconText = icon
             // What the session is told about this question keeps the icon as text
@@ -164,6 +262,7 @@ extension HUD {
            abs(askPanel.frame.origin.x - placed.x) > 1 || abs(askPanel.frame.origin.y - placed.y) > 1 {
             let o = askPanel.frame.origin
             try? "\(o.x),\(o.y)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
+            askPinnedOpen = false
             askRevealed = false
             askRevealArmed = false
             askUnparkedOrigin = nil
@@ -197,20 +296,61 @@ extension HUD {
         if askTucked, !explainer.panel.isVisible || explainer.isOnAnotherSpace || explainer.isCovered
             || !askPanel.frame.intersects(explainer.panel.frame) { raiseAsk() }
         setAskButton(shown: true)
-        // Lit while the card is before the user, like the book and chat buttons. A dot instead while
-        // the question waits out of sight: put away, behind the explainer, or on another desktop
+        // Lit while the card is before the user in full, like the book and chat buttons. A dot
+        // instead while the question waits out of sight: put away, behind the explainer, collapsed
+        // to its parked strip, or on another desktop
         askButton.isActive = askInSight
         askButton.badgeColor = askInSight ? nil : .systemOrange
+        updateAskNotification()
         updateAskBreathing()
     }
 
-    /// True while the card of the open question is before the user: on the desktop they are looking
-    /// at and above the explainer. A card parked at a screen edge counts: its strip shows.
+    /// Deliver at most one system notification when the open question sits out of sight (another
+    /// desktop, behind the Explainer, HUD hidden) or stays unanswered for 30 s.
+    private func updateAskNotification() {
+        let now = Date()
+        let outOfSight = !askPutAway && (!askPanel.isVisible || !askPanel.isOnActiveSpace || askTucked || hudHidden)
+        if outOfSight {
+            if askOutOfSightSince == nil { askOutOfSightSince = now }
+        } else {
+            askOutOfSightSince = nil
+        }
+        let outOfSightFor = askOutOfSightSince.map { now.timeIntervalSince($0) } ?? 0
+        let unansweredFor = askArrivedAt.map { now.timeIntervalSince($0) } ?? 0
+        guard AskNotificationRule.shouldNotify(
+            askID: askID,
+            alreadyNotifiedID: askNotifiedID,
+            settingOn: settings.isOn("ask.notify"),
+            outOfSightFor: outOfSightFor,
+            unansweredFor: unansweredFor
+        ) else { return }
+        askNotifiedID = askID
+        let payload = AskNotificationPayload(
+            askID: askID,
+            title: "\(agentIdentity.label) からの確認",
+            question: askLabel.stringValue,
+            okLabel: askOK.label,
+            noLabel: askNo.label,
+            urgency: AskNotificationRule.urgency(waiterAlive: askWaiterAlive()),
+            sound: settings.isOn("ask.sound")
+        )
+        deliverAskNotification(payload)
+    }
+
+    /// True while the card of the open question is before the user in full: visible on the active
+    /// desktop, not hidden with the HUD, above the explainer, and not collapsed to its parked strip.
     ///
-    /// Why it exists: the hand button was lit while the card was out of sight, the opposite of the
-    /// book and chat buttons beside it, and read as a wrong state. Read by {@link HUD.updateAsk}
+    /// Why it exists: the hand button was lit while the card was out of sight or collapsed to a
+    /// strip, the opposite of the book and chat buttons beside it. Read by {@link HUD.updateAsk}
     /// for the button's look and by {@link HUD.showAsk} for what a press does.
-    var askInSight: Bool { !askID.isEmpty && askPanel.isVisible && askPanel.isOnActiveSpace && !askTucked }
+    var askInSight: Bool {
+        !askID.isEmpty
+            && !hudHidden
+            && askPanel.isVisible
+            && askPanel.isOnActiveSpace
+            && !askTucked
+            && ParkedPromptRule.isShownInFull(parked: askParked, hoverRevealed: askRevealed, pinnedOpen: askPinnedOpen)
+    }
 
     /// Send the card behind the explainer, the way a click on a window puts it over its neighbours.
     ///
@@ -236,23 +376,77 @@ extension HUD {
         if askPanel.isVisible { askPanel.orderFrontRegardless() }
     }
 
+    /// Open a parked Prompt card in full and keep it open until collapsed, dismissed, dragged, or answered.
+    func revealParkedAsk() {
+        guard !askID.isEmpty else { return }
+        askPutAway = false
+        askPinnedOpen = true
+        askRevealed = true
+        askRevealArmed = true
+        raiseAsk()
+        updateAsk()
+    }
+
+    /// Bring the open Prompt card onto the user's current desktop (e.g. when clicking a system notification).
+    func revealAskOnActiveSpace() {
+        guard !askID.isEmpty else { return }
+        if hudHidden { toggleHidden() }
+        askPutAway = false
+        let stageElsewhere = askStage?.isOnAnotherSpace ?? false
+        askSummoned = stageElsewhere
+        if askParked {
+            askPinnedOpen = true
+            askRevealed = true
+            askRevealArmed = true
+        }
+        raiseAsk()
+        askPanel.orderFrontOnActiveSpace()
+        updateAsk()
+    }
+
     /// The hand button on the bar, a toggle like the book and chat buttons. Not lit (the question
-    /// waits out of sight: put away, behind the explainer, or with its page on another desktop), a
-    /// press brings the card in front on the desktop the user is looking at. Lit, a press takes the
-    /// card out of sight: one that was called here goes back to its page, any other is put away.
+    /// waits out of sight: put away, behind the explainer, collapsed to a parked strip, or with its
+    /// page on another desktop), a press opens the card in full on the active desktop. Lit, a press
+    /// collapses a parked card back to its strip, returns a summoned card to its page, or puts it away.
     @objc func showAsk() {
         guard !askID.isEmpty else { return }
         let stageElsewhere = askStage?.isOnAnotherSpace ?? false
-        if askInSight {
-            if askSummoned, stageElsewhere { askSummoned = false } else { askPutAway = true }
-            updateAsk()
-            return
+        let shownInFull = ParkedPromptRule.isShownInFull(parked: askParked, hoverRevealed: askRevealed, pinnedOpen: askPinnedOpen)
+        let action = ParkedPromptRule.handButtonAction(
+            visibleOnActiveSpace: askPanel.isVisible && askPanel.isOnActiveSpace,
+            tucked: askTucked,
+            parked: askParked,
+            shownInFull: shownInFull,
+            summoned: askSummoned,
+            stageElsewhere: stageElsewhere
+        )
+        switch action {
+        case let .show(summon, pinOpen):
+            askPutAway = false
+            askSummoned = summon
+            if pinOpen {
+                askPinnedOpen = true
+                askRevealed = true
+                askRevealArmed = true
+            }
+            raiseAsk()
+            askPanel.orderFrontOnActiveSpace()
+        case .revealParked:
+            askPinnedOpen = true
+            askRevealed = true
+            askRevealArmed = true
+            raiseAsk()
+        case .collapseParked:
+            askPinnedOpen = false
+            askRevealed = false
+            askRevealArmed = false
+        case .returnToStage:
+            askSummoned = false
+            askPinnedOpen = false
+        case .putAway:
+            askPutAway = true
+            askPinnedOpen = false
         }
-        askPutAway = false
-        // Away from its page it stays here until the user reaches the page's desktop or presses again
-        askSummoned = stageElsewhere
-        raiseAsk()
-        askPanel.orderFrontOnActiveSpace()
         updateAsk()
     }
 
@@ -365,24 +559,32 @@ extension HUD {
                             y: min(max(visible.minY, frame.minY), visible.maxY - h), width: w, height: h)
             askUnparkedOrigin = nil
         }
+        askParked = parked
         if parked {
-            // Parked: show the whole card while the pointer is on its strip (or, once shown, on the card or strip)
+            // Parked: show the whole card while pinned open (strip click / hand button) or while the
+            // pointer hovers its strip or expanded card (including the bridge from strip down under the bar)
             let mouse = NSEvent.mouseLocation
             let stripRect = frame.intersection(screen)
-            if askRevealed {
-                // Keep revealed across the bridge from the parked strip down to the revealed card (e.g. under the bar)
-                let hoverArea = (stripRect.isNull ? inside : inside.union(stripRect)).insetBy(dx: -14, dy: -14)
-                askRevealed = hoverArea.contains(mouse)
-            } else {
-                // Right after it was dragged out, the pointer still rests on the strip: wait until it
-                // has left once, or the card would jump back in under the hand that just parked it
-                let onStrip = !stripRect.isNull && stripRect.insetBy(dx: -4, dy: -4).contains(mouse)
-                if !onStrip { askRevealArmed = true }
-                askRevealed = askRevealArmed && onStrip
+            let onStrip = !stripRect.isNull && stripRect.insetBy(dx: -4, dy: -4).contains(mouse)
+            // Keep revealed across the bridge from the parked strip down to the revealed card (e.g. under the bar)
+            let hoverArea = (stripRect.isNull ? inside : inside.union(stripRect)).insetBy(dx: -14, dy: -14)
+            let onCard = hoverArea.contains(mouse)
+            let next = ParkedPromptRule.nextHoverState(
+                parked: true,
+                pinnedOpen: askPinnedOpen,
+                hoverRevealed: askRevealed,
+                revealArmed: askRevealArmed,
+                onStrip: onStrip,
+                onExpandedCard: onCard
+            )
+            askRevealed = next.hoverRevealed
+            askRevealArmed = next.revealArmed
+            if ParkedPromptRule.isShownInFull(parked: true, hoverRevealed: askRevealed, pinnedOpen: askPinnedOpen) {
+                frame = inside
             }
-            if askRevealed { frame = inside }
         } else {
             askRevealed = false
+            askPinnedOpen = false
             // The user reads in the explainer: step aside to the nearest side that has room. Only a
             // card that follows the bar does: moving one the user just dropped would undo their drag
             let reading = explainer.panel.frame
@@ -394,7 +596,7 @@ extension HUD {
             }
         }
         // A strip must not answer by accident: the buttons work only when the whole card is shown
-        let usable = !parked || askRevealed
+        let usable = ParkedPromptRule.isShownInFull(parked: parked, hoverRevealed: askRevealed, pinnedOpen: askPinnedOpen)
         for button in [askOK, askNo] + askExtras.arrangedSubviews.compactMap({ $0 as? NSButton }) where button.isEnabled != usable {
             // A feedback button that was just pressed stays disabled until its own timer re-enables it
             if usable, button.title.hasPrefix("✓ ") { continue }
@@ -481,8 +683,15 @@ extension HUD {
             appendJournal("  → 「\(label)」（待ち受けが無かったので、メッセージで届けた）")
         }
         try? FileManager.default.removeItem(atPath: askPath)
+        askNotifier.cancel(askID: askID)
         askPanel.orderOut(nil)
         askID = ""
+        askParked = false
+        askPinnedOpen = false
+        askRevealed = false
+        askArrivedAt = nil
+        askOutOfSightSince = nil
+        askNotifiedID = nil
         raiseAsk()
         setAskButton(shown: false)
     }

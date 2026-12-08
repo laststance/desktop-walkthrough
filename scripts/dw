@@ -38,7 +38,7 @@
 #                                  screenshots give them); the popup takes the side with room. One note at a time
 #   note --clear                   remove the popup (a new explainer page removes it too)
 #   gate                           only the stop / typing check
-#   ask "<question>" | ask --wait  one-click approval on the HUD: OK (exit 0) / キャンセル (1) / no answer yet (75) / user message (76)
+#   ask "<question>" | ask --wait  one-click approval on the HUD: 続ける (exit 0) / キャンセル (1) / no answer yet (75) / user message (76)
 #   wait-user "<what to do>" | wait-user --wait   the user does a step themselves (login, approval, reading):
 #                                  HUD shows 完了しました (exit 0) / できない・中断 (1) / no answer yet (75) / user message (76)
 #     both take: --ok "<label>" --no "<label>"   other words on the two answers
@@ -1156,7 +1156,7 @@ take_ask_answer() {
 # "dw ask --wait" keeps waiting for the same question.
 cmd_ask() {
   local text="" id waited=0 gone=0 limit="${DW_ASK_WAIT:-90}" buttons=""
-  local ok_label="${DW_ASK_OK:-OK}" no_label="${DW_ASK_NO:-キャンセル}" icon="${DW_ASK_ICON:-❓}" kind="${DW_ASK_KIND:-ask}"
+  local ok_label="${DW_ASK_OK:-続ける}" no_label="${DW_ASK_NO:-キャンセル}" icon="${DW_ASK_ICON:-❓}" kind="${DW_ASK_KIND:-ask}"
   local inbox_size cur_inbox start_ms ack_start_ms ack_waited ack_raw last_ack_raw ack_confirmed
   # Labels are the agent's to choose: --ok / --no rename the two answers, each --button adds a feedback
   # button whose press reaches the agent as a message while the question stays open
@@ -1178,7 +1178,7 @@ cmd_ask() {
     id=$(jq -r '.id // empty' "$DW_HOME/ask.json" 2>/dev/null)
     [ -n "$id" ] || die "no pending question to wait for"
     # The words on the two answers belong to the question that is still open
-    ok_label=$(jq -r '.ok // "OK"' "$DW_HOME/ask.json"); no_label=$(jq -r '.no // "キャンセル"' "$DW_HOME/ask.json")
+    ok_label=$(jq -r '.ok // "続ける"' "$DW_HOME/ask.json"); no_label=$(jq -r '.no // "キャンセル"' "$DW_HOME/ask.json")
     # Return an answer already written for this open question before waiting again
     take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
   else

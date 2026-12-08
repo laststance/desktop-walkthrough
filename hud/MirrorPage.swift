@@ -146,7 +146,7 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         webView.evaluateJavaScript("window.dwMirror && window.dwMirror.\(receiver)(\(json))")
     }
 
-    /// Put the keyboard in the page's Input box (the user clicked the Mirror's chat button, or pressed stop).
+    /// Put the keyboard in the page's Input box (the user summoned the Mirror, clicked its chat button, or pressed stop).
     /// When the page has not reported `"ready"` yet, queues the request and runs it once `"ready"` arrives.
     func focusInput() {
         guard focusState.requestFocus() else { return }
@@ -220,7 +220,7 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
                 isFocused = false
                 onFocus?(false)
             }
-            // Dispatch any queued Stop focus now that the page can receive window.dwMirror.focusInput()
+            // Dispatch any queued focus now that the page can receive window.dwMirror.focusInput()
             if shouldFocus {
                 dispatchFocusInput()
             }

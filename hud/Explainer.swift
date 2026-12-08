@@ -402,6 +402,8 @@ extension HUD {
 final class ReadChip: NSView {
     private let label = NSTextField(labelWithString: "")
     private var width: NSLayoutConstraint?
+    private var lastRead = 0
+    private var lastTotal = 0
 
     init() {
         super.init(frame: .zero)
@@ -423,15 +425,15 @@ final class ReadChip: NSView {
 
     /// Show `read` of `total`; a page without blocks (or with the marks switched off) shows no chip.
     func set(read: Int, total: Int, animated: Bool) {
+        lastRead = read
+        lastTotal = total
         guard total > 0 else {
             isHidden = true
             width?.constant = 0
             return
         }
-        let complete = read >= total
         label.stringValue = "✓ \(read)/\(total)"
-        label.textColor = complete ? NSColor(calibratedRed: 0.05, green: 0.10, blue: 0.08, alpha: 1) : NSColor(calibratedRed: 0.65, green: 0.90, blue: 0.79, alpha: 1)
-        layer?.backgroundColor = (complete ? explainAccent : explainAccent.withAlphaComponent(0.16)).hudCG
+        applyLook()
         isHidden = false
         width?.constant = ceil(label.intrinsicContentSize.width) + 18
         guard animated, !DisplayOptions.reduceMotion, let layer else { return }
@@ -448,6 +450,20 @@ final class ReadChip: NSView {
         bounce.duration = 0.26
         layer.add(bounce, forKey: "bounce")
     }
+
+    /// Re-apply light/dark and contrast colours for the chip.
+    func applyLook() {
+        guard lastTotal > 0 else { return }
+        let complete = lastRead >= lastTotal
+        if isDarkAppearance {
+            label.textColor = complete
+                ? NSColor(calibratedRed: 0.05, green: 0.10, blue: 0.08, alpha: 1)
+                : NSColor(calibratedRed: 0.65, green: 0.90, blue: 0.79, alpha: 1)
+        } else {
+            label.textColor = complete ? .white : explainAccent
+        }
+        layer?.backgroundColor = (complete ? explainAccent : explainAccent.withAlphaComponent(0.16)).hudCG
+    }
 }
 
 /// The line under the explainer's header that fills as the page is read.
@@ -459,12 +475,18 @@ final class ProgressLine: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
         fill.anchorPoint = .zero
         layer?.addSublayer(fill)
+        applyLook()
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    /// Re-apply track and fill colours for the current Light/Dark appearance.
+    func applyLook() {
+        layer?.backgroundColor = (isDarkAppearance ? NSColor.white : NSColor.black).withAlphaComponent(0.08).cgColor
+        fill.backgroundColor = explainAccent.hudCG
+    }
 
     override func layout() {
         super.layout()
@@ -599,12 +621,16 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         root.wantsLayer = true
         root.layer?.cornerRadius = surfaceCornerRadius
         root.layer?.masksToBounds = true
-        // A page is read for minutes: nothing of the app behind it shows through
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 1).cgColor
+        // A page is read for minutes: opaque light or dark backing following the system appearance
         applyLook()
 
         webView.navigationDelegate = self
         webView.configuration.userContentController.add(self, name: "dw")
+        // Signal the explainer page that it runs in the live HUD so Mermaid diagrams follow system
+        // Light/Dark mode (HandoutRenderer --hud omits this flag to keep dark golden snapshots intact)
+        webView.configuration.userContentController.addUserScript(
+            WKUserScript(source: "window.__dwFollowSystemMermaidTheme = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
         // Before the first page loads: its script goes into the pages loaded after this
         _ = selection
         _ = pointer
@@ -799,11 +825,14 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         onChange?(false)
     }
 
-    /// Outline of the panel: its own green, stronger with "Increase contrast". Called at launch and
-    /// when a display setting changes.
+    /// Background and outline of the panel: follows system Light/Dark appearance, with a stronger
+    /// green outline under "Increase contrast". Called at launch and when appearance/display settings change.
     func applyLook() {
+        root.layer?.backgroundColor = NSColor(rgba: AppearanceRule.explainerBackground(isDark: isDarkAppearance)).cgColor
         root.layer?.borderColor = explainAccent.hudCG
         root.layer?.borderWidth = surfaceBorderWidth
+        readChip.applyLook()
+        progressLine.applyLook()
     }
 
     // MARK: stacking

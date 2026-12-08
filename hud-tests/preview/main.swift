@@ -39,9 +39,9 @@ func scratchFolderFault() -> (found: String, expected: String)? {
         return ("a HUD is running on \(scratchFolder) (process \(pid))", "a folder no HUD uses")
     }
     // The settings as the HUD will read them: a missing or broken file would arm the default shortcuts
-    guard !settings.isOn("stop.hotkey"), settings.value("hud.toggleKey") == 0 else {
-        return ("settings that register a system-wide shortcut (stop.hotkey \(settings.value("stop.hotkey")), hud.toggleKey \(settings.value("hud.toggleKey")))",
-                "both 0 in \(scratchFolder)/settings.json")
+    guard !settings.isOn("stop.hotkey"), settings.value("hud.toggleKey") == 0, settings.value("mirror.summonKey") == 0 else {
+        return ("settings that register a system-wide shortcut (stop.hotkey \(settings.value("stop.hotkey")), hud.toggleKey \(settings.value("hud.toggleKey")), mirror.summonKey \(settings.value("mirror.summonKey")))",
+                "all 0 in \(scratchFolder)/settings.json")
     }
     try? FileManager.default.removeItem(atPath: marker)
     return nil
@@ -108,8 +108,9 @@ Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
               expected: "the status bar on screen")
     s4.isTrue(paged, found: "the explainer shows page \(hud.explainer.shown) (on screen: \(hud.explainer.panel.isVisible)) after 10 s",
               expected: "page 1 of the fixture in the explainer's panel")
-    s4.equal([hud.stopHotKey.isEnabled, hud.toggleHotKey.isEnabled, hud.toggleChord.isEnabled, hud.copyHotKey.isEnabled], [false, false, false, false],
-             "system-wide shortcuts registered (stop, hide key, hide chord, copy)")
+    s4.equal([hud.stopHotKey.isEnabled, hud.toggleHotKey.isEnabled, hud.toggleChord.isEnabled, hud.summonMirrorHotKey.isEnabled, hud.summonMirrorChord.isEnabled, hud.copyHotKey.isEnabled],
+             [false, false, false, false, false, false],
+             "system-wide shortcuts registered (stop, hide key, hide chord, summon mirror key, summon mirror chord, copy)")
     // The clock is read between two readings of the uptime, so a process that is held up between them fails nothing
     let uptimeBefore = ProcessInfo.processInfo.systemUptime
     let previewsClock = hud.codePreviews.clock()

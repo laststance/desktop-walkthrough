@@ -16,15 +16,15 @@ final class IconButton: NSButton {
     /// the button stands for, so the fill behind it can stay quiet.
     var activeSymbol: String? { didSet { updateLook() } }
     var activeTint: NSColor? { didSet { updateLook() } }
-    /// Background while `isActive`.
-    var activeFill = NSColor.white.withAlphaComponent(0.18) { didSet { updateLook() } }
+    /// Background while `isActive` (nil uses a translucent neutral plate adapted to dark/light appearance).
+    var activeFill: NSColor? = nil { didSet { updateLook() } }
     /// Colour of a dot at the button's corner, nil for none: what the button stands for waits out of
     /// sight (the hand button while an open question is not before the user).
     var badgeColor: NSColor? {
         didSet {
             guard oldValue != badgeColor else { return }
             badge.isHidden = badgeColor == nil
-            badge.layer?.backgroundColor = badgeColor?.hudCG
+            badge.layer?.backgroundColor = badgeColor?.resolvedCG(for: effectiveAppearance)
         }
     }
     private let badge = BadgeDot()
@@ -185,15 +185,18 @@ final class IconButton: NSButton {
     }
 
     private func updateLook() {
+        let dark = isDarkEffectiveAppearance
         let contrast = DisplayOptions.increaseContrast
-        let white = NSColor.white
-        let fill: NSColor = isPressed ? white.withAlphaComponent(0.30)
-            : isActive ? activeFill
-            : white.withAlphaComponent(isHovered ? 0.14 : (contrast ? 0.20 : 0.06))
-        layer?.backgroundColor = fill.hudCG
+        let base: NSColor = dark ? .white : .black
+        let activeDefault = base.withAlphaComponent(dark ? 0.18 : 0.12)
+        let fill: NSColor = isPressed ? base.withAlphaComponent(dark ? 0.30 : 0.22)
+            : isActive ? (activeFill ?? activeDefault)
+            : base.withAlphaComponent(isHovered ? (dark ? 0.14 : 0.10) : (contrast ? (dark ? 0.20 : 0.16) : 0.06))
+        layer?.backgroundColor = fill.resolvedCG(for: effectiveAppearance)
         // "Increase contrast": the button's outline shows, not only its faint fill
         layer?.borderWidth = contrast ? 1 : 0
-        layer?.borderColor = white.withAlphaComponent(0.6).cgColor
+        layer?.borderColor = base.withAlphaComponent(0.6).resolvedCG(for: effectiveAppearance)
+        badge.layer?.backgroundColor = badgeColor?.resolvedCG(for: effectiveAppearance)
         // A flash's symbol over the button's own, which is the active one while it is active
         shownSymbol = flashing?.symbol ?? (isActive ? (activeSymbol ?? symbol) : symbol)
         image = NSImage(systemSymbolName: shownSymbol, accessibilityDescription: help)?
@@ -330,16 +333,21 @@ final class CapsuleButton: NSButton {
     }
 
     private func updateLook() {
+        let dark = isDarkEffectiveAppearance
         let contrast = DisplayOptions.increaseContrast
         switch style {
         case .primary:
             let fill = isPressed ? primaryFill.withSystemEffect(.pressed) : (isHovered ? primaryFill.withSystemEffect(.rollover) : primaryFill)
-            layer?.backgroundColor = fill.hudCG
+            layer?.backgroundColor = fill.resolvedCG(for: effectiveAppearance)
             layer?.borderWidth = 0
         case .secondary:
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(isPressed ? 0.30 : (isHovered ? 0.22 : 0.14)).cgColor
+            let base: NSColor = dark ? .white : .black
+            let alpha: CGFloat = dark
+                ? (isPressed ? 0.30 : (isHovered ? 0.22 : 0.14))
+                : (isPressed ? 0.22 : (isHovered ? 0.15 : 0.09))
+            layer?.backgroundColor = base.withAlphaComponent(alpha).resolvedCG(for: effectiveAppearance)
             layer?.borderWidth = contrast ? 1 : 0
-            layer?.borderColor = NSColor.white.withAlphaComponent(0.6).cgColor
+            layer?.borderColor = base.withAlphaComponent(0.6).resolvedCG(for: effectiveAppearance)
         }
         // A card parked at the screen edge cannot be answered, and a feedback button rests after a press
         alphaValue = isEnabled ? 1 : 0.45
@@ -400,7 +408,7 @@ final class StopButton: NSButton {
         attributedTitle = NSAttributedString(string: " " + text, attributes: [
             .font: NSFont.systemFont(ofSize: 14, weight: .bold), .foregroundColor: NSColor.white,
         ])
-        toolTip = value ? "停止を解除します（メッセージを送っても解除されます）" : "エージェントの処理を今すぐ止めます（⌃⌥⌘. でも止められます）"
+        toolTip = value ? "停止を解除します（メッセージを送っても解除されます）" : "エージェントの処理を今すぐ止めます（\(ShortcutConflictRule.stopDisplay) でも止められます）"
         // The visible title is just "停止": give assistive tools the full meaning
         setAccessibilityTitle(label)
         setAccessibilityLabel(label)
@@ -427,7 +435,7 @@ final class StopButton: NSButton {
         } else {
             // The system's red for a destructive control, with its own hover and press variants
             let red = NSColor.systemRed
-            layer?.backgroundColor = (isPressed ? red.withSystemEffect(.pressed) : (isHovered ? red.withSystemEffect(.rollover) : red)).hudCG
+            layer?.backgroundColor = (isPressed ? red.withSystemEffect(.pressed) : (isHovered ? red.withSystemEffect(.rollover) : red)).resolvedCG(for: effectiveAppearance)
             layer?.borderWidth = 0
         }
     }
@@ -439,19 +447,31 @@ final class StopButton: NSButton {
 /// off look alike. Used by {@link SettingRow} for every toggle setting.
 final class HUDSwitch: NSControl {
     var isOn = false { didSet { if oldValue != isOn { needsDisplay = true } } }
-    override var isEnabled: Bool { didSet { if oldValue != isEnabled { needsDisplay = true } } }
-
+    override var isEnabled: Bool { didSet { if oldValue != isEnabled { alphaValue = isEnabled ? 1 : 0.45; needsDisplay = true } } }
     override var intrinsicContentSize: NSSize { NSSize(width: 36, height: 20) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        let dark = isDarkEffectiveAppearance
         let radius = bounds.height / 2
-        let alpha: CGFloat = isEnabled ? 1 : 0.45
-        (isOn ? primaryFill.withAlphaComponent(alpha) : NSColor.white.withAlphaComponent(0.24 * alpha)).setFill()
+        let offTrack = dark ? NSColor.white.withAlphaComponent(0.24) : NSColor.black.withAlphaComponent(0.18)
+        (isOn ? primaryFill : offTrack).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
         let knob = bounds.height - 4
-        NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.65).setFill()
-        NSBezierPath(ovalIn: NSRect(x: isOn ? bounds.maxX - knob - 2 : 2, y: 2, width: knob, height: knob)).fill()
+        let knobRect = NSRect(x: isOn ? bounds.maxX - knob - 2 : 2, y: 2, width: knob, height: knob)
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: knobRect).fill()
+        if !dark {
+            NSColor.black.withAlphaComponent(0.16).setStroke()
+            let ring = NSBezierPath(ovalIn: knobRect.insetBy(dx: 0.5, dy: 0.5))
+            ring.lineWidth = 0.5
+            ring.stroke()
+        }
     }
 
     // Swallow the press so a click on the switch never starts dragging the window
@@ -597,6 +617,16 @@ final class SettingRow: NSView {
             line.addArrangedSubview(control)
         case .shortcut:
             let control = ShortcutRecorder()
+            let currentID = setting.id
+            // Report other configured HUD shortcuts so two actions cannot share the same chord
+            control.assignedShortcuts = { [weak store] in
+                guard let store else { return [] }
+                return SettingsStore.registry.compactMap { other -> (label: String, shortcut: Shortcut)? in
+                    guard other.id != currentID, case .shortcut = other.kind,
+                          let bound = Shortcut(packed: store.value(other.id)) else { return nil }
+                    return (other.short ?? other.title, bound)
+                }
+            }
             // Delete while recording gives nil: stored as 0, no shortcut
             control.onRecord = { [weak self] shortcut in
                 guard let self else { return }
@@ -647,6 +677,12 @@ final class SettingRow: NSView {
             titleLabel.stringValue = overridden ? "\(baseTitle)（Reduce Motion で停止中）" : baseTitle
             titleLabel.textColor = overridden ? .secondaryLabelColor : .labelColor
             toolTip = overridden ? "macOS の System Settings → Accessibility → Display → Reduce Motion がオンのため停止しています" : nil
+        } else if setting.id == "bar.liquidGlass" {
+            let available = isLiquidGlassRuntimeAvailable && !DisplayOptions.reduceTransparency
+            toggle?.isEnabled = available
+            toggle?.toolTip = !isLiquidGlassRuntimeAvailable
+                ? "macOS 26 以降で利用できます"
+                : (DisplayOptions.reduceTransparency ? "「透明度を下げる」がオンのため利用できません" : nil)
         }
         if let slider, abs(slider.doubleValue - store.value(setting.id)) > 0.0001 { slider.doubleValue = store.value(setting.id) }
         // "Reduce transparency" makes every surface opaque: the see-through sliders then do nothing
@@ -1013,7 +1049,7 @@ final class StateBadge: NSView {
         layer?.backgroundColor = NSColor.white.withAlphaComponent(contrast ? 0.20 : 0.10).cgColor
         layer?.borderWidth = contrast ? 1 : 0
         layer?.borderColor = NSColor.white.withAlphaComponent(0.6).cgColor
-        toolTip = "セッションの状態：\(look.label)（⌃⌥⌘. でいつでも止められます）"
+        toolTip = "セッションの状態：\(look.label)（\(ShortcutConflictRule.stopDisplay) でいつでも止められます）"
         setAccessibilityLabel("状態：\(look.label)")
     }
 
@@ -1276,10 +1312,12 @@ struct Shortcut: Equatable {
     /// Hides and shows the HUD until the user records other keys: right Command with right Option,
     /// two neighbours under the right thumb that no shortcut uses by themselves.
     static let toggleDefault = Shortcut(keyCode: modifiersOnly, modifiers: ModifierKeys.rightCommand | ModifierKeys.rightOption)
-    /// Stops the agent ({@link HUD.stopHotKey}).
-    static let stop = Shortcut(keyCode: kVK_ANSI_Period, modifiers: controlKey | optionKey | cmdKey)
+    /// Summons the Mirror on the active Space with its message box focused: `⌃⌥⌘M` (no standard HIG conflict).
+    static let summonMirrorDefault = Shortcut(keyCode: ShortcutConflictRule.summonMirrorKeyCode, modifiers: ShortcutConflictRule.summonMirrorModifiers)
+    /// Stops the agent ({@link HUD.stopHotKey}): `⌃⌥⌘S` (moved off `⌃⌥⌘.`, which is HIG Increase screen contrast).
+    static let stop = Shortcut(keyCode: ShortcutConflictRule.stopKeyCode, modifiers: ShortcutConflictRule.stopModifiers)
     /// Copies a selection in a page or note ({@link HUD.copyHotKey}).
-    static let copy = Shortcut(keyCode: kVK_ANSI_C, modifiers: cmdKey)
+    static let copy = Shortcut(keyCode: ShortcutConflictRule.copyKeyCode, modifiers: ShortcutConflictRule.copyModifiers)
 
     /// The shortcut as one number for the settings file: modifiers × 1000 + key code (999 for
     /// modifier keys alone). 0 is "no shortcut".
@@ -1381,6 +1419,8 @@ final class ShortcutRecorder: NSView {
 
     /// The shortcut on show; nil reads "なし".
     var shortcut: Shortcut? { didSet { updateLook() } }
+    /// Other HUD shortcuts currently bound to sibling settings, checked for collisions while recording.
+    var assignedShortcuts: () -> [(label: String, shortcut: Shortcut)] = { [] }
     /// Called with what the user recorded: a shortcut, or nil after Delete (no shortcut).
     var onRecord: ((Shortcut?) -> Void)?
     private(set) var isRecording = false
@@ -1469,15 +1509,13 @@ final class ShortcutRecorder: NSView {
         // Esc and Delete by themselves are commands to the recorder, not shortcuts
         if pressed.modifiers == 0, pressed.keyCode == kVK_Escape { end(recorded: nil, keep: true); return }
         if pressed.modifiers == 0, pressed.keyCode == kVK_Delete || pressed.keyCode == kVK_ForwardDelete { end(recorded: nil, keep: false); return }
-        if !pressed.hasCommandModifier {
-            hint = "修飾キーが必要"
-        } else if pressed == .stop {
-            hint = "停止で使用中"
-        } else if pressed == .copy {
-            hint = "コピーで使用中"
-        } else {
+        let assigned = assignedShortcuts().map { ($0.label, $0.shortcut.keyCode, $0.shortcut.modifiers, $0.shortcut.isModifiersOnly) }
+        switch ShortcutConflictRule.validate(keyCode: pressed.keyCode, modifiers: pressed.modifiers, isModifiersOnly: false, assigned: assigned) {
+        case .ok:
             end(recorded: pressed, keep: false)
             return
+        case let .rejected(reason):
+            hint = reason
         }
         updateLook()
     }
@@ -1509,8 +1547,15 @@ final class ShortcutRecorder: NSView {
             chordKeys = 0
             chordSpent = false
             if ModifierKeys.count(chord) >= 1 {
-                end(recorded: Shortcut(keyCode: Shortcut.modifiersOnly, modifiers: chord), keep: false)
-                return
+                let candidate = Shortcut(keyCode: Shortcut.modifiersOnly, modifiers: chord)
+                let assigned = assignedShortcuts().map { ($0.label, $0.shortcut.keyCode, $0.shortcut.modifiers, $0.shortcut.isModifiersOnly) }
+                switch ShortcutConflictRule.validate(keyCode: candidate.keyCode, modifiers: candidate.modifiers, isModifiersOnly: true, assigned: assigned) {
+                case .ok:
+                    end(recorded: candidate, keep: false)
+                    return
+                case let .rejected(reason):
+                    hint = reason
+                }
             }
         }
         updateLook()
@@ -1518,15 +1563,17 @@ final class ShortcutRecorder: NSView {
 
     /// Text and outline for the state: the shortcut, or what the recorder waits for.
     private func updateLook() {
+        let dark = isDarkEffectiveAppearance
+        let base: NSColor = dark ? .white : .black
         if isRecording {
             label.stringValue = hint ?? (heldKeys != 0 ? ModifierKeys.display(heldKeys) + "…" : "キーを押す…")
         } else {
             label.stringValue = shortcut?.display ?? "なし"
         }
         label.textColor = isRecording || shortcut == nil ? .secondaryLabelColor : .labelColor
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(isRecording ? 0.2 : 0.12).cgColor
+        layer?.backgroundColor = base.withAlphaComponent(isRecording ? (dark ? 0.2 : 0.14) : (dark ? 0.12 : 0.08)).resolvedCG(for: effectiveAppearance)
         layer?.borderWidth = isRecording ? 1.5 : 1
-        layer?.borderColor = isRecording ? primaryFill.hudCG : NSColor.white.withAlphaComponent(0.22).cgColor
+        layer?.borderColor = isRecording ? primaryFill.resolvedCG(for: effectiveAppearance) : base.withAlphaComponent(0.22).resolvedCG(for: effectiveAppearance)
         setAccessibilityValue(label.stringValue)
     }
 

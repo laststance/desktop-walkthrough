@@ -87,7 +87,6 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         root.layer?.cornerRadius = surfaceCornerRadius
         root.layer?.masksToBounds = true
         // Opaque: the note lies over code, and code under text makes both hard to read
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1).cgColor
         applyLook()
 
         webView.navigationDelegate = self
@@ -97,10 +96,10 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         if webView.responds(to: Selector(("_setDrawsBackground:"))) { webView.setValue(false, forKey: "drawsBackground") }
 
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = noteAccent
+        titleLabel.textColor = noteHeadingColor
         titleIcon.image = NSImage(systemSymbolName: "lightbulb.fill", accessibilityDescription: nil)
         titleIcon.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
-        titleIcon.contentTintColor = noteAccent
+        titleIcon.contentTintColor = noteHeadingColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         grip.toolTip = "ドラッグでメモを移動"
@@ -150,11 +149,15 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         panel.contentView = root
     }
 
-    /// Outline of the popup: its own yellow, stronger with "Increase contrast". Called at launch and
-    /// when a display setting changes.
+    /// Background, heading, and outline of the popup: follows system Light/Dark appearance, stronger
+    /// yellow outline under "Increase contrast". Called at launch and when appearance/display settings change.
     func applyLook() {
+        root.layer?.backgroundColor = NSColor(rgba: AppearanceRule.noteBackground(isDark: isDarkAppearance)).cgColor
         root.layer?.borderColor = noteAccent.hudCG
         root.layer?.borderWidth = surfaceBorderWidth
+        titleLabel.textColor = noteHeadingColor
+        titleIcon.contentTintColor = noteHeadingColor
+        doneBadge.layer?.backgroundColor = noteAccent.hudCG
     }
 
     /// Show the note `dw note` wrote, or hide the popup when the note is gone. Called on every refresh tick.

@@ -1,5 +1,6 @@
-// Look shared by every surface of the HUD: its dark appearance, the colours each surface is known
-// by, the materials behind translucent surfaces, and the user's accessibility display settings.
+// Look shared by every surface of the HUD: following the system's light and dark appearance, the
+// colours each surface is known by, the materials behind translucent surfaces (including optional
+// Liquid Glass on macOS 26+), and the user's accessibility display settings.
 import AppKit
 
 /// The user's display settings under System Settings → Accessibility → Display.
@@ -16,21 +17,49 @@ enum DisplayOptions {
     static var increaseContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
 }
 
-/// Appearance of the whole HUD: dark whatever the system theme is (it lies over other apps like a
-/// heads-up display), in its high-contrast variant while "Increase contrast" is on. Set on the app,
-/// so native controls, menus and system colours follow it.
+/// True while macOS is currently in Dark Mode.
+var isDarkAppearance: Bool {
+    AppearanceRule.isDark(appearanceName: NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])?.rawValue)
+}
+
+/// Always-dark appearance for surfaces that stay dark over any app (the status bar, Liquid Glass dark
+/// scrim, dark TUI Mirror, and dark Code preview), in its high-contrast variant while "Increase contrast" is on.
+var hudDarkAppearance: NSAppearance {
+    let name = AppearanceRule.resolvedAppearanceName(isDark: true, increaseContrast: DisplayOptions.increaseContrast)
+    return NSAppearance(named: NSAppearance.Name(name)) ?? NSAppearance.currentDrawing()
+}
+
+/// Effective appearance of HUD surfaces that follow the system's light and dark theme, in its
+/// high-contrast variant while "Increase contrast" is on.
 var hudAppearance: NSAppearance {
-    NSAppearance(named: DisplayOptions.increaseContrast ? .accessibilityHighContrastDarkAqua : .darkAqua) ?? NSAppearance.currentDrawing()
+    let name = AppearanceRule.resolvedAppearanceName(isDark: isDarkAppearance, increaseContrast: DisplayOptions.increaseContrast)
+    return NSAppearance(named: NSAppearance.Name(name)) ?? NSApp.effectiveAppearance
+}
+
+extension NSView {
+    /// True when this view's effective appearance is dark (handles both always-dark status bar
+    /// controls and system-following panel controls from one rule).
+    var isDarkEffectiveAppearance: Bool {
+        AppearanceRule.isDark(appearanceName: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])?.rawValue)
+    }
 }
 
 extension NSColor {
-    /// The colour as a layer needs it, resolved in the HUD's appearance. A system colour read outside
-    /// of drawing can resolve for the light theme; layers keep whatever value they were given.
-    var hudCG: CGColor {
+    /// Build an `NSColor` from a pure-rule sRGB colour.
+    convenience init(rgba: AppearanceRule.RGBAColor) {
+        self.init(srgbRed: CGFloat(rgba.red), green: CGFloat(rgba.green), blue: CGFloat(rgba.blue), alpha: CGFloat(rgba.alpha))
+    }
+
+    /// Resolve a dynamic system colour to a `CGColor` under a specific appearance.
+    func resolvedCG(for appearance: NSAppearance) -> CGColor {
         var resolved = cgColor
-        hudAppearance.performAsCurrentDrawingAppearance { resolved = self.cgColor }
+        appearance.performAsCurrentDrawingAppearance { resolved = self.cgColor }
         return resolved
     }
+
+    /// The colour as a layer needs it, resolved in the HUD's current appearance. Layers keep whatever
+    /// `CGColor` value they were given, so callers re-apply this in `applyDisplayOptions`.
+    var hudCG: CGColor { resolvedCG(for: hudAppearance) }
 }
 
 // MARK: colours
@@ -41,15 +70,16 @@ extension NSColor {
 let accent = NSColor.systemBlue
 /// Fill of the main answer and of a switch that is on: the system's colour for the primary control.
 let primaryFill = NSColor.controlAccentColor
-/// Border and highlight colour of the explainer, so it is not mistaken for the mirror.
+/// Border and highlight colour of the explainer, adapted for light/dark appearance and Increase contrast.
 var explainAccent: NSColor {
-    DisplayOptions.increaseContrast
-        ? NSColor(calibratedRed: 0.53, green: 0.92, blue: 0.77, alpha: 1)
-        : NSColor(calibratedRed: 0.36, green: 0.80, blue: 0.62, alpha: 1)
+    NSColor(rgba: AppearanceRule.explainAccent(isDark: isDarkAppearance, increaseContrast: DisplayOptions.increaseContrast))
 }
-/// Border and heading colour of the note, so it is not mistaken for the explainer or the mirror.
+/// Always-dark variant of {@link explainAccent}, for dark-pinned surfaces (the status bar and Code preview).
+var explainDarkAccent: NSColor {
+    NSColor(rgba: AppearanceRule.explainAccent(isDark: true, increaseContrast: DisplayOptions.increaseContrast))
+}
+/// Border colour of the note, so it is not mistaken for the explainer or the mirror.
 let noteAccent = NSColor.systemYellow
-
 /// Shared palette of the Code preview panel, matching `:root` in `explainer/code.html`.
 enum CodePreviewPalette {
     static let page = NSColor(srgbRed: 13 / 255, green: 17 / 255, blue: 23 / 255, alpha: 1)
@@ -64,6 +94,10 @@ enum CodePreviewPalette {
         NSColor(srgbRed: 240 / 255, green: 246 / 255, blue: 252 / 255, alpha: DisplayOptions.increaseContrast ? 0.35 : 0.1)
     }
 }
+/// Heading text/icon colour of the note: bright yellow on dark surfaces, deep amber on light surfaces.
+var noteHeadingColor: NSColor {
+    NSColor(rgba: AppearanceRule.noteHeadingColor(isDark: isDarkAppearance))
+}
 /// Corner radius of every floating surface (explainer, note, mirror, prompt card, settings card).
 let surfaceCornerRadius: CGFloat = 14
 /// Width of the outline of every surface (bar, explainer, note, mirror, prompt card, settings card):
@@ -72,7 +106,9 @@ let surfaceCornerRadius: CGFloat = 14
 var surfaceBorderWidth: CGFloat { DisplayOptions.increaseContrast ? 2 : 1 }
 
 /// Opacity of a surface's background: the wanted value, or opaque while "Reduce transparency" is on.
-func surfaceAlpha(_ wanted: CGFloat) -> CGFloat { DisplayOptions.reduceTransparency ? 1 : wanted }
+func surfaceAlpha(_ wanted: CGFloat) -> CGFloat {
+    CGFloat(AppearanceRule.surfaceAlpha(Double(wanted), reduceTransparency: DisplayOptions.reduceTransparency))
+}
 
 // MARK: materials
 
@@ -104,4 +140,56 @@ func makeHUDMaterial(cornerRadius: CGFloat) -> NSVisualEffectView {
     view.maskImage = roundedMask(radius: cornerRadius)
     view.autoresizingMask = [.width, .height]
     return view
+}
+
+// MARK: Liquid Glass (macOS 26+)
+
+/// True when running on macOS 26+ and AppKit exposes `NSGlassEffectView` at runtime.
+///
+/// Why runtime class lookup: referencing the `NSGlassEffectView` symbol directly fails to compile
+/// on macOS 15 SDKs even inside `#available(macOS 26, *)`. Runtime lookup keeps one source tree
+/// compiling cleanly on both macOS 15 and macOS 26+ SDKs.
+var isLiquidGlassRuntimeAvailable: Bool {
+    if #available(macOS 26, *) {
+        return NSClassFromString("NSGlassEffectView") is NSView.Type
+    }
+    return false
+}
+
+/// Create and configure an `NSGlassEffectView` for the Status bar on macOS 26+, or nil on earlier macOS.
+///
+/// Uses regular style, dark appearance (so white bar text stays legible over bright content), dark tint,
+/// and embeds `contentView` inside `NSGlassEffectView.contentView` as required by AppKit's z-order contract.
+///
+/// @param cornerRadius - Current bar corner radius.
+/// @param tintColor - Dark (or stopped-red) tint applied to the glass.
+/// @param contentView - The bar's dimming/controls view embedded inside the glass.
+/// @returns The configured glass view, or nil when unavailable.
+func makeBarGlassView(cornerRadius: CGFloat, tintColor: NSColor, contentView: NSView) -> NSView? {
+    guard #available(macOS 26, *),
+          let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type else {
+        return nil
+    }
+    let glass = glassClass.init(frame: .zero)
+    glass.appearance = hudDarkAppearance
+    glass.autoresizingMask = [.width, .height]
+    if glass.responds(to: Selector(("setStyle:"))) {
+        glass.setValue(NSNumber(value: LiquidGlassRule.regularStyleRawValue), forKey: "style")
+    }
+    updateBarGlassView(glass, cornerRadius: cornerRadius, tintColor: tintColor)
+    if glass.responds(to: Selector(("setContentView:"))) {
+        glass.setValue(contentView, forKey: "contentView")
+    }
+    return glass
+}
+
+/// Update an existing `NSGlassEffectView`'s corner radius, dark appearance, and tint colour.
+func updateBarGlassView(_ glass: NSView, cornerRadius: CGFloat, tintColor: NSColor) {
+    glass.appearance = hudDarkAppearance
+    if glass.responds(to: Selector(("setCornerRadius:"))) {
+        glass.setValue(NSNumber(value: Double(cornerRadius)), forKey: "cornerRadius")
+    }
+    if glass.responds(to: Selector(("setTintColor:"))) {
+        glass.setValue(tintColor, forKey: "tintColor")
+    }
 }
