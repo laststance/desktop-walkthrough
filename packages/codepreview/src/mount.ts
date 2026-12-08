@@ -72,6 +72,8 @@ export function scroller(): Element {
  *   `window.dwCode`, `window.dwToLines` and `window.dwEndDrag`.
  */
 export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {}): MountedCodePage {
+  // Remove any listeners and globals left by a previous mount that was not unmounted first
+  unmountCodePage()
   const page = readText(CODE_PAGE)
   const scripts = inlineScripts(page)
   if (scripts.length !== 2)
@@ -100,18 +102,25 @@ export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {
   // The listeners they add are heard on the way, so that unmountCodePage can take them away
   const onDocument = vi.spyOn(document, 'addEventListener')
   const onWindow = vi.spyOn(window, 'addEventListener')
-  new Function(scripts.join('\n'))()
-  added = [
-    ...onDocument.mock.calls.map((call) => ({ target: document, call })),
-    ...onWindow.mock.calls.map((call) => ({ target: window, call })),
-  ]
-  onDocument.mockRestore()
-  onWindow.mockRestore()
+  let ran = false
+  try {
+    new Function(scripts.join('\n'))()
+    ran = true
+  } finally {
+    added = [
+      ...onDocument.mock.calls.map((call) => ({ target: document, call })),
+      ...onWindow.mock.calls.map((call) => ({ target: window, call })),
+    ]
+    onDocument.mockRestore()
+    onWindow.mockRestore()
+    if (!ran) unmountCodePage()
+  }
 
   const dwCode = Reflect.get(globalThis, 'dwCode') as MountedCodePage['dwCode']
   const dwToLines = Reflect.get(globalThis, 'dwToLines') as MountedCodePage['dwToLines']
   const dwEndDrag = Reflect.get(globalThis, 'dwEndDrag') as MountedCodePage['dwEndDrag']
   if (typeof dwCode !== 'function' || typeof dwToLines !== 'function' || typeof dwEndDrag !== 'function') {
+    unmountCodePage()
     throw new Error('the page defines no window.dwCode, window.dwToLines and window.dwEndDrag')
   }
   return {

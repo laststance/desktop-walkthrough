@@ -478,10 +478,10 @@ struct CodePreviewHover {
     /// @param unpinned - The frame and the link of the unpinned preview, when there is one. The frame
     ///   is null while that preview is not on screen yet.
     /// @param pinned - The links of the pinned previews.
-    /// @param held - True while a selection drag that began in the unpinned preview is still down (a
-    ///   primary press on a row, right of its number, which its page reported). Nothing shows and
-    ///   nothing closes meanwhile: the reader drags the pointer out of the preview to make its code
-    ///   scroll (issue 12).
+    /// @param held - True while a selection drag that began in any preview (unpinned or pinned) is
+    ///   still down (a primary press on a row, right of its number, which its page reported). Nothing
+    ///   shows and nothing closes meanwhile: the reader drags the pointer out of the preview to make
+    ///   its code scroll (issue 12).
     /// @returns What to do now.
     mutating func step(now: TimeInterval, point: CGPoint, link: (CodeLink, CGRect)?,
                        unpinned: (CGRect, CodeLink)?, pinned: [CodeLink], held: Bool = false) -> CodePreviewStep {
@@ -581,6 +581,22 @@ func codePreviewReleasePlace(x: Any?, y: Any?) -> CGPoint? {
     return place
 }
 
+/// The request id a preview page echoes back in its `shown` and `drag` messages, or nil when the
+/// value is not an integer.
+///
+/// Why it exists: what the page posts is data, and Swift's `NSNumber` bridges booleans (`true` has
+/// `intValue == 1`), so a boolean or fractional value must not match a request id. Called by
+/// {@link CodePreviewPanel} to drop messages queued from a file drawn before the current one.
+///
+/// @param value - What the message holds under `id`.
+/// @returns The integer request id, or nil unless `value` is a finite whole number (not a boolean).
+func codePreviewMessageID(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    let double = number.doubleValue
+    guard double.isFinite, double.rounded() == double else { return nil }
+    return Int(exactly: double)
+}
+
 /// Whether a selection drag that a preview's page still reports is over, its release lost.
 ///
 /// Why it exists: a release the page never hears (the button let go over another app) would leave the
@@ -607,6 +623,29 @@ func codePreviewReleasePlace(x: Any?, y: Any?) -> CGPoint? {
 /// ```
 func dragReleaseLost(buttonUpSince: TimeInterval, now: TimeInterval) -> Bool {
     CodePreviewTiming.milliseconds(from: buttonUpSince, to: now) >= Int(CodePreviewTiming.lostRelease * 1000)
+}
+
+/// Advance the lost-release clock of a single preview's drag and say whether that drag is now over.
+///
+/// Why it exists: once the primary button has been seen up during a drag, that drag cannot continue.
+/// A second press elsewhere inside 0.3 s is a new press, not the same drag, so it must not reset the
+/// wait; keeping the first-seen-up time ends the old drag 0.3 s later even while the second press is
+/// held. Called by {@link CodePreviewPanel.isDragLost} on every tick while the panel reports a drag.
+///
+/// @param buttonUpSince - When the primary button was first seen up during this drag, on the
+///   previews' clock; nil until the button is first seen up. Updated in place and cleared on expiry.
+/// @param buttonDown - True while the primary mouse button is held down now.
+/// @param now - The previews' clock now.
+/// @returns True once 0.3 s have passed since the button was first seen up for this drag.
+func stepLostDrag(buttonUpSince: inout TimeInterval?, buttonDown: Bool, now: TimeInterval) -> Bool {
+    if buttonUpSince == nil {
+        // Button has stayed down since this drag began: wait starts only once it is seen up
+        guard !buttonDown else { return false }
+        buttonUpSince = now
+    }
+    guard let since = buttonUpSince, dragReleaseLost(buttonUpSince: since, now: now) else { return false }
+    buttonUpSince = nil
+    return true
 }
 
 /// Whether a release outside a preview may give its selection Command-C.
@@ -675,10 +714,11 @@ func ownsCopyAfterRelease(releasedAt: TimeInterval?, now: TimeInterval) -> Bool 
 ///   both for a link without lines and for lines past the file's end, and those two differ here.
 /// @param isNotice - True when the preview shows a notice in place of code.
 /// @returns For lines: those rows of the file that exist, cut as the page cuts them, joined by "\n",
-///   with no line break after the last; a row never carries the "\r" of a CRLF line end. Spaces and
-///   line breaks in it stay as they are. For no lines: the whole file, byte for byte. nil for a
-///   notice, an empty file, lines that all lie past the end of the file, and rows whose text is empty
-///   (a link to one blank row).
+///   with no line break after the last; a row ended by a line feed never carries the "\r" of a CRLF
+///   line end, while a lone "\r" at the end of a last row with no line feed stays, as the page keeps
+///   it. Spaces and line breaks in it stay as they are. For no lines: the whole file, byte for byte.
+///   nil for a notice, an empty file, lines that all lie past the end of the file, and rows whose
+///   text is empty (a link to one blank row).
 ///
 /// @example
 /// ```swift
@@ -691,14 +731,48 @@ func copyText(text: String, lines: ClosedRange<Int>?, isNotice: Bool) -> String?
     guard let lines else { return text }
     // Bytes, as codeLineCount counts: Swift takes a carriage return with its line feed as one character
     var rows = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
+    let endsWithLineFeed = text.utf8.last == 10
     // The last line feed ends the last row and starts none
-    if text.utf8.last == 10 { rows.removeLast() }
+    if endsWithLineFeed { rows.removeLast() }
     guard lines.lowerBound <= rows.count else { return nil }
-    let copied = rows[(lines.lowerBound - 1)..<min(lines.upperBound, rows.count)]
-        .map { row in String(decoding: row.last == 13 ? row.dropLast() : row, as: UTF8.self) }
-        .joined(separator: "\n")
+    let copied = ((lines.lowerBound - 1)..<min(lines.upperBound, rows.count)).map { index in
+        let row = rows[index]
+        // Strip "\r" only from a row ended by "\n": a lone "\r" at EOF stays, as the page keeps it
+        let hasLineFeed = endsWithLineFeed || index < rows.count - 1
+        return String(decoding: hasLineFeed && row.last == 13 ? row.dropLast() : row, as: UTF8.self)
+    }.joined(separator: "\n")
     // One blank row: a press would put nothing on the clipboard and still say it copied
     return copied.isEmpty ? nil : copied
+}
+
+/// Replace a clipboard's contents without leaving it empty if the write fails.
+///
+/// Why it exists: AppKit's `NSPasteboard` clears before writing (`clearContents`, then
+/// `writeObjects`), so a write that fails after the clear would leave the clipboard empty (issue 20).
+/// Building the new payload first avoids clearing on a build failure, and snapshotting the previous
+/// contents before clearing lets a failed write restore them. Called by
+/// {@link CodePreviews.copyToClipboard}.
+///
+/// @param prepare - Build the new payload before touching the clipboard; nil aborts without clearing.
+/// @param snapshot - Capture the current clipboard contents before clearing; nil when empty.
+/// @param clear - Clear the clipboard.
+/// @param write - Write a payload to the clipboard; returns true on success.
+/// @returns True when the new payload was prepared and written.
+func replaceClipboard<Payload>(
+    prepare: () -> Payload?,
+    snapshot: () -> Payload?,
+    clear: () -> Void,
+    write: (Payload) -> Bool
+) -> Bool {
+    guard let payload = prepare() else { return false }
+    let previous = snapshot()
+    clear()
+    if write(payload) { return true }
+    if let previous {
+        clear()
+        _ = write(previous)
+    }
+    return false
 }
 
 /// The tooltip and accessibility label of a preview's copy button: what a press copies. The label

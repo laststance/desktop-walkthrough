@@ -538,7 +538,7 @@ describe('when the page tells the HUD and where it opens', () => {
 describe('a selection drag in the code: what the page tells the HUD and how it scrolls', () => {
   // Value: protects=issue 12, cause 2: the HUD hears that a selection drag started in the code, so it
   // can keep the preview while the button is held; fails_when=a press on the code posts nothing, or
-  // posts something else than `{type: 'drag', active: true}`; no_claim=that WebKit hands the page the
+  // posts something else than `{type: 'drag', id, active: true}`; no_claim=that WebKit hands the page the
   // press (the on-screen case W24), and that the HUD reads the message (hud-unit U78 holds its rule)
   test('a primary press on a code cell tells the HUD a selection drag started', () => {
     // Arrange
@@ -555,7 +555,7 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     })
 
     // Assert
-    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+    expect(dragMessages(page)).toEqual([{ type: 'drag', id: 1, active: true }])
   })
 
   // Value: protects=a selection drag starts anywhere on a row right of its number, the empty part of a
@@ -577,7 +577,7 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     })
 
     // Assert
-    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+    expect(dragMessages(page)).toEqual([{ type: 'drag', id: 1, active: true }])
   })
 
   // Value: protects=issue 12: after the release the HUD's rules run as before (the preview closes 0.4 s
@@ -605,10 +605,10 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 200, clientY: 50 })
 
     // Assert
-    expect(afterTheSecondary).toEqual([{ type: 'drag', active: true }])
+    expect(afterTheSecondary).toEqual([{ type: 'drag', id: 1, active: true }])
     expect(dragMessages(page)).toEqual([
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'up', selected: false, x: 200, y: 50, text: '' },
+      { type: 'drag', id: 1, active: true },
+      { type: 'drag', id: 1, active: false, reason: 'up', selected: false, x: 200, y: 50, text: '' },
     ])
   })
 
@@ -656,39 +656,83 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     // Act
     page.dwCode(file({ id: 2, path: 'lib/Parser.php', text: 'x\ny\n' }))
 
-    // Assert
+    // Assert: redraw carries the outgoing file's request id, and a new drag carries the new file's
     expect(dragMessages(page)).toEqual([
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'redraw', selected: false },
+      { type: 'drag', id: 1, active: true },
+      { type: 'drag', id: 1, active: false, reason: 'redraw', selected: false },
     ])
   })
 
-  // Value: protects=issue 12, engineering decision 3: the end of a drag tells the HUD whether text is
-  // selected at that moment (the page's own selection report comes 60 ms later) and what ended it, so
-  // the HUD pins a preview only for a release with a selection; fails_when=`selected` is false with
-  // text selected, or a window that lost focus reads as a release; no_claim=what WebKit selects during
-  // a real drag (jsdom selects nothing by itself: the spec selects the cell's text)
-  test('the end of a drag says whether text is selected, and a window that loses focus ends it as a blur', () => {
+  // Value: protects=issue 20: drag messages carry dwCode's request id so a press and release still
+  // queued from an earlier file are dropped by the HUD after present draws another file;
+  // fails_when=drag messages omit `id`, or a redraw reports the new file's id instead of the old one;
+  // no_claim=that the HUD drops mismatched ids (hud-unit U188, hud/CodePreview.swift)
+  test('drag messages carry the request id of the file drawn, and redraw reports the outgoing file id', () => {
     // Arrange
     page = mountCodePage()
-    page.dwCode(file())
+    page.dwCode(file({ id: 7 }))
     page.runFrames()
-    const code = find('.row[data-line="3"] .code')
 
-    // Act: a drag over the code cell's text, released; then a second drag, during which the window loses focus
-    mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 50 })
+    // Act: start a drag on file 7, draw file 8, then drag and release on file 8
+    mouse(find('.row[data-line="3"] .code'), 'mousedown', {
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY: 50,
+    })
+    page.dwCode(file({ id: 8, path: 'lib/Parser.php', text: 'alpha\nbeta\n' }))
+    page.runFrames()
+    const code = find('.row[data-line="1"] .code')
+    mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 20 })
     window.getSelection()?.selectAllChildren(code)
-    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 60, clientY: 50 })
-    window.getSelection()?.removeAllRanges()
-    mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 50 })
-    window.dispatchEvent(new Event('blur'))
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: -40, clientY: 20 })
 
     // Assert
     expect(dragMessages(page)).toEqual([
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'up', selected: true, x: 60, y: 50, text: 'three' },
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'blur', selected: false },
+      { type: 'drag', id: 7, active: true },
+      { type: 'drag', id: 7, active: false, reason: 'redraw', selected: false },
+      { type: 'drag', id: 8, active: true },
+      { type: 'drag', id: 8, active: false, reason: 'up', selected: true, x: -40, y: 20, text: 'alpha' },
+    ])
+  })
+
+  // Value: protects=issue 20: a window blur while the primary button is still held does not end the
+  // selection drag, so scrolling keeps running and the release still reports 'up' with the selection;
+  // fails_when=a blur ends the drag prematurely (scroll stops and the release pins nothing);
+  // no_claim=how WebKit delivers blur events on a non-activating panel
+  test('a window blur during a held drag leaves the drag running, scrolling continues, and release still ends it as up', () => {
+    // Arrange: 200 rows; a drag held 10 px above the lower edge of the code
+    page = mountCodePage()
+    page.dwCode(file({ text: WIDE_ROWS, open: [1, 25] }))
+    page.runFrames()
+    const code = find('.row[data-line="3"] .code')
+    mouse(code, 'mousedown', { button: 0, buttons: 1, clientX: 200, clientY: 50 })
+    mouse(document, 'mousemove', { buttons: 1, clientX: 300, clientY: 752 })
+    page.runFrames(0)
+    const beforeBlur = scroller().scrollTop
+
+    // Act: window blurs while button is still held, another frame runs, then release with text selected
+    window.dispatchEvent(new Event('blur'))
+    page.runFrames(1000 / 60)
+    const afterBlur = scroller().scrollTop
+    window.getSelection()?.selectAllChildren(code)
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: -60, clientY: 50 })
+
+    // Assert: scrolling kept advancing after blur, and only the release ended the drag
+    expect(beforeBlur).toBeCloseTo(13.57, 1)
+    expect(afterBlur).toBeCloseTo(27.14, 1)
+    expect(dragMessages(page)).toEqual([
+      { type: 'drag', id: 1, active: true },
+      {
+        type: 'drag',
+        id: 1,
+        active: false,
+        reason: 'up',
+        selected: true,
+        x: -60,
+        y: 50,
+        text: `const row3 = '${'x'.repeat(260)}'`,
+      },
     ])
   })
 
@@ -721,7 +765,7 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     // Assert: two frames of 2 + 18 x 18 / 28 px, none after the move, and no end yet
     expect(beforeTheMove).toBeCloseTo(27.14, 1)
     expect(scroller().scrollTop).toBe(beforeTheMove)
-    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+    expect(dragMessages(page)).toEqual([{ type: 'drag', id: 1, active: true }])
   })
 
   // Value: protects=issue 12, design decision 1, for a real hand: a selection dragged out of the preview
@@ -746,8 +790,8 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
 
     // Assert
     expect(dragMessages(page)).toEqual([
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'up', selected: true, x: 200, y: 140, text: 'three' },
+      { type: 'drag', id: 1, active: true },
+      { type: 'drag', id: 1, active: false, reason: 'up', selected: true, x: 200, y: 140, text: 'three' },
     ])
   })
 
@@ -755,11 +799,11 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
   // release outside the preview keeps its selection from where the button was let go, not from where the
   // pointer is when the message arrives, and gives the selection Command-C with the text the release left,
   // not 60 ms later with the page's own selection report; fails_when=the end of a release lacks its place
-  // (`x`, `y`, the mouseup's) or its text, or another end (blur, redraw, a lost release) carries a place
+  // (`x`, `y`, the mouseup's) or its text, or another end (redraw, a lost release) carries a place
   // the HUD would take for a release's; why_new=the cases above read only whether text is selected;
   // seam=none: the page's own listeners, `dwCode` and `dwEndDrag`; no_claim=what the HUD makes of the
   // place (hud-unit U103 and U104, hud-preview-check W41)
-  test('the end of a release says where the button was let go and the text it left; a blur, a redraw and a lost release say no place', () => {
+  test('the end of a release says where the button was let go and the text it left; a redraw and a lost release say no place', () => {
     // Arrange
     page = mountCodePage()
     page.dwCode(file())
@@ -772,14 +816,12 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
         clientY: 50,
       })
 
-    // Act: a release 100 px left of the view with the code cell's text selected; then a drag ended by a
-    // blur, one ended by another file drawn, and one ended by the HUD as a lost release
+    // Act: a release 100 px left of the view with the code cell's text selected; then a drag ended by
+    // another file drawn, and one ended by the HUD as a lost release
     press()
     window.getSelection()?.selectAllChildren(find('.row[data-line="3"] .code'))
     mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: -100, clientY: 47 })
     window.getSelection()?.removeAllRanges()
-    press()
-    window.dispatchEvent(new Event('blur'))
     press()
     page.dwCode(file({ id: 2 }))
     press()
@@ -787,14 +829,12 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
 
     // Assert
     expect(dragMessages(page)).toEqual([
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'up', selected: true, x: -100, y: 47, text: 'three' },
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'blur', selected: false },
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'redraw', selected: false },
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'nobutton', selected: false },
+      { type: 'drag', id: 1, active: true },
+      { type: 'drag', id: 1, active: false, reason: 'up', selected: true, x: -100, y: 47, text: 'three' },
+      { type: 'drag', id: 1, active: true },
+      { type: 'drag', id: 1, active: false, reason: 'redraw', selected: false },
+      { type: 'drag', id: 2, active: true },
+      { type: 'drag', id: 2, active: false, reason: 'nobutton', selected: false },
     ])
   })
 
@@ -820,8 +860,8 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
 
     // Assert
     expect(dragMessages(page)).toEqual([
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'nobutton', selected: false },
+      { type: 'drag', id: 1, active: true },
+      { type: 'drag', id: 1, active: false, reason: 'nobutton', selected: false },
     ])
   })
 
@@ -851,8 +891,8 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
 
     // Assert: two frames of 2 + 18 x 18 / 28 px, and none after the end
     expect(dragMessages(page)).toEqual([
-      { type: 'drag', active: true },
-      { type: 'drag', active: false, reason: 'nobutton', selected: false },
+      { type: 'drag', id: 1, active: true },
+      { type: 'drag', id: 1, active: false, reason: 'nobutton', selected: false },
     ])
     expect(beforeTheEnd).toBeCloseTo(27.14, 1)
     expect(scroller().scrollTop).toBe(beforeTheEnd)
@@ -988,7 +1028,7 @@ describe('a selection drag in the code: what the page tells the HUD and how it s
     for (let frame = 0; frame < 10; frame++) page.runFrames((frame * 1000) / 60)
 
     // Assert
-    expect(dragMessages(page)).toEqual([{ type: 'drag', active: true }])
+    expect(dragMessages(page)).toEqual([{ type: 'drag', id: 1, active: true }])
     expect(scroller().scrollTop).toBe(0)
   })
 

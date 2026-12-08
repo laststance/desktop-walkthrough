@@ -141,7 +141,10 @@ final class IconButton: NSButton {
         flashing = (symbol, tint)
         toolTip = text
         updateLook()
-        flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.endFlash() }
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in self?.endFlash() }
+        // Common modes: the feedback still ends on time while a menu is open (event-tracking mode)
+        RunLoop.main.add(timer, forMode: .common)
+        flashTimer = timer
     }
 
     /// End a flash at once: the button shows its own symbol and tooltip again. Called when the flash's
@@ -685,16 +688,18 @@ final class OutsideClickWatcher {
     private var globalMonitor: Any?
     private var localMonitor: Any?
 
+    private static let clickEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+
     /// - Parameters:
     ///   - isInside: True for screen points that belong to the surface or its button.
     ///   - onOutside: Called on the main thread for a click elsewhere.
     func start(isInside: @escaping (NSPoint) -> Bool, onOutside: @escaping () -> Void) {
         stop()
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.clickEvents) { _ in
             if !isInside(NSEvent.mouseLocation) { onOutside() }
         }
         // Clicks on the HUD's own other windows (the mirror, the bar) arrive locally instead
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.clickEvents) { event in
             if !isInside(NSEvent.mouseLocation) { onOutside() }
             return event
         }
