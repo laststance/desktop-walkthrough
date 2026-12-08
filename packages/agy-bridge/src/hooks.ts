@@ -5,6 +5,7 @@
  * `PostInvocation`, `Stop`) and `watch-claim` executes while holding kernel `flock(2)` on
  * `bridge/bridge.lock`, serializing inbox/control cursor updates, stop transitions, and Mirror writes.
  */
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 
 import { maskSecrets } from '../../../hooks/secrets'
@@ -78,10 +79,38 @@ interface ControlBatchResult {
 }
 
 /**
- * Step 1 of deterministic batch precedence: apply all unread `control.jsonl` entries in file order.
- * Last entry wins; commits offset and writes `bridge/ack` (`kind: "control"`) if any were read.
+ * True when a `control.jsonl` stop record belongs to an ended turn after `bridge/stop` is already off.
+ *
+ * Mirrors `isStaleStopCommand` in `hooks/register.ts`: records without `turnId` or arriving while
+ * `bridge/stop` is still `"on"` are never dropped.
  */
-function processControlBatch(p: BridgePaths, now: number): ControlBatchResult {
+export function isStaleStopCommand(
+  cmdTurnId: unknown,
+  runningTurn: string | undefined,
+  stopOn: boolean,
+): boolean {
+  if (stopOn) return false
+  if (typeof cmdTurnId !== 'string' || cmdTurnId.trim() === '') return false
+  return cmdTurnId !== runningTurn
+}
+
+/** Read the currently running turn's `turnId` from `bridge/state.json` when this session is busy. */
+function readRunningTurnId(p: BridgePaths, sid: string): string | undefined {
+  const state = readBridgeState(p)
+  if (!state || state.sessionId !== sid || !state.busy) return undefined
+  return typeof state.turnId === 'string' && state.turnId.trim() !== '' ? state.turnId : undefined
+}
+
+/**
+ * Step 1 of deterministic batch precedence: apply all unread `control.jsonl` entries in file order.
+ * Last entry wins; drops stale `stop` entries whose `turnId` does not match `runningTurn` once
+ * `bridge/stop` is off; commits offset and writes `bridge/ack` (`kind: "control"`) if any applied.
+ */
+function processControlBatch(
+  p: BridgePaths,
+  now: number,
+  runningTurn: string | undefined,
+): ControlBatchResult {
   const batch = peekUnreadJsonl(p.control, p.controlOffset)
   if (batch.initializedToEnd) {
     commitOffset(p.controlOffset, batch.nextOffset)
@@ -94,15 +123,21 @@ function processControlBatch(p: BridgePaths, now: number): ControlBatchResult {
     }
     return { freshStop: false, hadControl: false }
   }
+  let stopOn = isStopOn(p)
   let freshStop = false
   let hadControl = false
   for (const record of batch.records) {
     if (record.cmd === 'stop') {
+      if (isStaleStopCommand(record.turnId, runningTurn, stopOn)) {
+        continue
+      }
       atomicWrite(p.stop, 'on')
+      stopOn = true
       freshStop = true
       hadControl = true
     } else if (record.cmd === 'resume') {
       atomicWrite(p.stop, 'off')
+      stopOn = false
       freshStop = false
       hadControl = true
     }
@@ -131,22 +166,28 @@ function processControlBatch(p: BridgePaths, now: number): ControlBatchResult {
  *
  * Inspects any unread complete `control.jsonl` commands first so a newly appended `stop` record
  * blocks tool calls immediately even before `bridge/stop` flips or a lifecycle hook drains controls,
- * without mutating `control.offset`.
+ * while ignoring stale stops from ended turns once `bridge/stop` is off, without mutating `control.offset`.
  */
-function isStopActiveForPreTool(p: BridgePaths): boolean {
+function isStopActiveForPreTool(p: BridgePaths, runningTurn: string | undefined): boolean {
+  let stopOn = isStopOn(p)
   const batch = peekUnreadJsonl(p.control, p.controlOffset)
   if (!batch.initializedToEnd && batch.records.length > 0) {
     let lastCmd: 'stop' | 'resume' | undefined
     for (const record of batch.records) {
-      if (record.cmd === 'stop' || record.cmd === 'resume') {
-        lastCmd = record.cmd
+      if (record.cmd === 'stop') {
+        if (isStaleStopCommand(record.turnId, runningTurn, stopOn)) continue
+        stopOn = true
+        lastCmd = 'stop'
+      } else if (record.cmd === 'resume') {
+        stopOn = false
+        lastCmd = 'resume'
       }
     }
     if (lastCmd !== undefined) {
       return lastCmd === 'stop'
     }
   }
-  return isStopOn(p)
+  return stopOn
 }
 
 /** Peeked unread inbox prompts ready to inject, pending stdout flush before committing cursor/ack. */
@@ -230,6 +271,7 @@ function publishInboxDelivery(
   stdoutObj: Record<string, unknown>,
   pending: PendingInboxBatch,
   sid: string,
+  turnId: string,
   prevSeq: number | undefined,
   transcriptPath: string | undefined,
   hudUp: boolean,
@@ -272,6 +314,7 @@ function publishInboxDelivery(
   }
   tryWriteBridgeState(p, event, {
     busy: true,
+    turnId,
     stopped: false,
     sessionId: sid,
     at: now(),
@@ -409,7 +452,7 @@ export function handleHookEvent(
       return undefined
     }
 
-    if (isStopActiveForPreTool(p)) {
+    if (isStopActiveForPreTool(p, readRunningTurnId(p, sid))) {
       const result = checkStopUnderLock(
         'desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message.',
       )
@@ -427,7 +470,7 @@ export function handleHookEvent(
           if (!isSameOwnership(p, sid, initialGen)) {
             return { stdout: null, exitCode: 0 }
           }
-          if (isStopActiveForPreTool(p)) {
+          if (isStopActiveForPreTool(p, readRunningTurnId(p, sid))) {
             const result = checkStopUnderLock('desktop-walkthrough: stopped from the HUD while waiting.')
             if (result) return result
           }
@@ -437,7 +480,7 @@ export function handleHookEvent(
         if (!isSameOwnership(p, sid, initialGen)) {
           return { stdout: null, exitCode: 0 }
         }
-        if (isStopActiveForPreTool(p)) {
+        if (isStopActiveForPreTool(p, readRunningTurnId(p, sid))) {
           const result = checkStopUnderLock('desktop-walkthrough: stopped from the HUD while waiting.')
           if (result) return result
         }
@@ -512,21 +555,29 @@ export function handleHookEvent(
     // No foreground tool from a prior step runs when a new LLM invocation starts: clear any
     // leftover tool-running marker (for example after a denied/aborted PreToolUse without PostToolUse).
     clearToolRunning(p)
+    const existing = readBridgeState(p)
+    const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
+    const existingTurnId =
+      existing?.sessionId === sid &&
+      existing.busy &&
+      typeof existing.turnId === 'string' &&
+      existing.turnId.trim() !== ''
+        ? existing.turnId
+        : undefined
+    const isNewTurn = payload.invocationNum === 0
+    const activeTurnId = isNewTurn ? randomUUID() : (existingTurnId ?? randomUUID())
     // Capture prior stop state BEFORE draining controls so a stop pressed after processControlBatch
     // reads controls cannot be misclassified as a stale stop from an earlier turn.
     const stopBeforeControl = isStopOn(p)
-    const control = processControlBatch(p, now())
-    const isNewTurn = payload.invocationNum === 0
+    const control = processControlBatch(p, now(), activeTurnId)
     // Step 2: a fresh user prompt from Antigravity chat lifts any pre-existing stop from an earlier turn.
     if (isNewTurn && stopBeforeControl && !control.freshStop) {
       atomicWrite(p.stop, 'off')
       // Re-check control.jsonl immediately in case a new stop landed between the first read and clearing stop.
-      processControlBatch(p, now())
+      processControlBatch(p, now(), activeTurnId)
     }
     // Step 3: peek unread HUD inbox prompts (commit + ack only after stdout flushes completely).
     const pendingInbox = peekInboxPrompts(p)
-    const existing = readBridgeState(p)
-    const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
 
     // Step 4: decide inject vs terminate vs continue
     if (pendingInbox) {
@@ -536,6 +587,7 @@ export function handleHookEvent(
         { injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }] },
         pendingInbox,
         sid,
+        activeTurnId,
         prevSeq,
         payload.transcriptPath,
         hudUp,
@@ -568,6 +620,7 @@ export function handleHookEvent(
     }
     writeBridgeState(p, {
       busy: true,
+      turnId: activeTurnId,
       stopped: false,
       sessionId: sid,
       at: now(),
@@ -577,13 +630,20 @@ export function handleHookEvent(
     return { stdout: {}, exitCode: 0 }
   }
 
+  const existing = readBridgeState(p)
+  const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
+  const runningTurnId =
+    existing?.sessionId === sid &&
+    existing.busy &&
+    typeof existing.turnId === 'string' &&
+    existing.turnId.trim() !== ''
+      ? existing.turnId
+      : undefined
   // Deterministic 4-step precedence for PostInvocation / Stop
-  processControlBatch(p, now())
+  processControlBatch(p, now(), runningTurnId)
 
   if (event === 'PostInvocation') {
     const pendingInbox = peekInboxPrompts(p)
-    const existing = readBridgeState(p)
-    const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
 
     if (pendingInbox) {
       return publishInboxDelivery(
@@ -595,6 +655,7 @@ export function handleHookEvent(
         },
         pendingInbox,
         sid,
+        runningTurnId ?? randomUUID(),
         prevSeq,
         payload.transcriptPath,
         hudUp,
@@ -626,8 +687,6 @@ export function handleHookEvent(
   }
 
   // Stop event
-  const existing = readBridgeState(p)
-  const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
   const canContinue = payload.continuationActive !== true && !isStopOn(p)
   // Step 3: when Stop is allowed to continue and unread HUD prompts exist, keep the prompts unread
   // in inbox.jsonl and return a fixed continuation reason so the continuation PreInvocation injects
@@ -637,6 +696,7 @@ export function handleHookEvent(
     if (pendingInbox) {
       writeBridgeState(p, {
         busy: true,
+        turnId: runningTurnId ?? randomUUID(),
         stopped: false,
         sessionId: sid,
         at: now(),

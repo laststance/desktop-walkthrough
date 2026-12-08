@@ -564,3 +564,106 @@ func activityRuleTests(_ report: TestReport) {
                      "performing at 8 s, still performing 0.25 s after ending, preparing after 6 s hold")
     }
 }
+
+/// U170 to U174, U180: HUD stop re-send rules, `turnId` extraction for `control.jsonl`, and Stop Mirror focus mapping.
+func stopControlRuleTests(_ report: TestReport) {
+    // Value: protects=pressing the Stop button or stop-only shortcut while bridge/stop is off always starts a stop;
+    //   fails_when=first stop press is ignored or resumes while bridge/stop is off;
+    //   no_claim=writing bridge/stop or control.jsonl on disk (verified in hud-acting-check W70)
+    report.test("U170", "pressing Stop button or shortcut while bridge/stop is off always starts a stop") { expect in
+        // Arrange
+        let states: [(trigger: StopTrigger, busy: Bool?, acked: Bool)] = [
+            (.button, true, false), (.button, false, false), (.button, nil, false),
+            (.stopOnly, true, false), (.stopOnly, false, false), (.stopOnly, nil, false),
+        ]
+        // Act
+        let actions = states.map { StopControlRule.action(trigger: $0.trigger, stopOn: false, modBusy: $0.busy, stopAcknowledged: $0.acked) }
+        // Assert
+        expect.equal(actions, [.stop, .stop, .stop, .stop, .stop, .stop],
+                     "button and shortcut while stop is off across busy, idle and no-bridge states")
+    }
+
+    // Value: protects=pressing Stop button or shortcut while bridge/stop is on, the turn still runs, and nothing acknowledged the first stop re-sends stop instead of resuming or ignoring;
+    //   fails_when=Stop button toggles to resume or Stop shortcut ignores an unacknowledged stop while the turn still runs;
+    //   no_claim=bridge ack file polling in Pending.swift (U141 and W70/W71 cover that)
+    report.test("U171", "pressing Stop button or shortcut while stop is on, turn still runs, and unacknowledged re-sends stop") { expect in
+        // Arrange
+        let stopOn = true, modBusy: Bool? = true, stopAcknowledged = false
+        // Act
+        let buttonAction = StopControlRule.action(trigger: .button, stopOn: stopOn, modBusy: modBusy, stopAcknowledged: stopAcknowledged)
+        let shortcutAction = StopControlRule.action(trigger: .stopOnly, stopOn: stopOn, modBusy: modBusy, stopAcknowledged: stopAcknowledged)
+        // Assert
+        expect.equal(buttonAction, .resendStop, "Stop button re-sends stop when busy and unacknowledged")
+        expect.equal(shortcutAction, .resendStop, "Stop shortcut re-sends stop when busy and unacknowledged")
+    }
+
+    // Value: protects=once the turn is idle, no bridge is connected, or the first stop was acknowledged, the button still resumes and stop-only shortcuts stay stop-only (ignore);
+    //   fails_when=解除 button stays stuck re-sending after ack/idle or shortcut clears a stop by accident;
+    //   no_claim=none beyond protects
+    report.test("U172", "once the turn is idle, unbridged, or the stop was acknowledged, the button resumes and shortcuts ignore") { expect in
+        // Arrange
+        let cases: [(busy: Bool?, acked: Bool)] = [(false, false), (false, true), (nil, false), (true, true)]
+        // Act
+        let buttonActions = cases.map { StopControlRule.action(trigger: .button, stopOn: true, modBusy: $0.busy, stopAcknowledged: $0.acked) }
+        let shortcutActions = cases.map { StopControlRule.action(trigger: .stopOnly, stopOn: true, modBusy: $0.busy, stopAcknowledged: $0.acked) }
+        // Assert
+        expect.equal(buttonActions, [.resume, .resume, .resume, .resume],
+                     "button resumes when idle (unacked/acked), no bridge, or already acknowledged")
+        expect.equal(shortcutActions, [.ignore, .ignore, .ignore, .ignore],
+                     "stop-only shortcut ignores when idle (unacked/acked), no bridge, or already acknowledged")
+    }
+
+    // Value: protects=StopControlRule.turnId reads turnId from busy bridge/state.json and returns nil when idle, missing, blank, or invalid JSON;
+    //   fails_when=stale turnId leaks from idle state.json or valid busy turnId is dropped;
+    //   no_claim=file read timing in HUD.syncModState
+    report.test("U173", "StopControlRule.turnId extracts turnId from busy state.json and returns nil when idle, absent, blank, or invalid") { expect in
+        // Arrange
+        let busyData = "{\"busy\":true,\"turnId\":\"turn-42\"}".data(using: .utf8)
+        let idleData = "{\"busy\":false,\"turnId\":\"turn-old\"}".data(using: .utf8)
+        let missingData = "{\"busy\":true}".data(using: .utf8)
+        let blankData = "{\"busy\":true,\"turnId\":\"   \"}".data(using: .utf8)
+        let corruptData = "not-json".data(using: .utf8)
+        // Act
+        let results = [busyData, idleData, missingData, blankData, corruptData, nil].map { StopControlRule.turnId(from: $0) }
+        // Assert
+        expect.equal(results, ["turn-42", nil, nil, nil, nil, nil],
+                     "turnId from busy, idle, missing-turnId, blank-turnId, corrupt, and nil state.json")
+    }
+
+    // Value: protects=StopControlRule.stopRecord includes turnId when non-empty and omits it when nil or blank;
+    //   fails_when=control.jsonl stop record drops turnId or emits an empty turnId key;
+    //   no_claim=JSONSerialization formatting in appendLine
+    report.test("U174", "StopControlRule.stopRecord includes non-empty turnId and omits it when nil or blank") { expect in
+        // Arrange & Act
+        let withId = StopControlRule.stopRecord(turnId: "turn-99")
+        let withoutId = StopControlRule.stopRecord(turnId: nil)
+        let withBlank = StopControlRule.stopRecord(turnId: "  \n")
+        // Assert
+        expect.equal(withId, ["cmd": "stop", "turnId": "turn-99"], "stop record with active turnId")
+        expect.equal(withoutId, ["cmd": "stop"], "stop record without turnId")
+        expect.equal(withBlank, ["cmd": "stop"], "stop record with blank turnId omits turnId")
+    }
+
+    // Value: protects=issues #7 and #28: .stop and .resendStop apply MirrorFocusRule open/focus (or cancel when concealed),
+    //   .resume cancels pending focus without opening/focusing, and .ignore returns nil (no Mirror action);
+    //   fails_when=.resendStop is misclassified as resume because bridge/stop is already on, or .ignore touches the Mirror;
+    //   no_claim=AppKit window ordering (covered by W60 to W63 and W70 to W71 in hud-acting-check)
+    report.test("U180", "MirrorFocusRule.stopPlan(for:) maps stop and resendStop to open/focus, resume to cancel-only, and ignore to nil") { expect in
+        // Arrange & Act
+        let stopClear = MirrorFocusRule.stopPlan(for: .stop, hudHidden: false, mirrorSuspended: false, claudeInFront: false)
+        let resendClear = MirrorFocusRule.stopPlan(for: .resendStop, hudHidden: false, mirrorSuspended: false, claudeInFront: false)
+        let resendHidden = MirrorFocusRule.stopPlan(for: .resendStop, hudHidden: true, mirrorSuspended: false, claudeInFront: false)
+        let resumeClear = MirrorFocusRule.stopPlan(for: .resume, hudHidden: false, mirrorSuspended: false, claudeInFront: false)
+        let ignoreClear = MirrorFocusRule.stopPlan(for: .ignore, hudHidden: false, mirrorSuspended: false, claudeInFront: false)
+        // Assert
+        expect.equal(stopClear, StopMirrorPlan(openMirror: true, focusInput: true, cancelPendingFocus: false),
+                     "stop plan for .stop while unconcealed")
+        expect.equal(resendClear, StopMirrorPlan(openMirror: true, focusInput: true, cancelPendingFocus: false),
+                     "stop plan for .resendStop while unconcealed")
+        expect.equal(resendHidden, StopMirrorPlan(openMirror: true, focusInput: false, cancelPendingFocus: true),
+                     "stop plan for .resendStop while concealed")
+        expect.equal(resumeClear, StopMirrorPlan(openMirror: false, focusInput: false, cancelPendingFocus: true),
+                     "stop plan for .resume cancels pending focus without opening or focusing")
+        expect.equal(ignoreClear, nil, "stop plan for .ignore performs no Mirror action")
+    }
+}

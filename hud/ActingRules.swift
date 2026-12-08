@@ -53,6 +53,78 @@ enum BridgeAckRule {
     }
 }
 
+/// Which HUD input triggered a stop action.
+enum StopTrigger {
+    /// The Stop / 解除 button on the status bar: stops, re-sends an unacknowledged stop, or clears a stop.
+    case button
+    /// A stop-only trigger (`⌃⌥⌘.` global hotkey or Mirror Esc): stops or re-sends an unacknowledged stop, never clears a stop.
+    case stopOnly
+}
+
+/// Decision for a HUD stop press ({@link StopControlRule.action}).
+enum StopAction: Equatable {
+    /// First stop: append stop line with current `turnId`, flip `bridge/stop` to on, track delivery, open Mirror.
+    case stop
+    /// Re-send stop: `bridge/stop` is already on, the turn still runs, and nothing acknowledged the first stop.
+    case resendStop
+    /// Clear stop: append resume line and flip `bridge/stop` to off.
+    case resume
+    /// Do nothing (stop-only trigger while already stopped and either idle or already acknowledged).
+    case ignore
+}
+
+/// Rules for HUD stop / re-send / resume decisions and `control.jsonl` stop payload construction.
+///
+/// Why it exists: if the first `control.jsonl` stop line is lost while `bridge/stop` is already on
+/// and the turn still runs, pressing Stop again must re-send `{"cmd":"stop","turnId":...}` instead
+/// of toggling to resume or being ignored; once the turn is idle or the stop was acknowledged, the
+/// button still toggles to resume while shortcuts stay stop-only. Read by {@link HUD.performStop}
+/// and {@link HUD.syncModState}; U170–U174 in hud-tests/unit cover every case.
+enum StopControlRule {
+    /// Decide what a stop trigger should do given the current flag, bridge turn state, and delivery ack.
+    ///
+    /// @param trigger - Whether the press came from the Stop/解除 button or a stop-only shortcut.
+    /// @param stopOn - True when `bridge/stop` is `"on"`.
+    /// @param modBusy - `busy` from `bridge/state.json`, or `nil` without a connected bridge.
+    /// @param stopAcknowledged - True when an in-flight `.stop` pending input already received delivery acknowledgement.
+    /// @returns The action the HUD should perform.
+    static func action(trigger: StopTrigger, stopOn: Bool, modBusy: Bool?, stopAcknowledged: Bool) -> StopAction {
+        guard stopOn else { return .stop }
+        // Re-send when the turn still runs and nothing acknowledged the first stop
+        if modBusy == true && !stopAcknowledged { return .resendStop }
+        return trigger == .button ? .resume : .ignore
+    }
+
+    /// Extract the running turn's `turnId` from parsed `bridge/state.json` fields.
+    ///
+    /// @param state - Parsed JSON object from `bridge/state.json`.
+    /// @returns Non-empty `turnId` when `busy` is not `false`; `nil` when idle, missing, or blank.
+    static func turnId(from state: [String: Any]) -> String? {
+        if (state["busy"] as? Bool) == false { return nil }
+        guard let raw = state["turnId"] as? String,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return raw
+    }
+
+    /// Extract the running turn's `turnId` from raw `bridge/state.json` bytes.
+    static func turnId(from stateData: Data?) -> String? {
+        guard let stateData,
+              let obj = try? JSONSerialization.jsonObject(with: stateData) as? [String: Any] else { return nil }
+        return turnId(from: obj)
+    }
+
+    /// Build the `control.jsonl` object for a stop command, attaching `turnId` when known.
+    ///
+    /// @param turnId - Current running turn identifier from `bridge/state.json`, if any.
+    /// @returns Dictionary suitable for `appendLine(controlPath, ...)`.
+    static func stopRecord(turnId: String?) -> [String: String] {
+        guard let turnId, !turnId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ["cmd": "stop"]
+        }
+        return ["cmd": "stop", "turnId": turnId]
+    }
+}
+
 /// Header parsing for `bridge/mirror-transcript.json` from a fixed prefix of raw bytes.
 ///
 /// Why it exists: `MirrorPage.sessionOfTranscript()` reads the first 512 bytes of the transcript

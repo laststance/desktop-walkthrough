@@ -181,11 +181,13 @@ extension HUD {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             busyLabel.stringValue = "（Mod未接続）"
             modBusy = nil
+            modTurnId = nil
             modReportsTools = false
             return
         }
         let busy = obj["busy"] as? Bool ?? false
         modBusy = busy
+        modTurnId = StopControlRule.turnId(from: obj)
         modReportsTools = (obj["tools"] as? Bool) == true
         busyLabel.stringValue = busy ? "● 作業中" : "○ 待機中（メッセージ待ち）"
         busyLabel.textColor = busy ? NSColor.systemGreen : NSColor.systemYellow
@@ -254,8 +256,8 @@ extension HUD {
         mirrorPage.webView.isHidden = true
         mirrorPage.onSubmit = { [weak self] text in self?.submitPrompt(text) }
         mirrorPage.onInterrupt = { [weak self] in
-            // Esc in the terminal stops the running turn: here it is the stop button
-            if !isStopOn() { self?.toggleStop() }
+            // Esc in the terminal stops the running turn (or re-sends an unacknowledged stop): never clears a stop
+            self?.requestStop()
         }
         mirrorPage.onRelease = { [weak self] in self?.returnMirrorFocus() }
         mirrorPage.onFocus = { [weak self] focused in

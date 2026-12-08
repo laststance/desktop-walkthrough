@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 // src/fs.ts
 /**
 * Shared state-folder paths and atomic file helpers for the Antigravity bridge.
@@ -163,7 +164,7 @@ use Fcntl qw(:flock);
 use JSON::PP qw(decode_json encode_json);
 use Time::HiRes qw(stat time);
 binmode(STDIN, ':raw');
-my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
+my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p, $state_p,
     $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $tool_running_p, $status_p,
     $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $check_typing,
     $write_hud, $lock_timeout_sec, $tool_call_id, $tool_class, $has_status, $check_ask) = @ARGV;
@@ -177,8 +178,24 @@ sub read_trim {
   $s =~ s/^\\s+|\\s+$//g;
   return $s;
 }
+sub read_running_turn_id {
+  my ($state_file, $owner) = @_;
+  open(my $sfh, '<:raw', $state_file) or return undef;
+  local $/;
+  my $raw = <$sfh>;
+  close($sfh);
+  return undef unless defined $raw;
+  my $obj = eval { decode_json($raw) };
+  return undef unless ref($obj) eq 'HASH';
+  return undef unless $obj->{busy};
+  return undef unless defined $obj->{sessionId} && $obj->{sessionId} eq $owner;
+  my $tid = $obj->{turnId};
+  return (defined $tid && !ref($tid) && $tid =~ /\\S/) ? $tid : undef;
+}
 sub is_stop_active {
-  my ($stop_file, $ctrl_file, $off_file) = @_;
+  my ($stop_file, $ctrl_file, $off_file, $state_file, $owner) = @_;
+  my $stop_on = read_trim($stop_file) eq 'on' ? 1 : 0;
+  my $running_turn = read_running_turn_id($state_file, $owner);
   my @cst = stat($ctrl_file);
   if (@cst) {
     if (open(my $ofh, '<:raw', $off_file)) {
@@ -203,8 +220,17 @@ sub is_stop_active {
                   next if $line eq '';
                   my $obj = eval { decode_json($line) };
                   if (ref($obj) eq 'HASH' && defined $obj->{cmd}) {
-                    if ($obj->{cmd} eq 'stop' || $obj->{cmd} eq 'resume') {
-                      $last_cmd = $obj->{cmd};
+                    if ($obj->{cmd} eq 'stop') {
+                      my $tid = $obj->{turnId};
+                      my $has_tid = (defined $tid && !ref($tid) && $tid =~ /\\S/) ? 1 : 0;
+                      if (!$stop_on && $has_tid && (!defined $running_turn || $tid ne $running_turn)) {
+                        next;
+                      }
+                      $stop_on = 1;
+                      $last_cmd = 'stop';
+                    } elsif ($obj->{cmd} eq 'resume') {
+                      $stop_on = 0;
+                      $last_cmd = 'resume';
                     }
                   }
                 }
@@ -216,7 +242,7 @@ sub is_stop_active {
       }
     }
   }
-  return read_trim($stop_file) eq 'on' ? 1 : 0;
+  return $stop_on;
 }
 sub atomic_write {
   my ($dest, $content) = @_;
@@ -246,7 +272,7 @@ my $harness = read_trim($harness_p);
 my $owner = read_trim($owner_p);
 my $gen = read_trim($gen_p);
 exit 45 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
-exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
+exit 42 if is_stop_active($stop_p, $control_p, $control_off_p, $state_p, $exp_owner);
 exit 0 if $write_hud ne '1';
 my @st = stat($alive_p);
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
@@ -312,6 +338,7 @@ function commitPreToolHudState(p, write) {
 			p.stop,
 			p.control,
 			p.controlOffset,
+			p.state,
 			p.alive,
 			p.typing,
 			p.ask,
@@ -1887,10 +1914,28 @@ function passthrough(event) {
 	};
 }
 /**
-* Step 1 of deterministic batch precedence: apply all unread `control.jsonl` entries in file order.
-* Last entry wins; commits offset and writes `bridge/ack` (`kind: "control"`) if any were read.
+* True when a `control.jsonl` stop record belongs to an ended turn after `bridge/stop` is already off.
+*
+* Mirrors `isStaleStopCommand` in `hooks/register.ts`: records without `turnId` or arriving while
+* `bridge/stop` is still `"on"` are never dropped.
 */
-function processControlBatch(p, now) {
+function isStaleStopCommand(cmdTurnId, runningTurn, stopOn) {
+	if (stopOn) return false;
+	if (typeof cmdTurnId !== "string" || cmdTurnId.trim() === "") return false;
+	return cmdTurnId !== runningTurn;
+}
+/** Read the currently running turn's `turnId` from `bridge/state.json` when this session is busy. */
+function readRunningTurnId(p, sid) {
+	const state = readBridgeState(p);
+	if (!state || state.sessionId !== sid || !state.busy) return void 0;
+	return typeof state.turnId === "string" && state.turnId.trim() !== "" ? state.turnId : void 0;
+}
+/**
+* Step 1 of deterministic batch precedence: apply all unread `control.jsonl` entries in file order.
+* Last entry wins; drops stale `stop` entries whose `turnId` does not match `runningTurn` once
+* `bridge/stop` is off; commits offset and writes `bridge/ack` (`kind: "control"`) if any applied.
+*/
+function processControlBatch(p, now, runningTurn) {
 	const batch = peekUnreadJsonl(p.control, p.controlOffset);
 	if (batch.initializedToEnd) {
 		commitOffset(p.controlOffset, batch.nextOffset);
@@ -1906,14 +1951,18 @@ function processControlBatch(p, now) {
 			hadControl: false
 		};
 	}
+	let stopOn = isStopOn(p);
 	let freshStop = false;
 	let hadControl = false;
 	for (const record of batch.records) if (record.cmd === "stop") {
+		if (isStaleStopCommand(record.turnId, runningTurn, stopOn)) continue;
 		atomicWrite(p.stop, "on");
+		stopOn = true;
 		freshStop = true;
 		hadControl = true;
 	} else if (record.cmd === "resume") {
 		atomicWrite(p.stop, "off");
+		stopOn = false;
 		freshStop = false;
 		hadControl = true;
 	}
@@ -1939,16 +1988,24 @@ function processControlBatch(p, now) {
 *
 * Inspects any unread complete `control.jsonl` commands first so a newly appended `stop` record
 * blocks tool calls immediately even before `bridge/stop` flips or a lifecycle hook drains controls,
-* without mutating `control.offset`.
+* while ignoring stale stops from ended turns once `bridge/stop` is off, without mutating `control.offset`.
 */
-function isStopActiveForPreTool(p) {
+function isStopActiveForPreTool(p, runningTurn) {
+	let stopOn = isStopOn(p);
 	const batch = peekUnreadJsonl(p.control, p.controlOffset);
 	if (!batch.initializedToEnd && batch.records.length > 0) {
 		let lastCmd;
-		for (const record of batch.records) if (record.cmd === "stop" || record.cmd === "resume") lastCmd = record.cmd;
+		for (const record of batch.records) if (record.cmd === "stop") {
+			if (isStaleStopCommand(record.turnId, runningTurn, stopOn)) continue;
+			stopOn = true;
+			lastCmd = "stop";
+		} else if (record.cmd === "resume") {
+			stopOn = false;
+			lastCmd = "resume";
+		}
 		if (lastCmd !== void 0) return lastCmd === "stop";
 	}
-	return isStopOn(p);
+	return stopOn;
 }
 /**
 * Step 3 of deterministic batch precedence: peek unread `inbox.jsonl` lines without committing
@@ -2005,7 +2062,7 @@ function tryWriteBridgeState(p, context, state) {
 * Guarantees a broken stdout pipe never drops or acknowledges a prompt, an uncommitted cursor is
 * never acknowledged, and a Mirror error never replaces a prepared delivery response with `{}`.
 */
-function publishInboxDelivery(p, event, stdoutObj, pending, sid, prevSeq, transcriptPath, hudUp, markOtherClass, deps, now) {
+function publishInboxDelivery(p, event, stdoutObj, pending, sid, turnId, prevSeq, transcriptPath, hudUp, markOtherClass, deps, now) {
 	if (deps.writeStdout) deps.writeStdout(`${JSON.stringify(stdoutObj)}\n`);
 	let offsetCommitted = false;
 	try {
@@ -2031,6 +2088,7 @@ function publishInboxDelivery(p, event, stdoutObj, pending, sid, prevSeq, transc
 	}
 	tryWriteBridgeState(p, event, {
 		busy: true,
+		turnId,
 		stopped: false,
 		sessionId: sid,
 		at: now(),
@@ -2139,7 +2197,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				exitCode: 0
 			};
 		};
-		if (isStopActiveForPreTool(p)) {
+		if (isStopActiveForPreTool(p, readRunningTurnId(p, sid))) {
 			const result = checkStopUnderLock("desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message.");
 			if (result) return result;
 		}
@@ -2154,7 +2212,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 						stdout: null,
 						exitCode: 0
 					};
-					if (isStopActiveForPreTool(p)) {
+					if (isStopActiveForPreTool(p, readRunningTurnId(p, sid))) {
 						const result = checkStopUnderLock("desktop-walkthrough: stopped from the HUD while waiting.");
 						if (result) return result;
 					}
@@ -2165,7 +2223,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 					stdout: null,
 					exitCode: 0
 				};
-				if (isStopActiveForPreTool(p)) {
+				if (isStopActiveForPreTool(p, readRunningTurnId(p, sid))) {
 					const result = checkStopUnderLock("desktop-walkthrough: stopped from the HUD while waiting.");
 					if (result) return result;
 				}
@@ -2237,17 +2295,19 @@ function handleHookEvent(event, payload, p, deps = {}) {
 	}
 	if (event === "PreInvocation") {
 		clearToolRunning(p);
-		const stopBeforeControl = isStopOn(p);
-		const control = processControlBatch(p, now());
-		const isNewTurn = payload.invocationNum === 0;
-		if (isNewTurn && stopBeforeControl && !control.freshStop) {
-			atomicWrite(p.stop, "off");
-			processControlBatch(p, now());
-		}
-		const pendingInbox = peekInboxPrompts(p);
 		const existing = readBridgeState(p);
 		const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
-		if (pendingInbox) return publishInboxDelivery(p, event, { injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }] }, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, isNewTurn, deps, now);
+		const existingTurnId = existing?.sessionId === sid && existing.busy && typeof existing.turnId === "string" && existing.turnId.trim() !== "" ? existing.turnId : void 0;
+		const isNewTurn = payload.invocationNum === 0;
+		const activeTurnId = isNewTurn ? randomUUID() : existingTurnId ?? randomUUID();
+		const stopBeforeControl = isStopOn(p);
+		const control = processControlBatch(p, now(), activeTurnId);
+		if (isNewTurn && stopBeforeControl && !control.freshStop) {
+			atomicWrite(p.stop, "off");
+			processControlBatch(p, now(), activeTurnId);
+		}
+		const pendingInbox = peekInboxPrompts(p);
+		if (pendingInbox) return publishInboxDelivery(p, event, { injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }] }, pendingInbox, sid, activeTurnId, prevSeq, payload.transcriptPath, hudUp, isNewTurn, deps, now);
 		if (isStopOn(p)) {
 			clearToolRunning(p);
 			tryWriteBridgeState(p, event, {
@@ -2269,6 +2329,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		if (isNewTurn && hudUp) atomicWrite(p.toolClass, "other");
 		writeBridgeState(p, {
 			busy: true,
+			turnId: activeTurnId,
 			stopped: false,
 			sessionId: sid,
 			at: now(),
@@ -2280,15 +2341,16 @@ function handleHookEvent(event, payload, p, deps = {}) {
 			exitCode: 0
 		};
 	}
-	processControlBatch(p, now());
+	const existing = readBridgeState(p);
+	const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
+	const runningTurnId = existing?.sessionId === sid && existing.busy && typeof existing.turnId === "string" && existing.turnId.trim() !== "" ? existing.turnId : void 0;
+	processControlBatch(p, now(), runningTurnId);
 	if (event === "PostInvocation") {
 		const pendingInbox = peekInboxPrompts(p);
-		const existing = readBridgeState(p);
-		const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
 		if (pendingInbox) return publishInboxDelivery(p, event, {
 			injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }],
 			terminationBehavior: "force_continue"
-		}, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, false, deps, now);
+		}, pendingInbox, sid, runningTurnId ?? randomUUID(), prevSeq, payload.transcriptPath, hudUp, false, deps, now);
 		if (isStopOn(p)) {
 			clearToolRunning(p);
 			tryWriteBridgeState(p, event, {
@@ -2313,12 +2375,11 @@ function handleHookEvent(event, payload, p, deps = {}) {
 			exitCode: 0
 		};
 	}
-	const existing = readBridgeState(p);
-	const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
 	if (payload.continuationActive !== true && !isStopOn(p)) {
 		if (peekInboxPrompts(p)) {
 			writeBridgeState(p, {
 				busy: true,
+				turnId: runningTurnId ?? randomUUID(),
 				stopped: false,
 				sessionId: sid,
 				at: now(),

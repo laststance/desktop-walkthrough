@@ -148,7 +148,7 @@ func appendJournal(_ text: String) {
 /// Append one JSON object as a line to a bridge file the mod polls.
 func appendLine(_ path: String, _ object: [String: String]) {
     try? FileManager.default.createDirectory(atPath: bridgeDir, withIntermediateDirectories: true)
-    guard let data = try? JSONSerialization.data(withJSONObject: object),
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
           var line = String(data: data, encoding: .utf8) else { return }
     line += "\n"
     if !exists(path) { FileManager.default.createFile(atPath: path, contents: nil) }
@@ -232,6 +232,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var lastActivity: Activity?
     /// `busy` of the bridge's state file: true while a turn runs, nil without a bridge.
     var modBusy: Bool?
+    /// `turnId` of the running turn in `bridge/state.json` (nil when idle, absent, or without a bridge).
+    var modTurnId: String?
     /// True when `bridge/state.json` advertises `tools: true` (Bridge writes `bridge/tool-running`).
     var modReportsTools = false
     /// When `.waiting` or `.stopped` last ended a walkthrough stretch (initialized to launch time so
@@ -465,9 +467,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         NotificationCenter.default.addObserver(forName: SettingsStore.changed, object: settings, queue: .main) { [weak self] note in
             if let id = note.userInfo?["id"] as? String { self?.applySetting(id) }
         }
-        // The shortcut only ever stops: pressing it again must not clear a stop by accident
+        // The shortcut only ever stops (or re-sends an unacknowledged stop): pressing it again must not clear a stop by accident
         stopHotKey.onPress = { [weak self] in
-            if !isStopOn() { self?.toggleStop() }
+            self?.requestStop()
         }
         stopHotKey.setEnabled(settings.isOn("stop.hotkey"))
         startCopyShortcut()
@@ -628,28 +630,55 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     /// Stop: the mod aborts the running turn; the flag file also stops the agent's shell helpers,
     /// opens the Mirror if closed, and focuses its Input box unless concealed.
-    /// Pressed again, it only clears the red state without force-focusing the Mirror (sending a message clears it too).
+    /// Pressed again while the turn still runs and nothing acknowledged the first stop, it re-sends
+    /// the stop line and applies the same Mirror open/focus plan; once the turn is idle or the stop
+    /// was acknowledged, it clears the red state without force-focusing the Mirror (sending a message
+    /// clears it too).
     @objc func toggleStop() {
-        let wasStopped = isStopOn()
-        if wasStopped {
-            appendLine(controlPath, ["cmd": "resume"])
-            setStop(false)
-        } else {
+        performStop(trigger: .button)
+    }
+
+    /// Stop-only trigger for the global shortcut and Mirror Esc: stops the running turn or re-sends
+    /// an unacknowledged stop while the turn still runs, and never clears a stop.
+    func requestStop() {
+        performStop(trigger: .stopOnly)
+    }
+
+    /// Execute a stop, stop re-send, or resume based on fresh bridge state and delivery progress.
+    ///
+    /// @param trigger - Whether the request came from the Stop/解除 button or a stop-only shortcut.
+    private func performStop(trigger: StopTrigger) {
+        // Refresh bridge state and delivery progress first so a just-finished turn or just-arrived
+        // ack is seen before deciding between re-sending stop and resuming.
+        syncModState()
+        updatePending()
+        let stopAcknowledged = pendingInput?.route == .stop && pendingInput?.delivered != nil
+        let action = StopControlRule.action(trigger: trigger, stopOn: isStopOn(), modBusy: modBusy, stopAcknowledged: stopAcknowledged)
+        switch action {
+        case .stop, .resendStop:
             // Append control record before flipping bridge/stop so PreInvocation sees the fresh stop
             // rather than mistaking the flag for a stale stop from an earlier turn; capture sentAt first
-            // so an immediate control ack is never rejected as stale.
+            // so an immediate control ack is never rejected as stale. When re-sending an unacknowledged
+            // stop while the turn still runs, re-append with the current turnId and restart delivery tracking.
             let sentAt = Date()
-            appendLine(controlPath, ["cmd": "stop"])
+            appendLine(controlPath, StopControlRule.stopRecord(turnId: modTurnId))
             setStop(true)
             notePending("停止", route: .stop, at: sentAt)
+        case .resume:
+            appendLine(controlPath, ["cmd": "resume"])
+            setStop(false)
+            clearPendingStop()
+        case .ignore:
+            return
         }
-        // The next thing the person does after Stop is tell the agent what to do instead
-        let plan = MirrorFocusRule.stopPlan(
-            wasStopped: wasStopped,
+        // The next thing the person does after Stop (or an unacknowledged re-send) is tell the agent
+        // what to do instead; resuming never opens or force-focuses the Mirror and cancels any queued focus.
+        guard let plan = MirrorFocusRule.stopPlan(
+            for: action,
             hudHidden: hudHidden,
             mirrorSuspended: exists(mirrorSuspendPath),
             claudeInFront: isClaudeInFront()
-        )
+        ) else { return }
         if plan.openMirror {
             settings.set("mirror.visible", 1)
         }

@@ -24,7 +24,7 @@ import {
   writeAllSync,
   writeBridgeState,
 } from './fs'
-import { handleHookEvent, handleWatchClaim } from './hooks'
+import { handleHookEvent, handleWatchClaim, isStaleStopCommand } from './hooks'
 import {
   clipText,
   clipValue,
@@ -1965,6 +1965,135 @@ describe('CodeRabbit review hardening regressions', () => {
     expect(res).toEqual({ stdout: null, exitCode: 0 })
     // Clean up directory before temp dir cleanup
     fs.rmdirSync(paths.toolRunning)
+  })
+
+  // Value: protects=Antigravity Bridge writes a distinct turnId in state.json per turn, preserves it across invocations of one turn, and clears it when idle;
+  //   fails_when=state.json omits turnId while busy, rotates turnId mid-turn, or retains stale turnId after Stop;
+  //   no_claim=HUD parsing of state.json (covered in Swift unit test U173)
+  it('writes a distinct turnId in state.json per turn and clears it when idle', () => {
+    // Arrange
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_400_000
+    activateOwner(paths, 'conv-turnid', 'gen-turnid', t0)
+
+    // Act: start turn 1, continue turn 1 (invocationNum=1), end turn 1, then start turn 2
+    handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-turnid', rootConversationId: 'conv-turnid', invocationNum: 0 },
+      paths,
+      { now: () => t0 },
+    )
+    const turn1Start = readBridgeState(paths)
+    handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-turnid', rootConversationId: 'conv-turnid', invocationNum: 1 },
+      paths,
+      { now: () => t0 + 50 },
+    )
+    const turn1Cont = readBridgeState(paths)
+    handleHookEvent('Stop', { conversationId: 'conv-turnid', rootConversationId: 'conv-turnid' }, paths, {
+      now: () => t0 + 100,
+    })
+    const afterStop = readBridgeState(paths)
+    handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-turnid', rootConversationId: 'conv-turnid', invocationNum: 0 },
+      paths,
+      { now: () => t0 + 200 },
+    )
+    const turn2Start = readBridgeState(paths)
+
+    // Assert
+    expect(typeof turn1Start?.turnId).toBe('string')
+    expect(turn1Start?.turnId?.length).toBeGreaterThan(0)
+    expect(turn1Cont?.turnId).toBe(turn1Start?.turnId)
+    expect(afterStop?.busy).toBe(false)
+    expect(afterStop?.turnId).toBeUndefined()
+    expect(typeof turn2Start?.turnId).toBe('string')
+    expect(turn2Start?.turnId).not.toBe(turn1Start?.turnId)
+  })
+
+  // Value: protects=a stale control.jsonl stop carrying an ended turnId is dropped once bridge/stop is off across PreToolUse, PreInvocation, and PostInvocation, while matching turnId and active bridge/stop still terminate;
+  //   fails_when=delayed stop for turn-1 denies PreToolUse or terminates turn-2 after bridge/stop is off, or matching/stop-on stop is ignored;
+  //   no_claim=real Antigravity hook invocation latency
+  it('drops stale turnId stop records once bridge/stop is off across PreToolUse, PreInvocation, and PostInvocation', () => {
+    // Arrange: active turn-2 with bridge/stop off
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_500_000
+    activateOwner(paths, 'conv-stale-stop', 'gen-stale-stop', t0)
+    writeBridgeState(paths, {
+      busy: true,
+      turnId: 'turn-2',
+      stopped: false,
+      sessionId: 'conv-stale-stop',
+      at: t0,
+    })
+    commitOffset(paths.controlOffset, 0)
+    fs.writeFileSync(paths.control, '{"cmd":"stop","turnId":"turn-1"}\n', 'utf8')
+
+    // Act 1: PreToolUse ignores stale turn-1 stop while bridge/stop is off
+    const preToolAllowed = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-stale-stop',
+        rootConversationId: 'conv-stale-stop',
+        toolCall: { id: 'call-1', name: 'run_command', args: { CommandLine: 'ls' } },
+      },
+      paths,
+      { now: () => t0 + 10 },
+    )
+
+    // Act 2: PostInvocation consumes and drops stale turn-1 stop without flipping stop or writing control ack
+    const postIgnored = handleHookEvent(
+      'PostInvocation',
+      { conversationId: 'conv-stale-stop', rootConversationId: 'conv-stale-stop' },
+      paths,
+      { now: () => t0 + 20 },
+    )
+    const ackAfterStale = fs.existsSync(paths.ack)
+    const stopAfterStale = readTrimmed(paths.stop)
+
+    // Act 3: matching turn-2 stop while bridge/stop is still off denies PreToolUse immediately and terminates PreInvocation(invocationNum=1)
+    fs.appendFileSync(paths.control, '{"cmd":"stop","turnId":"turn-2"}\n', 'utf8')
+    const preToolDenied = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-stale-stop',
+        rootConversationId: 'conv-stale-stop',
+        toolCall: { id: 'call-2', name: 'run_command', args: { CommandLine: 'ls' } },
+      },
+      paths,
+      { now: () => t0 + 30 },
+    )
+    const preInvTerminated = handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-stale-stop', rootConversationId: 'conv-stale-stop', invocationNum: 1 },
+      paths,
+      { now: () => t0 + 40 },
+    )
+
+    // Act 4: while bridge/stop is on, even a mismatched turnId stop still keeps stop active and writes control ack
+    fs.appendFileSync(paths.control, '{"cmd":"stop","turnId":"turn-1"}\n', 'utf8')
+    const postWhileStopOn = handleHookEvent(
+      'PostInvocation',
+      { conversationId: 'conv-stale-stop', rootConversationId: 'conv-stale-stop' },
+      paths,
+      { now: () => t0 + 50 },
+    )
+
+    // Assert
+    expect(isStaleStopCommand('turn-1', 'turn-2', false)).toBe(true)
+    expect(isStaleStopCommand('turn-2', 'turn-2', false)).toBe(false)
+    expect(isStaleStopCommand('turn-1', 'turn-2', true)).toBe(false)
+    expect(preToolAllowed).toEqual({ stdout: null, exitCode: 0 })
+    expect(postIgnored).toEqual({ stdout: {}, exitCode: 0 })
+    expect(ackAfterStale).toBe(false)
+    expect(stopAfterStale).toBe('off')
+    expect(preToolDenied.stdout).toMatchObject({ decision: 'deny' })
+    expect(preInvTerminated.stdout).toMatchObject({ terminationBehavior: 'terminate' })
+    expect(readTrimmed(paths.stop)).toBe('on')
+    expect(postWhileStopOn.stdout).toMatchObject({ terminationBehavior: 'terminate' })
+    expect(readJson<{ kind: string; at: number }>(paths.ack)).toMatchObject({ kind: 'control', at: t0 + 50 })
   })
 })
 

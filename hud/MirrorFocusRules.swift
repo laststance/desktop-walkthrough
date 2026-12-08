@@ -50,7 +50,7 @@ enum MirrorFocusRule {
 
     /// Decide whether a Stop toggle opens the Mirror, focuses its Input box, or cancels pending focus.
     ///
-    /// Triggered by `HUD.toggleStop` on every Stop button press, global Stop shortcut, or Mirror Esc interrupt.
+    /// Triggered by {@link MirrorFocusRule.stopPlan(for:hudHidden:mirrorSuspended:claudeInFront:)} and unit tests.
     ///
     /// @param wasStopped - True when Stop was already on (meaning this toggle resumes instead of stopping).
     /// @param hudHidden - True while the entire HUD is hidden.
@@ -65,6 +65,28 @@ enum MirrorFocusRule {
         // Stopping opens the Mirror, but only activates and focuses it when it is not concealed
         let concealed = isConcealed(hudHidden: hudHidden, mirrorSuspended: mirrorSuspended, claudeInFront: claudeInFront)
         return StopMirrorPlan(openMirror: true, focusInput: !concealed, cancelPendingFocus: concealed)
+    }
+
+    /// Decide what a {@link StopAction} should do to the Mirror: `.stop` and `.resendStop` open and
+    /// focus the Mirror unless concealed, `.resume` cancels pending focus without opening or focusing,
+    /// and `.ignore` performs no Mirror action at all.
+    ///
+    /// Triggered by `HUD.performStop` on every Stop button press, global Stop shortcut, or Mirror Esc interrupt.
+    ///
+    /// @param action - Decision from {@link StopControlRule.action}.
+    /// @param hudHidden - True while the entire HUD is hidden.
+    /// @param mirrorSuspended - True while `mirror-suspend` is present.
+    /// @param claudeInFront - True while the chat terminal window is frontmost.
+    /// @returns The {@link StopMirrorPlan} to apply, or `nil` when `action` is `.ignore`.
+    static func stopPlan(for action: StopAction, hudHidden: Bool, mirrorSuspended: Bool, claudeInFront: Bool) -> StopMirrorPlan? {
+        switch action {
+        case .stop, .resendStop:
+            return stopPlan(wasStopped: false, hudHidden: hudHidden, mirrorSuspended: mirrorSuspended, claudeInFront: claudeInFront)
+        case .resume:
+            return stopPlan(wasStopped: true, hudHidden: hudHidden, mirrorSuspended: mirrorSuspended, claudeInFront: claudeInFront)
+        case .ignore:
+            return nil
+        }
     }
 }
 
