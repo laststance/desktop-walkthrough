@@ -52,7 +52,7 @@ Everything the three parts say to each other goes through small files in the sta
 ## The loop
 
 1. Edit the source.
-2. `scripts/check` (bash syntax and pitfalls, shellcheck, Swift typecheck, the HUD's unit tests, plugin validation, hooks tests). After a change under `hud/`: `scripts/check --screen`, which also makes a scratch HUD act and reads it (a second status bar and the screen border show for about 20 s), and rests a held pointer on the code links of a scratch HUD's pages (a second status bar, an explainer panel and code previews show for about a minute).
+2. `scripts/check` (bash syntax and pitfalls, shellcheck, Swift typecheck, the HUD's unit tests, plugin validation, hooks tests). After a change under `hud/`: `scripts/check --screen`, which also makes a scratch HUD act and reads it (a second status bar shows for about 30 s, the screen border for about 15 s of them, and at the end seven short launches of a HUD of its own show a bar for about a second each), and rests a held pointer on the code links of a scratch HUD's pages (a second status bar, an explainer panel and code previews show for about a minute).
 3. Try a changed HUD on a **scratch instance**, never on the one the user is watching:
    - build: `swiftc -O -swift-version 5 hud/*.swift -o <tmp>/StatusHUD`
    - give it a state folder of its own and start it: `<tmp>/StatusHUD <tmp state folder>`
@@ -78,8 +78,8 @@ The screen border and the acting label (`Claude using Mac`) show only while a wa
 | Command | Checks | Needs | Takes |
 | --- | --- | --- | --- |
 | `scripts/hud-unit` | the rules as plain functions (the U tests) and the label drawn off screen (the V tests) | `swiftc` | about 10 s |
-| `scripts/hud-acting-check` | the real HUD on a scratch state folder, made to act: what its own objects say (the W assertions) and what its own windows show (the R assertions); last, the `Layout` menu and Default Layout (W34 to W45, see "Checks for the layouts") | a logged-in macOS session; for R, Screen Recording allowed for the terminal | about 50 s, of which a second status bar and the screen border show for about 20 s, and at the end a third and a fourth bar for a second each |
-| `scripts/hud-acting-check --no-screen` | the same without R | a logged-in macOS session | about 45 s |
+| `scripts/hud-acting-check` | the real HUD on a scratch state folder, made to act: what its own objects say (the W assertions) and what its own windows show (the R assertions); last, the `Layout` menu and Default Layout (W34 to W45, see "Checks for the layouts") | a logged-in macOS session; for R, Screen Recording allowed for the terminal | about a minute: a build of about 25 s, then a second status bar for about 30 s, the screen border for about 15 s of them, and in the last 7 s seven short launches of a HUD of its own (the first-launch cases), a bar for about a second each (measured in the macOS VM) |
+| `scripts/hud-acting-check --no-screen` | the same without R | a logged-in macOS session | a few seconds less |
 
 While editing the acting UI run `scripts/hud-unit`, then `scripts/hud-acting-check`. Before a commit run `scripts/check --screen`, which runs both with everything else. CI (the job `hud`) runs `scripts/hud-unit`, type-checks the acting check's sources and runs `scripts/hud-acting-check --no-screen` as its last step; when that step fails, the next one prints the `acting.log` of the kept folder.
 
@@ -208,7 +208,7 @@ The settings card's first section, `Layout`, has one row, `Layout を適用`, wh
 | `scripts/hud-unit` | the rules as plain functions (U107 to U133) and the acting label drawn at the heights of a thin bar's controls (V12, V13) | with the other unit tests |
 | `scripts/check` | that no file of `hud/` reads a screen's visible frame outside `HUD.usableFrame(of:)`'s own definition (comments do not count) | a second |
 | `scripts/dw-check` | `dw stage` with a `top` it may use, without one, with another HUD's pid, with the bar on another display, with a `layout.json` that is no layout; `dw layout` with and without a `top`; `dw start`'s launch waiting for the new HUD's heartbeat (a stand-in HUD that writes `layout.json` 2 s after it started) | with its other cases |
-| `scripts/hud-acting-check` | W34 to W47 (below), last in its run: they move its bar to the top of the screen. W39's second half, W41 to W43, W46 and W47 start the check's own program once more, as `hud-acting-check <folder> --first-launch` on a folder of their own inside the scratch folder (`hud-tests/acting/FirstLaunch.swift`): one first launch of the real HUD, reported to `first-launch.json` | about 10 s of its run |
+| `scripts/hud-acting-check` | W34 to W47 (below), last in its run: they move its bar to the top of the screen. W39's second half, W41 to W43, W46 and W47 start the check's own program once more, as `hud-acting-check <folder> --first-launch` on a folder of their own inside the scratch folder (`hud-tests/acting/FirstLaunch.swift`): one first launch of the real HUD, reported to `first-launch.json`: seven launches in all, W47 makes two | the last 10 s of its run |
 | `scripts/hud-preview-check` | W43 (above) | a few seconds of its run |
 
 The check programs count as migrated: `hud-tests/acting/main.swift` and `hud-tests/preview/main.swift` store `"layout.applied": 1` in their scratch `settings.json` before the HUD starts, so its first launch leaves the fixture's bar where the fixture puts it. A first-launch folder is made without it.
