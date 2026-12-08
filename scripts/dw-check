@@ -2382,6 +2382,216 @@ else
   fail "input.json (exit $code: $out): $(cat "$DW_CHECK_SEEN" 2>/dev/null | head -c 300)"
 fi
 
+# Arrange: real walkthroughs unset DW_HANDOUT_PAGE_LIMIT_MS and keep the 30 s per-page limit
+without_page_limit() { unset DW_HANDOUT_PAGE_LIMIT_MS; "$@"; }
+rm -f "$DW_CHECK_SEEN"
+# Act
+in_dw without_page_limit cmd_handout staged
+# Assert
+if [ "$(jq '.limits.pageMs' "$DW_CHECK_SEEN" 2>/dev/null)" = 30000 ] && [ "$(jq '.limits.runMs' "$DW_CHECK_SEEN" 2>/dev/null)" = 600000 ]; then
+  pass "dw handout defaults to the 30 s per-page limit and 10 min run limit for real walkthroughs"
+else
+  fail "default handout limits: $(jq -c '.limits' "$DW_CHECK_SEEN" 2>/dev/null)"
+fi
+
+# Arrange: check suites may raise the per-page limit via DW_HANDOUT_PAGE_LIMIT_MS; invalid values fall back to 30 s
+rm -f "$DW_CHECK_SEEN"
+# Act
+DW_HANDOUT_PAGE_LIMIT_MS=90000 in_dw cmd_handout staged
+overridden_ms=$(jq '.limits.pageMs' "$DW_CHECK_SEEN" 2>/dev/null)
+rm -f "$DW_CHECK_SEEN"
+DW_HANDOUT_PAGE_LIMIT_MS=090000 in_dw cmd_handout staged
+padded_ms=$(jq '.limits.pageMs' "$DW_CHECK_SEEN" 2>/dev/null)
+bad_fallback_ok=yes
+for bad_limit in "" 0 000 -5 abc 30.5 9999999999; do
+  DW_HANDOUT_PAGE_LIMIT_MS="$bad_limit" in_dw handout_page_limit_ms
+  if [ "$out" != 30000 ]; then
+    bad_fallback_ok="bad($bad_limit -> $out)"
+    break
+  fi
+done
+# Assert
+if [ "$overridden_ms" = 90000 ] && [ "$padded_ms" = 90000 ] && [ "$bad_fallback_ok" = yes ]; then
+  pass "DW_HANDOUT_PAGE_LIMIT_MS overrides input.json limits.pageMs and invalid values fall back to 30000 ms"
+else
+  fail "DW_HANDOUT_PAGE_LIMIT_MS handling: overridden=$overridden_ms padded=$padded_ms fallback=$bad_fallback_ok"
+fi
+
+# Arrange: compile handout/Limits.swift without AppKit/WebKit to verify timeout diagnostics and load average off-screen
+if command -v swiftc >/dev/null 2>&1; then
+  mkdir -p "$scratch/limits-unit-src"
+  cat > "$scratch/limits-unit-src/main.swift" <<'SWIFT'
+import Foundation
+
+func check(_ condition: Bool, _ label: String) {
+    if !condition {
+        FileHandle.standardError.write(Data("FAIL: \(label)\n".utf8))
+        exit(1)
+    }
+}
+
+// Arrange + Act + Assert: default limit and parsing
+check(defaultHudPageLimitMs == 30_000, "defaultHudPageLimitMs stays 30000")
+check(parseLimitMs(nil, fallback: 30_000) == 30_000, "nil falls back to 30000")
+check(parseLimitMs("", fallback: 30_000) == 30_000, "empty falls back to 30000")
+check(parseLimitMs("90000", fallback: 30_000) == 90_000, "90000 parses")
+check(parseLimitMs("090000", fallback: 30_000) == 90_000, "090000 parses")
+check(parseLimitMs("0", fallback: 30_000) == 30_000, "0 falls back")
+check(parseLimitMs("-1", fallback: 30_000) == 30_000, "negative falls back")
+check(parseLimitMs("abc", fallback: 30_000) == 30_000, "non-digit falls back")
+check(parseLimitMs("9999999999", fallback: 30_000) == 30_000, "10-digit falls back")
+
+// Arrange + Act + Assert: load average formatting and live getloadavg(3)
+check(formatLoadAverage([]) == "load average unavailable", "empty samples report unavailable")
+check(formatLoadAverage([6.4, 5.12, 4.3]) == "load average 6.40 5.12 4.30", "3 samples format with 2 decimals")
+let liveLoad = currentLoadAverage()
+let loadPattern = "^load average [0-9]+\\.[0-9]{2} [0-9]+\\.[0-9]{2} [0-9]+\\.[0-9]{2}$"
+check(liveLoad.range(of: loadPattern, options: .regularExpression) != nil, "live load average formatted: \(liveLoad)")
+
+// Arrange + Act + Assert: timeout diagnostics name the limit hit and include the load average
+let pageMsg = pageRenderTimeoutMessage(page: 15, limitMs: 30_000)
+check(pageMsg.contains("page 15 did not finish rendering within 30 s"), "page timeout wording: \(pageMsg)")
+check(pageMsg.contains("page render limit hit"), "page timeout names limit hit: \(pageMsg)")
+check(pageMsg.contains("load average "), "page timeout includes load average: \(pageMsg)")
+
+let verifyMsg = verifyOpenTimeoutMessage(limitMs: 30_000)
+check(verifyMsg.contains("the finished Handout did not open within 30 s"), "verify timeout wording: \(verifyMsg)")
+check(verifyMsg.contains("page render limit hit"), "verify timeout names limit hit: \(verifyMsg)")
+check(verifyMsg.contains("load average "), "verify timeout includes load average: \(verifyMsg)")
+
+let runMsg = runTimeoutMessage(limitMs: 600_000)
+check(runMsg.contains("the export took longer than 600 s"), "run timeout wording: \(runMsg)")
+check(runMsg.contains("run limit hit"), "run timeout names limit hit: \(runMsg)")
+check(runMsg.contains("load average "), "run timeout includes load average: \(runMsg)")
+
+let hudMsg = hudRenderTimeoutMessage(page: "pages/001.html", limitMs: 90_000)
+check(hudMsg.contains("pages/001.html did not report within 90 s"), "hud timeout wording: \(hudMsg)")
+check(hudMsg.contains("page render limit hit"), "hud timeout names limit hit: \(hudMsg)")
+check(hudMsg.contains("load average "), "hud timeout includes load average: \(hudMsg)")
+SWIFT
+  # Act
+  limits_unit_err=""
+  if swiftc -swift-version 5 handout/Limits.swift "$scratch/limits-unit-src/main.swift" -o "$scratch/limits-unit" 2> "$scratch/limits-unit.log" \
+    && limits_unit_err=$("$scratch/limits-unit" 2>&1); then
+    # Assert
+    pass "handout timeout diagnostics report the limit hit and live load average, and default to 30 s"
+  else
+    fail "handout/Limits.swift unit check: $(cat "$scratch/limits-unit.log" 2>/dev/null) $limits_unit_err"
+  fi
+else
+  unchecked "handout/Limits.swift unit check (swiftc not installed)"
+fi
+
+# Arrange: exercise scripts/handout-check's limit parser, load average helper, and retry-once behavior off-screen
+sed '/^# ---- handout-check run ----$/,$d' scripts/handout-check > "$scratch/handout-check-lib"
+mkdir -p "$scratch/hc-retry"
+cat > "$scratch/hc-retry/fake-dw" <<'EOF'
+#!/bin/bash
+count_file="$HC_COUNT_FILE"
+count=$(($(cat "$count_file" 2>/dev/null || echo 0) + 1))
+printf '%s\n' "$count" > "$count_file"
+case "$HC_MODE:$count" in
+  flake:1)
+    echo "handout: HANDOUT_RENDERER page 1 did not finish rendering within 90 s (page render limit hit, load average 6.40 5.12 4.30)"
+    exit 1 ;;
+  flake:2)
+    echo "handout: written /tmp/ok.html (3 pages, 2 diagrams, 0 warnings)"
+    exit 0 ;;
+  twice:*)
+    echo "handout: HANDOUT_RENDERER page 2 did not finish rendering within 90 s (page render limit hit, load average 8.80 7.10 6.20)"
+    exit 1 ;;
+  diagram:*)
+    echo "handout: HANDOUT_DIAGRAM page 2:23: diagram 3 did not render"
+    exit 1 ;;
+esac
+EOF
+cat > "$scratch/hc-retry/fake-bin" <<'EOF'
+#!/bin/bash
+count_file="$HC_COUNT_FILE"
+count=$(($(cat "$count_file" 2>/dev/null || echo 0) + 1))
+printf '%s\n' "$count" > "$count_file"
+if [ "${1:-}" = "--hud" ]; then
+  if [ "$count" = 1 ]; then
+    echo "pages/001.html did not report within 90 s (page render limit hit, load average 7.00 6.50 5.90)" >&2
+    exit 1
+  fi
+  echo '{"page":"pages/001.html","content":"ok","blocks":1,"report":{"errors":[],"diagrams":1}}'
+  exit 0
+fi
+if [ "$count" = 1 ]; then
+  echo '{"v":1,"ok":false,"diagnostics":[{"code":"HANDOUT_RENDERER","page":1,"message":"page 1 did not finish rendering within 90 s (page render limit hit, load average 6.40 5.12 4.30)"}],"log":"/tmp/host.log"}'
+  exit 1
+fi
+echo '{"v":1,"ok":true,"path":"/tmp/ok.html","pages":3,"diagrams":2,"warnings":[]}'
+exit 0
+EOF
+chmod +x "$scratch/hc-retry/fake-dw" "$scratch/hc-retry/fake-bin"
+# Act
+hc_retry_out=$(
+  set -u
+  # shellcheck source=/dev/null
+  source "$scratch/handout-check-lib"
+  # shellcheck disable=SC2034
+  DW_BIN="$scratch/hc-retry/fake-dw"
+  # shellcheck disable=SC2034
+  BIN="$scratch/hc-retry/fake-bin"
+  # shellcheck disable=SC2034
+  EXPORT_DEADLINE_S=10
+  # shellcheck disable=SC2034
+  RENDER_DEADLINE_S=10
+  harness_timeout=""
+  hud_code=""
+  result=""
+  [ "$(parse_check_page_limit_ms "")" = 90000 ] || { echo "default parse failed"; exit 1; }
+  [ "$(parse_check_page_limit_ms 120000)" = 120000 ] || { echo "override parse failed"; exit 1; }
+  [ "$(parse_check_page_limit_ms 045000)" = 45000 ] || { echo "padded parse failed"; exit 1; }
+  [ "$(parse_check_page_limit_ms 0)" = 90000 ] || { echo "zero parse failed"; exit 1; }
+  [ "$(parse_check_page_limit_ms bad)" = 90000 ] || { echo "bad parse failed"; exit 1; }
+  [[ "$(load_average)" =~ ^load\ average\ ([0-9]+\.[0-9]+\ [0-9]+\.[0-9]+\ [0-9]+\.[0-9]+|unavailable)$ ]] || { echo "load_average format failed: $(load_average)"; exit 1; }
+  # Flaky export succeeds on single retry
+  rm -f "$scratch/hc-retry/c1"
+  HC_COUNT_FILE="$scratch/hc-retry/c1" HC_MODE=flake export_record golden >/dev/null
+  if [ "$code" != 0 ] || [ "$(cat "$scratch/hc-retry/c1")" != 2 ]; then
+    echo "flake export retry failed: code=$code count=$(cat "$scratch/hc-retry/c1")"; exit 1
+  fi
+  # Persistent timeout fails after exactly 2 attempts and keeps load average in diagnostic
+  rm -f "$scratch/hc-retry/c2"
+  HC_COUNT_FILE="$scratch/hc-retry/c2" HC_MODE=twice export_record golden >/dev/null
+  if [ "$code" != 1 ] || [ "$(cat "$scratch/hc-retry/c2")" != 2 ] || ! grep -q 'load average 8.80' <<< "$out"; then
+    echo "twice export failed: code=$code count=$(cat "$scratch/hc-retry/c2") out=$out"; exit 1
+  fi
+  # Non-timeout failure is never retried
+  rm -f "$scratch/hc-retry/c3"
+  HC_COUNT_FILE="$scratch/hc-retry/c3" HC_MODE=diagram export_record golden >/dev/null
+  if [ "$code" != 1 ] || [ "$(cat "$scratch/hc-retry/c3")" != 1 ]; then
+    echo "diagram non-retry failed: code=$code count=$(cat "$scratch/hc-retry/c3")"; exit 1
+  fi
+  # render_bounded retries once on page render limit hit, while render_bounded_once does not
+  rm -f "$scratch/hc-retry/c4"
+  HC_COUNT_FILE="$scratch/hc-retry/c4" render_bounded 10 dummy.json dist >/dev/null
+  if [ "$harness_timeout" != no ] || [ "$(cat "$scratch/hc-retry/c4")" != 2 ] || ! jq -e '.ok == true' <<< "$result" >/dev/null; then
+    echo "render_bounded retry failed"; exit 1
+  fi
+  rm -f "$scratch/hc-retry/c5"
+  HC_COUNT_FILE="$scratch/hc-retry/c5" render_bounded_once 10 dummy.json dist >/dev/null
+  if [ "$(cat "$scratch/hc-retry/c5")" != 1 ] || ! jq -e '.ok == false' <<< "$result" >/dev/null; then
+    echo "render_bounded_once should not retry"; exit 1
+  fi
+  # render_hud_bounded retries once on --hud page render limit hit
+  rm -f "$scratch/hc-retry/c6"
+  HC_COUNT_FILE="$scratch/hc-retry/c6" render_hud_bounded "$scratch/hc-retry/hud.out" "$scratch/hc-retry/hud.err" "$scratch" pages/001.html >/dev/null
+  if [ "$hud_code" != 0 ] || [ "$(cat "$scratch/hc-retry/c6")" != 2 ]; then
+    echo "render_hud_bounded retry failed: code=$hud_code count=$(cat "$scratch/hc-retry/c6")"; exit 1
+  fi
+) 2>&1
+hc_retry_rc=$?
+# Assert
+if [ "$hc_retry_rc" = 0 ]; then
+  pass "handout-check defaults to 90 s per page, reports load average, and retries once on page render timeouts only"
+else
+  fail "handout-check timeout/retry helpers (exit $hc_retry_rc): $hc_retry_out"
+fi
+
 dir=$(two_page_record guarded)
 printf '<!doctype html>\n<form><input name="dw-handout"></form>\n' > "$scratch/form.html"
 rm -f "$DW_CHECK_SEEN"

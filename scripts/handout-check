@@ -10,12 +10,31 @@
 #
 # Usage: scripts/handout-check   exit 0 when every case passed
 #        DW_HANDOUT_CHECK_KEEP=1 scripts/handout-check   keep the scratch folder to look at a failure
+#        DW_HANDOUT_PAGE_LIMIT_MS=90000 scripts/handout-check   override the per-page render limit (default 90000 ms)
 set -u
-cd "$(dirname "$0")/.." || exit 1
-SKILL_DIR=$(pwd)
 failures=0
 pass() { printf '  ✓ %s\n' "$1"; }
 fail() { printf '  ✗ %s\n' "$1"; failures=$((failures + 1)); }
+# Default per-page render limit for this check suite (90 s, 3x a real walkthrough's 30 s) so WebKit
+# renders survive concurrent Mac load without changing real walkthroughs' 30 s default.
+DEFAULT_CHECK_PAGE_LIMIT_MS=90000
+# Parse a positive millisecond limit (up to 9 ASCII digits), falling back to DEFAULT_CHECK_PAGE_LIMIT_MS
+parse_check_page_limit_ms() {
+  local raw="${1:-}"
+  case "$raw" in
+    ''|*[!0-9]*) printf '%s' "$DEFAULT_CHECK_PAGE_LIMIT_MS"; return 0 ;;
+  esac
+  if [ "${#raw}" -gt 9 ] || [ "$((10#$raw))" -lt 1 ]; then
+    printf '%s' "$DEFAULT_CHECK_PAGE_LIMIT_MS"
+  else
+    printf '%d' "$((10#$raw))"
+  fi
+}
+# Current 1-, 5- and 15-minute load averages for timeout diagnostics (matches handout/Limits.swift)
+load_average() {
+  sysctl -n vm.loadavg 2>/dev/null \
+    | awk '{ gsub(/[{}]/, ""); if (NF >= 3) { printf "load average %s %s %s", $1, $2, $3; ok = 1; exit } } END { if (!ok) printf "load average unavailable" }'
+}
 # Wait for the background renderer PID to end, up to SECONDS. Returns 0 once it ended by itself, its
 # exit status in waited_status. One still running then is ended (TERM, then KILL), reaped and said so,
 # and 1 is returned: its case fails, and a renderer that no longer stops by itself never holds up the
@@ -27,7 +46,7 @@ wait_bounded() { # PID SECONDS
     ticks=$((ticks - 1))
   done
   if kill -0 "$pid" 2>/dev/null; then
-    printf '  (process %s still ran after %s s: ended it)\n' "$pid" "$2"
+    printf '  (process %s still ran after %s s: ended it; %s)\n' "$pid" "$2" "$(load_average)"
     kill "$pid" 2>/dev/null
     sleep 1
     kill -9 "$pid" 2>/dev/null
@@ -39,36 +58,98 @@ wait_bounded() { # PID SECONDS
   waited_status=$?
   return 0
 }
-# Run the renderer with ARGS under a deadline of SECONDS (wait_bounded): its result line in result, and
-# harness_timeout=yes when it had to be ended, which its case reports apart from any diagnostic
-render_bounded() { # SECONDS ARGS...
+# Run the renderer once with ARGS under a deadline of SECONDS (wait_bounded): its result line in
+# result, and harness_timeout=yes when it had to be ended, which its case reports apart from any
+# diagnostic. Used directly by the intentional short-limit cases that expect a timeout.
+render_bounded_once() { # SECONDS ARGS...
   local seconds="$1"
   shift
   "$BIN" "$@" > "$scratch/bounded.out" &
   if wait_bounded $! "$seconds"; then harness_timeout=no; else harness_timeout=yes; fi
   result=$(cat "$scratch/bounded.out")
 }
+# Run the renderer with ARGS under a deadline of SECONDS, retrying once alone if a page hit the
+# per-page render limit under load (before publication, so retrying has no side effects on target).
+render_bounded() { # SECONDS ARGS...
+  local seconds="$1"
+  shift
+  render_bounded_once "$seconds" "$@"
+  if [ "$harness_timeout" = no ] \
+    && jq -e '.ok == false and (.diagnostics[0] | .code == "HANDOUT_RENDERER" and (.message | contains("page render limit hit")))' <<< "$result" >/dev/null 2>&1; then
+    printf '  (render hit page limit once, retrying once: %s)\n' "$(jq -r '.diagnostics[0].message' <<< "$result")"
+    render_bounded_once "$seconds" "$@"
+  fi
+}
+# Run the renderer in --hud mode under RENDER_DEADLINE_S, writing stdout to OUT and stderr to ERR,
+# setting hud_code; retries once if a page hit the per-page render limit under load.
+render_hud_bounded() { # OUT ERR EXPLAIN_DIR PAGES...
+  local out_file="$1" err_file="$2"
+  shift 2
+  "$BIN" --hud "$@" > "$out_file" 2> "$err_file" &
+  if wait_bounded $! "$RENDER_DEADLINE_S"; then hud_code=$waited_status; else hud_code="timeout"; fi
+  if [ "$hud_code" != 0 ] && [ "$hud_code" != timeout ] && grep -q 'page render limit hit' "$err_file" 2>/dev/null; then
+    printf '  (HUD render hit page limit once, retrying once: %s)\n' "$(head -n 1 "$err_file")"
+    "$BIN" --hud "$@" > "$out_file" 2> "$err_file" &
+    if wait_bounded $! "$RENDER_DEADLINE_S"; then hud_code=$waited_status; else hud_code="timeout"; fi
+  fi
+}
 # Whether the last bounded run (render_bounded) had to be ended: its case LABEL then fails as a
 # timeout, said apart from what the case checks
 timed_out() { # LABEL
   [ "$harness_timeout" = yes ] || return 1
-  fail "$1: the renderer still ran after its deadline and was ended (harness timeout)"
+  fail "$1: the renderer still ran after its deadline and was ended (harness timeout, $(load_average))"
 }
 # The first export a case builds on (the Handout its next run replaces), bounded like any run: one
 # that had to be ended, or that published nothing, fails here as the setup of LABEL, with what it said
 first_export() { # LABEL ARGS...
   local label="$1"
   shift
-  render_bounded 120 "$@"
+  render_bounded "$RENDER_DEADLINE_S" "$@"
   if [ "$harness_timeout" != no ]; then
-    fail "$label: setup: the first export still ran after 120 s and was ended (harness timeout)"
+    fail "$label: setup: the first export still ran after $RENDER_DEADLINE_S s and was ended (harness timeout, $(load_average))"
   elif ! jq -e '.ok == true' <<< "$result" >/dev/null 2>&1; then
     fail "$label: setup: the first export published nothing: $result"
   fi
 }
+# Run dw handout once with ARGS under EXPORT_DEADLINE_S (wait_bounded); its output in $out, its exit
+# status in $code. One that had to be ended has the status "timeout" and says so first in $out.
+export_record_once() {
+  "$DW_BIN" handout "$@" > "$scratch/export.out" 2>&1 &
+  if wait_bounded $! "$EXPORT_DEADLINE_S"; then
+    code=$waited_status
+    out=$(cat "$scratch/export.out")
+  else
+    code="timeout"
+    out="harness timeout: dw handout still ran after $EXPORT_DEADLINE_S s and was ended ($(load_average)). $(cat "$scratch/export.out")"
+  fi
+}
+# Run dw handout with ARGS, retrying once alone if the renderer hit its per-page limit under load
+# (before publication, so retrying has no side effects on the target Handout or journal).
+export_record() {
+  export_record_once "$@"
+  if [ "$code" != 0 ] && [ "$code" != timeout ] && grep -q 'HANDOUT_RENDERER.*page render limit hit' <<< "$out"; then
+    printf '  (export hit page limit once, retrying once: %s)\n' "$(grep -m 1 'HANDOUT_RENDERER' <<< "$out")"
+    export_record_once "$@"
+  fi
+}
+
+# ---- handout-check run ----
+cd "$(dirname "$0")/.." || exit 1
+SKILL_DIR=$(pwd)
+DW_BIN="${DW_BIN:-scripts/dw}"
+HANDOUT_CHECK_PAGE_LIMIT_MS=$(parse_check_page_limit_ms "${DW_HANDOUT_PAGE_LIMIT_MS:-}")
+export DW_HANDOUT_PAGE_LIMIT_MS="$HANDOUT_CHECK_PAGE_LIMIT_MS"
+# Harness deadline for a direct renderer run (3 fixture pages + verify): at least 120 s and at least
+# 4x the per-page limit so the renderer's own page timer always fires first and reports load average
+page_limit_s=$(( (HANDOUT_CHECK_PAGE_LIMIT_MS + 999) / 1000 ))
+RENDER_DEADLINE_S=$(( page_limit_s * 4 ))
+[ "$RENDER_DEADLINE_S" -ge 120 ] || RENDER_DEADLINE_S=120
+# Polling ticks (0.05 s each) when waiting for a background renderer to finish rendering and begin writing
+RENDER_WAIT_TICKS=$(( RENDER_DEADLINE_S * 20 ))
 # How long one `dw handout` may take: longer than dw's own limit for a whole export (600 s), which
 # says why it stopped
 EXPORT_DEADLINE_S=900
+[ "$EXPORT_DEADLINE_S" -ge "$RENDER_DEADLINE_S" ] || EXPORT_DEADLINE_S="$RENDER_DEADLINE_S"
 
 # Every path below is made under it: without one the run stops before anything is written
 if ! scratch=$(mktemp -d) || [ ! -d "$scratch" ]; then
@@ -106,23 +187,9 @@ new_record() {
   printf '# 記録：%s\n' "$1" > "$RECORDS/$1/journal.md"
 }
 
-# Run dw handout with ARGS under a deadline (wait_bounded); its output in $out, its exit status in
-# $code. One that had to be ended has the status "timeout" and says so first in $out: its case fails,
-# said as a timeout
-export_record() {
-  scripts/dw handout "$@" > "$scratch/export.out" 2>&1 &
-  if wait_bounded $! "$EXPORT_DEADLINE_S"; then
-    code=$waited_status
-    out=$(cat "$scratch/export.out")
-  else
-    code="timeout"
-    out="harness timeout: dw handout still ran after $EXPORT_DEADLINE_S s and was ended. $(cat "$scratch/export.out")"
-  fi
-}
-
 # Write input.json for the renderer: the Record in DIR built for the Handout into EXPLAIN, published to OUT
 handout_input() {
-  local dir="$1" target="$2" explain="$3" input="$4" page_ms="${5:-30000}" run_ms="${6:-600000}"
+  local dir="$1" target="$2" explain="$3" input="$4" page_ms="${5:-$HANDOUT_CHECK_PAGE_LIMIT_MS}" run_ms="${6:-600000}"
   (
     # shellcheck source=/dev/null
     source "$scratch/dwlib"
@@ -181,10 +248,10 @@ cp fixtures/hud-golden/baseline/pages/*.html "$golden/baseline/pages/"
 golden_pages=()
 for page in "$golden"/baseline/pages/*.html; do golden_pages+=("pages/$(basename "$page")"); done
 # Each render under a deadline of its own: one that stops answering fails the golden, said as a timeout
-"$BIN" --hud "$golden/baseline" "${golden_pages[@]}" > "$golden/baseline.jsonl" 2> "$golden/baseline.err" &
-if wait_bounded $! 120; then baseline_code=$waited_status; else baseline_code="timeout"; fi
-"$BIN" --hud "$golden/fresh" "${golden_pages[@]}" > "$golden/fresh.jsonl" 2> "$golden/fresh.err" &
-if wait_bounded $! 120; then fresh_code=$waited_status; else fresh_code="timeout"; fi
+render_hud_bounded "$golden/baseline.jsonl" "$golden/baseline.err" "$golden/baseline" "${golden_pages[@]}"
+baseline_code=$hud_code
+render_hud_bounded "$golden/fresh.jsonl" "$golden/fresh.err" "$golden/fresh" "${golden_pages[@]}"
+fresh_code=$hud_code
 # Both runs ended well, one report per fixture page, none with an error (a missing marked or mermaid
 # reports one), and the fixture's diagrams drawn
 reports=$(grep -c . "$golden/fresh.jsonl")
@@ -195,7 +262,8 @@ elif [ "$baseline_code" = 0 ] && [ "$fresh_code" = 0 ] && [ "$reports" = "${#gol
   && cmp -s "$golden/baseline.jsonl" "$golden/fresh.jsonl"; then
   pass "${#golden_pages[@]} pages: the same #content, reading blocks and render report"
 elif [ "$baseline_code" != 0 ] || [ "$fresh_code" != 0 ] || [ "$reports" != "${#golden_pages[@]}" ] || [ "$clean" != true ]; then
-  fail "a HUD golden render failed (baseline exit $baseline_code, fresh exit $fresh_code, $reports of ${#golden_pages[@]} reports, clean: $clean): $(head -c 300 "$golden/fresh.err")"
+  golden_err=$(cat "$golden/baseline.err" "$golden/fresh.err" 2>/dev/null | tr '\n' ' ' | head -c 300)
+  fail "a HUD golden render failed (baseline exit $baseline_code, fresh exit $fresh_code, $reports of ${#golden_pages[@]} reports, clean: $clean): $golden_err"
 else
   fail "the HUD renders the fixture pages differently from the baseline (fixtures/hud-golden)"
   diff <(jq -c '{page, blocks, report}' "$golden/baseline.jsonl") <(jq -c '{page, blocks, report}' "$golden/fresh.jsonl") | head -10
@@ -214,11 +282,14 @@ printf '\n<!-- hud-only -->\nHUD だけの段落\n<!-- /hud-only -->\n<!-- hando
   printf '{"current":0,"pages":[]}\n' > "$EXPLAIN/index.json"
   explain_build 1 "書き出しの流れ" "準備" "$RECORDS/markers/pages/01-書き出しの流れ.md" 1
 )
-render_bounded 120 --hud "$scratch/markers-hud" pages/001.html 2>/dev/null
-hud_timeout=$harness_timeout
+render_hud_bounded "$scratch/markers-hud.out" "$scratch/markers-hud.err" "$scratch/markers-hud" pages/001.html
+result=$(cat "$scratch/markers-hud.out")
+if [ "$hud_code" = timeout ]; then hud_timeout=yes; else hud_timeout=no; fi
 export_record markers
 if [ "$hud_timeout" = yes ]; then
-  fail "audience markers: the HUD render still ran after 120 s and was ended (harness timeout)"
+  fail "audience markers: the HUD render still ran after $RENDER_DEADLINE_S s and was ended (harness timeout, $(load_average))"
+elif [ "$hud_code" != 0 ]; then
+  fail "audience markers: HUD render failed (exit $hud_code): $(cat "$scratch/markers-hud.err")"
 elif jq -e '.content | contains("HUD だけの段落") and (contains("配布物だけの段落") | not)' <<< "$result" >/dev/null \
   && grep -q '配布物だけの段落' "$RECORDS/markers/handout.html" && ! grep -q 'HUD だけの段落' "$RECORDS/markers/handout.html"; then
   pass "the HUD shows hud-only and leaves out handout-only; the Handout does the opposite"
@@ -375,10 +446,10 @@ fi
 new_record piped-image
 mkfifo "$RECORDS/piped-image/pages/piped.png"
 printf '\n![画面](piped.png)\n' >> "$RECORDS/piped-image/pages/01-書き出しの流れ.md"
-scripts/dw handout piped-image > "$scratch/piped.out" 2>&1 &
+"$DW_BIN" handout piped-image > "$scratch/piped.out" 2>&1 &
 exporter=$!
 waited=0
-while kill -0 "$exporter" 2>/dev/null && [ "$waited" -lt 60 ]; do sleep 1; waited=$((waited + 1)); done
+while kill -0 "$exporter" 2>/dev/null && [ "$waited" -lt "$RENDER_DEADLINE_S" ]; do sleep 1; waited=$((waited + 1)); done
 if kill -0 "$exporter" 2>/dev/null; then
   pkill -P "$exporter"; kill "$exporter"; code=124
 else
@@ -388,7 +459,7 @@ out=$(cat "$scratch/piped.out")
 if [ "$code" = 1 ] && grep -q 'HANDOUT_IMAGE page 1:16: the image piped.png could not be read: not a regular file' <<< "$out"; then
   pass "an image path naming a pipe stops with HANDOUT_IMAGE at once, never read"
 else
-  fail "piped image (exit $code after ${waited} s): $out"
+  fail "piped image (exit $code after ${waited} s, $(load_average)): $out"
 fi
 
 # An inline SVG part drawn with <use>: the page's sanitizer removes it, so the drawing would arrive
@@ -914,7 +985,7 @@ new_record direct
 printf 'someone else wrote this\n' > "$scratch/other.html"
 cp "$scratch/other.html" "$scratch/other.copy"
 handout_input "$RECORDS/direct" "$scratch/other.html" "$scratch/direct" "$scratch/direct.json"
-render_bounded 120 "$scratch/direct.json" "$DIST"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/direct.json" "$DIST"
 if timed_out "non-Handout at write time"; then :
 elif jq -e '.diagnostics[0].code == "HANDOUT_OUT_EXISTS"' <<< "$result" >/dev/null && cmp -s "$scratch/other.html" "$scratch/other.copy" \
   && [ -z "$(find "$scratch" -maxdepth 1 -name '.other.html.dw-handout-*')" ]; then
@@ -925,7 +996,7 @@ fi
 printf '<!doctype html>\n<form><input name="dw-handout"></form>\n' > "$scratch/form.html"
 cp "$scratch/form.html" "$scratch/form.copy"
 handout_input "$RECORDS/direct" "$scratch/form.html" "$scratch/form-explain" "$scratch/form.json"
-render_bounded 120 "$scratch/form.json" "$DIST"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/form.json" "$DIST"
 if timed_out "marker text is not a Handout"; then :
 elif jq -e '.diagnostics[0].code == "HANDOUT_OUT_EXISTS"' <<< "$result" >/dev/null && cmp -s "$scratch/form.html" "$scratch/form.copy"; then
   pass "a file that only mentions the marker (a form field named dw-handout) is not taken for a Handout"
@@ -936,7 +1007,7 @@ fi
 # explain folder is never written over, and nothing of the check stays there
 handout_input "$RECORDS/direct" "$scratch/verified.html" "$scratch/verified-explain" "$scratch/verified.json"
 printf 'a file of the same name\n' > "$scratch/verified-explain/handout-verify.html"
-render_bounded 120 "$scratch/verified.json" "$DIST"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/verified.json" "$DIST"
 if timed_out "verification copy beside a file of its name"; then :
 elif jq -e '.ok == true' <<< "$result" >/dev/null && [ "$(cat "$scratch/verified-explain/handout-verify.html")" = 'a file of the same name' ] \
   && [ -z "$(find "$scratch/verified-explain" -maxdepth 1 -name 'handout-verify-*')" ]; then
@@ -950,7 +1021,7 @@ sleep 0 &
 gone=$!
 wait "$gone"
 jq --argjson pid "$gone" '. + {parentPid: $pid}' "$scratch/orphan.json" > "$scratch/orphan-parent.json"
-render_bounded 120 "$scratch/orphan-parent.json" "$DIST"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/orphan-parent.json" "$DIST"
 if timed_out "parent gone"; then :
 elif jq -e '.diagnostics[0] | .code == "HANDOUT_RENDERER" and (.message | test("ended before the export finished"))' <<< "$result" >/dev/null \
   && [ ! -e "$scratch/orphan.html" ]; then
@@ -965,20 +1036,20 @@ fi
 new_record late-orphan
 for n in $(seq 4 30); do cp "$RECORDS/late-orphan/pages/01-"*.md "$RECORDS/late-orphan/pages/$(printf '%02d' "$n")-copy.md"; done
 handout_input "$RECORDS/late-orphan" "$scratch/late-orphan.html" "$scratch/late-orphan-explain" "$scratch/late-orphan.json"
-sleep 60 &
+sleep "$RENDER_DEADLINE_S" &
 parent=$!
 jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 600000' "$scratch/late-orphan.json" > "$scratch/late-orphan-parent.json"
 "$BIN" "$scratch/late-orphan-parent.json" "$DIST" > "$scratch/late-orphan.out" &
 late=$!
 waited=0
-until grep -q 'builder loaded' "$scratch/late-orphan-explain/host.log" 2>/dev/null || [ "$waited" -ge 600 ]; do
+until grep -q 'builder loaded' "$scratch/late-orphan-explain/host.log" 2>/dev/null || [ -s "$scratch/late-orphan.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 setup=ok
 grep -q 'builder loaded' "$scratch/late-orphan-explain/host.log" 2>/dev/null || setup="the builder never loaded"
 kill -0 "$late" 2>/dev/null || setup="the renderer had finished before dw was ended"
 kill "$parent"; wait "$parent" 2>/dev/null
-ended=yes; wait_bounded "$late" 60 || ended=no
+ended=yes; wait_bounded "$late" "$RENDER_DEADLINE_S" || ended=no
 result=$(cat "$scratch/late-orphan.out")
 if [ "$setup" != ok ]; then
   fail "parent gone during the export: setup: $setup ($result)"
@@ -994,14 +1065,14 @@ fi
 # written in a folder of the run's own, its owner's alone, never beside the target itself.
 # limits.writePauseMs (test only) stands in for a slow volume
 handout_input "$RECORDS/direct" "$scratch/mid-write.html" "$scratch/mid-write-explain" "$scratch/mid-write.json"
-sleep 60 &
+sleep "$RENDER_DEADLINE_S" &
 parent=$!
 jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 200 | .limits.writePauseMs = 2000' \
   "$scratch/mid-write.json" > "$scratch/mid-write-parent.json"
 "$BIN" "$scratch/mid-write-parent.json" "$DIST" > "$scratch/mid-write.out" &
 writer=$!
 waited=0
-until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.mid-write.html.dw-handout-*/mid-write.html" 2>/dev/null | head -1)" ] || [ "$waited" -ge 1200 ]; do
+until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.mid-write.html.dw-handout-*/mid-write.html" 2>/dev/null | head -1)" ] || [ -s "$scratch/mid-write.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 seen=$(find "$scratch" -maxdepth 2 -path "$scratch/.mid-write.html.dw-handout-*/mid-write.html" | head -1)
@@ -1024,7 +1095,7 @@ fi
 # Its first write is all the gate knows of (the bytes written before it: none), so the file is "partly
 # written"; a stall before the first write or after the last is worded otherwise, and has no knob here
 handout_input "$RECORDS/direct" "$scratch/stalled.html" "$scratch/stalled-explain" "$scratch/stalled.json"
-sleep 60 &
+sleep "$RENDER_DEADLINE_S" &
 parent=$!
 jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 200 | .limits.writePauseMs = 30000' \
   "$scratch/stalled.json" > "$scratch/stalled-parent.json"
@@ -1032,7 +1103,7 @@ jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 200 | .li
 writer=$!
 waited=0
 # Its first write done: the file holds bytes
-until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.stalled.html.dw-handout-*/stalled.html" 2>/dev/null | head -1)" ] || [ "$waited" -ge 1200 ]; do
+until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.stalled.html.dw-handout-*/stalled.html" 2>/dev/null | head -1)" ] || [ -s "$scratch/stalled.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 left=$(find "$scratch" -maxdepth 2 -path "$scratch/.stalled.html.dw-handout-*/stalled.html" | head -1)
@@ -1060,7 +1131,7 @@ mkdir -p "$fat"
 if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$scratch/fat.dmg" \
   && hdiutil attach -quiet -nobrowse -mountpoint "$fat" "$scratch/fat.dmg"; then
   handout_input "$RECORDS/direct" "$fat/handout.html" "$scratch/fat-explain" "$scratch/fat.json"
-  sleep 60 &
+  sleep "$RENDER_DEADLINE_S" &
   parent=$!
   jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 200 | .limits.writePauseMs = 2000' \
     "$scratch/fat.json" > "$scratch/fat-parent.json"
@@ -1068,7 +1139,7 @@ if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$sc
   writer=$!
   waited=0
   # The write at the target itself has begun
-  until [ -s "$fat/handout.html" ] || [ "$waited" -ge 1200 ]; do
+  until [ -s "$fat/handout.html" ] || [ -s "$scratch/fat.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
     sleep 0.05; waited=$((waited + 1))
   done
   kill "$parent"; wait "$parent" 2>/dev/null
@@ -1088,7 +1159,7 @@ if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$sc
   "$BIN" "$scratch/fat-replaced-paused.json" "$DIST" > "$scratch/fat-replaced.out" &
   writer=$!
   waited=0
-  until [ -s "$fat/replaced.html" ] || [ "$waited" -ge 1200 ]; do
+  until [ -s "$fat/replaced.html" ] || [ -s "$scratch/fat-replaced.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
     sleep 0.05; waited=$((waited + 1))
   done
   printf 'another program\n' > "$fat/other.tmp" && mv -f "$fat/other.tmp" "$fat/replaced.html"
@@ -1108,7 +1179,7 @@ if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$sc
   "$BIN" "$scratch/fat-saved-paused.json" "$DIST" > "$scratch/fat-saved.out" &
   writer=$!
   waited=0
-  until [ -s "$fat/saved.html" ] || [ "$waited" -ge 1200 ]; do
+  until [ -s "$fat/saved.html" ] || [ -s "$scratch/fat-saved.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
     sleep 0.05; waited=$((waited + 1))
   done
   printf 'X' | dd of="$fat/saved.html" bs=1 seek=10 conv=notrunc 2>/dev/null
@@ -1123,14 +1194,14 @@ if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$sc
   fi
   # dw ends after another program put its own file at the target: the run names no file for removal
   handout_input "$RECORDS/direct" "$fat/stopped.html" "$scratch/fat-stopped-explain" "$scratch/fat-stopped.json"
-  sleep 60 &
+  sleep "$RENDER_DEADLINE_S" &
   parent=$!
   jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 200 | .limits.writePauseMs = 2000' \
     "$scratch/fat-stopped.json" > "$scratch/fat-stopped-parent.json"
   "$BIN" "$scratch/fat-stopped-parent.json" "$DIST" > "$scratch/fat-stopped.out" &
   writer=$!
   waited=0
-  until [ -s "$fat/stopped.html" ] || [ "$waited" -ge 1200 ]; do
+  until [ -s "$fat/stopped.html" ] || [ -s "$scratch/fat-stopped.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
     sleep 0.05; waited=$((waited + 1))
   done
   printf 'another program\n' > "$fat/stopped.tmp" && mv -f "$fat/stopped.tmp" "$fat/stopped.html"
@@ -1149,14 +1220,14 @@ if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$sc
   # after its first write): 5 s after dw ends the renderer ends the run itself, and says what may
   # remain at the target, to be looked at before it is removed
   handout_input "$RECORDS/direct" "$fat/stalled.html" "$scratch/fat-stalled-explain" "$scratch/fat-stalled.json"
-  sleep 60 &
+  sleep "$RENDER_DEADLINE_S" &
   parent=$!
   jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 200 | .limits.writePauseMs = 30000' \
     "$scratch/fat-stalled.json" > "$scratch/fat-stalled-parent.json"
   "$BIN" "$scratch/fat-stalled-parent.json" "$DIST" > "$scratch/fat-stalled.out" &
   writer=$!
   waited=0
-  until [ -s "$fat/stalled.html" ] || [ "$waited" -ge 1200 ]; do
+  until [ -s "$fat/stalled.html" ] || [ -s "$scratch/fat-stalled.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
     sleep 0.05; waited=$((waited + 1))
   done
   kill "$parent"; wait "$parent" 2>/dev/null
@@ -1172,14 +1243,14 @@ if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$sc
   # dw ends once the file is whole, while the run reads it back (limits.writePauseMs holds the worker
   # after that read too): the run reports no Handout, leaves the file its owner's alone and says so
   handout_input "$RECORDS/direct" "$fat/whole.html" "$scratch/fat-whole-explain" "$scratch/fat-whole.json"
-  sleep 60 &
+  sleep "$RENDER_DEADLINE_S" &
   parent=$!
   jq --argjson pid "$parent" '. + {parentPid: $pid} | .limits.parentMs = 200 | .limits.writePauseMs = 3000' \
     "$scratch/fat-whole.json" > "$scratch/fat-whole-parent.json"
   "$BIN" "$scratch/fat-whole-parent.json" "$DIST" > "$scratch/fat-whole.out" &
   writer=$!
   waited=0
-  until [ -s "$fat/whole.html" ] || [ "$waited" -ge 1200 ]; do
+  until [ -s "$fat/whole.html" ] || [ -s "$scratch/fat-whole.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
     sleep 0.05; waited=$((waited + 1))
   done
   # Whole once its size has stayed the same for longer than the pause after each write (3 s): the
@@ -1207,7 +1278,7 @@ if hdiutil create -quiet -size 16m -fs MS-DOS -volname DWCHECK -layout NONE "$sc
   "$BIN" "$scratch/fat-reread-paused.json" "$DIST" > "$scratch/fat-reread.out" &
   writer=$!
   waited=0
-  until [ -s "$fat/reread.html" ] || [ "$waited" -ge 1200 ]; do
+  until [ -s "$fat/reread.html" ] || [ -s "$scratch/fat-reread.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
     sleep 0.05; waited=$((waited + 1))
   done
   # Whole, and read back, once its size has stayed the same for longer than the pause after each write
@@ -1242,7 +1313,7 @@ before=$(/usr/bin/stat -f '%i %Fc' "$scratch/meta.html")
 "$BIN" "$scratch/meta-paused.json" "$DIST" > "$scratch/meta.out" &
 writer=$!
 waited=0
-until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.meta.html.dw-handout-*/meta.html" 2>/dev/null | head -1)" ] || [ "$waited" -ge 1200 ]; do
+until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.meta.html.dw-handout-*/meta.html" 2>/dev/null | head -1)" ] || [ -s "$scratch/meta.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 xattr -w com.dw.check 1 "$scratch/meta.html"
@@ -1265,7 +1336,7 @@ jq '.limits.writePauseMs = 2000' "$scratch/resaved.json" > "$scratch/resaved-pau
 "$BIN" "$scratch/resaved-paused.json" "$DIST" > "$scratch/resaved.out" &
 writer=$!
 waited=0
-until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.resaved.html.dw-handout-*/resaved.html" 2>/dev/null | head -1)" ] || [ "$waited" -ge 1200 ]; do
+until [ -s "$(find "$scratch" -maxdepth 2 -path "$scratch/.resaved.html.dw-handout-*/resaved.html" 2>/dev/null | head -1)" ] || [ -s "$scratch/resaved.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 printf 'X' | dd of="$scratch/resaved.html" bs=1 seek=200 conv=notrunc 2>/dev/null
@@ -1292,7 +1363,7 @@ jq '.limits.writePauseMs = 2000' "$scratch/displaced.json" > "$scratch/displaced
 writer=$!
 waited=0
 # The swap has happened once the target is another file than the earlier Handout
-until [ "$(/usr/bin/stat -f '%i' "$scratch/displaced.html" 2>/dev/null)" != "$earlier" ] || [ "$waited" -ge 1200 ]; do
+until [ "$(/usr/bin/stat -f '%i' "$scratch/displaced.html" 2>/dev/null)" != "$earlier" ] || [ -s "$scratch/displaced.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 swapped=no
@@ -1319,7 +1390,7 @@ jq '.limits.writePauseMs = 2000' "$scratch/taken.json" > "$scratch/taken-paused.
 "$BIN" "$scratch/taken-paused.json" "$DIST" > "$scratch/taken.out" &
 writer=$!
 waited=0
-until [ -e "$scratch/taken.html" ] || [ "$waited" -ge 1200 ]; do
+until [ -e "$scratch/taken.html" ] || [ -s "$scratch/taken.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 created=no
@@ -1347,7 +1418,7 @@ jq '.limits.writePauseMs = 2000' "$scratch/edited.json" > "$scratch/edited-pause
 "$BIN" "$scratch/edited-paused.json" "$DIST" > "$scratch/edited.out" &
 writer=$!
 waited=0
-until [ "$(/usr/bin/stat -f '%i' "$scratch/edited.html" 2>/dev/null)" != "$earlier" ] || [ "$waited" -ge 1200 ]; do
+until [ "$(/usr/bin/stat -f '%i' "$scratch/edited.html" 2>/dev/null)" != "$earlier" ] || [ -s "$scratch/edited.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 swapped=no
@@ -1379,7 +1450,7 @@ exec 9<> "$scratch/late.html"
 "$BIN" "$scratch/late-paused.json" "$DIST" > "$scratch/late.out" 9>&- &
 writer=$!
 waited=0
-until [ "$(/usr/bin/stat -f '%i' "$scratch/late.html" 2>/dev/null)" != "$earlier" ] || [ "$waited" -ge 1200 ]; do
+until [ "$(/usr/bin/stat -f '%i' "$scratch/late.html" 2>/dev/null)" != "$earlier" ] || [ -s "$scratch/late.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 swapped=no
@@ -1410,7 +1481,7 @@ jq '.limits.writePauseMs = 3000' "$scratch/outrun.json" > "$scratch/outrun-pause
 "$BIN" "$scratch/outrun-paused.json" "$DIST" > "$scratch/outrun.out" &
 writer=$!
 waited=0
-until [ "$(/usr/bin/stat -f '%i' "$scratch/outrun.html" 2>/dev/null)" != "$earlier" ] || [ "$waited" -ge 1200 ]; do
+until [ "$(/usr/bin/stat -f '%i' "$scratch/outrun.html" 2>/dev/null)" != "$earlier" ] || [ -s "$scratch/outrun.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 swapped=no
@@ -1440,7 +1511,7 @@ jq '.limits.writePauseMs = 3000' "$scratch/resave.json" > "$scratch/resave-pause
 "$BIN" "$scratch/resave-paused.json" "$DIST" > "$scratch/resave.out" &
 writer=$!
 waited=0
-until [ "$(/usr/bin/stat -f '%i' "$scratch/resave.html" 2>/dev/null)" != "$earlier" ] || [ "$waited" -ge 1200 ]; do
+until [ "$(/usr/bin/stat -f '%i' "$scratch/resave.html" 2>/dev/null)" != "$earlier" ] || [ -s "$scratch/resave.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 swapped=no
@@ -1470,7 +1541,7 @@ jq '.limits.writePauseMs = 3000' "$scratch/retouch.json" > "$scratch/retouch-pau
 "$BIN" "$scratch/retouch-paused.json" "$DIST" > "$scratch/retouch.out" &
 writer=$!
 waited=0
-until [ "$(/usr/bin/stat -f '%i' "$scratch/retouch.html" 2>/dev/null)" != "$earlier" ] || [ "$waited" -ge 1200 ]; do
+until [ "$(/usr/bin/stat -f '%i' "$scratch/retouch.html" 2>/dev/null)" != "$earlier" ] || [ -s "$scratch/retouch.out" ] || [ "$waited" -ge "$RENDER_WAIT_TICKS" ]; do
   sleep 0.05; waited=$((waited + 1))
 done
 swapped=no
@@ -1500,8 +1571,8 @@ log_inode=$(/usr/bin/stat -f '%i' "$log_file")
 # Under a deadline like every other run of the renderer: one that stalls is ended and said as a
 # timeout of the harness, apart from what the case checks, instead of holding the whole suite
 "$BIN" "$scratch/logkeep.json" "$DIST" > "$scratch/logkeep.out" 2>> "$log_file" &
-if ! wait_bounded $! 120; then
-  fail "renderer log kept: the renderer still ran after its deadline and was ended (harness timeout)"
+if ! wait_bounded $! "$RENDER_DEADLINE_S"; then
+  fail "renderer log kept: the renderer still ran after its deadline and was ended (harness timeout, $(load_average))"
 elif [ "$(/usr/bin/stat -f '%i' "$log_file")" = "$log_inode" ] && grep -q '^dw: before the renderer$' "$log_file" \
   && [ "$(wc -l < "$log_file")" -gt 1 ]; then
   pass "the renderer adds to the log dw sends its standard error to, so nothing written there is lost"
@@ -1514,7 +1585,7 @@ fi
 # process as that page starts to load; WebKit tells the run as it tells of a crash
 handout_input "$RECORDS/direct" "$scratch/crashed.html" "$scratch/crashed-explain" "$scratch/crashed-plain.json"
 jq '.limits.endPageProcessAt = 2' "$scratch/crashed-plain.json" > "$scratch/crashed.json"
-render_bounded 120 "$scratch/crashed.json" "$DIST"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/crashed.json" "$DIST"
 if timed_out "web content process ended"; then
   :
 elif jq -e '.ok == false and (.diagnostics[0] | .code == "HANDOUT_RENDERER" and .page == 2 and (.message | test("the web content process of page 2 ended")))' <<< "$result" > /dev/null \
@@ -1529,7 +1600,7 @@ fi
 handout_input "$RECORDS/direct" "$scratch/unread.html" "$scratch/unread-explain" "$scratch/unread.json"
 first_export "unread earlier Handout" "$scratch/unread.json" "$DIST"
 jq '.limits.digestLimitBytes = 1' "$scratch/unread.json" > "$scratch/unread-limited.json"
-render_bounded 120 "$scratch/unread-limited.json" "$DIST"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/unread-limited.json" "$DIST"
 kept=$(find "$scratch" -maxdepth 2 -path "$scratch/.unread.html.dw-handout-*/unread.html" | head -1)
 if timed_out "unread earlier Handout"; then :
 elif jq -e --arg kept "$kept" '.ok == true and (.warnings | map(.message) | index("the earlier Handout could not be checked for a save made while it was replaced: it is kept at \($kept)") != null)' <<< "$result" >/dev/null \
@@ -1552,7 +1623,7 @@ rmdir "$scratch/owned/control"
 handout_input "$RECORDS/direct" "$scratch/owned/handout.html" "$scratch/owned-explain" "$scratch/owned.json"
 first_export "owned folder for the swapped-out Handout" "$scratch/owned.json" "$DIST"
 jq '.limits.digestLimitBytes = 1' "$scratch/owned.json" > "$scratch/owned-limited.json"
-render_bounded 120 "$scratch/owned-limited.json" "$DIST"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/owned-limited.json" "$DIST"
 kept=$(find "$scratch/owned" -maxdepth 2 -path "$scratch/owned/.handout.html.dw-handout-*/handout.html" | head -1)
 holder=${kept%/*}
 if timed_out "owned folder for the swapped-out Handout"; then :
@@ -1585,25 +1656,30 @@ limits_input() { # PAGE_MS RUN_MS N...
         log: ($explain + "/host.log"), limits: {pageMs: $pageMs, runMs: $runMs}, pages: .}' > "$scratch/limits.json"
 }
 cp -R "$DW_HOME/explain/vendor" "$limits/vendor"
+load_avg_re='load average ([0-9]+\.[0-9]{2} [0-9]+\.[0-9]{2} [0-9]+\.[0-9]{2}|unavailable)'
 late_page 1 none
 limits_input 1500 60000 1
-render_bounded 60 "$scratch/limits.json" "$DIST"
+render_bounded_once 60 "$scratch/limits.json" "$DIST"
 if [ "$harness_timeout" = yes ]; then
-  fail "per-page limit: the renderer still ran after 60 s, its page timer never stopped it (harness timeout)"
-elif jq -e '.diagnostics[0] | .code == "HANDOUT_RENDERER" and .page == 1 and (.message | test("within 1 s"))' <<< "$result" >/dev/null \
+  fail "per-page limit: the renderer still ran after 60 s, its page timer never stopped it (harness timeout, $(load_average))"
+elif jq -e --arg re "$load_avg_re" '.diagnostics[0] | .code == "HANDOUT_RENDERER" and .page == 1
+    and (.message | test("within 1 s")) and (.message | contains("page render limit hit"))
+    and (.message | test($re))' <<< "$result" >/dev/null \
   && jq -e '.log | length > 0' <<< "$result" >/dev/null; then
-  pass "a page that never reports stops with HANDOUT_RENDERER, its number and the log"
+  pass "a page that never reports stops with HANDOUT_RENDERER, its number, the limit hit, the load average and the log"
 else
   fail "per-page limit: $result"
 fi
 late_page 1 900
 late_page 2 900
 limits_input 5000 1500 1 2
-render_bounded 60 "$scratch/limits.json" "$DIST"
+render_bounded_once 60 "$scratch/limits.json" "$DIST"
 if [ "$harness_timeout" = yes ]; then
-  fail "whole-run limit: the renderer still ran after 60 s, its run timer never stopped it (harness timeout)"
-elif jq -e '.diagnostics[0] | .code == "HANDOUT_RENDERER" and (.message | test("took longer than 1 s"))' <<< "$result" >/dev/null; then
-  pass "a whole export past its limit stops with HANDOUT_RENDERER"
+  fail "whole-run limit: the renderer still ran after 60 s, its run timer never stopped it (harness timeout, $(load_average))"
+elif jq -e --arg re "$load_avg_re" '.diagnostics[0] | .code == "HANDOUT_RENDERER"
+    and (.message | test("took longer than 1 s")) and (.message | contains("run limit hit"))
+    and (.message | test($re))' <<< "$result" >/dev/null; then
+  pass "a whole export past its limit stops with HANDOUT_RENDERER, the limit hit and the load average"
 else
   fail "whole-run limit: $result"
 fi
@@ -1618,9 +1694,9 @@ sha=$(shasum -a 256 "$DIST/controller.js" | cut -d' ' -f1 | xxd -r -p | base64)
 # around it would read as delimiters
 SHA="$sha" perl -pi -e 's/\Q$ENV{SHA}\E/AAAA$ENV{SHA}/' "$broken/builder.html"
 grep -q "AAAA$sha" "$broken/builder.html" || fail "the CSP case could not break the builder's hash (test setup)"
-render_bounded 120 "$scratch/broken.json" "$broken"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/broken.json" "$broken"
 if [ "$harness_timeout" = yes ]; then
-  fail "VERIFY (CSP): the renderer still ran after 120 s (harness timeout)"
+  fail "VERIFY (CSP): the renderer still ran after $RENDER_DEADLINE_S s (harness timeout, $(load_average))"
 elif jq -e '.diagnostics[0] | .code == "HANDOUT_VERIFY" and (.message | test("controller did not run"))' <<< "$result" >/dev/null \
   && [ ! -e "$scratch/broken.html" ]; then
   pass "a CSP that blocks the controller fails HANDOUT_VERIFY and nothing is published"
@@ -1631,18 +1707,20 @@ fi
 # controller's wait: the finished file never answers within the limit
 late_page 1 0
 limits_input 1500 60000 1
-render_bounded 60 "$scratch/limits.json" "$broken"
+render_bounded_once 60 "$scratch/limits.json" "$broken"
 if [ "$harness_timeout" = yes ]; then
-  fail "verify limit: the renderer still ran after 60 s, its page timer never stopped the check (harness timeout)"
-elif jq -e '.diagnostics[0] | .code == "HANDOUT_RENDERER" and (.message | test("did not open within 1 s"))' <<< "$result" >/dev/null \
+  fail "verify limit: the renderer still ran after 60 s, its page timer never stopped the check (harness timeout, $(load_average))"
+elif jq -e --arg re "$load_avg_re" '.diagnostics[0] | .code == "HANDOUT_RENDERER"
+    and (.message | test("did not open within 1 s")) and (.message | contains("page render limit hit"))
+    and (.message | test($re))' <<< "$result" >/dev/null \
   && [ ! -e "$scratch/limits.html" ]; then
-  pass "a finished file that does not answer within the per-page limit stops with HANDOUT_RENDERER, nothing published"
+  pass "a finished file that does not answer within the per-page limit stops with HANDOUT_RENDERER, the limit hit and the load average, nothing published"
 else
   fail "verify limit: $result"
 fi
 cp "$DIST/builder.html" "$broken/"
 perl -pi -e 's/HTML_INTEGRATION_POINTS:\{foreignobject:!0\}/HTML_INTEGRATION_POINTS:{}/' "$broken/builder.html"
-render_bounded 120 "$scratch/broken.json" "$broken"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/broken.json" "$broken"
 if timed_out "VERIFY (labels)"; then :
 elif jq -e '.diagnostics[0] | .code == "HANDOUT_VERIFY" and (.message | test("lost labels"))' <<< "$result" >/dev/null; then
   pass "a sanitizer setting that drops diagram labels fails HANDOUT_VERIFY"
@@ -1651,7 +1729,7 @@ else
 fi
 cp "$DIST/builder.html" "$broken/"
 rm "$broken/purify.js"
-render_bounded 120 "$scratch/broken.json" "$broken"
+render_bounded "$RENDER_DEADLINE_S" "$scratch/broken.json" "$broken"
 if timed_out "VENDOR"; then :
 elif jq -e '.diagnostics[0] | .code == "HANDOUT_VENDOR" and (.message | test("purify"))' <<< "$result" >/dev/null; then
   pass "pages rendered without DOMPurify stop with HANDOUT_VENDOR"

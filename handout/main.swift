@@ -1163,7 +1163,7 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
     /// End the run once its time (runMs) is up. Called by the run's timer; a rename under way is left
     /// to finish, looked at again every commitRecheckMs.
     func enforceRunLimit() {
-        guard stopRun("the export took longer than \(runLimitMs / 1000) s") else {
+        guard stopRun(runTimeoutMessage(limitMs: runLimitMs)) else {
             _ = schedule(after: commitRecheckMs) { self.enforceRunLimit() }
             return
         }
@@ -1216,7 +1216,7 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
 
     /// What a run the worker stopped says: the watchdog's reason when one stopped it, else the clock's.
     func cancelledMessage() -> String {
-        stopReason ?? (pastDeadline() ? "the export took longer than \(runLimitMs / 1000) s: nothing was published"
+        stopReason ?? (pastDeadline() ? "\(runTimeoutMessage(limitMs: runLimitMs)): nothing was published"
                                       : "dw ended before the export finished: nothing was published")
     }
 
@@ -1344,7 +1344,7 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
         guard pendingRender == nil else { return reply(nil, "a page is already being rendered") }
         guard let built = builtPages[page] else { return reply(nil, "page \(page) is not in input.json") }
         let timer = schedule(after: pageLimitMs) {
-            self.failRenderer("page \(page) did not finish rendering within \(self.pageLimitMs / 1000) s", page: page)
+            self.failRenderer(pageRenderTimeoutMessage(page: page, limitMs: self.pageLimitMs), page: page)
         }
         pendingRender = PendingRender(page: page, probe: probe, reply: reply, timer: timer)
         log("render page \(page): \(built)")
@@ -1367,7 +1367,7 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
         // The time limit runs from the request, and the copy is written off the main queue, where the
         // limits run: a write that stalls is caught by them
         let timer = schedule(after: pageLimitMs) {
-            self.failRenderer("the finished Handout did not open within \(self.pageLimitMs / 1000) s")
+            self.failRenderer(verifyOpenTimeoutMessage(limitMs: self.pageLimitMs))
         }
         pendingVerify = PendingVerify(probe: probe, reply: reply, timer: timer)
         log("verify: writing the finished Handout (\(html.utf8.count) bytes)")
@@ -1494,14 +1494,16 @@ final class Renderer: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWi
 final class HUDRenderer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     let explainDir: URL
     var pages: [String]
+    let pageLimitMs: Int
     let window: NSWindow
     let pageView: WKWebView
     var timer: DispatchWorkItem?
     var current = ""
 
-    init(explainDir: URL, pages: [String]) {
+    init(explainDir: URL, pages: [String], pageLimitMs: Int = defaultHudPageLimitMs) {
         self.explainDir = explainDir
         self.pages = pages
+        self.pageLimitMs = pageLimitMs
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 1000),
                           styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -1520,12 +1522,13 @@ final class HUDRenderer: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         guard !pages.isEmpty else { exit(0) }
         current = pages.removeFirst()
         let page = current
+        let limitMs = pageLimitMs
         let item = DispatchWorkItem {
-            FileHandle.standardError.write(Data("\(page) did not report within 30 s\n".utf8))
+            FileHandle.standardError.write(Data("\(hudRenderTimeoutMessage(page: page, limitMs: limitMs))\n".utf8))
             exit(1)
         }
         timer = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(limitMs), execute: item)
         pageView.loadFileURL(explainDir.appendingPathComponent(page), allowingReadAccessTo: explainDir)
     }
 
@@ -1566,7 +1569,12 @@ let arguments = CommandLine.arguments
 if arguments.count >= 4, arguments[1] == "--hud" {
     let hudApp = NSApplication.shared
     hudApp.setActivationPolicy(.accessory)
-    let hud = HUDRenderer(explainDir: URL(fileURLWithPath: arguments[2], isDirectory: true), pages: Array(arguments[3...]))
+    let hudPageLimitMs = parseLimitMs(
+        ProcessInfo.processInfo.environment["DW_HANDOUT_PAGE_LIMIT_MS"],
+        fallback: defaultHudPageLimitMs
+    )
+    let hud = HUDRenderer(explainDir: URL(fileURLWithPath: arguments[2], isDirectory: true),
+                          pages: Array(arguments[3...]), pageLimitMs: hudPageLimitMs)
     hud.next()
     withExtendedLifetime(hud) { hudApp.run() }
 }
