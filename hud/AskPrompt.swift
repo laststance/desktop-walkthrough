@@ -103,6 +103,9 @@ extension HUD {
             askID = ""; askStamp = nil
             askSummoned = false
             askPutAway = false
+            // Keep askUnparkedOrigin across question dismissal (dw removes ask.json after each answer) so a
+            // taller follow-up question at the same saved ask-position grows downward under the bar instead of
+            // parking. Cleared only on user drag, reset, or when ask-position is absent / moved to a parked spot.
             raiseAsk()
             setAskButton(shown: false)
             return
@@ -160,6 +163,7 @@ extension HUD {
             try? "\(o.x),\(o.y)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
             askRevealed = false
             askRevealArmed = false
+            askUnparkedOrigin = nil
         }
         let frame = askFrame()
         askPlacedOrigin = frame.origin
@@ -332,23 +336,44 @@ extension HUD {
         }
         // However far it was pushed out, this much of the card stays on screen to bring it back
         let strip: CGFloat = 44
-        var frame = NSRect(x: min(max(screen.minX - w + strip, origin.x), screen.maxX - strip),
+        var frame: NSRect
+        let parked: Bool
+        let inside: NSRect
+        if userPlaced {
+            let grewFromUnparked = askUnparkedOrigin.map { abs($0.x - origin.x) <= 1 && abs($0.y - origin.y) <= 1 } ?? false
+            let placement = LayoutRule.askPlacement(origin: origin, size: CGSize(width: w, height: h),
+                                                    screen: screen, visible: visible,
+                                                    strip: Double(strip), grewFromUnparked: grewFromUnparked)
+            frame = placement.resting
+            parked = placement.parked
+            inside = placement.revealed
+            if !parked {
+                askUnparkedOrigin = origin
+            } else if !grewFromUnparked {
+                // Only drop unparked memory when this saved origin wasn't already established as unparked
+                // (so an unparked card that grew wider off-edge stays stable across ticks until moved/reset)
+                askUnparkedOrigin = nil
+            }
+        } else {
+            frame = NSRect(x: min(max(screen.minX - w + strip, origin.x), screen.maxX - strip),
                            y: min(max(screen.minY - h + strip, origin.y), screen.maxY - strip), width: w, height: h)
-        // A card the user placed under the usable frame's top keeps its upper edge there: a taller question grows it
-        // down, keeping its side, never up into the Status bar's strip. One parked over the top edge stays parked
-        if userPlaced, origin.y < visible.maxY, frame.maxY > visible.maxY { frame.origin.y = visible.maxY - h }
-        let parked = !screen.contains(frame)
+            parked = !screen.contains(frame)
+            inside = NSRect(x: min(max(visible.minX, frame.minX), visible.maxX - w),
+                            y: min(max(visible.minY, frame.minY), visible.maxY - h), width: w, height: h)
+            askUnparkedOrigin = nil
+        }
         if parked {
-            // Parked: show the whole card while the pointer is on its strip (or, once shown, on the card)
-            let inside = NSRect(x: min(max(screen.minX, frame.minX), screen.maxX - w),
-                                y: min(max(screen.minY, frame.minY), screen.maxY - h), width: w, height: h)
+            // Parked: show the whole card while the pointer is on its strip (or, once shown, on the card or strip)
             let mouse = NSEvent.mouseLocation
+            let stripRect = frame.intersection(screen)
             if askRevealed {
-                askRevealed = inside.insetBy(dx: -14, dy: -14).contains(mouse)
+                // Keep revealed across the bridge from the parked strip down to the revealed card (e.g. under the bar)
+                let hoverArea = (stripRect.isNull ? inside : inside.union(stripRect)).insetBy(dx: -14, dy: -14)
+                askRevealed = hoverArea.contains(mouse)
             } else {
                 // Right after it was dragged out, the pointer still rests on the strip: wait until it
                 // has left once, or the card would jump back in under the hand that just parked it
-                let onStrip = frame.intersection(screen).insetBy(dx: -4, dy: -4).contains(mouse)
+                let onStrip = !stripRect.isNull && stripRect.insetBy(dx: -4, dy: -4).contains(mouse)
                 if !onStrip { askRevealArmed = true }
                 askRevealed = askRevealArmed && onStrip
             }
@@ -380,6 +405,7 @@ extension HUD {
     func resetAskPosition() {
         try? FileManager.default.removeItem(atPath: askPositionPath)
         askPlacedOrigin = nil
+        askUnparkedOrigin = nil
     }
 
     /// Replace the feedback buttons with those of the current question (`"buttons"` of ask.json).

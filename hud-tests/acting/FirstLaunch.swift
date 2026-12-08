@@ -11,6 +11,8 @@ struct FirstLaunchReport {
     let bar: NSRect
     /// Default Layout's frame on the bar's screen, as that HUD works it out.
     let layoutBar: NSRect
+    /// The Explainer panel's frame.
+    let explainer: NSRect
     /// The frame and the visible frame of the bar's screen.
     let screen: NSRect
     let visible: NSRect
@@ -47,7 +49,12 @@ func runFirstLaunch(folder: String) -> Never {
         // A setting's action the check asked for after the launch (`first-launch-then`), as the card's button calls it
         if let action = (try? String(contentsOfFile: "\(folder)/first-launch-then", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
            !action.isEmpty {
-            settings.perform(action)
+            if action == "drag-bar" {
+                let b = hud.panel.frame
+                hud.panel.setFrameOrigin(NSPoint(x: b.minX + 40, y: b.minY - 80))
+            } else {
+                settings.perform(action)
+            }
             spin(0.6)
         }
         let screen = hud.panel.screen ?? NSScreen.main
@@ -55,6 +62,7 @@ func runFirstLaunch(folder: String) -> Never {
         let report: [String: Any] = [
             "bar": numbers(hud.panel.frame),
             "layoutBar": numbers(screen.map { hud.defaultBarFrame(on: $0) }),
+            "explainer": numbers(hud.explainer.panel.frame),
             "screen": numbers(screen?.frame),
             "visible": numbers(screen?.visibleFrame),
             "statusLine": hud.label.stringValue,
@@ -136,7 +144,8 @@ extension ActingCheck {
             let v = (object[key] as? [Double]) ?? []
             return v.count == 4 ? NSRect(x: v[0], y: v[1], width: v[2], height: v[3]) : .zero
         }
-        return FirstLaunchReport(bar: rect("bar"), layoutBar: rect("layoutBar"), screen: rect("screen"), visible: rect("visible"),
+        return FirstLaunchReport(bar: rect("bar"), layoutBar: rect("layoutBar"), explainer: rect("explainer"),
+                                 screen: rect("screen"), visible: rect("visible"),
                                  statusLine: object["statusLine"] as? String ?? "", spoken: object["spoken"] as? [String] ?? [],
                                  pid: object["pid"] as? Int ?? 0)
     }
@@ -476,6 +485,120 @@ extension ActingCheck {
             for name in ["hud-position", "hud-width", "hud-height"] {
                 expect.equal(try? String(contentsOfFile: "\(folder)/\(name)", encoding: .utf8), files[name], "\(name) after the launch, byte for byte")
             }
+        }
+
+        // Value: protects=issue 22: a bar shown in Default Layout because its saved frame is off every screen
+        //   also moves an overlapping saved Explainer out from under it without touching saved files, and the
+        //   first drag of that bar writes all three of its files (barShownForSavedFrameOffScreen);
+        //   fails_when=an Explainer as tall as the screen keeps its header under the fallback bar, or the first
+        //   drag writes hud-position alone leaving the off-screen width and height behind;
+        //   seam=first launches of this program on a folder of its own, driving the drag via first-launch-then
+        report.test("W82", "a bar shown in Default Layout for an off-screen saved frame clears an overlapping Explainer on launch, and its first drag saves all three bar files") { expect in
+            // Arrange: off-screen bar with wider dimensions + full-height saved Explainer overlapping the layout strip
+            let layout = NSScreen.main.map { hud.defaultBarFrame(on: $0) } ?? .zero
+            let above = Int((NSScreen.screens.map(\.frame.maxY).max() ?? screen.maxY) + 275)
+            let files: [String: String] = [
+                "hud-position": "\(Int(layout.minX)),\(above)",
+                "hud-width": "2560",
+                "hud-height": "38",
+                "explain-frame": earlier["explain-frame"] ?? "",
+            ]
+            let folder = firstLaunchFolder("off-screen-drag", appliedBefore: true, frames: files)
+            // Act 1: launch without dragging
+            let launched = firstLaunch(in: folder)
+            guard let launched else { return expect.isTrue(false, found: "no report (see \(folder))", expected: "first launch report") }
+            // Assert 1: Explainer cleared under the bar on screen, saved files untouched
+            expect.isTrue(launched.explainer.maxY <= launched.bar.minY + 0.5,
+                          found: "Explainer maxY \(launched.explainer.maxY), bar minY \(launched.bar.minY)",
+                          expected: "Explainer cleared under the fallback Default Layout bar")
+            for (name, expected) in files {
+                expect.equal(try? String(contentsOfFile: "\(folder)/\(name)", encoding: .utf8), expected, "\(name) untouched before drag")
+            }
+            // Act 2: launch and drive the first drag of the bar
+            let dragged = firstLaunch(in: folder, then: "drag-bar")
+            guard let dragged else { return expect.isTrue(false, found: "no report after drag (see \(folder))", expected: "drag launch report") }
+            let saved = savedBarFrame(in: folder)
+            // Assert 2: all three bar files now hold the dragged on-screen frame (not the off-screen 2560 x 38)
+            expect.isTrue(same(saved, dragged.bar), found: "saved bar files \(saved), dragged bar \(dragged.bar)",
+                          expected: "all three bar files updated to the dragged frame")
+        }
+
+        // Value: protects=issue 22 coverage audit: copies left in layout-before/ by an earlier failed try
+        //   (no .kept mark) are replaced from scratch and copies of absent source files are removed;
+        //   fails_when=keepFramesBeforeLayout keeps stale partial copies or refuses to overwrite them;
+        //   seam=pre-populated layout-before/ without .kept, then a first launch of this program
+        report.test("W83", "stale copies left in layout-before/ from an earlier unfinished try are replaced and stale absent files are removed") { expect in
+            // Arrange: earlier frames without ask-position, plus an unfinished layout-before/ holding stale copies
+            let folder = firstLaunchFolder("earlier-try-copies", appliedBefore: false, frames: earlier)
+            try? FileManager.default.createDirectory(atPath: "\(folder)/layout-before", withIntermediateDirectories: true)
+            try? "9,9".write(toFile: "\(folder)/layout-before/hud-position", atomically: true, encoding: .utf8)
+            try? "1,2".write(toFile: "\(folder)/layout-before/ask-position", atomically: true, encoding: .utf8)
+            // Act
+            let launched = firstLaunch(in: folder)
+            // Assert
+            guard let launched else { return expect.isTrue(false, found: "no report (see \(folder))", expected: "launch report") }
+            expect.isTrue(same(launched.bar, launched.layoutBar), found: "bar \(launched.bar)", expected: "Default Layout applied")
+            expect.equal(try? String(contentsOfFile: "\(folder)/layout-before/hud-position", encoding: .utf8),
+                         earlier["hud-position"], "stale hud-position copy replaced with real original")
+            expect.equal(exists("\(folder)/layout-before/ask-position"), false, "stale ask-position copy removed")
+            expect.equal(exists("\(folder)/layout-before/.kept"), true, ".kept written")
+        }
+
+        // Value: protects=issue 22: a hand-edited layout.name of 1e20 does not trap at launch, a stale place.json
+        //   left by an earlier HUD is dropped instead of applied after Default Layout, and the first-launch lock
+        //   serializes `.kept`/`.applied` on the state folder;
+        //   fails_when=Int(1e20) traps in writeLayoutFile or SettingsStore.save, stale place.json moves the bar,
+        //   or a launch writes layout-before/ while another process holds .layout-lock;
+        //   seam=first launches of this program on dedicated scratch folders
+        report.test("W84", "layout.name 1e20 launches without trapping, stale place.json is discarded at launch, and .layout-lock serializes first launch") { expect in
+            // Arrange & Act 1: layout.name = 1e20 + stale place.json
+            let folder = firstLaunchFolder("huge-name-and-stale-place", appliedBefore: false, frames: earlier)
+            let withHugeName = """
+            {
+              "ask.sound": 0,
+              "explain.visible": 0,
+              "feedback.sound": 0,
+              "hud.toggleKey": 0,
+              "keycast.show": 0,
+              "layout.name": 1e20,
+              "mirror.visible": 0,
+              "stop.hotkey": 0
+            }
+            """
+            try? withHugeName.write(toFile: "\(folder)/settings.json", atomically: true, encoding: .utf8)
+            try? "{\"bar\": [20, 120, 800]}".write(toFile: "\(folder)/place.json", atomically: true, encoding: .utf8)
+            let launched = firstLaunch(in: folder)
+            let layoutObj = (try? JSONSerialization.jsonObject(with: FileManager.default.contents(atPath: "\(folder)/layout.json") ?? Data())) as? [String: Any]
+            // Assert 1
+            guard let launched else { return expect.isTrue(false, found: "no report (see \(folder)/hud.log)", expected: "launch report without trap") }
+            expect.isTrue(same(launched.bar, launched.layoutBar), found: "bar \(launched.bar)", expected: "Default Layout kept (stale place.json ignored)")
+            expect.equal(exists("\(folder)/place.json"), false, "stale place.json removed at launch")
+            expect.equal(layoutObj?["name"] as? String, "Default Layout", "layout.json fell back to Default Layout")
+            // Arrange & Act 2: hold .layout-lock before starting a first launch and verify it waits before copying
+            let locked = firstLaunchFolder("locked-first-launch", appliedBefore: false, frames: earlier)
+            let run = ProcessInfo.processInfo.environment["HUD_ACTING_CHECK_RUN"] ?? ""
+            try? "\(run)\n".write(toFile: "\(locked)/.hud-acting-check", atomically: true, encoding: .utf8)
+            let lockFD = open("\(locked)/.layout-lock", O_CREAT | O_RDWR, 0o600)
+            let gotLock = lockFD >= 0 && flock(lockFD, LOCK_EX) == 0
+            FileManager.default.createFile(atPath: "\(locked)/first-launch.out", contents: nil)
+            FileManager.default.createFile(atPath: "\(locked)/hud.log", contents: nil)
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
+            child.arguments = [locked, "--first-launch"]
+            child.standardOutput = FileHandle(forWritingAtPath: "\(locked)/first-launch.out")
+            child.standardError = FileHandle(forWritingAtPath: "\(locked)/hud.log")
+            let started = (try? child.run()) != nil
+            spin(0.35)
+            let keptWhileLocked = exists("\(locked)/layout-before/.kept")
+            if lockFD >= 0 {
+                _ = flock(lockFD, LOCK_UN)
+                close(lockFD)
+            }
+            reach(within: 30) { !child.isRunning }
+            if child.isRunning { child.terminate() }
+            // Assert 2
+            expect.equal([gotLock, started, keptWhileLocked], [true, true, false], "child waited for .layout-lock before writing .kept")
+            expect.equal(exists("\(locked)/layout-before/.kept") && exists("\(locked)/layout-before/.applied"), true, "child completed after unlock")
         }
     }
 

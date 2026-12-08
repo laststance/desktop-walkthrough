@@ -1477,31 +1477,63 @@ cmd_click_xy() {
 # How far under the primary display's top edge dw starts the windows it places: the `top` of the HUD's
 # layout.json (the Status bar's lower edge, while the bar is in Default Layout) when dw may use it, else 33.
 # Why: in Default Layout the bar lies under the menu bar, where dw put the app windows' title bars (issue 14).
-# dw may use the file only when it is the running HUD's (its `pid` is the one in hud.pid: a file an earlier
-# HUD left names a process no later HUD has) and the bar is on the primary display (`primary`), the one
-# dw stage and dw layout place windows on. A file that is no JSON, or lacks `pid`, `primary` or a `top`
-# that is a whole number of points from 0 up, is no layout. Prints the number; status 0 when it came
-# from layout.json, 1 for the 33. Called by cmd_stage and cmd_layout.
+# dw may use the file only when it is the running HUD's (hud.pid exists, names a live process, and matches
+# `pid` in layout.json) and the bar is on the primary display (`primary`). A file that is no JSON, fails jq,
+# lacks `pid`/`primary`/`top`, or holds an odd `top` (such as 48.0, negative, or >= screen height) is ignored.
+# Optional $1: primary display height in points (rejects top >= $1). Prints the number; status 0 when it came
+# from layout.json, 1 for 33. Called by cmd_stage and cmd_layout.
 layout_top() {
-  local pid top
-  pid=$(cat "$DW_HOME/hud.pid" 2>/dev/null)
+  local max_h="${1:-}" pid="" top=""
+  # Never open layout.json when hud.pid is absent, non-numeric, or names a dead process
+  [ -f "$DW_HOME/hud.pid" ] || { echo 33; return 1; }
+  { IFS= read -r pid < "$DW_HOME/hud.pid"; } 2>/dev/null || true
+  pid="${pid%$'\r'}"
+  case "$pid" in ''|*[!0-9]*) echo 33; return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || { echo 33; return 1; }
+  [ -f "$DW_HOME/layout.json" ] || { echo 33; return 1; }
   top=$(jq -r --arg pid "$pid" \
-    'if (.pid | tostring) == $pid and .primary == true and (.top | type) == "number" and .top >= 0 and .top == (.top | floor)
-     then .top else empty end' "$DW_HOME/layout.json" 2>/dev/null)
-  # No HUD's pid to compare with is no match either, and neither is the pid of a HUD that has ended (its files stay)
-  if [ -n "$pid" ] && [ -n "$top" ] && kill -0 "$pid" 2>/dev/null; then echo "$top"; return 0; fi
-  echo 33
-  return 1
+    'if type == "object" and (.pid | tostring) == $pid and .primary == true
+        and (.top | type) == "number" and (.top | tostring | test("^[0-9]+$")) and .top < 100000
+        and ((.screen | type) != "array" or ((.screen | length) == 4 and (.screen[3] | type) == "number" and .top < .screen[3]))
+     then .top else empty end' "$DW_HOME/layout.json" 2>/dev/null) || { echo 33; return 1; }
+  case "$top" in ''|*[!0-9]*) echo 33; return 1 ;; esac
+  if [ -n "$max_h" ]; then
+    case "$max_h" in ''|*[!0-9]*) ;; *)
+      [ "$top" -lt "$max_h" ] || { echo 33; return 1; }
+    esac
+  fi
+  echo "$top"
+  return 0
+}
+
+# True (exit 0) when the running HUD's layout.json says the bar is in Default Layout on a display other
+# than the primary one: cmd_stage then starts primary-display windows at 33 pt without pulling the bar off
+# that other display.
+layout_in_other_display() {
+  local pid="" top=""
+  [ -f "$DW_HOME/hud.pid" ] || return 1
+  { IFS= read -r pid < "$DW_HOME/hud.pid"; } 2>/dev/null || true
+  pid="${pid%$'\r'}"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  [ -f "$DW_HOME/layout.json" ] || return 1
+  top=$(jq -r --arg pid "$pid" \
+    'if type == "object" and (.pid | tostring) == $pid and .primary == false
+        and (.top | type) == "number" and (.top | tostring | test("^[0-9]+$")) and .top < 100000
+        and ((.screen | type) != "array" or ((.screen | length) == 4 and (.screen[3] | type) == "number" and .top < .screen[3]))
+     then .top else empty end' "$DW_HOME/layout.json" 2>/dev/null) || return 1
+  case "$top" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
 }
 
 cmd_layout() {
   local left="${1:?usage: dw layout <left w-ID> <right w-ID>}" right="${2:?usage: dw layout <left w-ID> <right w-ID>}" w h top
   gate; mark_action
-  # Under the Status bar while it is in Default Layout, else 33 pt under the top
-  top=$(layout_top)
   w=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
   h=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
-  [ -n "$w" ] && [ "$w" != null ] || die "could not read the display size"
+  [ -n "$w" ] && [ "$w" != null ] && [ -n "$h" ] && [ "$h" != null ] || die "could not read the display size"
+  # Under the Status bar while it is in Default Layout on the primary display, else 33 pt under the top
+  top=$(layout_top "$h") || true
   local half=$((w / 2)) id x
   for pair in "$left:0" "$right:$half"; do
     id=${pair%%:*}; x=${pair##*:}
@@ -1513,16 +1545,22 @@ cmd_layout() {
 
 # Arrange the stage for a walkthrough that explains as it goes: the app window on the left, the
 # explainer on the right, the status bar in a strip under the app, so nothing covers anything. While
-# the Status bar is in Default Layout (layout_top), the app and the explainer start under it and reach
-# down to the Dock, and the bar stays where it is: no strip is left under the app.
+# the Status bar is in Default Layout on the primary display (layout_top), the app and the explainer
+# start under it and reach down to the Dock, and the bar stays where it is: no strip is left under the
+# app. While the bar is in Default Layout on another display (layout_in_other_display), primary-display
+# windows start at 33 pt down to the Dock and the bar stays on that other display.
 cmd_stage() {
   local win="${1:?usage: dw stage <w-ID> [explainer width in percent of the screen, default 42]}" pct="${2:-42}"
-  local w h top strip=68 dock=0 ew aw under_menu=""
+  local w h top strip=68 dock=0 ew aw keep_bar="" bar_note="status bar under the app"
   gate; mark_action
-  if top=$(layout_top); then strip=0; under_menu=1; fi
   w=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
   h=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
-  [ -n "$w" ] && [ "$w" != null ] || die "could not read the display size"
+  [ -n "$w" ] && [ "$w" != null ] && [ -n "$h" ] && [ "$h" != null ] || die "could not read the display size"
+  if top=$(layout_top "$h"); then
+    strip=0; keep_bar=1; bar_note="status bar under the menu bar"
+  elif layout_in_other_display; then
+    top=33; strip=0; keep_bar=1; bar_note="status bar on another display"
+  fi
   # A Dock that stays on screen at the bottom takes the strip the bar would use: sit above it
   if [ "$(defaults read com.apple.dock autohide 2>/dev/null)" != 1 ] && [ "$(defaults read com.apple.dock orientation 2>/dev/null || echo bottom)" = bottom ]; then
     dock=$(( $(defaults read com.apple.dock tilesize 2>/dev/null || echo 64) + 20 ))
@@ -1531,15 +1569,11 @@ cmd_stage() {
   ad move-window --window-id "$win" --x 0 --y "$top" >/dev/null 2>&1 || die "cannot move $win (on another desktop? run: dw front $win)"
   ad resize-window --window-id "$win" --width "$aw" --height $((h - top - strip - dock)) >/dev/null 2>&1
   # HUD frames are in screen points from the bottom-left corner; the HUD applies the request on its next tick.
-  # A bar in Default Layout is not moved: the request carries no bar
-  jq -n --argjson aw "$aw" --argjson ew "$ew" --argjson h "$h" --argjson top "$top" --argjson dock "$dock" --arg under "$under_menu" \
-    '(if $under == "" then {bar: [6, ($dock + 4), ($aw - 12)]} else {} end) + {explain: [$aw, $dock, $ew, ($h - $top - $dock)]}' \
+  # A bar in Default Layout (on this display or another) is not moved: the request carries no bar
+  jq -n --argjson aw "$aw" --argjson ew "$ew" --argjson h "$h" --argjson top "$top" --argjson dock "$dock" --arg keep "$keep_bar" \
+    '(if $keep == "" then {bar: [6, ($dock + 4), ($aw - 12)]} else {} end) + {explain: [$aw, $dock, $ew, ($h - $top - $dock)]}' \
     > "$DW_HOME/place.json.part" && mv "$DW_HOME/place.json.part" "$DW_HOME/place.json"
-  if [ -n "$under_menu" ]; then
-    echo "stage: $win ${aw}pt wide on the left | explainer ${ew}pt on the right | status bar under the menu bar"
-  else
-    echo "stage: $win ${aw}pt wide on the left | explainer ${ew}pt on the right | status bar under the app"
-  fi
+  echo "stage: $win ${aw}pt wide on the left | explainer ${ew}pt on the right | $bar_note"
 }
 
 # ---- Terminal.app: addressed, non-blocking commands ------------------------------------------------
@@ -2887,6 +2921,17 @@ prepare_assets() {
   fi
 }
 
+# True when hud.alive holds a heartbeat written by process $1 ("<epoch> <pid>").
+# Prevents another HUD's hud.alive from ending launch_hud's wait early.
+hud_heartbeat_matches() {
+  local expected="$1" line="" alive_pid=""
+  [ -f "$DW_HOME/hud.alive" ] || return 1
+  { IFS= read -r line < "$DW_HOME/hud.alive"; } 2>/dev/null || true
+  line="${line%$'\r'}"
+  alive_pid="${line##* }"
+  [ "$alive_pid" != "$line" ] && [ "$alive_pid" = "$expected" ]
+}
+
 # Build the HUD when its source is newer, then start it detached (owner pid and chat window come from files)
 launch_hud() {
   prepare_assets
@@ -2895,8 +2940,8 @@ launch_hud() {
     need swiftc
     swiftc -O -swift-version 5 "$SKILL_DIR"/hud/*.swift -o "$HUD_BIN" 2> "$DW_HOME/hud-build.log" || die "HUD build failed: $DW_HOME/hud-build.log"
   fi
-  # The heartbeat a HUD that is gone left behind is not the new one's
-  rm -f "$DW_HOME/hud.alive"
+  # Drop any heartbeat or place request left behind by an earlier HUD
+  rm -f "$DW_HOME/hud.alive" "$DW_HOME/place.json"
   # Close fd 6 (bridge.lock) in the detached HUD process so the lock ends with cmd_start.
   DW_CLAUDE_WINDOW="$(cat "$DW_HOME/chat_window" 2>/dev/null)" \
     DW_OWNER_PID="$(cat "$DW_HOME/owner.pid" 2>/dev/null)" \
@@ -2904,17 +2949,27 @@ launch_hud() {
     DW_AGENT_APP="$(cat "$DW_HOME/agent_app" 2>/dev/null)" \
     nohup "$HUD_BIN" "$DW_HOME" > "$DW_HOME/hud.log" 2>&1 6>&- &
   local launched=$! waited=0
-  # Until its first heartbeat, which it writes after layout.json: a dw stage right after dw start then reads
-  # this HUD's file. Up to 10 s; a HUD that ended at launch is not waited for
-  until [ -f "$DW_HOME/hud.alive" ] || ! kill -0 "$launched" 2>/dev/null || [ "$waited" -ge 50 ]; do
-    sleep 0.2; waited=$((waited + 1))
+  # Until THIS HUD's first heartbeat (written after hud.pid and layout.json): a dw stage right after
+  # dw start then reads this HUD's file. Up to 10 s (50 × 0.2 s); a HUD that ended at launch is not
+  # waited for, another HUD's hud.alive does not end the wait, and a process still alive after 10 s
+  # without a heartbeat is reported as not started (exit 1).
+  while [ "$waited" -lt 50 ]; do
+    if hud_heartbeat_matches "$launched" && [ "$(read_trimmed "$DW_HOME/hud.pid" 2>/dev/null)" = "$launched" ]; then
+      kill -0 "$launched" 2>/dev/null && return 0
+    fi
+    kill -0 "$launched" 2>/dev/null || return 1
+    sleep 0.2
+    waited=$((waited + 1))
   done
-  hud_alive
+  if hud_heartbeat_matches "$launched" && [ "$(read_trimmed "$DW_HOME/hud.pid" 2>/dev/null)" = "$launched" ] && kill -0 "$launched" 2>/dev/null; then
+    return 0
+  fi
+  return 1
 }
 
 cmd_start() {
   need agent-desktop; need jq
-  local owner tty chat session sid i bridge="" name="" record restore=""
+  local owner tty chat session sid i bridge="" name="" record restore="" hud_started=0
   local harness agent_label agent_app watch_gen now_ms
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2930,7 +2985,7 @@ cmd_start() {
   hold_lock "$BRIDGE/bridge.lock" 6 || return 1
   # A previous HUD must not keep running beside the new one
   if hud_alive; then touch "$DW_HOME/quit"; sleep 1.5; hud_alive && kill "$(cat "$DW_HOME/hud.pid")" 2>/dev/null; fi
-  rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/step"
+  rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/step" "$DW_HOME/place.json"
   # A new walkthrough starts with an empty explainer (the HUD would open the previous one's last page)
   rm -rf "$EXPLAIN/pages" "$EXPLAIN/index.json" "$EXPLAIN/rendered.json" "$EXPLAIN/rendered" "$EXPLAIN/note.json" "$EXPLAIN/note-shown.json" \
     "$EXPLAIN/progress.json"
@@ -2980,7 +3035,7 @@ cmd_start() {
   printf '%s' "${chat:-}" > "$DW_HOME/chat_window"
   printf '%s' "$agent_label" > "$DW_HOME/agent_label"
   printf '%s' "$agent_app" > "$DW_HOME/agent_app"
-  launch_hud
+  if launch_hud; then hud_started=1; fi
   # Every walkthrough is recorded; without a name the folder is named after the time it started
   record="$RECORDS/${name:-$(date +%Y-%m-%d-%H%M)}"
   record_init "$record"
@@ -3002,7 +3057,13 @@ cmd_start() {
   fi
   echo "state:    $DW_HOME"
   echo "record:   $record (dw record <name> renames it)"
-  echo "hud:      $(hud_alive && echo "running (pid $(cat "$DW_HOME/hud.pid"))" || echo "NOT running: see $DW_HOME/hud.log")"
+  if [ "$hud_started" = 1 ] && hud_alive; then
+    echo "hud:      running (pid $(read_trimmed "$DW_HOME/hud.pid"))"
+  elif hud_alive; then
+    echo "hud:      NOT started (pid $(read_trimmed "$DW_HOME/hud.pid") wrote no heartbeat within 10 s): see $DW_HOME/hud.log"
+  else
+    echo "hud:      NOT running: see $DW_HOME/hud.log"
+  fi
   echo "session:  ${session:-none (agent-desktop session start failed)}"
   echo "owner:    ${owner:-unknown} ${chat:+chat window w-$chat (never send input there)}"
   if [ "$bridge" = connected ]; then echo "bridge:   connected (mirror, message box and ⏹ are live)"
@@ -3106,7 +3167,7 @@ cmd_end() {
   rm -f "$DW_HOME/activity-action" "$DW_HOME/activity-narration"
   rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/step" \
     "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/hud-closed-by-user" "$DW_HOME/hud-hidden" \
-    "$DW_HOME/agent_label" "$DW_HOME/agent_app"
+    "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/place.json"
   rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness" "$BRIDGE/tool-running"
   # End the agent-desktop session before releasing bridge.lock so a concurrent cmd_start cannot write
   # a new ad_session that this shutdown would immediately terminate.

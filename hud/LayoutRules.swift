@@ -26,15 +26,17 @@ enum LayoutRule {
 
     /// Height of the menu bar's strip at the top of a screen, in points.
     ///
-    /// The menu bar takes the strip between the screen's frame and its visible frame; while the
-    /// menu bar hides itself that strip is 0, and the strip it shows in when it comes down is the
-    /// notch's height on a display with one, else the status bar's thickness.
+    /// The menu bar takes the strip between the screen's frame and its visible frame; when that strip
+    /// is shown (greater than 0), its measured height wins (clearing any display notch), without being
+    /// inflated by `statusThickness` (which leaves a gap under a 22 pt menu bar with a 24 pt status
+    /// bar thickness). While the menu bar hides itself (strip is 0), the strip it shows in when it
+    /// comes down is the notch's height on a display with one, else the status bar's thickness.
     ///
     /// @param frame - The screen's frame.
     /// @param visible - The screen's visible frame (without the menu bar and the Dock).
     /// @param safeTop - The top of the screen's safe area: the notch's height, 0 without a notch.
     /// @param statusThickness - The thickness of the system's status bar.
-    /// @returns The largest of the three.
+    /// @returns The shown strip's height (at least `safeTop`), or max(`safeTop`, `statusThickness`) while hidden.
     ///
     /// @example
     /// ```swift
@@ -42,7 +44,10 @@ enum LayoutRule {
     ///                          visible: CGRect(x: 0, y: 0, width: 1728, height: 1079), safeTop: 32, statusThickness: 24) // 38
     /// ```
     static func menuBarHeight(frame: CGRect, visible: CGRect, safeTop: Double, statusThickness: Double) -> Double {
-        max(Double(frame.maxY - visible.maxY), safeTop, statusThickness)
+        let gap = Double(frame.maxY - visible.maxY)
+        // A shown menu bar has its own measured strip; statusThickness is only the hidden-bar fallback
+        if gap > 0 { return max(gap, safeTop) }
+        return max(safeTop, statusThickness)
     }
 
     /// Frame of the Status bar in Default Layout, in screen points (origin at the bottom left).
@@ -71,6 +76,10 @@ enum LayoutRule {
         return CGRect(x: Double(frame.minX), y: Double(frame.maxY) - menuBar - height, width: Double(frame.width), height: height)
     }
 
+    /// Height of a surface's header strip (Explainer and Mirror are 36 pt): a floating bar only
+    /// trims a surface when it overlaps this header strip, not anywhere across the upper half.
+    static let surfaceHeaderHeight = 36.0
+
     /// A surface's frame moved out from under the Status bar's strip.
     ///
     /// Why it exists: in Default Layout the bar lies over the top of the screen, where the Explainer,
@@ -84,18 +93,27 @@ enum LayoutRule {
     /// @param bar - The Status bar's frame.
     /// @param minHeight - The least height the surface keeps (the Explainer 240, the Mirror 220, the
     ///   Prompt card its own height).
-    /// @returns The frame unchanged when it does not intersect the bar, or when the bar crosses its
-    ///   lower half (a bar left low on the screen lies over no top edge, and lowering the top would
-    ///   put the surface under it); else the cleared frame.
+    /// @param inLayout - True when `bar` is a Default Layout bar: any intersecting surface is cleared
+    ///   even when the bar crosses its lower half (for example a Mirror spanning a taller second display).
+    ///   False for a floating bar: only clears when the bar overlaps the surface's header strip.
+    /// @param headerHeight - Height of the surface's header strip for the floating-bar guard.
+    /// @returns The frame unchanged when it does not intersect the bar (or, for a floating bar, when
+    ///   the bar does not overlap its header strip); else the cleared frame.
     ///
     /// @example
     /// ```swift
     /// LayoutRule.cleared(CGRect(x: 1002, y: 0, width: 726, height: 1093), of: CGRect(x: 0, y: 1069, width: 1728, height: 24), minHeight: 240)
     /// // (1002, 0, 726, 1069)
     /// ```
-    static func cleared(_ surface: CGRect, of bar: CGRect, minHeight: Double) -> CGRect {
-        // Nothing to clear: the bar is elsewhere, or it lies across the surface's lower half
-        guard surface.intersects(bar), bar.midY >= surface.midY else { return surface }
+    static func cleared(_ surface: CGRect, of bar: CGRect, minHeight: Double,
+                        inLayout: Bool = false, headerHeight: Double = surfaceHeaderHeight) -> CGRect {
+        guard surface.intersects(bar) else { return surface }
+        // A floating bar only obscures a surface's header when it intersects that top strip
+        if !inLayout {
+            let band = min(surface.height, max(0, CGFloat(headerHeight)))
+            let header = CGRect(x: surface.minX, y: surface.maxY - band, width: surface.width, height: band)
+            guard header.intersects(bar) else { return surface }
+        }
         let top = Double(bar.minY)
         let left = top - Double(surface.minY)
         // Enough is left under the bar: the lower edge stays where it was
@@ -104,6 +122,38 @@ enum LayoutRule {
         }
         // Too little is left: the least height, hanging from the bar's lower edge
         return CGRect(x: Double(surface.minX), y: top - minHeight, width: Double(surface.width), height: minHeight)
+    }
+
+    /// Hold a dragged surface's top edge under a Default Layout bar at drag release, keeping its
+    /// height whenever it fits in the usable height below the bar.
+    ///
+    /// Why it exists: dragging an Explainer, Mirror or Note upward after Default Layout was applied
+    /// leaves its header under the bar. Called on drag release of those three surfaces.
+    ///
+    /// @param surface - The surface's frame at drag release.
+    /// @param bar - The Status bar's frame.
+    /// @param usable - The usable frame of the surface's screen ({@link LayoutRule.usable}).
+    /// @param inLayout - True while the Status bar is in Default Layout.
+    /// @param minHeight - Minimum height if the surface is taller than the room under the bar.
+    /// @returns The frame unchanged when the bar is not in Default Layout or does not intersect the
+    ///   surface; else shifted so its top edge sits at `bar.minY` (trimmed only if taller than usable).
+    static func heldUnderBar(_ surface: CGRect, bar: CGRect, usable: CGRect, inLayout: Bool, minHeight: Double) -> CGRect {
+        guard inLayout, surface.intersects(bar) else { return surface }
+        let top = Double(bar.minY)
+        let maxHeight = max(minHeight, top - Double(usable.minY))
+        let height = min(Double(surface.height), maxHeight)
+        return CGRect(x: Double(surface.minX), y: top - height, width: Double(surface.width), height: height)
+    }
+
+    /// Resolve a stored `layout.name` value from `settings.json` to a name in {@link LayoutRule.names}
+    /// without trapping on values outside `Int`'s range (such as `1e20`, `-1e20`, `NaN`, or infinity).
+    ///
+    /// @param storedValue - Raw Double value of `layout.name`.
+    /// @returns The matching layout name, or Default Layout when out of range or non-finite.
+    static func name(for storedValue: Double) -> String {
+        guard storedValue.isFinite, storedValue >= 0, storedValue < Double(names.count) else { return names[0] }
+        let index = Int(storedValue)
+        return names.indices.contains(index) ? names[index] : names[0]
     }
 
     /// The area of a screen another surface may be placed or clamped in.
@@ -215,6 +265,96 @@ enum LayoutRule {
             screen.minY + min(24, frame.height) <= frame.maxY && frame.maxY <= screen.maxY + 1
                 && frame.minX < screen.maxX && screen.minX < frame.maxX
         }
+    }
+
+    /// True when the bar's saved frame matches the frame recorded when Default Layout last placed it.
+    ///
+    /// Why it exists: a bar saved in Default Layout on a wider display (for example 2560 × 1117) and
+    /// restored on a narrower display of the same height (1728 × 1117) would otherwise keep the wider
+    /// width and put 停止 past the right edge. When the saved frame matches the recorded layout frame,
+    /// launch recomputes Default Layout for the screen it starts on.
+    static func wasInLayout(saved: CGRect, recordedLayoutFrame: CGRect?) -> Bool {
+        guard let recorded = recordedLayoutFrame else { return false }
+        return isIn(saved, layout: recorded)
+    }
+
+    /// How `HUD.placeStatusBar` places the Status bar at launch from its saved files.
+    enum LaunchPlacement: Equatable {
+        /// Restore a user-placed bar on a connected screen as saved.
+        case saved(CGRect)
+        /// Place in Default Layout (or with a saved width/height and no saved place) and persist if allowed.
+        case inLayout(CGRect)
+        /// Show in Default Layout without modifying the saved files (the saved frame lies off every screen).
+        case offScreenFallback(CGRect)
+    }
+
+    /// Resolve the Status bar's launch placement from its saved files and the recorded Default Layout frame.
+    ///
+    /// @param screen - The frame of the screen the bar starts on.
+    /// @param layout - Default Layout's frame on that screen.
+    /// @param screens - Frames of all connected screens.
+    /// @param place - Saved `hud-position`, nil when absent.
+    /// @param width - Saved `hud-width`, nil when absent.
+    /// @param height - Saved `hud-height`, nil when absent.
+    /// @param recordedLayoutFrame - Saved `hud-layout` frame written when the bar was placed in Default Layout.
+    /// @returns Whether to restore `saved`, recompute Default Layout, or fall back off-screen without writing files.
+    static func resolveLaunch(screen: CGRect, layout: CGRect, screens: [CGRect],
+                              place: CGPoint?, width: Double?, height: Double?,
+                              recordedLayoutFrame: CGRect?) -> LaunchPlacement {
+        let saved = launchFrame(screen: screen, layout: layout, place: place, width: width, height: height)
+        // A bar saved in Default Layout (all three files match hud-layout): recompute for this screen
+        if place != nil, width != nil, height != nil, wasInLayout(saved: saved, recordedLayoutFrame: recordedLayoutFrame) {
+            return .inLayout(layout)
+        }
+        // No saved place (new install or reset): start at launchFrame if on screen, else Default Layout fallback
+        if place == nil {
+            return isOnScreen(saved, screens: screens) ? .inLayout(saved) : .offScreenFallback(layout)
+        }
+        // User-placed bar: restore if on a connected screen, else show in Default Layout keeping its files
+        return isOnScreen(saved, screens: screens) ? .saved(saved) : .offScreenFallback(layout)
+    }
+
+    /// Result of placing a user-dragged Prompt card: its resting frame, whether it is parked off a
+    /// screen edge, and where it reveals on hover (inside the usable frame, never behind the bar).
+    struct AskPlacement: Equatable {
+        let resting: CGRect
+        let parked: Bool
+        let revealed: CGRect
+    }
+
+    /// Place a user-dragged Prompt card on a display, deciding parking before clamping under the
+    /// usable top and revealing a parked card inside `visible` (clear of the Status bar).
+    ///
+    /// @param origin - Saved bottom-left origin (`ask-position`).
+    /// @param size - Card width and height in whole points.
+    /// @param screen - Full display frame.
+    /// @param visible - Usable frame of the display (`HUD.usableFrame`).
+    /// @param strip - Points kept on screen when parked (default 44).
+    /// @param grewFromUnparked - True when this exact saved origin was previously placed unparked on
+    ///   screen and only grew upward on a taller question: grows down under `visible.maxY` instead of parking.
+    static func askPlacement(origin: CGPoint, size: CGSize, screen: CGRect, visible: CGRect,
+                             strip: Double = 44, grewFromUnparked: Bool = false) -> AskPlacement {
+        let w = Double(size.width), h = Double(size.height)
+        let clampedX = min(max(Double(screen.minX) - w + strip, Double(origin.x)), Double(screen.maxX) - strip)
+        let clampedY = min(max(Double(screen.minY) - h + strip, Double(origin.y)), Double(screen.maxY) - strip)
+        var frame = CGRect(x: clampedX, y: clampedY, width: w, height: h)
+        // An unparked card that grew taller grows down under visible.maxY before checking screen edges,
+        // so upward height growth keeps it unparked while horizontal or bottom overflow still parks it
+        if grewFromUnparked, Double(frame.maxY) > Double(visible.maxY) {
+            frame.origin.y = CGFloat(Double(visible.maxY) - h)
+        }
+        // Decide parked BEFORE pulling non-grown cards under visible.maxY so a card saved partly
+        // above the top edge stays parked
+        let parked = !screen.contains(frame)
+        if !parked, Double(frame.maxY) > Double(visible.maxY) {
+            // Keep its upper edge at the usable frame's top: never inside the bar's strip
+            frame.origin.y = CGFloat(Double(visible.maxY) - h)
+        }
+        // Reveal inside the usable frame so a card parked at the top opens under the bar, not behind it
+        let revealX = min(max(Double(visible.minX), Double(frame.minX)), Double(visible.maxX) - w)
+        let revealY = min(max(Double(visible.minY), Double(frame.minY)), Double(visible.maxY) - h)
+        let revealed = CGRect(x: revealX, y: revealY, width: w, height: h)
+        return AskPlacement(resting: frame, parked: parked, revealed: revealed)
     }
 
     /// How long the surfaces take to reach the places of a layout that was chosen.

@@ -74,7 +74,7 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W55, W39, W50, W54, W53, then the first launches (W41 to W43, W51, W52, W46 to W49, W56).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W55, W39, W50, W54, W53, W85, W80, W81, then the first launches (W41 to W43, W51, W52, W46 to W49, W56, W82 to W84).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
@@ -86,6 +86,9 @@ extension ActingCheck {
         resetClearsTheOtherSurfaces()
         noteLeavesTheStrip()
         placedCardStaysUnderTheBar()
+        placedCardStaysUnderTheBarAcrossDismissal()
+        clearSurfacesMirrorAndPromptCard()
+        surfacesAndDragsUnderTheBar()
         firstLaunches()
     }
 
@@ -486,35 +489,43 @@ extension ActingCheck {
     }
 
     private func resetClearsTheOtherSurfaces() {
-        // Value: protects=issue 14: 位置と幅 → リセット, which puts the bar in Default Layout, also moves the Explainer out
-        //   from under the bar's strip as choosing the layout does (its upper edge to the bar's lower edge, its lower edge
-        //   where it was, kept in explain-frame), and leaves a surface the strip does not touch and its file alone;
-        //   fails_when=the reset moves the bar only, so an Explainer at its full height keeps its header (previous, next,
-        //   zoom, close) under the bar while the Layout row reads Default Layout; or the Mirror's file is written again;
+        // Value: protects=issue 14 & issue 22: 位置と幅 → リセット clears the Explainer of the bar without
+        //   creating explain-frame when the Explainer is still at its default frame (so it keeps following
+        //   display/Dock changes), updates explain-frame when the Explainer already had a saved frame, and
+        //   leaves a Mirror the strip does not touch and its file alone;
+        //   fails_when=the reset leaves the Explainer under the bar, saves a frame for a default-frame
+        //   Explainer, fails to update a saved explain-frame, or rewrites mirror-frame;
         //   why_new=W39 reads the bar alone after the reset;
-        //   seam=settings.perform, as the card's リセット button calls it; explain.reset gives the Explainer its default frame;
-        //   no_claim=the Explainer on screen (the check keeps it hidden: its frame is read), a Prompt card the user placed
-        //   (the same step moves it: W41 and U117 cover the rule), and a display with a 38 pt menu bar
-        report.test("W50", "位置と幅 → リセット clears the Explainer of the bar as choosing Default Layout does, and leaves the Mirror's file alone") { expect in
-            // Arrange: the bar low on the screen, the Explainer at its full-height default frame, a Mirror the bar's strip
-            // does not touch, its file written by hand
+        //   seam=settings.perform, as the card's リセット button calls it; explain.reset gives the Explainer its default frame
+        report.test("W50", "位置と幅 → リセット clears a default-frame Explainer without saving explain-frame, updates a saved one, and leaves an untouched Mirror's file alone") { expect in
+            // Arrange: bar low on the screen, Explainer at its default frame (no explain-frame), Mirror untouched
             placeBar(x: home.minX, y: home.minY, width: home.width)
             settings.perform("explain.reset")
-            let explainBefore = hud.explainer.panel.frame
+            let explainDefaultBefore = hud.explainer.panel.frame
             let screen = NSScreen.main?.frame ?? .zero
             hud.mirror.setFrame(NSRect(x: screen.minX + 40, y: screen.minY + 120, width: 700, height: 400), display: true)
             try? "40,120,700,400".write(toFile: mirrorFramePath, atomically: true, encoding: .utf8)
+            // Act (default-frame Explainer)
+            settings.perform("bar.reset")
+            let bar = hud.panel.frame, explainDefaultAfter = hud.explainer.panel.frame
+            // Assert: window cleared, explain-frame still absent, mirror-frame untouched
+            expect.isTrue(same(bar, layoutFrame), found: "the bar at \(bar) after the reset", expected: "Default Layout's frame \(layoutFrame)")
+            expect.isTrue(explainDefaultAfter.maxY <= bar.minY + 0.5, found: "default Explainer upper edge \(explainDefaultAfter.maxY), bar lower edge \(bar.minY)",
+                          expected: "at or under the bar's lower edge")
+            expect.equal(explainDefaultAfter.minY, explainDefaultBefore.minY, "default Explainer lower edge kept")
+            expect.equal(exists(explainFramePath), false, "explain-frame stays absent for a default-frame Explainer")
+            expect.equal(try? String(contentsOfFile: mirrorFramePath, encoding: .utf8), "40,120,700,400", "mirror-frame, byte for byte")
+            // Arrange (saved Explainer overlapping the layout strip)
+            placeBar(x: home.minX, y: home.minY, width: home.width)
+            hud.explainer.place(explainDefaultBefore)
             // Act
             settings.perform("bar.reset")
-            let bar = hud.panel.frame, explain = hud.explainer.panel.frame
+            let explainSavedAfter = hud.explainer.panel.frame
             let saved = (try? String(contentsOfFile: explainFramePath, encoding: .utf8))?.split(separator: ",").compactMap { Double($0) } ?? []
-            // Assert
-            expect.isTrue(same(bar, layoutFrame), found: "the bar at \(bar) after the reset", expected: "Default Layout's frame \(layoutFrame)")
-            expect.isTrue(explain.maxY <= bar.minY + 0.5, found: "the Explainer's upper edge at \(explain.maxY), the bar's lower edge at \(bar.minY)",
+            // Assert: saved explain-frame updated to match cleared frame
+            expect.isTrue(explainSavedAfter.maxY <= bar.minY + 0.5, found: "saved Explainer upper edge \(explainSavedAfter.maxY)",
                           expected: "at or under the bar's lower edge")
-            expect.equal(explain.minY, explainBefore.minY, "the Explainer's lower edge after the reset (it was \(explainBefore))")
-            expect.equal(saved.map { CGFloat($0) }, [explain.minX, explain.minY, explain.width, explain.height], "explain-frame after the reset")
-            expect.equal(try? String(contentsOfFile: mirrorFramePath, encoding: .utf8), "40,120,700,400", "mirror-frame, byte for byte")
+            expect.equal(saved.map { CGFloat($0) }, [explainSavedAfter.minX, explainSavedAfter.minY, explainSavedAfter.width, explainSavedAfter.height], "saved explain-frame updated after reset")
         }
     }
 
@@ -594,6 +605,173 @@ extension ActingCheck {
             try? FileManager.default.removeItem(atPath: askPath)
             try? FileManager.default.removeItem(atPath: askPositionPath)
             reach { !self.hud.askPanel.isVisible }
+        }
+    }
+
+    private func placedCardStaysUnderTheBarAcrossDismissal() {
+        // Value: protects=issue 22 review: removing ask.json between questions (as dw ask does after each answer)
+        //   preserves askUnparkedOrigin, so a taller follow-up question at a saved ask-position right under the
+        //   bar grows down under the bar with OK/キャンセル enabled instead of parking across the bar;
+        //   fails_when=updateAsk clears askUnparkedOrigin when !exists(askPath);
+        //   why_new=W53 overwrote ask.json in place without deleting it between questions;
+        //   seam=ask.json written, removed, and written again; the HUD's own refresh places the card
+        report.test("W85", "a Prompt card placed right under the bar still grows down under the bar with buttons enabled on a taller follow-up after ask.json was removed") { expect in
+            // Arrange: bar in Default Layout, 1-line question placed right under the bar
+            if !hud.isInDefaultLayout {
+                settings.perform("layout.name")
+                reachLayout()
+            }
+            let bar = hud.panel.frame
+            try? "{\"id\": \"seq-1\", \"text\": \"短い質問\"}".write(toFile: askPath, atomically: true, encoding: .utf8)
+            reach(within: 5) { self.hud.askPanel.isVisible }
+            let short = hud.askPanel.frame.height
+            let place = NSPoint(x: bar.minX + 200, y: bar.minY - short)
+            try? "\(place.x),\(place.y)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
+            let placed = reach { self.hud.askPanel.frame.origin == place }
+            // Act: question 1 answered/dismissed (ask.json removed), then a 3-line follow-up arrives
+            try? FileManager.default.removeItem(atPath: askPath)
+            let dismissed = reach(within: 5) { !self.hud.askPanel.isVisible }
+            let long = String(repeating: "長い質問の文が三行に折り返されるまで続きます。", count: 5)
+            try? "{\"id\": \"seq-2\", \"text\": \"\(long)\"}".write(toFile: askPath, atomically: true, encoding: .utf8)
+            let reappeared = reach(within: 5) { self.hud.askPanel.isVisible && self.hud.askPanel.frame.height > short + 20 }
+            let card = hud.askPanel.frame
+            // Assert: grew down under the bar, unparked, buttons enabled
+            expect.equal([placed, dismissed, reappeared], [true, true, true], "placed under bar, dismissed, and taller follow-up shown")
+            expect.isTrue(card.maxY <= bar.minY + 0.5, found: "card maxY \(card.maxY), bar minY \(bar.minY)",
+                          expected: "follow-up upper edge at or under bar lower edge")
+            expect.equal(card.minX, place.x, "follow-up keeps its left edge")
+            expect.equal([hud.askOK.isEnabled, hud.askNo.isEnabled], [true, true], "OK and キャンセル stay enabled (card is not parked)")
+            // Clean up
+            try? FileManager.default.removeItem(atPath: askPath)
+            try? FileManager.default.removeItem(atPath: askPositionPath)
+            reach { !self.hud.askPanel.isVisible }
+        }
+    }
+
+    private func clearSurfacesMirrorAndPromptCard() {
+        // Value: protects=issue 22: applying Default Layout clears an overlapping saved Mirror (updating
+        //   mirror-frame), leaves a default-frame Mirror unsaved, and clears a placed Prompt card (rewriting
+        //   ask-position, updating askPlacedOrigin, and guarding updateAsk while isMovingSurfaces);
+        //   fails_when=clearSurfaces skips Mirror or Prompt card, mistreats animated steps as a user drag,
+        //   or creates mirror-frame for a default-frame Mirror;
+        //   seam=settings.perform("layout.name") with real HUD panels and files
+        report.test("W80", "applying Default Layout clears a saved Mirror and a placed Prompt card (ask-position, askPlacedOrigin, moving guard) without saving a default-frame Mirror") { expect in
+            // Arrange: bar low on screen; saved Mirror overlapping layout strip; open Prompt card placed under strip
+            placeBar(x: home.minX, y: home.minY, width: home.width)
+            let targetBar = layoutFrame
+            let mirrorBefore = NSRect(x: targetBar.minX + 100, y: targetBar.minY - 300, width: 600, height: 320)
+            hud.suppressMirrorMoveSave = true
+            hud.mirror.setFrame(mirrorBefore, display: true)
+            hud.suppressMirrorMoveSave = false
+            hud.saveMirrorFrame()
+            try? "{\"id\": \"clear-ask\", \"text\": \"確認カード\"}".write(toFile: askPath, atomically: true, encoding: .utf8)
+            reach(within: 5) { self.hud.askPanel.isVisible }
+            let cardH = hud.askPanel.frame.height
+            let cardStart = NSPoint(x: targetBar.minX + 160, y: targetBar.minY - cardH + 16)
+            try? "\(cardStart.x),\(cardStart.y)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
+            reach { abs(self.hud.askPanel.frame.origin.y - cardStart.y) <= 1 }
+            // Act: apply Default Layout; call updateAsk during the move to exercise the isMovingSurfaces guard
+            settings.perform("layout.name")
+            if hud.isMovingSurfaces { hud.updateAsk() }
+            let arrived = reachLayout()
+            let bar = hud.panel.frame
+            let mirrorAfter = hud.mirror.frame
+            let cardAfter = hud.askPanel.frame
+            let savedMirror = (try? String(contentsOfFile: mirrorFramePath, encoding: .utf8))?.split(separator: ",").compactMap { Double($0) } ?? []
+            let savedAsk = hud.savedAskOrigin()
+            // Assert: saved Mirror cleared & updated
+            expect.equal(arrived, true, "bar reached Default Layout")
+            expect.isTrue(mirrorAfter.maxY <= bar.minY + 0.5, found: "Mirror maxY \(mirrorAfter.maxY), bar minY \(bar.minY)",
+                          expected: "Mirror upper edge at or under bar lower edge")
+            expect.equal(savedMirror.map { CGFloat($0) }, [mirrorAfter.minX, mirrorAfter.minY, mirrorAfter.width, mirrorAfter.height], "mirror-frame updated")
+            // Assert: Prompt card cleared, ask-position rewritten, askPlacedOrigin synced
+            expect.isTrue(cardAfter.maxY <= bar.minY + 0.5, found: "Prompt card maxY \(cardAfter.maxY), bar minY \(bar.minY)",
+                          expected: "Prompt card upper edge at or under bar lower edge")
+            expect.isTrue(savedAsk.map { abs($0.y - cardAfter.minY) <= 1 && abs($0.x - cardStart.x) <= 1 } ?? false,
+                          found: "ask-position \(String(describing: savedAsk)), card \(cardAfter)", expected: "ask-position rewritten to cleared origin")
+            expect.isTrue(hud.askPlacedOrigin.map { abs($0.y - cardAfter.minY) <= 1 && abs($0.x - cardAfter.minX) <= 1 } ?? false,
+                          found: "askPlacedOrigin \(String(describing: hud.askPlacedOrigin))", expected: "askPlacedOrigin matches cleared origin")
+            // Arrange & Act: default-frame Mirror (no mirror-frame) must NOT have mirror-frame created when layout applies
+            placeBar(x: home.minX, y: home.minY, width: home.width)
+            settings.perform("mirror.reset")
+            settings.perform("layout.name")
+            let arrived2 = reachLayout()
+            expect.equal(arrived2, true, "bar reached Default Layout a second time")
+            expect.equal(exists(mirrorFramePath), false, "mirror-frame stays absent for a default-frame Mirror")
+            // Clean up
+            try? FileManager.default.removeItem(atPath: askPath)
+            try? FileManager.default.removeItem(atPath: askPositionPath)
+            reach { !self.hud.askPanel.isVisible }
+        }
+    }
+
+    private func surfacesAndDragsUnderTheBar() {
+        // Value: protects=issue 22: under Default Layout, Explainer reset, Explainer/Mirror resizes, KeyCast,
+        //   dragged Explainer/Mirror/Note releases, dragging the bar back into Default Layout, and SettingsStore
+        //   preservation of unparseable settings.json all hold their invariants;
+        //   fails_when=resizes or dragged surfaces stay under the bar, bar dragged back does not clear surfaces,
+        //   KeyCast overlaps the bar, or SettingsStore overwrites corrupt settings.json without keeping it aside;
+        //   seam=real HUD panels, resize/drag handlers, and isolated SettingsStore scratch folder
+        report.test("W81", "under Default Layout, resizes, Explainer reset, KeyCast, dragged surfaces, bar re-entry and corrupt settings.json backup hold") { expect in
+            // Arrange: bar in Default Layout
+            if !hud.isInDefaultLayout {
+                settings.perform("layout.name")
+                reachLayout()
+            }
+            let bar = hud.panel.frame
+            // Act & Assert 1: Explainer reset under the bar (and no explain-frame saved)
+            settings.perform("explain.reset")
+            expect.isTrue(hud.explainer.panel.frame.maxY <= bar.minY + 0.5,
+                          found: "reset Explainer maxY \(hud.explainer.panel.frame.maxY), bar minY \(bar.minY)",
+                          expected: "Explainer reset at or under bar")
+            expect.equal(exists(explainFramePath), false, "explain-frame absent after explain.reset")
+            // Act & Assert 2: Explainer and Mirror resizes clamped under bar
+            let exBefore = hud.explainer.panel.frame
+            hud.explainer.resize(to: NSRect(x: exBefore.minX, y: exBefore.minY, width: exBefore.width, height: exBefore.height + 100))
+            expect.isTrue(hud.explainer.panel.frame.maxY <= bar.minY + 0.5,
+                          found: "resized Explainer maxY \(hud.explainer.panel.frame.maxY)", expected: "<= \(bar.minY)")
+            let miBefore = hud.mirror.frame
+            hud.resizeMirror(to: NSRect(x: miBefore.minX, y: miBefore.minY, width: miBefore.width, height: miBefore.height + 100))
+            expect.isTrue(hud.mirror.frame.maxY <= bar.minY + 0.5,
+                          found: "resized Mirror maxY \(hud.mirror.frame.maxY)", expected: "<= \(bar.minY)")
+            // Act & Assert 3: Dragged Explainer and Mirror released over the bar are held under it
+            hud.explainer.panel.setFrameOrigin(NSPoint(x: exBefore.minX, y: bar.minY - 200))
+            expect.isTrue(hud.explainer.panel.frame.maxY <= bar.minY + 0.5,
+                          found: "dragged Explainer maxY \(hud.explainer.panel.frame.maxY)", expected: "held <= \(bar.minY)")
+            hud.mirror.setFrameOrigin(NSPoint(x: miBefore.minX, y: bar.minY - 120))
+            expect.isTrue(hud.mirror.frame.maxY <= bar.minY + 0.5,
+                          found: "dragged Mirror maxY \(hud.mirror.frame.maxY)", expected: "held <= \(bar.minY)")
+            // Act & Assert 4: Dragging the bar out and back into Default Layout clears overlapping Explainer
+            hud.panel.setFrameOrigin(NSPoint(x: bar.minX, y: bar.minY - 120))
+            reach { !self.hud.isInDefaultLayout }
+            hud.explainer.place(NSRect(x: exBefore.minX, y: exBefore.minY, width: exBefore.width, height: bar.maxY - exBefore.minY))
+            hud.panel.setFrameOrigin(bar.origin)
+            reach { self.hud.isInDefaultLayout }
+            expect.isTrue(hud.explainer.panel.frame.maxY <= bar.minY + 0.5,
+                          found: "Explainer maxY \(hud.explainer.panel.frame.maxY) after bar dragged back into layout",
+                          expected: "cleared <= \(bar.minY)")
+            // Act & Assert 5: KeyCast stays inside usable frame under the bar
+            settings.set("keycast.show", 1)
+            try? "\(Int(Date().timeIntervalSince1970))\tcmd+v\n".write(toFile: keyCastPath, atomically: true, encoding: .utf8)
+            let keyShown = reach(within: 3) { self.hud.keyCast.panel.isVisible }
+            expect.equal(keyShown, true, "KeyCast shown under Default Layout")
+            expect.isTrue(hud.keyCast.panel.frame.maxY <= bar.minY + 0.5,
+                          found: "KeyCast maxY \(hud.keyCast.panel.frame.maxY), bar minY \(bar.minY)",
+                          expected: "KeyCast under the bar")
+            hud.keyCast.hide()
+            settings.set("keycast.show", 0)
+            // Act & Assert 6: SettingsStore keeps an unparseable settings.json aside before first save
+            let corruptDir = "\(scratch)/corrupt-settings-unit"
+            try? FileManager.default.createDirectory(atPath: corruptDir, withIntermediateDirectories: true)
+            let rawCorrupt = "{ \"mirror.zoom\": 1.8, broken"
+            try? rawCorrupt.write(toFile: "\(corruptDir)/settings.json", atomically: true, encoding: .utf8)
+            let corruptStore = SettingsStore(stateDir: corruptDir)
+            expect.equal(corruptStore.unparseableOnLoad, true, "unparseable settings.json flagged on load")
+            corruptStore.set("bar.flash", 0)
+            expect.equal(try? String(contentsOfFile: "\(corruptDir)/settings.json.broken", encoding: .utf8), rawCorrupt,
+                         "unparseable settings.json kept aside at settings.json.broken before first save")
+            // Clean up
+            try? FileManager.default.removeItem(atPath: keyCastPath)
         }
     }
 

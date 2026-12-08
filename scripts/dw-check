@@ -4276,10 +4276,12 @@ else
   fail "dw stage with the pid of an ended HUD: $result"
 fi
 
-# Value: protects=issue 14: a Status bar in Default Layout on another display than the primary one,
-#   which dw stage places windows on, gives dw stage no top;
-#   fails_when=dw stage takes the top of a bar on another display;
-#   why_new=dw stage placed windows from a fixed 33 pt;
+# Value: protects=issue 14 & issue 22: a Status bar in Default Layout on another display than the primary
+#   one gives dw stage no top (windows on the primary display start at 33 pt down to the Dock), and leaves
+#   the bar on that other display instead of asking for it under the app on the primary display;
+#   fails_when=dw stage takes the top of a bar on another display, or writes a `bar` entry into place.json
+#   that pulls the bar off the other display;
+#   why_new=issue 22 caught that primary=false fell through to asking for the bar under the app;
 #   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
 #   no_claim=which display the HUD calls primary (NSScreen.screens.first)
 layout_file 76 "$$" false
@@ -4287,21 +4289,27 @@ layout_file 76 "$$" false
 in_dw stage_with_stand_ins cmd_stage w-42
 # Assert
 result=$(stage_result)
-if [ "$result" = "$stage_as_before" ]; then
-  pass "dw stage takes no top from a Status bar on a display that is not the primary one"
+if [ "$result" = "0|stage: w-42 1003pt wide on the left | explainer 725pt on the right | status bar on another display|{\"explain\":[1003,0,725,1084]}|move-window --window-id w-42 --x 0 --y 33;resize-window --window-id w-42 --width 1003 --height 1084;" ]; then
+  pass "dw stage with the bar in Default Layout on another display places primary windows from 33 pt and leaves the bar there"
 else
   fail "dw stage with primary false: $result"
 fi
 
-# Value: protects=issue 14: a layout.json that is not JSON, or lacks its pid, primary or top, or holds a top that is
-#   no whole number of points from 0 up, is no layout: dw stage does what it did before and fails on none of them;
-#   fails_when=a broken file stops dw stage (jq's error under set -u), or a top of -5 or 76.5 moves a window there;
-#   why_new=nothing read layout.json before;
+# Value: protects=issue 14 & issue 22: a layout.json that is not JSON, has trailing garbage so jq exits
+#   non-zero, lacks its pid, primary or top, or holds an odd top (-5, 76.5, 48.0, a text, or >= screen height)
+#   is no layout: dw stage does what it did before and fails on none of them; and when hud.pid is missing,
+#   layout_top returns 33 (exit 1) without opening layout.json;
+#   fails_when=a broken file stops dw stage, jq's exit status is ignored, 48.0 breaks bash arithmetic, or a top
+#   larger than the screen is accepted;
+#   why_new=issue 22 caught 48.0, top >= screen height, ignored jq exit status, and missing hud.pid;
 #   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
 #   no_claim=none beyond protects
 results=""
 for broken in 'not json {' "{\"pid\": $$, \"top\": 76}" "{\"primary\": true, \"top\": 76}" "{\"pid\": $$, \"primary\": true}" \
-  "{\"pid\": $$, \"primary\": true, \"top\": -5}" "{\"pid\": $$, \"primary\": true, \"top\": 76.5}" "{\"pid\": $$, \"primary\": true, \"top\": \"76\"}"; do
+  "{\"pid\": $$, \"primary\": true, \"top\": -5}" "{\"pid\": $$, \"primary\": true, \"top\": 76.5}" \
+  "{\"pid\": $$, \"primary\": true, \"top\": 48.0}" "{\"pid\": $$, \"primary\": true, \"top\": \"76\"}" \
+  "{\"pid\": $$, \"primary\": true, \"top\": 1117}" "{\"pid\": $$, \"primary\": true, \"top\": 2000}" \
+  "{\"pid\": $$, \"primary\": true, \"top\": 48} trailing_garbage"; do
   # Arrange
   printf '%s\n' "$broken" > "$DW_HOME/layout.json"
   # Act
@@ -4309,10 +4317,16 @@ for broken in 'not json {' "{\"pid\": $$, \"top\": 76}" "{\"primary\": true, \"t
   # Assert, after the loop
   [ "$(stage_result)" = "$stage_as_before" ] && results="${results}as before;" || results="${results}$(stage_result);"
 done
-if [ "$results" = "as before;as before;as before;as before;as before;as before;as before;" ]; then
-  pass "a layout.json that is not JSON, lacks its pid, primary or top, or holds a top that is no whole point leaves dw stage as before"
+# Also verify layout_top returns 33 (exit 1) without opening layout.json when hud.pid is missing
+rm -f "$DW_HOME/hud.pid"
+layout_file 76 "$$" true
+in_dw layout_top
+missing_pid_result="${code}|${out}"
+if [ "$results" = "as before;as before;as before;as before;as before;as before;as before;as before;as before;as before;as before;" ] \
+  && [ "$missing_pid_result" = "1|33" ]; then
+  pass "a broken or odd layout.json (48.0, >= screen, trailing garbage, missing fields) or missing hud.pid leaves dw stage as before"
 else
-  fail "dw stage with a broken layout.json (not JSON, no primary, no pid, no top, -5, 76.5, a text): $results"
+  fail "dw stage with broken/odd layout.json: $results (missing hud.pid: $missing_pid_result)"
 fi
 
 # Value: protects=issue 14: dw layout starts both windows under a Status bar in Default Layout, as
@@ -4368,13 +4382,13 @@ fi
 rm -f "$DW_HOME/layout.json" "$DW_HOME/hud.pid" "$DW_HOME/place.json"
 
 # A stand-in for the HUD's binary: it writes hud.pid at once and, 2 s later, layout.json with its own pid and then
-# its first heartbeat (hud.alive), as the HUD does after its launch; it ends when quit appears, or after 20 s
+# its first heartbeat ("<epoch> <pid>" in hud.alive), as the HUD does after its launch; it ends when quit appears, or after 20 s
 cat > "$scratch/slow-hud" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$$" > "$1/hud.pid"
 sleep 2
 printf '{"name": "Default Layout", "pid": %s, "primary": true, "top": 48}\n' "$$" > "$1/layout.json"
-date +%s > "$1/hud.alive"
+printf '%s %s\n' "$(date +%s)" "$$" > "$1/hud.alive"
 for _ in $(seq 1 100); do [ -e "$1/quit" ] && exit 0; sleep 0.2; done
 EOF
 chmod +x "$scratch/slow-hud"
@@ -4386,38 +4400,45 @@ with_real_sleep() {
   "$@"
 }
 
-# Value: protects=issue 14: dw start's HUD launch returns once the new HUD's first heartbeat is there,
-#   which the HUD writes after layout.json, so a dw stage run as the next command reads the new HUD's file with its
-#   pid; a heartbeat an earlier HUD left does not count;
-#   fails_when=launch_hud returns after its fixed 1.2 s again (a HUD that takes 2 s to start then has no layout.json
-#   yet, and dw stage goes the old way), or takes a stale hud.alive for the new HUD's;
-#   why_new=launch_hud waited 1.2 s and asked only whether the process lived;
-#   seam=HUD_BIN (the binary dw starts) is the stand-in script above; in_dw's no-op gate; with_real_sleep gives
-#   launch_hud its real sleep and no assets;
-#   no_claim=the real HUD's order of writes (its init writes layout.json before its first heartbeat: hud-acting-check
-#   W37 reads the file it wrote); the swiftc build launch_hud skips when the binary is newer than the sources
+# Value: protects=issue 14 & issue 22: dw start's HUD launch returns once THIS new HUD's first heartbeat
+#   is there (after layout.json), ignores a stale hud.alive or another HUD's hud.alive, drops any stale
+#   place.json from an earlier HUD, and never rebuilds over a stand-in newer than hud/*.swift;
+#   fails_when=launch_hud returns after a fixed 1.2 s, accepts another HUD's hud.alive, keeps stale place.json,
+#   or rebuilds the real HUD over the stand-in;
+#   why_new=issue 22 caught another HUD's hud.alive ending the wait and stand-in mtime losing to hud/*.swift;
+#   seam=HUD_BIN is the stand-in script above stamped into the future (2037); with_real_sleep gives real sleep;
+#   no_claim=the real HUD's order of writes (hud-acting-check W37)
 mkdir -p "$DW_HOME/bin"
 cp "$scratch/slow-hud" "$DW_HOME/bin/StatusHUD"
+# Future timestamp prevents launch_hud from ever compiling and starting the real HUD during dw-check
+touch -t 203701010000 "$DW_HOME/bin/StatusHUD"
 printf 'from an earlier HUD\n' > "$DW_HOME/hud.alive"
+printf '{"bar":[10,10,500]}\n' > "$DW_HOME/place.json"
 rm -f "$DW_HOME/quit"
+# Simulate another HUD writing its own heartbeat while the new HUD is still starting
+(command sleep 0.4 && printf '%s 999999\n' "$(date +%s)" > "$DW_HOME/hud.alive") &
+foreign_hb=$!
 # Act
 in_dw with_real_sleep launch_hud
 launched="$code"
+wait "$foreign_hb" 2>/dev/null || true
 layout_pid=$(jq -r '.pid' "$DW_HOME/layout.json" 2>/dev/null)
 hud_pid=$(cat "$DW_HOME/hud.pid" 2>/dev/null)
+place_left=$([ -e "$DW_HOME/place.json" ] && echo yes || echo no)
 # What a dw stage run next would take
 in_dw layout_top
 top_after_start="$out"
 touch "$DW_HOME/quit"
 # Assert
-if [ "$launched" = 0 ] && [ -n "$hud_pid" ] && [ "$layout_pid" = "$hud_pid" ] && [ "$(cat "$DW_HOME/hud.alive")" != "from an earlier HUD" ] \
-  && [ "$top_after_start" = 48 ]; then
-  pass "dw start's HUD launch returns once the new HUD's heartbeat is there, with layout.json naming that HUD"
+if [ "$launched" = 0 ] && [ -n "$hud_pid" ] && [ "$layout_pid" = "$hud_pid" ] \
+  && [[ "$(cat "$DW_HOME/hud.alive")" == *" $hud_pid" ]] \
+  && [ "$place_left" = no ] && [ "$top_after_start" = 48 ]; then
+  pass "dw start's HUD launch waits for its own HUD's heartbeat (ignoring another HUD's), drops stale place.json, and exposes layout.json"
 else
-  fail "launch_hud (exit $launched: $out): layout.json pid '$layout_pid', hud.pid '$hud_pid', hud.alive '$(cat "$DW_HOME/hud.alive" 2>/dev/null)', top read then '$top_after_start'"
+  fail "launch_hud (exit $launched: $out): layout.json pid '$layout_pid', hud.pid '$hud_pid', hud.alive '$(cat "$DW_HOME/hud.alive" 2>/dev/null)', place_left '$place_left', top '$top_after_start'"
 fi
 sleep 0.5
-rm -rf "${DW_HOME:?}/bin" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/layout.json" "$DW_HOME/hud.log"
+rm -rf "${DW_HOME:?}/bin" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/layout.json" "$DW_HOME/hud.log" "$DW_HOME/place.json"
 
 # A stand-in for the HUD's binary that ends at once, as one does that cannot start: it writes hud.pid and exits with 1
 cat > "$scratch/dying-hud" <<'EOF'
@@ -4432,11 +4453,11 @@ chmod +x "$scratch/dying-hud"
 #   fails_when=the wait stops asking whether the new HUD's process is still there, so a HUD that cannot start holds
 #   dw start for 10 s;
 #   why_new=the case above starts a HUD that lives and beats; launch_hud waited a fixed 1.2 s before;
-#   seam=HUD_BIN (the binary dw starts) is the stand-in script above; with_real_sleep gives launch_hud its real sleep
-#   and no assets; in_dw's no-op gate;
-#   no_claim=the 10 s limit for a HUD that lives and never beats (no case waits that long), or why a real HUD ends
+#   seam=HUD_BIN is the stand-in script above stamped into the future; with_real_sleep gives real sleep;
+#   no_claim=why a real HUD ends
 mkdir -p "$DW_HOME/bin"
 cp "$scratch/dying-hud" "$DW_HOME/bin/StatusHUD"
+touch -t 203701010000 "$DW_HOME/bin/StatusHUD"
 rm -f "$DW_HOME/hud.alive" "$DW_HOME/hud.pid" "$DW_HOME/quit"
 launch_began=$(date +%s)
 # Act
@@ -4450,6 +4471,111 @@ else
 fi
 rm -rf "${DW_HOME:?}/bin" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log"
 
+# A stand-in HUD that stays alive without ever writing hud.alive (for the 10 s limit and cmd_start reporting)
+cat > "$scratch/hanging-hud" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$$" > "$1/hud.pid"
+for _ in $(seq 1 100); do [ -e "$1/quit" ] && exit 0; sleep 0.2; done
+EOF
+chmod +x "$scratch/hanging-hud"
+
+# Count launch_hud's 0.2 s wait ticks without spending 10 wall-clock seconds, and skip prepare_assets. Then "$@"
+with_counted_sleep() {
+  sleep() { printf '%s\n' "${1:-}" >> "$scratch/launch-sleeps"; command sleep 0.005; }
+  prepare_assets() { :; }
+  "$@"
+}
+
+# Value: protects=issue 22: a HUD that stays alive past launch_hud's 10 s limit (50 × 0.2 s) without writing
+#   its first heartbeat is reported as not started (exit 1), and cmd_start reports it as NOT started instead of
+#   claiming it is running;
+#   fails_when=launch_hud falls back to hud_alive after 50 ticks, or cmd_start ignores launch_hud's exit status;
+#   why_new=issue 22 (and CodeRabbit on #23) caught launch_hud returning 0 and cmd_start printing running;
+#   seam=HUD_BIN is hanging-hud stamped into 2037; with_counted_sleep counts the 0.2 s ticks
+mkdir -p "$DW_HOME/bin"
+cp "$scratch/hanging-hud" "$DW_HOME/bin/StatusHUD"
+touch -t 203701010000 "$DW_HOME/bin/StatusHUD"
+rm -f "$DW_HOME/hud.alive" "$DW_HOME/hud.pid" "$DW_HOME/quit"
+: > "$scratch/launch-sleeps"
+# Act 1: launch_hud directly
+in_dw with_counted_sleep launch_hud
+hang_code="$code"
+hang_ticks=$(grep -c '^0\.2$' "$scratch/launch-sleeps" || true)
+touch "$DW_HOME/quit"
+command sleep 0.3
+rm -f "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive"
+# Act 2: cmd_start with real launch_hud and real hud_alive on hanging-hud
+cmd_start_with_hanging_hud() {
+  need() { :; }
+  end_ad_session() { :; }
+  agent-desktop() { return 0; }
+  owner_pid() { :; }
+  window_for_tty() { :; }
+  window_for_antigravity() { :; }
+  focused_brief() { :; }
+  prepare_assets() { :; }
+  sleep() { command sleep 0.01; }
+  cmd_start --name hanging-hud-check
+}
+in_dw cmd_start_with_hanging_hud
+start_out="$out"
+touch "$DW_HOME/quit"
+command sleep 0.3
+# Assert
+if [ "$hang_code" = 1 ] && [ "$hang_ticks" = 50 ] \
+  && grep -q '^hud:.*NOT started.*no heartbeat within 10 s' <<< "$start_out"; then
+  pass "launch_hud returns 1 after 50 × 0.2 s (10 s) without a heartbeat, and cmd_start reports NOT started"
+else
+  fail "hanging HUD: launch_hud code '$hang_code' ticks '$hang_ticks' / cmd_start hud line '$(grep '^hud:' <<< "$start_out")'"
+fi
+rm -rf "${DW_HOME:?}/bin" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$RECORDS/hanging-hud-check"
+
+echo "== README.md: Default Layout way back copies before removing and stops on copy failure"
+# Value: protects=issue 22: the sh command under ## Default Layout in README.md copies kept files before
+#   removing current ones, stops non-zero without removing current files if a copy fails, handles an empty
+#   layout-before/ cleanly, and does nothing without .kept;
+#   fails_when=rm runs before cp, find -exec swallows cp failure, or empty layout-before/ fails;
+#   seam=extracted directly from README.md and executed via /bin/sh with HOME pointing at scratch folders
+readme_way_back=$(awk '
+  /^## Default Layout$/ { in_sec = 1; next }
+  in_sec && /^```sh$/ { in_code = 1; next }
+  in_code && /^```$/ { exit }
+  in_code { print }
+' README.md)
+# Case A: copy failure stops before removing current files
+wb_fail="$scratch/wayback-fail"
+mkdir -p "$wb_fail/.local/state/desktop-walkthrough/layout-before"
+wb_dir="$wb_fail/.local/state/desktop-walkthrough"
+: > "$wb_dir/layout-before/.kept"
+printf '10,20\n' > "$wb_dir/layout-before/hud-position"
+printf '1,2,3,4\n' > "$wb_dir/layout-before/explain-frame"
+chmod 000 "$wb_dir/layout-before/explain-frame"
+printf '0,1069\n' > "$wb_dir/hud-position"
+printf '1728\n' > "$wb_dir/hud-width"
+printf '24\n' > "$wb_dir/hud-height"
+printf '0,1069,1728,24\n' > "$wb_dir/hud-layout"
+HOME="$wb_fail" /bin/sh -c "$readme_way_back" >/dev/null 2>&1
+wb_fail_code=$?
+chmod 644 "$wb_dir/layout-before/explain-frame"
+# Case B: empty layout-before/ (with .kept) removes current files cleanly
+wb_empty="$scratch/wayback-empty"
+mkdir -p "$wb_empty/.local/state/desktop-walkthrough/layout-before"
+wb_edir="$wb_empty/.local/state/desktop-walkthrough"
+: > "$wb_edir/layout-before/.kept"
+printf '0,1069\n' > "$wb_edir/hud-position"
+printf '1728\n' > "$wb_edir/hud-width"
+printf '0,1069,1728,24\n' > "$wb_edir/hud-layout"
+HOME="$wb_empty" /bin/sh -c "$readme_way_back" >/dev/null 2>&1
+wb_empty_code=$?
+# Assert
+if [ -n "$readme_way_back" ] && [ "$wb_fail_code" != 0 ] \
+  && [ -f "$wb_dir/hud-width" ] && [ -f "$wb_dir/hud-height" ] && [ -f "$wb_dir/hud-layout" ] \
+  && [ "$wb_empty_code" = 0 ] && [ ! -e "$wb_edir/hud-position" ] && [ ! -e "$wb_edir/hud-width" ] && [ ! -e "$wb_edir/hud-layout" ]; then
+  pass "README.md's way back copies kept files before removing current ones, stops on copy failure, and handles an empty layout-before/"
+else
+  fail "README way back: fail_code=$wb_fail_code width_kept=$([ -f "$wb_dir/hud-width" ] && echo yes || echo no) empty_code=$wb_empty_code"
+fi
+
 echo "== scripts/check: HUD.usableFrame is the one reader of a screen's visible frame"
 # usable_frame_only, the check of scripts/check that no file under hud/ reads a screen's visible frame outside
 # HUD.usableFrame(of:)'s own definition, cut out of scripts/check (from its first line to the line that closes it) and run
@@ -4459,7 +4585,7 @@ usable_frame_lint() {
   (cd "$1" && source "$scratch/usable-frame-only.sh" && usable_frame_only 2>&1; printf 'exit %s' "$?")
 }
 sed -n '/^usable_frame_only() {$/,/^}$/p' scripts/check > "$scratch/usable-frame-only.sh"
-mkdir -p "$scratch/lint-clean/hud" "$scratch/lint-stray/hud" "$scratch/lint-after/hud"
+mkdir -p "$scratch/lint-clean/hud" "$scratch/lint-stray/hud" "$scratch/lint-after/hud" "$scratch/lint-fake/hud"
 # HUD.swift as it should be: its definition of usableFrame reads the visible frame; comments name it
 cat > "$scratch/lint-clean/hud/HUD.swift" <<'EOF'
 final class HUD {
@@ -4499,20 +4625,28 @@ final class HUD {
     }
 }
 EOF
+# Another file defines its own func usableFrame(of screen: NSScreen): must NOT be exempted (issue 22)
+cp "$scratch/lint-clean/hud/HUD.swift" "$scratch/lint-fake/hud/HUD.swift"
+cat > "$scratch/lint-fake/hud/Other.swift" <<'EOF'
+final class Other {
+    func usableFrame(of screen: NSScreen) -> NSRect {
+        return screen.visibleFrame
+    }
+}
+EOF
 
-# Value: protects=issue 14: scripts/check's reader of a screen's visible frame passes HUD.usableFrame(of:)'s definition
-#   and comments, and names a read elsewhere or after it;
-#   fails_when=the awk's brace count or comment cut breaks: the check then passes whatever hud/ reads, or fails on the
-#   definition itself;
-#   why_new=scripts/check runs the check on hud/ as it is: green says it found no other read, never that it can find one;
-#   seam=usable_frame_only cut out of scripts/check by sed and run over a hud/ of the case's own: scripts/check is as it is;
-#   no_claim=that every placing of a surface goes through HUD.usableFrame (the check reads text, not calls), or the
-#   closures the HUD's init hands to each surface
+# Value: protects=issue 14 & issue 22: scripts/check's reader of a screen's visible frame passes HUD.usableFrame(of:)'s
+#   definition in hud/HUD.swift alone and comments, and rejects reads in another file, after the definition, or inside a
+#   same-named function in another file;
+#   fails_when=the awk's filename guard, brace count or comment cut breaks;
+#   why_new=issue 22 caught usable_frame_only exempting func usableFrame(of screen: NSScreen) in any hud/*.swift file;
+#   seam=usable_frame_only cut out of scripts/check by sed and run over a hud/ of the case's own
 usable_message="read a screen through HUD.usableFrame(of:): in Default Layout it ends at the Status bar"
 # Act
 clean_lint=$(usable_frame_lint "$scratch/lint-clean")
 stray_lint=$(usable_frame_lint "$scratch/lint-stray")
 after_lint=$(usable_frame_lint "$scratch/lint-after")
+fake_lint=$(usable_frame_lint "$scratch/lint-fake")
 # Assert
 if [ -s "$scratch/usable-frame-only.sh" ] \
   && [ "$clean_lint" = "exit 0" ] \
@@ -4521,10 +4655,13 @@ $usable_message
 exit 1" ] \
   && [ "$after_lint" = "hud/HUD.swift:7:         return screen.visibleFrame
 $usable_message
+exit 1" ] \
+  && [ "$fake_lint" = "hud/Other.swift:3:         return screen.visibleFrame
+$usable_message
 exit 1" ]; then
-  pass "scripts/check's reader of a screen's visible frame passes the definition and comments, and names a read in another file and one after the definition"
+  pass "scripts/check's reader of a screen's visible frame exempts hud/HUD.swift's usableFrame alone, rejecting other files and same-named fakes"
 else
-  fail "usable_frame_only: clean '$clean_lint' / another file '$stray_lint' / after the definition '$after_lint' (function cut out: $(wc -l < "$scratch/usable-frame-only.sh") lines)"
+  fail "usable_frame_only: clean '$clean_lint' / another file '$stray_lint' / after '$after_lint' / fake '$fake_lint'"
 fi
 
 echo "== The checks' arguments"

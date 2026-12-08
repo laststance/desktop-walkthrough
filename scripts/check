@@ -93,7 +93,7 @@ usable_frame_only() {
     {
       code = $0
       sub(/\/\/.*/, "", code)
-      if (!inside && code ~ /func usableFrame\(of screen: NSScreen/) { inside = 1; depth = 0; opened = 0 }
+      if (FILENAME == "hud/HUD.swift" && !inside && code ~ /func usableFrame\(of screen: NSScreen/) { inside = 1; depth = 0; opened = 0 }
       if (!inside && code ~ /visibleFrame/) { print FILENAME ":" FNR ": " $0; hit = 1 }
       # The definition ends where its braces close
       if (inside) {

@@ -49,6 +49,13 @@ let positionPath = "\(stateDir)/hud-position"
 let widthPath = "\(stateDir)/hud-width"
 /// Bar height chosen by dragging its top or bottom edge (points).
 let heightPath = "\(stateDir)/hud-height"
+/// Frame the Status bar had when Default Layout last placed it ("x,y,width,height" in screen points):
+/// a launch whose saved bar files still match this frame recomputes Default Layout for the screen it
+/// starts on (so a narrower display never leaves 停止 past the right edge). Removed when dragged away.
+let barLayoutPath = "\(stateDir)/hud-layout"
+/// Advisory lock held across the first-launch `.kept` check, frame copies and `.applied` mark so two
+/// HUDs starting at once on one state folder never race to copy frames the first already moved.
+let layoutLockPath = "\(stateDir)/.layout-lock"
 /// Mirror frame chosen by dragging ("x,y,width,height" in screen points).
 let mirrorFramePath = "\(stateDir)/mirror-frame"
 /// Where the Status bar is, for `dw stage` and `dw layout`, written by the HUD after it restored the
@@ -163,7 +170,12 @@ func appendLine(_ path: String, _ object: [String: String]) {
 /// and the pointer shows an open hand over it.
 final class DragHandle: HoverCursorView {
     override var hoverCursor: NSCursor { .openHand }
-    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    /// Called once `performDrag` returns (the user released the mouse button).
+    var onDragEnd: (() -> Void)?
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+        onDragEnd?()
+    }
 }
 
 /// Prepare the app the HUD lives in and create the HUD.
@@ -311,6 +323,13 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// True while the bar is shown in Default Layout because its saved frame is off every screen
     /// (`placeStatusBar`) and nothing has saved it since: its files still hold that frame.
     var barShownForSavedFrameOffScreen = false
+    /// True while the bar is tracking Default Layout (placed by Default Layout, reset, or dragged into it):
+    /// a change of screens (`didChangeScreenParametersNotification`) recomputes Default Layout for the new
+    /// display instead of leaving the bar at its old frame.
+    var barInDefaultLayout = false
+    /// Suppresses `windowDidMove` writes while the HUD itself repositions the bar or the mirror.
+    var suppressBarMoveSave = false
+    var suppressMirrorMoveSave = false
     /// True at a launch whose copies into `layout-before/` failed: placing the bar then writes none of its
     /// files, so the copies the next launch makes are the frames an earlier version saved.
     var framesOwed = false
@@ -321,9 +340,10 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// HUD's clock, and the time `status.txt` was last written then: a narration written after it
     /// takes the line back sooner ({@link HUD.layoutNoticeLine}).
     var layoutNotice: (since: TimeInterval, statusStamp: Date?)?
-    /// True while a chosen layout moves the surfaces: the prompt card's own placing waits, or it would
-    /// take a step of the move for a drag.
-    var isMovingSurfaces = false
+    /// Active surface-move animation count: > 0 while a chosen layout moves the surfaces so the prompt
+    /// card's own placing waits and `windowDidMove` does not mistake a step of the move for a drag.
+    private var movingSurfacesCount = 0
+    var isMovingSurfaces: Bool { movingSurfacesCount > 0 }
 
     // Mirror
     // Not .nonactivatingPanel: clicking the mirror must make the HUD the frontmost app, or dictation tools
@@ -395,6 +415,10 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var askStamp: Date?
     /// Origin the HUD last gave the prompt: a different origin later means the user dragged it.
     var askPlacedOrigin: NSPoint?
+    /// Last saved `ask-position` that resolved to an unparked card on screen: if a taller question arrives
+    /// for that same saved origin and pushes its top edge above the screen, it grows downward under the
+    /// usable top instead of suddenly parking at the top edge.
+    var askUnparkedOrigin: NSPoint?
     /// True while a prompt parked off-screen is shown in full because the pointer is on it.
     var askRevealed = false
     /// False from the moment the user drags the prompt until the pointer has left it once.
@@ -433,18 +457,36 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     override init() {
         super.init()
+        // Hold an exclusive lock on the state folder from the `.kept` check through the `.applied` mark
+        // so two HUDs starting at once cannot both pass `.kept` and overwrite the original frames
+        var layoutLockFD = settings.value("layout.applied") < 0.5 ? acquireLayoutLock() : nil
+        defer { releaseLayoutLock(layoutLockFD) }
+        // Re-read settings.json under the lock in case a concurrent HUD finished first launch while we waited
+        if layoutLockFD != nil { settings.reload() }
+        let needsFirstLaunch = settings.value("layout.applied") < 0.5
         // Before anything is placed (placing the bar may write its files): the first launch of a HUD with
         // layouts keeps the frames an earlier version saved, as that version left them
-        let framesKept = settings.value("layout.applied") < 0.5 && keepFramesBeforeLayout()
+        let framesKept: Bool
+        if !needsFirstLaunch {
+            framesKept = false
+        } else if layoutLockFD == nil {
+            FileHandle.standardError.write("desktop-walkthrough HUD: Default Layout was not applied: \(layoutLockPath) could not be locked; the next launch tries again\n".data(using: .utf8)!)
+            framesKept = false
+        } else {
+            framesKept = keepFramesBeforeLayout()
+        }
         // While the copies are owed (they failed), the launch writes no frame: the next try copies the earlier ones
-        framesOwed = settings.value("layout.applied") < 0.5 && !framesKept
+        framesOwed = needsFirstLaunch && !framesKept
         buildStatusBar()
         buildMirror()
         buildAskPanel()
         // Every surface is placed and clamped inside the usable frame: in Default Layout, under the bar
         explainer.usableFrame = { [unowned self] in self.usableFrame(of: $0) }
         explainer.barFrame = { [unowned self] in self.panel.frame }
+        explainer.barInLayout = { [unowned self] in self.isInDefaultLayout }
         notePopup.usableFrame = { [unowned self] in self.usableFrame(of: $0) }
+        notePopup.barFrame = { [unowned self] in self.panel.frame }
+        notePopup.barInLayout = { [unowned self] in self.isInDefaultLayout }
         codePreviews.usableFrame = { [unowned self] in self.usableFrame(of: $0) }
         keyCast.usableFrame = { [unowned self] in self.usableFrame(of: $0) }
         explainer.attach()
@@ -473,8 +515,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
         stopHotKey.setEnabled(settings.isOn("stop.hotkey"))
         startCopyShortcut()
-        // A HUD starts in sight, whatever the last one was
+        // A HUD starts in sight, whatever the last one was; drop any stale `place.json` left for an earlier HUD
         try? FileManager.default.removeItem(atPath: hiddenPath)
+        try? FileManager.default.removeItem(atPath: placeRequestPath)
         toggleHotKey.onPress = { [weak self] in self?.toggleHidden() }
         toggleChord.onPress = { [weak self] in self?.toggleHidden() }
         applyToggleKey()
@@ -492,6 +535,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         // Contrast, transparency and motion are the user's system-wide choices: follow them as they change
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
                                                           object: nil, queue: .main) { [weak self] _ in self?.applyDisplayOptions() }
+        // Follow display connect/disconnect, arrangement and scaling changes while the HUD runs
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.screenParametersChanged() }
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
         Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
             self?.updateClickThrough()
@@ -508,7 +554,15 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.reloadFeed(force: false) }
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.updateTypingFlag() }
         // Every surface is built: the first launch of a HUD with layouts puts them in Default Layout once
-        applyLayoutAtFirstLaunch(framesKept: framesKept)
+        let firstLaunchApplied = applyLayoutAtFirstLaunch(framesKept: framesKept)
+        releaseLayoutLock(layoutLockFD)
+        layoutLockFD = nil
+        // A bar shown in Default Layout at launch (e.g. its saved frame is off every screen, or it was saved
+        // in Default Layout on another display) also clears other surfaces out from under it
+        if isInDefaultLayout && !firstLaunchApplied {
+            clearSurfaces(of: panel.frame, movingBar: false, animated: false,
+                          persist: !barShownForSavedFrameOffScreen && !framesOwed) { _ in }
+        }
         try? FileManager.default.createDirectory(atPath: bridgeDir, withIntermediateDirectories: true)
         try? "\(ProcessInfo.processInfo.processIdentifier)".write(toFile: pidPath, atomically: true, encoding: .utf8)
         // Before the first heartbeat, which `dw start` waits for: a `dw stage` right after it reads this HUD's file
@@ -692,13 +746,24 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
-        if (notification.object as? NSPanel) === mirror { saveMirrorFrame(); return }
+        if (notification.object as? NSPanel) === mirror {
+            guard !suppressMirrorMoveSave && !isMovingSurfaces else { return }
+            // Wait for drag release before clamping under the bar so we never fight the user's drag
+            if NSEvent.pressedMouseButtons & 1 == 1 { return }
+            handleMirrorDragged()
+            return
+        }
         guard (notification.object as? NSPanel) === panel else { return }
-        // The first drag of a bar shown in Default Layout for a frame off every screen keeps all three files:
-        // hud-position alone would go with the width and height of the display that is gone
-        if barShownForSavedFrameOffScreen { saveBarFrame(); return }
-        let o = panel.frame.origin
-        try? "\(o.x),\(o.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
+        guard !suppressBarMoveSave && !isMovingSurfaces else { return }
+        if NSEvent.pressedMouseButtons & 1 == 1 {
+            // Mid-drag: update position without triggering layout-clear until release
+            if !barShownForSavedFrameOffScreen {
+                let o = panel.frame.origin
+                try? "\(o.x),\(o.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
+            }
+            return
+        }
+        handleBarMoved()
     }
 
     /// The bar's height changes while a chosen layout moves it: its controls follow at each step.
@@ -710,7 +775,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Heartbeat for the mod and `dw`, plus the two ways to quit without the settings:
     /// a quit request file (`dw end`) and the owning agent session having exited.
     func housekeeping() {
-        try? "\(Date().timeIntervalSince1970)".write(toFile: alivePath, atomically: true, encoding: .utf8)
+        // Include our PID so `dw`'s launch_hud never accepts another HUD's heartbeat as ours
+        try? "\(Date().timeIntervalSince1970) \(ProcessInfo.processInfo.processIdentifier)".write(toFile: alivePath, atomically: true, encoding: .utf8)
         if exists(quitRequestPath) { quitHUD() }
         // Quit only after the owner has been gone for the whole grace period
         if ownerIsGone() {
@@ -761,7 +827,7 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// so automation never blocks on a HUD that is no longer there.
     @objc func quitHUD() {
         pointerMoveWatcher.stop()
-        for path in [typingPath, mirrorSuspendPath, quitRequestPath, pidPath, alivePath, hiddenPath] {
+        for path in [typingPath, mirrorSuspendPath, quitRequestPath, pidPath, alivePath, hiddenPath, placeRequestPath] {
             try? FileManager.default.removeItem(atPath: path)
         }
         NSApp.terminate(nil)
@@ -778,21 +844,34 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         guard let data = FileManager.default.contents(atPath: placeRequestPath) else { return }
         try? FileManager.default.removeItem(atPath: placeRequestPath)
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        // Ignore a request tagged for another HUD process
+        if let pidNum = object["pid"] as? NSNumber, pid_t(pidNum.intValue) != ProcessInfo.processInfo.processIdentifier { return }
         func numbers(_ key: String, _ count: Int) -> [CGFloat]? {
             guard let list = object[key] as? [NSNumber], list.count == count else { return nil }
             return list.map { CGFloat($0.doubleValue) }
         }
         if let v = numbers("bar", 3) {
-            panel.setFrame(NSRect(x: v[0], y: v[1], width: max(480, v[2]), height: panel.frame.height), display: true)
+            let wasInLayout = barInDefaultLayout
+            setBarFrameSilently(NSRect(x: v[0], y: v[1], width: max(480, v[2]), height: panel.frame.height))
             layoutBarForHeight()
+            barInDefaultLayout = isInDefaultLayout
             // A width alone would go with the place and the height of a display that is gone
-            if barShownForSavedFrameOffScreen { saveBarFrame() } else {
+            if barShownForSavedFrameOffScreen {
+                saveBarFrame()
+            } else {
+                try? "\(panel.frame.origin.x),\(panel.frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
                 try? "\(panel.frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
+                syncBarLayoutMarker()
+            }
+            if !wasInLayout && barInDefaultLayout {
+                clearSurfaces(of: panel.frame, movingBar: false, animated: false) { _ in }
             }
         }
         if let v = numbers("explain", 4) { explainer.place(NSRect(x: v[0], y: v[1], width: v[2], height: v[3])) }
         if let v = numbers("mirror", 4) {
+            suppressMirrorMoveSave = true
             mirror.setFrame(NSRect(x: v[0], y: v[1], width: v[2], height: v[3]), display: true)
+            suppressMirrorMoveSave = false
             saveMirrorFrame()
         }
     }
@@ -887,75 +966,145 @@ extension HUD {
         return LayoutRule.isIn(panel.frame, layout: defaultBarFrame(on: screen))
     }
 
+    /// Acquire an exclusive advisory lock on `layoutLockPath` so two HUDs starting simultaneously on
+    /// one state folder serialize their first-launch backup and apply steps.
+    private func acquireLayoutLock() -> Int32? {
+        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        let fd = open(layoutLockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return nil }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    /// Release an advisory lock previously acquired by {@link HUD.acquireLayoutLock}.
+    private func releaseLayoutLock(_ fd: Int32?) {
+        guard let fd else { return }
+        _ = flock(fd, LOCK_UN)
+        close(fd)
+    }
+
+    /// React to display connect/disconnect, arrangement, or scaling changes while the HUD runs.
+    ///
+    /// Why it exists: without observing `didChangeScreenParametersNotification`, a bar in Default
+    /// Layout kept its previous display's frame after a display or scaling change and read as out of
+    /// the layout until the next launch.
+    func screenParametersChanged() {
+        guard positioned, let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        if barInDefaultLayout {
+            let target = defaultBarFrame(on: screen)
+            if !LayoutRule.isIn(panel.frame, layout: target) {
+                setBarFrameSilently(target)
+                layoutBarForHeight()
+                if !barShownForSavedFrameOffScreen && !framesOwed {
+                    saveBarFrame()
+                }
+                clearSurfaces(of: target, movingBar: false, animated: false,
+                              persist: !barShownForSavedFrameOffScreen && !framesOwed) { _ in }
+            }
+        } else if !LayoutRule.isOnScreen(panel.frame, screens: NSScreen.screens.map(\.frame)) {
+            // A custom-placed bar's display went away: show it in Default Layout without touching its saved files
+            let target = defaultBarFrame(on: screen)
+            setBarFrameSilently(target)
+            barShownForSavedFrameOffScreen = true
+            barInDefaultLayout = true
+            layoutBarForHeight()
+            clearSurfaces(of: target, movingBar: false, animated: false, persist: false) { _ in }
+        }
+        // Surfaces still at their default frames follow the changed display / Dock
+        if !exists(explainFramePath) { explainer.reapplyDefaultFrame() }
+        if !exists(mirrorFramePath) { reapplyDefaultMirrorFrame() }
+        notePopup.placeAgain()
+        writeLayoutFile()
+    }
+
     /// Put the surfaces in Default Layout on the screen the Status bar is on.
     ///
     /// Why it exists: the owner keeps the bar directly under the menu bar, across the whole screen and
     /// about as high as the menu bar, and asked for that place as a named layout in a `Layout` menu
     /// (issue 14). The bar takes {@link LayoutRule.defaultBarFrame}; the Explainer (240 pt at least),
     /// the Mirror (220) and a Prompt card the user placed (its own height) are moved out from under
-    /// its strip ({@link LayoutRule.cleared}); each new frame is kept like a drag, and a surface the
-    /// strip does not touch is neither moved nor saved again. The settings card closes first: it
-    /// hangs on the bar and would jump under the pointer. Called when `Default Layout` is chosen in
-    /// the `Layout` menu, and once at the first launch ({@link HUD.applyLayoutAtFirstLaunch}).
+    /// its strip ({@link LayoutRule.cleared}); surfaces that already have saved frames update them,
+    /// while surfaces at their default frames keep following their defaults. The settings card closes
+    /// first: it hangs on the bar and would jump under the pointer. Called when `Default Layout` is
+    /// chosen in the `Layout` menu, and once at the first launch ({@link HUD.applyLayoutAtFirstLaunch}).
     ///
     /// @param animated - True: the surfaces move in 0.25 s, ease-out, and are at their new places at
     ///   once with Reduce motion. False at launch: they are there at once.
-    func applyLayout(animated: Bool = true) {
-        guard let screen = panel.screen ?? NSScreen.main else { return }
+    /// @returns True when the screen existed and every required frame write succeeded (meaningful for
+    ///   synchronous `animated: false` launches).
+    @discardableResult
+    func applyLayout(animated: Bool = true) -> Bool {
+        guard let screen = panel.screen ?? NSScreen.main else { return false }
         settingsCard.dismiss()
         let bar = defaultBarFrame(on: screen)
-        clearSurfaces(of: bar, movingBar: true, animated: animated) { [weak self] in
+        var succeeded = false
+        clearSurfaces(of: bar, movingBar: true, animated: animated, persist: true) { [weak self] surfacesSaved in
             guard let self else { return }
+            self.barInDefaultLayout = true
             // Kept like a drag and a resize together: the next launch reads these
-            self.saveBarFrame()
+            let barSaved = self.saveBarFrame()
             self.layoutBarForHeight()
             self.writeLayoutFile()
+            succeeded = surfacesSaved && barSaved
         }
+        return succeeded
     }
 
     /// Move the Explainer, the Mirror and a Prompt card the user placed out from under a bar's strip
     /// ({@link LayoutRule.cleared}: the Explainer keeps 240 pt at least, the Mirror 220, the card its
-    /// own height), and keep each new frame like a drag. A surface the strip does not touch is neither
-    /// moved nor saved again; a card that follows the bar follows it by itself; an open Note is placed
-    /// again once they have moved ({@link NotePopup.placeAgain}).
-    ///
-    /// Why it exists: the bar's window lies above the other surfaces, so a surface left under its strip
-    /// has its header under the bar. One step for every way the bar comes to Default Layout: choosing
-    /// it ({@link HUD.applyLayout}) and 位置と幅 → リセット ({@link HUD.resetBarFrame}).
+    /// own height), and update saved frame files for surfaces that already have one (leaving default-
+    /// frame surfaces without a file so they continue to follow display/Dock changes). A surface the
+    /// strip does not touch is neither moved nor saved again; an open Note is placed again once they
+    /// have moved ({@link NotePopup.placeAgain}).
     ///
     /// @param bar - The bar's frame the surfaces keep clear of: where it goes, or where it is.
     /// @param movingBar - True: the bar's own window goes to `bar` in the same move.
     /// @param animated - True: in {@link LayoutRule.moveDuration}; false: at once.
-    /// @param done - Called once every window is at its frame and the moved surfaces are saved.
-    func clearSurfaces(of bar: NSRect, movingBar: Bool, animated: Bool, then done: @escaping () -> Void) {
+    /// @param persist - True to write updated saved frames to disk; false when preserving off-screen files.
+    /// @param done - Called once every window is at its frame; receives whether every required write succeeded.
+    func clearSurfaces(of bar: NSRect, movingBar: Bool, animated: Bool, persist: Bool = true, then done: @escaping (Bool) -> Void) {
         var moves: [(window: NSWindow, frame: NSRect)] = movingBar ? [(panel, bar)] : []
-        let explainTarget = LayoutRule.cleared(explainer.panel.frame, of: bar, minHeight: 240)
+        let explainHadSaved = exists(explainFramePath)
+        let mirrorHadSaved = exists(mirrorFramePath)
+        let explainTarget = LayoutRule.cleared(explainer.panel.frame, of: bar, minHeight: 240, inLayout: true)
         let explainMoves = explainTarget != explainer.panel.frame
         if explainMoves { moves.append((explainer.panel, explainTarget)) }
-        let mirrorTarget = LayoutRule.cleared(mirror.frame, of: bar, minHeight: 220)
+        let mirrorTarget = LayoutRule.cleared(mirror.frame, of: bar, minHeight: 220, inLayout: true)
         let mirrorMoves = mirrorTarget != mirror.frame
         if mirrorMoves { moves.append((mirror, mirrorTarget)) }
         // A Prompt card the user placed keeps its place unless the strip covers it; one that follows
         // the bar follows it there by itself
+        var writesOK = true
         let cardSize = NSSize(width: ceil(askSize.width), height: ceil(askSize.height))
         if let placed = savedAskOrigin() {
             let card = NSRect(origin: placed, size: cardSize)
-            let target = LayoutRule.cleared(card, of: bar, minHeight: Double(cardSize.height))
+            let target = LayoutRule.cleared(card, of: bar, minHeight: Double(cardSize.height), inLayout: true)
             if target != card {
-                try? "\(target.minX),\(target.minY)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
+                if persist {
+                    do {
+                        try "\(target.minX),\(target.minY)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
+                    } catch {
+                        writesOK = false
+                    }
+                }
                 // Its new place is the HUD's, not a drag by the user
                 askPlacedOrigin = target.origin
+                if persist { askUnparkedOrigin = target.origin }
                 if askPanel.isVisible { moves.append((askPanel, target)) }
             }
         }
         moveSurfaces(moves, animated: animated) { [weak self] in
             guard let self else { return }
-            // Kept like a drag: the next launch reads these
-            if explainMoves { self.explainer.saveFrame() }
-            if mirrorMoves { self.saveMirrorFrame() }
+            // Only update saved frames for surfaces that already had one; default-frame surfaces keep following defaults
+            if persist, explainMoves, explainHadSaved, !self.explainer.saveFrame() { writesOK = false }
+            if persist, mirrorMoves, mirrorHadSaved, !self.saveMirrorFrame() { writesOK = false }
             // A Note open meanwhile is placed again, in the area now under the bar
             self.notePopup.placeAgain()
-            done()
+            done(writesOK)
         }
     }
 
@@ -966,13 +1115,22 @@ extension HUD {
     /// @param done - Called once every window is at its frame.
     func moveSurfaces(_ moves: [(window: NSWindow, frame: NSRect)], animated: Bool, then done: @escaping () -> Void) {
         let duration = LayoutRule.moveDuration(reduceMotion: DisplayOptions.reduceMotion)
-        // At once: at launch, and with Reduce motion
-        guard animated, duration > 0 else {
+        // At once: at launch, with Reduce motion, or when nothing moves
+        guard !moves.isEmpty, animated, duration > 0 else {
+            explainer.suppressMoveSave = true
+            suppressMirrorMoveSave = true
+            suppressBarMoveSave = true
             for move in moves { move.window.setFrame(move.frame, display: true) }
+            explainer.suppressMoveSave = false
+            suppressMirrorMoveSave = false
+            suppressBarMoveSave = false
             done()
             return
         }
-        isMovingSurfaces = true
+        movingSurfacesCount += 1
+        explainer.suppressMoveSave = true
+        suppressMirrorMoveSave = true
+        suppressBarMoveSave = true
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = duration
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -980,7 +1138,14 @@ extension HUD {
         }, completionHandler: { [weak self] in
             // Exactly at the frames, whatever the animation's last step left
             for move in moves where move.window.frame != move.frame { move.window.setFrame(move.frame, display: true) }
-            self?.isMovingSurfaces = false
+            if let self {
+                self.movingSurfacesCount = max(0, self.movingSurfacesCount - 1)
+                if self.movingSurfacesCount == 0 {
+                    self.explainer.suppressMoveSave = false
+                    self.suppressMirrorMoveSave = false
+                    self.suppressBarMoveSave = false
+                }
+            }
             done()
         })
     }
@@ -998,32 +1163,35 @@ extension HUD {
     /// without a press, and a bar dragged away afterwards stays where it was put. What was there is
     /// kept first: the init copies the saved frames into `layout-before/` before it places anything
     /// ({@link HUD.keepFramesBeforeLayout}), and nothing is applied, nor `layout.applied` stored, when a
-    /// copy failed (the next launch tries again). That it was applied is kept twice: `layout.applied` in
-    /// `settings.json`, and a mark in `layout-before/` ({@link layoutAppliedMark}) that a lost
-    /// `settings.json` cannot take; a launch that finds the mark applies nothing, says nothing and puts
-    /// `layout.applied` back. A launch cut off between the copies and the mark applies again, on the
-    /// copies kept before. After it VoiceOver hears `Default Layout を適用しました`, and the status line
-    /// says where to change it for 4 s ({@link HUD.layoutNoticeLine}). Called once by the HUD's init,
-    /// after every surface was built.
+    /// copy failed (the next launch tries again). Marks are written only when `applyLayout` actually
+    /// succeeded (a screen existed and frame writes worked). When `settings.json` did not parse at
+    /// launch, `.applied` is trusted and `settings.json` is left untouched so its values are not lost.
     ///
     /// @param framesKept - True when `layout-before/` holds a whole set of copies.
-    func applyLayoutAtFirstLaunch(framesKept: Bool) {
+    /// @returns True when Default Layout was applied by this launch.
+    @discardableResult
+    func applyLayoutAtFirstLaunch(framesKept: Bool) -> Bool {
         // Applied once: a settings.json that says so was written by a HUD that applied it
-        guard settings.value("layout.applied") < 0.5, framesKept else { return }
-        // Applied by an earlier launch, whose settings.json was lost since: the setting comes back, nothing moves
+        guard settings.value("layout.applied") < 0.5, framesKept else { return false }
+        // Applied by an earlier launch, whose settings.json was lost or broken since: nothing moves
         if exists(layoutAppliedMark) {
-            settings.set("layout.applied", 1)
-            return
+            if !settings.unparseableOnLoad { settings.set("layout.applied", 1) }
+            return false
         }
-        applyLayout(animated: false)
-        // After the frames were moved: a launch cut off before this line applies again, on the same copies
+        guard applyLayout(animated: false) else {
+            FileHandle.standardError.write("desktop-walkthrough HUD: Default Layout was not applied: the screen or frame files could not be updated; the next launch tries again\n".data(using: .utf8)!)
+            return false
+        }
+        // After the frames were moved and saved: a launch cut off before this line applies again, on the same copies
         if !FileManager.default.createFile(atPath: layoutAppliedMark, contents: Data()) {
             FileHandle.standardError.write("desktop-walkthrough HUD: \(layoutAppliedMark) could not be written\n".data(using: .utf8)!)
         }
-        settings.set("layout.applied", 1)
+        // Trust `.applied` without clobbering an unparseable settings.json
+        if !settings.unparseableOnLoad { settings.set("layout.applied", 1) }
         showLayoutNotice()
         // Said once the app runs: VoiceOver hears nothing of an app that has not started yet
         DispatchQueue.main.async { [weak self] in self?.announce("Default Layout を適用しました") }
+        return true
     }
 
     /// Copy the saved frames that exist into `layout-before/`, byte for byte, before the first
@@ -1099,8 +1267,7 @@ extension HUD {
         let bar = panel.frame, frame = screen.frame
         // The primary display is the first screen, the one with the menu bar at the origin
         let primary = NSScreen.screens.first == screen
-        let index = Int(settings.value("layout.name"))
-        let record = LayoutRule.record(name: LayoutRule.names.indices.contains(index) ? LayoutRule.names[index] : LayoutRule.names[0],
+        let record = LayoutRule.record(name: LayoutRule.name(for: settings.value("layout.name")),
                                        pid: Int(ProcessInfo.processInfo.processIdentifier), screen: frame, bar: bar, primary: primary,
                                        layout: defaultBarFrame(on: screen))
         // Nothing it says changed: the file and the row are right

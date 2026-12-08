@@ -128,6 +128,9 @@ final class SettingsStore {
 
     private let path: String
     private var values: [String: Double] = [:]
+    /// True when `settings.json` existed at load time but did not parse as a JSON object: kept aside
+    /// before the first save so the user's values are never silently overwritten with `{"layout.applied": 1}`.
+    private(set) var unparseableOnLoad = false
     /// Handlers of `.action` settings and of `.choice` settings (run when an option is chosen),
     /// registered by the HUD at launch.
     var actions: [String: () -> Void] = [:]
@@ -142,14 +145,32 @@ final class SettingsStore {
     /// - Parameter stateDir: Folder shared with `dw`; `settings.json` lives directly in it.
     init(stateDir: String) {
         path = "\(stateDir)/settings.json"
+        if FileManager.default.fileExists(atPath: path) {
+            loadExisting()
+        } else {
+            // First launch with this format: carry over what the flag files said
+            migrateLegacyFlags(in: stateDir)
+        }
+    }
+
+    /// Re-read `settings.json` from disk if it exists. Called under the first-launch lock so a second
+    /// HUD starting concurrently sees the `layout.applied` written by the first HUD.
+    func reload() {
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        values = [:]
+        unparseableOnLoad = false
+        loadExisting()
+    }
+
+    /// Parse an existing `settings.json`, marking `unparseableOnLoad` instead of dropping its contents.
+    private func loadExisting() {
         if let data = FileManager.default.contents(atPath: path),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             for (key, value) in object {
                 if let number = value as? NSNumber { values[key] = number.doubleValue }
             }
         } else {
-            // First launch with this format: carry over what the flag files said
-            migrateLegacyFlags(in: stateDir)
+            unparseableOnLoad = true
         }
     }
 
@@ -178,8 +199,33 @@ final class SettingsStore {
 
     /// Write the values as small, stable JSON (sorted keys, at most three decimals).
     private func save() {
+        // Keep an unparseable settings.json aside before the first save overwrites it
+        if unparseableOnLoad, FileManager.default.fileExists(atPath: path) {
+            let base = "\(path).broken"
+            let backup = FileManager.default.fileExists(atPath: base)
+                ? "\(base).\(Int(Date().timeIntervalSince1970))-\(ProcessInfo.processInfo.processIdentifier)"
+                : base
+            do {
+                try FileManager.default.copyItem(atPath: path, toPath: backup)
+                unparseableOnLoad = false
+            } catch {
+                // Never overwrite the unparseable file if we could not keep a copy aside
+                FileHandle.standardError.write("desktop-walkthrough HUD: could not keep unparseable \(path) aside (\(error.localizedDescription)); leaving it untouched\n".data(using: .utf8)!)
+                return
+            }
+        }
         let lines = values.sorted { $0.key < $1.key }.map { key, value -> String in
-            let text = value == value.rounded() ? String(Int(value)) : String(format: "%.3f", value).replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
+            // Avoid Int(value) trapping on huge hand-edited values like 1e20
+            let text: String
+            if let whole = Int(exactly: value) {
+                text = String(whole)
+            } else if value.isFinite, value == value.rounded() {
+                text = String(format: "%.0f", value)
+            } else if value.isFinite {
+                text = String(format: "%.3f", value).replacingOccurrences(of: "\\.?0+$", with: "", options: .regularExpression)
+            } else {
+                text = "0"
+            }
             return "  \"\(key)\": \(text)"
         }
         let json = "{\n" + lines.joined(separator: ",\n") + "\n}\n"
