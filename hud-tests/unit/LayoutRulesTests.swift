@@ -684,4 +684,33 @@ func layoutEdgeTests(_ report: TestReport) {
         expect.equal(grown.parked, false, "unparked card grown taller stays unparked")
         expect.equal(grown.resting, CGRect(x: 200, y: 919, width: 420, height: 150), "grown card keeps upper edge at bar's lower edge")
     }
+
+    // Value: protects=issue 22 review: growing an unparked Prompt card suppresses parking ONLY for upward
+    //   top growth (clamped under visible.maxY first), not for horizontal or bottom screen-edge overflow;
+    //   fails_when=askPlacement forces parked=false whenever grewFromUnparked is true, leaving a widened
+    //   card hanging off the right edge with hover-reveal disabled;
+    //   why_new=U222 only checked upward growth well inside the horizontal edges;
+    //   seam=none, a pure function
+    report.test("U223", "an unparked Prompt card that grows past the right or bottom edge still parks with hover-reveal enabled") { expect in
+        // Arrange: 1728 x 1117 screen with Default Layout bar ending at y=1069
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let visible = CGRect(x: 0, y: 0, width: 1728, height: 1069)
+        // Act 1: unparked card near right edge (x=1380, w=340) grows wider (w=600 -> maxX=1980 > 1728)
+        let widenedRight = LayoutRule.askPlacement(origin: CGPoint(x: 1380, y: 500), size: CGSize(width: 600, height: 150),
+                                                   screen: screen, visible: visible, grewFromUnparked: true)
+        // Act 2: unparked card at top-right under bar (x=1380, y=1011) grows both wider and taller (600 x 150)
+        let widenedTopRight = LayoutRule.askPlacement(origin: CGPoint(x: 1380, y: 1011), size: CGSize(width: 600, height: 150),
+                                                      screen: screen, visible: visible, grewFromUnparked: true)
+        // Act 3: unparked card whose pulled height exceeds visible.maxY - screen.minY overflows bottom
+        let overflowBottom = LayoutRule.askPlacement(origin: CGPoint(x: 200, y: 1011), size: CGSize(width: 420, height: 1200),
+                                                     screen: screen, visible: visible, grewFromUnparked: true)
+        // Assert
+        expect.equal(widenedRight.parked, true, "horizontal overflow past right edge parks")
+        expect.equal(widenedRight.resting, CGRect(x: 1380, y: 500, width: 600, height: 150), "right-edge resting frame")
+        expect.equal(widenedRight.revealed, CGRect(x: 1128, y: 500, width: 600, height: 150), "right-edge hover reveals full card")
+        expect.equal(widenedTopRight.parked, true, "top-right card grown wider still parks horizontally")
+        expect.equal(widenedTopRight.resting, CGRect(x: 1380, y: 919, width: 600, height: 150), "top-right resting frame stays clear under bar")
+        expect.equal(widenedTopRight.revealed, CGRect(x: 1128, y: 919, width: 600, height: 150), "top-right hover reveals inside visible under bar")
+        expect.equal(overflowBottom.parked, true, "bottom overflow after clamping under bar still parks")
+    }
 }

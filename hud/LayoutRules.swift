@@ -338,10 +338,16 @@ enum LayoutRule {
         let clampedX = min(max(Double(screen.minX) - w + strip, Double(origin.x)), Double(screen.maxX) - strip)
         let clampedY = min(max(Double(screen.minY) - h + strip, Double(origin.y)), Double(screen.maxY) - strip)
         var frame = CGRect(x: clampedX, y: clampedY, width: w, height: h)
-        // Decide parked BEFORE pulling under visible.maxY so a card saved partly above the top edge stays parked
-        let parked = !grewFromUnparked && !screen.contains(frame)
+        // An unparked card that grew taller grows down under visible.maxY before checking screen edges,
+        // so upward height growth keeps it unparked while horizontal or bottom overflow still parks it
+        if grewFromUnparked, Double(frame.maxY) > Double(visible.maxY) {
+            frame.origin.y = CGFloat(Double(visible.maxY) - h)
+        }
+        // Decide parked BEFORE pulling non-grown cards under visible.maxY so a card saved partly
+        // above the top edge stays parked
+        let parked = !screen.contains(frame)
         if !parked, Double(frame.maxY) > Double(visible.maxY) {
-            // Keep its upper edge at the usable frame's top: a taller question grows down, never into the bar's strip
+            // Keep its upper edge at the usable frame's top: never inside the bar's strip
             frame.origin.y = CGFloat(Double(visible.maxY) - h)
         }
         // Reveal inside the usable frame so a card parked at the top opens under the bar, not behind it

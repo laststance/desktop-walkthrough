@@ -1093,7 +1093,7 @@ extension HUD {
                 }
                 // Its new place is the HUD's, not a drag by the user
                 askPlacedOrigin = target.origin
-                askUnparkedOrigin = target.origin
+                if persist { askUnparkedOrigin = target.origin }
                 if askPanel.isVisible { moves.append((askPanel, target)) }
             }
         }

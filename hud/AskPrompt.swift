@@ -103,7 +103,9 @@ extension HUD {
             askID = ""; askStamp = nil
             askSummoned = false
             askPutAway = false
-            askUnparkedOrigin = nil
+            // Keep askUnparkedOrigin across question dismissal (dw removes ask.json after each answer) so a
+            // taller follow-up question at the same saved ask-position grows downward under the bar instead of
+            // parking. Cleared only on user drag, reset, or when ask-position is absent / moved to a parked spot.
             raiseAsk()
             setAskButton(shown: false)
             return
@@ -345,7 +347,13 @@ extension HUD {
             frame = placement.resting
             parked = placement.parked
             inside = placement.revealed
-            askUnparkedOrigin = parked ? nil : origin
+            if !parked {
+                askUnparkedOrigin = origin
+            } else if !grewFromUnparked {
+                // Only drop unparked memory when this saved origin wasn't already established as unparked
+                // (so an unparked card that grew wider off-edge stays stable across ticks until moved/reset)
+                askUnparkedOrigin = nil
+            }
         } else {
             frame = NSRect(x: min(max(screen.minX - w + strip, origin.x), screen.maxX - strip),
                            y: min(max(screen.minY - h + strip, origin.y), screen.maxY - strip), width: w, height: h)

@@ -74,7 +74,7 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W55, W39, W50, W54, W53, W80, W81, then the first launches (W41 to W43, W51, W52, W46 to W49, W56, W82 to W84).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W55, W39, W50, W54, W53, W85, W80, W81, then the first launches (W41 to W43, W51, W52, W46 to W49, W56, W82 to W84).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
@@ -86,6 +86,7 @@ extension ActingCheck {
         resetClearsTheOtherSurfaces()
         noteLeavesTheStrip()
         placedCardStaysUnderTheBar()
+        placedCardStaysUnderTheBarAcrossDismissal()
         clearSurfacesMirrorAndPromptCard()
         surfacesAndDragsUnderTheBar()
         firstLaunches()
@@ -601,6 +602,46 @@ extension ActingCheck {
                           expected: "at or under the bar's lower edge")
             expect.equal(card.minX, place.x, "the card's left edge (its side kept)")
             // The question goes, and the card follows the bar again
+            try? FileManager.default.removeItem(atPath: askPath)
+            try? FileManager.default.removeItem(atPath: askPositionPath)
+            reach { !self.hud.askPanel.isVisible }
+        }
+    }
+
+    private func placedCardStaysUnderTheBarAcrossDismissal() {
+        // Value: protects=issue 22 review: removing ask.json between questions (as dw ask does after each answer)
+        //   preserves askUnparkedOrigin, so a taller follow-up question at a saved ask-position right under the
+        //   bar grows down under the bar with OK/キャンセル enabled instead of parking across the bar;
+        //   fails_when=updateAsk clears askUnparkedOrigin when !exists(askPath);
+        //   why_new=W53 overwrote ask.json in place without deleting it between questions;
+        //   seam=ask.json written, removed, and written again; the HUD's own refresh places the card
+        report.test("W85", "a Prompt card placed right under the bar still grows down under the bar with buttons enabled on a taller follow-up after ask.json was removed") { expect in
+            // Arrange: bar in Default Layout, 1-line question placed right under the bar
+            if !hud.isInDefaultLayout {
+                settings.perform("layout.name")
+                reachLayout()
+            }
+            let bar = hud.panel.frame
+            try? "{\"id\": \"seq-1\", \"text\": \"短い質問\"}".write(toFile: askPath, atomically: true, encoding: .utf8)
+            reach(within: 5) { self.hud.askPanel.isVisible }
+            let short = hud.askPanel.frame.height
+            let place = NSPoint(x: bar.minX + 200, y: bar.minY - short)
+            try? "\(place.x),\(place.y)".write(toFile: askPositionPath, atomically: true, encoding: .utf8)
+            let placed = reach { self.hud.askPanel.frame.origin == place }
+            // Act: question 1 answered/dismissed (ask.json removed), then a 3-line follow-up arrives
+            try? FileManager.default.removeItem(atPath: askPath)
+            let dismissed = reach(within: 5) { !self.hud.askPanel.isVisible }
+            let long = String(repeating: "長い質問の文が三行に折り返されるまで続きます。", count: 5)
+            try? "{\"id\": \"seq-2\", \"text\": \"\(long)\"}".write(toFile: askPath, atomically: true, encoding: .utf8)
+            let reappeared = reach(within: 5) { self.hud.askPanel.isVisible && self.hud.askPanel.frame.height > short + 20 }
+            let card = hud.askPanel.frame
+            // Assert: grew down under the bar, unparked, buttons enabled
+            expect.equal([placed, dismissed, reappeared], [true, true, true], "placed under bar, dismissed, and taller follow-up shown")
+            expect.isTrue(card.maxY <= bar.minY + 0.5, found: "card maxY \(card.maxY), bar minY \(bar.minY)",
+                          expected: "follow-up upper edge at or under bar lower edge")
+            expect.equal(card.minX, place.x, "follow-up keeps its left edge")
+            expect.equal([hud.askOK.isEnabled, hud.askNo.isEnabled], [true, true], "OK and キャンセル stay enabled (card is not parked)")
+            // Clean up
             try? FileManager.default.removeItem(atPath: askPath)
             try? FileManager.default.removeItem(atPath: askPositionPath)
             reach { !self.hud.askPanel.isVisible }
