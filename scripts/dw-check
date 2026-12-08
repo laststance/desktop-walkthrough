@@ -8,16 +8,60 @@
 # and shellcheck: a block pasted into cmd_say stopped every `dw say` with "src: unbound variable".
 # These cases run the functions. dw uses BSD stat and date, so scripts/check runs this file on macOS.
 #
-# Usage: scripts/dw-check   exit 0 when no case failed (a case this machine cannot set up is said to
-#                           be not checked, and counted in the last line)
+# Usage: scripts/dw-check [--strict]
+#          --strict   exit 3 when any case was not checked and no case failed (by default a case this
+#                     machine cannot set up is said to be not checked, counted in the last line, and
+#                     does not fail the run)
+#        scripts/dw-check -h | --help  this text
+#
+# Exit: 0 every case passed (or, without --strict, no case failed)
+#       1 at least one case failed, or setup failed
+#       2 an unknown argument
+#       3 with --strict, at least one case was not checked and no case failed
 set -u
-cd "$(dirname "$0")/.." || exit 1
+
+# The header comment above is the usage text. It is read before the folder changes below: the script
+# may have been called by a path that is relative to the caller's folder
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+strict=0
+# Every argument is read before anything runs: a mistyped one after --strict stops the run too
+for argument in "$@"; do
+  case "$argument" in
+    --strict) strict=1 ;;
+    -h|--help) usage; exit 0 ;;
+    # A usage error names what it did not understand, on standard error, before the usage text
+    *) echo "dw-check: unknown argument: $argument (it takes --strict and -h)" >&2; usage >&2; exit 2 ;;
+  esac
+done
 failures=0
 pass() { printf '  ✓ %s\n' "$1"; }
 fail() { printf '  ✗ %s\n' "$1"; failures=$((failures + 1)); }
-# A case this machine cannot set up (an account in one group only): said, counted, and no failure
+# A case this machine cannot set up (an account in one group only): said, counted, and no failure unless --strict
 unchecked_cases=0
 unchecked() { printf '  - %s (not checked)\n' "$1"; unchecked_cases=$((unchecked_cases + 1)); }
+# Print the final summary line and return the suite's exit status:
+# 1 when any case failed, 3 when --strict is set and any case was not checked, 0 otherwise
+finish_dw_check() {
+  local not_checked=""
+  if [ "$unchecked_cases" != 0 ]; then not_checked=" ($unchecked_cases not checked)"; fi
+  if [ "$failures" != 0 ]; then
+    echo "dw-check: $failures case(s) failed$not_checked"
+    return 1
+  elif [ -n "$not_checked" ]; then
+    if [ "$strict" = 1 ]; then
+      echo "dw-check: not checked: $unchecked_cases case(s) could not be set up (--strict refuses not-checked cases)"
+      return 3
+    fi
+    echo "dw-check: every case this machine could set up passed$not_checked"
+    return 0
+  else
+    echo "dw-check: every case passed"
+    return 0
+  fi
+}
+
+# == setup
+cd "$(dirname "$0")/.." || exit 1
 
 # Every path below is made under it: without one the run stops before anything is written
 if ! scratch=$(mktemp -d) || [ ! -d "$scratch" ]; then
@@ -1041,29 +1085,39 @@ fi
 # bits, so the case says it is not checked. Anything else that stops the fixture is a failure, with
 # what was said: a page that cannot be given its bits (it is not there), a group that cannot be
 # read, a page that none of the other groups takes
-dir=$(two_page_record page-group)
-folder_group=$(/usr/bin/stat -f %g "$dir/pages" 2> /dev/null)
-other_group=""
-other_groups=0
-# What stopped the fixture, when something did
-broke=""
-if ! said=$(chmod 640 "$dir/pages/01-一枚目.md" 2>&1); then
-  broke="its page could not be given its bits: $said"
-elif [ -z "$folder_group" ]; then
-  broke="the group of its pages folder could not be read"
-elif ! account_groups=$(id -G) || [ -z "$account_groups" ]; then
-  broke="this account's groups could not be read (id -G)"
-else
-  for group in $account_groups; do
-    [ "$group" != "$folder_group" ] || continue
-    other_groups=$((other_groups + 1))
-    # The first of them that takes the page
-    if said=$(chgrp "$group" "$dir/pages/01-一枚目.md" 2>&1); then other_group="$group"; break; fi
-  done
-  if [ "$other_groups" != 0 ] && [ -z "$other_group" ]; then
-    broke="none of this account's $other_groups other group(s) took the page: $said"
+# Prepare the page-group fixture: chmod 640 on page 1, read the pages folder's group without hiding
+# stat's error output, and give page 1 to the first other group of this account that accepts it.
+# Sets folder_group, other_group, other_groups and broke; when every other group refuses the page,
+# broke records every tried group and its error.
+setup_other_group_page() {
+  local pages_dir="$1" page_file="$2" account_groups group said refusals=""
+  folder_group=""
+  other_group=""
+  other_groups=0
+  # What stopped the fixture, when something did
+  broke=""
+  if ! said=$(chmod 640 "$page_file" 2>&1); then
+    broke="its page could not be given its bits: $said"
+  elif ! folder_group=$(/usr/bin/stat -f %g "$pages_dir" 2>&1) || [ -z "$folder_group" ]; then
+    broke="the group of its pages folder ($pages_dir) could not be read${folder_group:+: $folder_group}"
+  elif ! account_groups=$(id -G 2>&1) || [ -z "$account_groups" ]; then
+    broke="this account's groups could not be read (id -G)${account_groups:+: $account_groups}"
+  else
+    for group in $account_groups; do
+      [ "$group" != "$folder_group" ] || continue
+      other_groups=$((other_groups + 1))
+      # The first of them that takes the page
+      if said=$(chgrp "$group" "$page_file" 2>&1); then other_group="$group"; break; fi
+      refusals="${refusals:+$refusals; }group $group${said:+: $said}"
+    done
+    if [ "$other_groups" != 0 ] && [ -z "$other_group" ]; then
+      broke="none of this account's $other_groups other group(s) took the page: $refusals"
+    fi
   fi
-fi
+}
+
+dir=$(two_page_record page-group)
+setup_other_group_page "$dir/pages" "$dir/pages/01-一枚目.md"
 if [ -n "$broke" ]; then
   fail "page whose earlier file had another group: the fixture broke: $broke"
 elif [ "$other_groups" = 0 ]; then
@@ -4128,22 +4182,24 @@ fi
 
 echo "== The checks' arguments"
 # Written by the coverage audit of /gstack-ship.
-# Value: protects=a mistyped option stops scripts/check, hud-unit, hud-acting-check and hud-preview-check with
+# Value: protects=a mistyped option stops scripts/check, dw-check, hud-unit, hud-acting-check and hud-preview-check with
 #   exit 2, named on standard error, before anything runs;
 #   fails_when=an arm of a check's argument case is dropped or reordered, so a typo such as --screne runs the checks
 #   without what was asked for;
-#   why_new=no case runs these scripts with an option they do not take: CI and scripts/check pass none, --no-screen
-#   or --screen;
+#   why_new=no case runs these scripts with an option they do not take: CI and scripts/check pass none, --strict,
+#   --no-screen or --screen;
 #   seam=none;
-#   no_claim=-h and the exits of a run (1, 3); byte-for-byte copies of the four scripts stand in for them
-# Arrange: copies of the four scripts in a folder of their own. A check that ignored the option would find
+#   no_claim=-h and the exits of a run (1, 3); byte-for-byte copies of the five scripts stand in for them
+# Arrange: copies of the five scripts in a folder of their own. A check that ignored the option would find
 # nothing to run there, and scripts/check, which runs this file, could not run it again
 mkdir -p "$scratch/arguments/scripts"
-cp scripts/check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check "$scratch/arguments/scripts/"
+cp scripts/check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check "$scratch/arguments/scripts/"
 mistyped=--screne
 # Act
 "$scratch/arguments/scripts/check" "$mistyped" > "$scratch/arguments/check.out" 2> "$scratch/arguments/check.err"
 check_code=$?
+"$scratch/arguments/scripts/dw-check" "$mistyped" > "$scratch/arguments/dw-check.out" 2> "$scratch/arguments/dw-check.err"
+dw_check_code=$?
 "$scratch/arguments/scripts/hud-unit" "$mistyped" > "$scratch/arguments/unit.out" 2> "$scratch/arguments/unit.err"
 unit_code=$?
 "$scratch/arguments/scripts/hud-acting-check" --no-screen "$mistyped" > "$scratch/arguments/acting.out" 2> "$scratch/arguments/acting.err"
@@ -4152,35 +4208,46 @@ acting_code=$?
 preview_code=$?
 # Assert: exit 2, nothing on standard output, and a first line on standard error that names the option
 if [ "$check_code" = 2 ] && [ ! -s "$scratch/arguments/check.out" ] \
-  && [ "$(head -n 1 "$scratch/arguments/check.err")" = "check: unknown argument: --screne (it takes --screen and -h)" ] \
+  && [ "$(head -n 1 "$scratch/arguments/check.err")" = "check: unknown argument: --screne (it takes --screen, --strict and -h)" ] \
+  && [ "$dw_check_code" = 2 ] && [ ! -s "$scratch/arguments/dw-check.out" ] \
+  && [ "$(head -n 1 "$scratch/arguments/dw-check.err")" = "dw-check: unknown argument: --screne (it takes --strict and -h)" ] \
   && [ "$unit_code" = 2 ] && [ ! -s "$scratch/arguments/unit.out" ] \
   && [ "$(head -n 1 "$scratch/arguments/unit.err")" = "hud-unit: unknown argument: --screne (it takes none; -h prints this text)" ] \
   && [ "$acting_code" = 2 ] && [ ! -s "$scratch/arguments/acting.out" ] \
   && [ "$(head -n 1 "$scratch/arguments/acting.err")" = "hud-acting-check: unknown argument: --screne (it takes --no-screen, --keep and -h)" ] \
   && [ "$preview_code" = 2 ] && [ ! -s "$scratch/arguments/preview.out" ] \
   && [ "$(head -n 1 "$scratch/arguments/preview.err")" = "hud-preview-check: unknown argument: --screne (it takes --captures, --keep and -h)" ]; then
-  pass "a mistyped option stops scripts/check, hud-unit, hud-acting-check and hud-preview-check with exit 2, named on standard error before anything runs"
+  pass "a mistyped option stops scripts/check, dw-check, hud-unit, hud-acting-check and hud-preview-check with exit 2, named on standard error before anything runs"
 else
-  fail "a mistyped option: check exit $check_code, $(head -n 1 "$scratch/arguments/check.err"); hud-unit exit $unit_code, $(head -n 1 "$scratch/arguments/unit.err"); hud-acting-check exit $acting_code, $(head -n 1 "$scratch/arguments/acting.err"); hud-preview-check exit $preview_code, $(head -n 1 "$scratch/arguments/preview.err")"
+  fail "a mistyped option: check exit $check_code, $(head -n 1 "$scratch/arguments/check.err"); dw-check exit $dw_check_code, $(head -n 1 "$scratch/arguments/dw-check.err"); hud-unit exit $unit_code, $(head -n 1 "$scratch/arguments/unit.err"); hud-acting-check exit $acting_code, $(head -n 1 "$scratch/arguments/acting.err"); hud-preview-check exit $preview_code, $(head -n 1 "$scratch/arguments/preview.err")"
 fi
 
 # Written by the coverage audit of /gstack-ship.
-# Value: protects=an option scripts/check does not take stops it with exit 2 wherever it stands among its arguments;
-#   fails_when=only the first argument is read, so scripts/check --screen --screne runs every check and the typo goes
-#   unnoticed;
-#   why_new=the case above hands scripts/check one argument alone, which a script that reads only its first refuses too;
+# Value: protects=an option scripts/check or scripts/dw-check does not take stops it with exit 2 wherever it stands
+#   among its arguments;
+#   fails_when=only the first argument is read, so scripts/check --screen --screne or scripts/dw-check --strict --screne
+#   runs every check and the typo goes unnoticed;
+#   why_new=the case above hands each script one argument alone, which a script that reads only its first refuses too;
 #   seam=none;
 #   no_claim=hud-unit, which takes no option at all; the same copies stand in for the scripts
-# Arrange: the same copies. --screen is an option scripts/check takes, the one after it is not
+# Arrange: the same copies. --screen and --strict are valid options, the one after them is not
 # Act
 "$scratch/arguments/scripts/check" --screen "$mistyped" > "$scratch/arguments/check-later.out" 2> "$scratch/arguments/check-later.err"
 check_later_code=$?
+"$scratch/arguments/scripts/check" --strict "$mistyped" > "$scratch/arguments/check-strict-later.out" 2> "$scratch/arguments/check-strict-later.err"
+check_strict_later_code=$?
+"$scratch/arguments/scripts/dw-check" --strict "$mistyped" > "$scratch/arguments/dw-check-later.out" 2> "$scratch/arguments/dw-check-later.err"
+dw_check_later_code=$?
 # Assert: exit 2, nothing on standard output, and a first line on standard error that names the option
 if [ "$check_later_code" = 2 ] && [ ! -s "$scratch/arguments/check-later.out" ] \
-  && [ "$(head -n 1 "$scratch/arguments/check-later.err")" = "check: unknown argument: --screne (it takes --screen and -h)" ]; then
-  pass "a mistyped option after --screen stops scripts/check with exit 2 before anything runs"
+  && [ "$(head -n 1 "$scratch/arguments/check-later.err")" = "check: unknown argument: --screne (it takes --screen, --strict and -h)" ] \
+  && [ "$check_strict_later_code" = 2 ] && [ ! -s "$scratch/arguments/check-strict-later.out" ] \
+  && [ "$(head -n 1 "$scratch/arguments/check-strict-later.err")" = "check: unknown argument: --screne (it takes --screen, --strict and -h)" ] \
+  && [ "$dw_check_later_code" = 2 ] && [ ! -s "$scratch/arguments/dw-check-later.out" ] \
+  && [ "$(head -n 1 "$scratch/arguments/dw-check-later.err")" = "dw-check: unknown argument: --screne (it takes --strict and -h)" ]; then
+  pass "a mistyped option after --screen or --strict stops scripts/check and scripts/dw-check with exit 2 before anything runs"
 else
-  fail "a mistyped option after --screen: check exit $check_later_code, $(head -n 1 "$scratch/arguments/check-later.err") / $(head -n 1 "$scratch/arguments/check-later.out")"
+  fail "a mistyped option after valid flag: check --screen exit $check_later_code, $(head -n 1 "$scratch/arguments/check-later.err"); check --strict exit $check_strict_later_code, $(head -n 1 "$scratch/arguments/check-strict-later.err"); dw-check --strict exit $dw_check_later_code, $(head -n 1 "$scratch/arguments/dw-check-later.err")"
 fi
 
 # Written by the coverage audit of /gstack-ship.
@@ -4195,6 +4262,8 @@ fi
 # Act
 (cd "$scratch" && arguments/scripts/check -h) > "$scratch/arguments/check-help.out" 2> "$scratch/arguments/check-help.err"
 check_help_code=$?
+(cd "$scratch" && arguments/scripts/dw-check -h) > "$scratch/arguments/dw-check-help.out" 2> "$scratch/arguments/dw-check-help.err"
+dw_check_help_code=$?
 (cd "$scratch" && arguments/scripts/hud-unit --help) > "$scratch/arguments/unit-help.out" 2> "$scratch/arguments/unit-help.err"
 unit_help_code=$?
 (cd "$scratch" && arguments/scripts/hud-acting-check -h) > "$scratch/arguments/acting-help.out" 2> "$scratch/arguments/acting-help.err"
@@ -4204,7 +4273,11 @@ preview_help_code=$?
 # Assert: exit 0, nothing on standard error, the usage from its first line to the line about -h itself
 if [ "$check_help_code" = 0 ] && [ ! -s "$scratch/arguments/check-help.err" ] \
   && [ "$(head -n 1 "$scratch/arguments/check-help.out")" = "check — static checks for the desktop-walkthrough skill; run before saving or committing it." ] \
+  && grep -q '^ *scripts/check --strict ' "$scratch/arguments/check-help.out" \
   && grep -q '^ *scripts/check -h | --help  *this text$' "$scratch/arguments/check-help.out" \
+  && [ "$dw_check_help_code" = 0 ] && [ ! -s "$scratch/arguments/dw-check-help.err" ] \
+  && [ "$(head -n 1 "$scratch/arguments/dw-check-help.out")" = "dw-check — the plumbing of scripts/dw, case by case, without the HUD or WebKit: narration, dw front," ] \
+  && grep -q '^ *scripts/dw-check -h | --help  *this text$' "$scratch/arguments/dw-check-help.out" \
   && [ "$unit_help_code" = 0 ] && [ ! -s "$scratch/arguments/unit-help.err" ] \
   && [ "$(head -n 1 "$scratch/arguments/unit-help.out")" = "hud-unit — unit and render tests of the HUD's rules: the acting UI and the code preview." ] \
   && grep -q '^ *scripts/hud-unit -h | --help  *this text$' "$scratch/arguments/unit-help.out" \
@@ -4214,9 +4287,84 @@ if [ "$check_help_code" = 0 ] && [ ! -s "$scratch/arguments/check-help.err" ] \
   && [ "$preview_help_code" = 0 ] && [ ! -s "$scratch/arguments/preview-help.err" ] \
   && [ "$(head -n 1 "$scratch/arguments/preview-help.out")" = "hud-preview-check — the real HUD on a scratch state folder, with code links to rest on, read from inside its own process." ] \
   && grep -q '^ *scripts/hud-preview-check -h | --help  *this text$' "$scratch/arguments/preview-help.out"; then
-  pass "-h and --help print the usage of scripts/check, hud-unit, hud-acting-check and hud-preview-check on standard output and exit 0, called by a relative path from another folder"
+  pass "-h and --help print the usage of scripts/check, dw-check, hud-unit, hud-acting-check and hud-preview-check on standard output and exit 0, called by a relative path from another folder"
 else
-  fail "-h: check exit $check_help_code, $(head -n 1 "$scratch/arguments/check-help.out") / $(head -n 1 "$scratch/arguments/check-help.err"); hud-unit exit $unit_help_code, $(head -n 1 "$scratch/arguments/unit-help.out") / $(head -n 1 "$scratch/arguments/unit-help.err"); hud-acting-check exit $acting_help_code, $(head -n 1 "$scratch/arguments/acting-help.out") / $(head -n 1 "$scratch/arguments/acting-help.err"); hud-preview-check exit $preview_help_code, $(head -n 1 "$scratch/arguments/preview-help.out") / $(head -n 1 "$scratch/arguments/preview-help.err")"
+  fail "-h: check exit $check_help_code, $(head -n 1 "$scratch/arguments/check-help.out") / $(head -n 1 "$scratch/arguments/check-help.err"); dw-check exit $dw_check_help_code, $(head -n 1 "$scratch/arguments/dw-check-help.out") / $(head -n 1 "$scratch/arguments/dw-check-help.err"); hud-unit exit $unit_help_code, $(head -n 1 "$scratch/arguments/unit-help.out") / $(head -n 1 "$scratch/arguments/unit-help.err"); hud-acting-check exit $acting_help_code, $(head -n 1 "$scratch/arguments/acting-help.out") / $(head -n 1 "$scratch/arguments/acting-help.err"); hud-preview-check exit $preview_help_code, $(head -n 1 "$scratch/arguments/preview-help.out") / $(head -n 1 "$scratch/arguments/preview-help.err")"
+fi
+
+# Value: protects=issue 5: scripts/dw-check --strict exits 0 when every case ran, exits 3 when a case was not checked
+#   and nothing failed, and keeps exit 1 when a case failed; default mode still exits 0 on not-checked cases;
+#   fails_when=--strict is ignored, exits 0 on a not-checked case, breaks default mode, or masks a failure with exit 3;
+#   why_new=on macOS developer accounts and CI every case runs, so the not-checked exit path never triggers in a normal run;
+#   seam=mini script spliced from scripts/dw-check's real head (up to "# == setup") and real tail (from "# == summary");
+#   no_claim=running all cases end-to-end inside a recursive dw-check invocation
+# Arrange
+strict_runner="$scratch/arguments/dw-check-strict-harness"
+sed '/^# == setup$/,$d' scripts/dw-check > "$strict_runner"
+cat >> "$strict_runner" <<'HARNESS'
+pass "synthetic pass"
+if [ "${DW_TEST_UNCHECKED:-0}" = 1 ]; then unchecked "synthetic skipped"; fi
+if [ "${DW_TEST_FAIL:-0}" = 1 ]; then fail "synthetic failure"; fi
+HARNESS
+sed -n '/^# == summary$/,$p' scripts/dw-check >> "$strict_runner"
+chmod +x "$strict_runner"
+# Act
+strict_clean_out=$("$strict_runner" --strict 2>&1)
+strict_clean_code=$?
+default_unchecked_out=$(DW_TEST_UNCHECKED=1 "$strict_runner" 2>&1)
+default_unchecked_code=$?
+strict_unchecked_out=$(DW_TEST_UNCHECKED=1 "$strict_runner" --strict 2>&1)
+strict_unchecked_code=$?
+strict_failed_out=$(DW_TEST_UNCHECKED=1 DW_TEST_FAIL=1 "$strict_runner" --strict 2>&1)
+strict_failed_code=$?
+# Assert
+if grep -q '^finish_dw_check$' "$strict_runner" \
+  && [ "$strict_clean_code" = 0 ] \
+  && [ "$(tail -n 1 <<< "$strict_clean_out")" = "dw-check: every case passed" ] \
+  && [ "$default_unchecked_code" = 0 ] \
+  && [ "$(tail -n 1 <<< "$default_unchecked_out")" = "dw-check: every case this machine could set up passed (1 not checked)" ] \
+  && [ "$strict_unchecked_code" = 3 ] \
+  && [ "$(tail -n 1 <<< "$strict_unchecked_out")" = "dw-check: not checked: 1 case(s) could not be set up (--strict refuses not-checked cases)" ] \
+  && [ "$strict_failed_code" = 1 ] \
+  && [ "$(tail -n 1 <<< "$strict_failed_out")" = "dw-check: 1 case(s) failed (1 not checked)" ]; then
+  pass "dw-check --strict exits 0 when every case ran, exits 3 on a not-checked case, keeps exit 1 on failure, and leaves default mode at exit 0"
+else
+  fail "dw-check --strict: clean=$strict_clean_code/$(tail -n 1 <<< "$strict_clean_out"); default_unchecked=$default_unchecked_code/$(tail -n 1 <<< "$default_unchecked_out"); strict_unchecked=$strict_unchecked_code/$(tail -n 1 <<< "$strict_unchecked_out"); strict_failed=$strict_failed_code/$(tail -n 1 <<< "$strict_failed_out")"
+fi
+
+# Value: protects=issue 5: the group fixture check preserves the path and OS error when stat fails on the pages folder,
+#   and records every tried group and its error when all other groups refuse chgrp;
+#   fails_when=2> /dev/null hides stat's error, or only the last chgrp error is kept in broke;
+#   why_new=on a healthy account the fixture succeeds on its first other group so neither failure diagnostic prints;
+#   seam=setup_other_group_page called directly with a missing folder for real stat and with stubbed id/chgrp for multi-group refusal;
+#   no_claim=OS-specific wording beyond macOS BSD stat's path and error string
+# Arrange
+diag_dir="$scratch/group-diag"
+mkdir -p "$diag_dir"
+printf '# diag\n' > "$diag_dir/page.md"
+missing_pages="$scratch/no-such-pages-dir"
+real_gid=$(/usr/bin/stat -f %g "$diag_dir")
+# Act: (1) real stat fails on missing folder; (2) two other groups both refuse chgrp
+stat_broke=$(
+  setup_other_group_page "$missing_pages" "$diag_dir/page.md"
+  printf '%s' "$broke"
+)
+chgrp_broke=$(
+  id() { printf '%s 99991 99992\n' "$real_gid"; }
+  chgrp() { printf 'chgrp: %s: refused group %s\n' "$2" "$1" >&2; return 1; }
+  setup_other_group_page "$diag_dir" "$diag_dir/page.md"
+  printf '%s' "$broke"
+)
+# Assert
+if [[ "$stat_broke" == *"the group of its pages folder ($missing_pages) could not be read:"* ]] \
+  && [[ "$stat_broke" == *"$missing_pages"* ]] \
+  && [[ "$stat_broke" == *"No such file or directory"* ]] \
+  && [[ "$chgrp_broke" == *"none of this account's 2 other group(s) took the page:"* ]] \
+  && [[ "$chgrp_broke" == *"group 99991: chgrp: $diag_dir/page.md: refused group 99991"* ]] \
+  && [[ "$chgrp_broke" == *"group 99992: chgrp: $diag_dir/page.md: refused group 99992"* ]]; then
+  pass "the group fixture diagnostics include the pages folder path and OS error on stat failure, and all tried groups and errors when every other group refuses"
+else
+  fail "group fixture diagnostics: stat_broke='$stat_broke' / chgrp_broke='$chgrp_broke'"
 fi
 
 echo "== A check whose build fails"
@@ -5045,14 +5193,6 @@ else
   fail "dw gate fast resume: entered=$gate_entered rc=$gate_rc elapsed=${t_gate_elapsed}ms err=$(cat "$ask_home/gate.err")"
 fi
 
+# == summary
 echo
-not_checked=""
-if [ "$unchecked_cases" != 0 ]; then not_checked=" ($unchecked_cases not checked)"; fi
-if [ "$failures" != 0 ]; then
-  echo "dw-check: $failures case(s) failed$not_checked"
-elif [ -n "$not_checked" ]; then
-  echo "dw-check: every case this machine could set up passed$not_checked"
-else
-  echo "dw-check: every case passed"
-fi
-[ "$failures" = 0 ]
+finish_dw_check

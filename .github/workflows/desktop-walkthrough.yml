@@ -86,6 +86,13 @@ jobs:
       - name: The scripts parse under /bin/bash
         run: for script in dw agy-hook dw-check check typecheck-hooks hud-golden handout-check hud-unit hud-acting-check hud-preview-check; do /bin/bash -n "scripts/$script" || exit 1; done
 
+      # dw's plumbing, function by function (BSD stat and date: macOS). --strict exits 3 if any case
+      # could not be set up, so a missing prerequisite fails CI instead of passing quietly
+      - name: dw plumbing checks
+        run: |
+          command -v jq >/dev/null || { echo "jq is required to run scripts/dw-check" >&2; exit 1; }
+          scripts/dw-check --strict
+
       # The real HUD in the runner's screen session, made to act and read from inside its own
       # process (the W assertions). The captures (the R assertions) are left out here. It is the
       # last check of the job: when it fails, every step above has still run. The program it builds
