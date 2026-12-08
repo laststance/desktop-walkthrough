@@ -55,6 +55,7 @@ export function resolvePaths(customHome?: string): BridgePaths {
     ack: path.join(bridge, 'ack'),
     mirrorTranscript: path.join(bridge, 'mirror-transcript.json'),
     mirrorLive: path.join(bridge, 'mirror-live.json'),
+    transcriptCache: path.join(bridge, 'transcript-cache.json'),
     lock: path.join(bridge, 'bridge.lock'),
   }
 }

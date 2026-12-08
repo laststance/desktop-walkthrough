@@ -3,17 +3,17 @@
  * (`mirror-transcript.json`, `mirror-live.json`) and plain `feed.jsonl`.
  *
  * Why it exists: Antigravity has no `on('ui.render')` terminal drawing hook; instead it appends
- * structured JSONL records per step to `transcriptPath`. Rebuilding deterministically from the
- * transcript file guarantees idempotent syncs (no duplicate rows) and reuses `hooks/secrets.ts`
- * so every text reaching the HUD passes the exact same secret masking as Claude Code.
+ * structured JSONL records per step to `transcriptPath`. Both full rebuilds and incremental byte-cursor
+ * syncs run through the same single-pass reducer so incremental appends stay O(delta) under `bridge.lock`
+ * while guaranteeing byte-identical Mirror output and secret masking via `hooks/secrets.ts`.
  */
 import fs from 'node:fs'
 
-import type { LiveDocument, Row, Text, ToolCall, TranscriptDocument } from '@dw/protocol'
+import type { LiveDocument, Row, Text, ToolRow, TranscriptDocument } from '@dw/protocol'
 
 import { maskSecrets } from '../../../hooks/secrets'
-import { atomicWrite, readBridgeState, writeBridgeState } from './fs'
-import type { BridgePaths, FeedEntry } from './types'
+import { atomicWrite, logBridgeError, readBridgeState, readJson, writeBridgeState } from './fs'
+import type { BridgePaths, BridgeState, FeedEntry } from './types'
 
 /** Maximum rows kept in `mirror-transcript.json` (matches `hooks/mirror.ts`). */
 export const ROW_LIMIT = 400
@@ -257,12 +257,377 @@ function buildFallbackLive(isBusy: boolean): LiveDocument {
   }
 }
 
+/** Current on-disk schema version of `bridge/transcript-cache.json`. */
+const TRANSCRIPT_CACHE_VERSION = 1
+
 /** Converted Mirror documents and plain feed derived from one Antigravity transcript snapshot. */
 export interface ConvertedTranscript {
   transcript: TranscriptDocument
   live: LiveDocument
   feed: FeedEntry[]
   stepCount: number
+}
+
+/** One tool call slot from an open `PLANNER_RESPONSE` awaiting its contiguous `GENERIC` step. */
+export interface PendingToolSlot {
+  /** Absolute 0-based row index (`dropped + indexInRows`) of the emitted `ToolRow`. */
+  rowAbsIdx: number
+  /** Tool name needed for `run_command` exit-code error detection when the paired `GENERIC` arrives. */
+  toolName: string
+}
+
+/** Most recent `PLANNER_RESPONSE` still eligible to pair immediately contiguous `GENERIC` steps 1-to-1. */
+export interface ActivePlannerState {
+  totalCalls: number
+  pairedCount: number
+  calls: Array<PendingToolSlot | null>
+}
+
+/** Unresolved tool call in the current turn whose `isRunning` or `isInterrupted` can still change. */
+export interface UnresolvedToolRef {
+  rowAbsIdx: number
+  hasLaterPlanner: boolean
+}
+
+/** Pure in-memory reducer state shared by full `convertTranscript` and incremental `syncTranscript`. */
+interface TranscriptAccumulator {
+  stepCount: number
+  dropped: number
+  rows: Row[]
+  feed: FeedEntry[]
+  lastTurnStartMs?: number | undefined
+  turnOutputTokens: number
+  activePlanner: ActivePlannerState | null
+  unresolvedTools: UnresolvedToolRef[]
+}
+
+/** Persisted incremental transcript cursor and bounded Mirror state stored under `bridge.lock`. */
+export interface TranscriptCache extends TranscriptAccumulator {
+  v: typeof TRANSCRIPT_CACHE_VERSION
+  sessionId: string
+  sourcePath: string
+  dev: number
+  ino: number
+  /** Byte offset immediately after the last complete `\n` consumed from `sourcePath`. */
+  offset: number
+}
+
+interface ApplyMutation {
+  rowsMutated: boolean
+  feedMutated: boolean
+}
+
+interface ReadDeltaResult {
+  steps: TranscriptStep[]
+  nextOffset: number
+  consumedCompleteBytes: boolean
+}
+
+/** Create a clean empty transcript reducer accumulator. */
+function createEmptyAccumulator(): TranscriptAccumulator {
+  return {
+    stepCount: 0,
+    dropped: 0,
+    rows: [],
+    feed: [],
+    turnOutputTokens: 0,
+    activePlanner: null,
+    unresolvedTools: [],
+  }
+}
+
+/** Create a clean empty persisted cache anchored to `(sessionId, sourcePath, dev, ino)`. */
+function createEmptyCache(sessionId: string, sourcePath: string, dev: number, ino: number): TranscriptCache {
+  return {
+    v: TRANSCRIPT_CACHE_VERSION,
+    sessionId,
+    sourcePath,
+    dev,
+    ino,
+    offset: 0,
+    ...createEmptyAccumulator(),
+  }
+}
+
+/** Build the protocol `TranscriptDocument` view from a reducer accumulator. */
+function buildTranscriptDocument(sessionId: string, state: TranscriptAccumulator): TranscriptDocument {
+  return {
+    v: 1,
+    sessionId,
+    dropped: state.dropped,
+    rows: state.rows,
+  }
+}
+
+/** Build the protocol `LiveDocument` from busy state and current-turn timing/token counters. */
+function buildLiveDocument(
+  isBusy: boolean,
+  lastTurnStartMs: number | undefined,
+  turnOutputTokens: number,
+): LiveDocument {
+  return {
+    v: 1,
+    isBusy,
+    ...(isBusy && lastTurnStartMs !== undefined ? { startedAt: lastTurnStartMs } : {}),
+    ...(isBusy && turnOutputTokens > 0 ? { responseLength: turnOutputTokens * 4 } : {}),
+    ...(isBusy ? { spinner: { word: 'Working', suffix: '…', mode: 'responding' } } : {}),
+  }
+}
+
+/** Serialize `FeedEntry[]` to newline-terminated JSONL (empty string when empty). */
+function formatFeedJsonl(feed: readonly FeedEntry[]): string {
+  return feed.length === 0 ? '' : `${feed.map((entry) => JSON.stringify(entry)).join('\n')}\n`
+}
+
+/** Remove one resolved tool call from `unresolvedTools`. */
+function removeUnresolved(state: TranscriptAccumulator, rowAbsIdx: number): void {
+  const idx = state.unresolvedTools.findIndex((entry) => entry.rowAbsIdx === rowAbsIdx)
+  if (idx !== -1) {
+    state.unresolvedTools.splice(idx, 1)
+  }
+}
+
+/** Clear `isRunning` on every retained unresolved tool row from an ending turn. */
+function clearTurnUnresolvedRunning(state: TranscriptAccumulator): boolean {
+  let changed = false
+  for (const entry of state.unresolvedTools) {
+    const idx = entry.rowAbsIdx - state.dropped
+    if (idx < 0 || idx >= state.rows.length) continue
+    const row = state.rows[idx]
+    if (row?.kind === 'tool' && row.isRunning) {
+      state.rows[idx] = { ...row, isRunning: false }
+      changed = true
+    }
+  }
+  return changed
+}
+
+/** Mark every retained unresolved tool call in the current turn as superseded by a later planner step. */
+function markHasLaterPlanner(state: TranscriptAccumulator): boolean {
+  let changed = false
+  for (const entry of state.unresolvedTools) {
+    entry.hasLaterPlanner = true
+    const idx = entry.rowAbsIdx - state.dropped
+    if (idx < 0 || idx >= state.rows.length) continue
+    const row = state.rows[idx]
+    if (row?.kind === 'tool' && row.isRunning) {
+      state.rows[idx] = { ...row, isRunning: false }
+      changed = true
+    }
+  }
+  return changed
+}
+
+/** Mark every retained unresolved tool call in the current turn as interrupted by an `ERROR_MESSAGE`. */
+function markTurnUnresolvedInterrupted(state: TranscriptAccumulator): boolean {
+  let changed = false
+  for (const entry of state.unresolvedTools) {
+    const idx = entry.rowAbsIdx - state.dropped
+    if (idx < 0 || idx >= state.rows.length) continue
+    const row = state.rows[idx]
+    if (row?.kind === 'tool' && (!row.isInterrupted || row.isRunning)) {
+      state.rows[idx] = { ...row, isRunning: false, isInterrupted: true }
+      changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * Reconcile `isRunning` on current-turn unresolved tool rows against `isBusy`.
+ *
+ * Returns true if at least one retained row changed so callers can skip rewriting
+ * `mirror-transcript.json` on busy/idle transitions when no tool row flipped.
+ */
+function reconcileRunningFlags(state: TranscriptAccumulator, isBusy: boolean): boolean {
+  let changed = false
+  for (const entry of state.unresolvedTools) {
+    const idx = entry.rowAbsIdx - state.dropped
+    if (idx < 0 || idx >= state.rows.length) continue
+    const row = state.rows[idx]
+    if (row?.kind !== 'tool') continue
+    const nextRunning = isBusy && !row.isInterrupted && !entry.hasLaterPlanner
+    if (row.isRunning !== nextRunning) {
+      state.rows[idx] = { ...row, isRunning: nextRunning }
+      changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * Advance `state` by one ordered batch of newly parsed `TranscriptStep` records.
+ *
+ * Preserves associative equivalence (`apply(apply(empty, A), B) === apply(empty, A ++ B)`),
+ * ordered `PLANNER_RESPONSE` -> contiguous `GENERIC` pairing across batches, secret masking,
+ * and `ROW_LIMIT` / `FEED_LIMIT` truncation.
+ */
+function applyTranscriptSteps(state: TranscriptAccumulator, steps: readonly TranscriptStep[]): ApplyMutation {
+  let rowsMutated = false
+  let feedMutated = false
+
+  for (const step of steps) {
+    const ordinal = state.stepCount
+    state.stepCount += 1
+    if (!step) {
+      state.activePlanner = null
+      continue
+    }
+
+    // Pair immediately contiguous GENERIC steps 1-to-1 by ordinal index with the open PLANNER_RESPONSE.
+    if (step.type === 'GENERIC' && state.activePlanner !== null) {
+      const planner = state.activePlanner
+      const slot = planner.calls[planner.pairedCount] ?? null
+      planner.pairedCount += 1
+      if (planner.pairedCount >= planner.totalCalls) {
+        state.activePlanner = null
+      }
+      if (slot !== null) {
+        removeUnresolved(state, slot.rowAbsIdx)
+        const rowIdx = slot.rowAbsIdx - state.dropped
+        if (rowIdx >= 0 && rowIdx < state.rows.length) {
+          const existing = state.rows[rowIdx]
+          if (existing?.kind === 'tool') {
+            const rawOutput = typeof step.content === 'string' ? step.content : undefined
+            const errored = isToolResultError(slot.toolName, step)
+            const interrupted = isInterruptedStatus(step.status)
+            const updated: ToolRow = {
+              kind: 'tool',
+              id: existing.id,
+              tool: existing.tool,
+              input: existing.input,
+              isRunning: false,
+              isErrored: errored,
+              isInterrupted: interrupted,
+              ...(rawOutput === undefined ? {} : { output: clipText(rawOutput) }),
+            }
+            state.rows[rowIdx] = updated
+            rowsMutated = true
+          }
+        }
+      }
+      continue
+    }
+
+    // Any non-GENERIC step (or unpaired GENERIC) closes contiguous pairing for the active planner.
+    state.activePlanner = null
+
+    const stepIdx = typeof step.step_index === 'number' ? step.step_index : ordinal
+    const parsedTs = parseOptionalTimestamp(step.created_at)
+    // Use a deterministic step index when a transcript record has no created_at so repeated syncs
+    // of untimed steps produce byte-identical feed.jsonl entries and stable fold keys.
+    const ts = parsedTs ?? stepIdx
+
+    if (step.type === 'USER_INPUT' && typeof step.content === 'string') {
+      const extracted = extractUserRequest(step.content)
+      if (!extracted) continue
+      if (extracted.origin === 'composer') {
+        if (clearTurnUnresolvedRunning(state)) {
+          rowsMutated = true
+        }
+        state.unresolvedTools = []
+        // Only publish startedAt when the transcript carries a real timestamp so repeated syncs
+        // never drift the turn start time forward.
+        state.lastTurnStartMs = parsedTs
+        state.turnOutputTokens = 0
+      }
+      const text = rowText(extracted.text)
+      state.rows.push({ kind: 'prompt', id: `prompt-${stepIdx}`, text, origin: extracted.origin })
+      state.feed.push({ role: 'you', text, ts })
+      rowsMutated = true
+      feedMutated = true
+      continue
+    }
+
+    if (step.type === 'PLANNER_RESPONSE') {
+      if (markHasLaterPlanner(state)) {
+        rowsMutated = true
+      }
+      if (typeof step.output_tokens === 'number' && Number.isFinite(step.output_tokens)) {
+        state.turnOutputTokens += step.output_tokens
+      }
+      const content = typeof step.content === 'string' ? step.content.trim() : ''
+      if (content !== '') {
+        const text = rowText(content)
+        state.rows.push({ kind: 'reply', id: `reply-${stepIdx}`, text, isFirstOfReply: true })
+        state.feed.push({ role: 'agent', text, ts })
+        rowsMutated = true
+        feedMutated = true
+      }
+      const calls = Array.isArray(step.tool_calls) ? step.tool_calls : []
+      if (calls.length > 0) {
+        const plannerInterrupted = isInterruptedStatus(step.status)
+        const slots: Array<PendingToolSlot | null> = []
+        for (let cIdx = 0; cIdx < calls.length; cIdx += 1) {
+          const call = calls[cIdx]
+          if (!call) {
+            slots.push(null)
+            continue
+          }
+          const toolName = typeof call.name === 'string' && call.name !== '' ? call.name : 'tool'
+          const unwrappedArgs = unwrapToolArgs(call.args)
+          const rowAbsIdx = state.dropped + state.rows.length
+          const toolRow: ToolRow = {
+            kind: 'tool',
+            id: `tool-${stepIdx}-${cIdx}`,
+            tool: toolName,
+            input: clipValue(unwrappedArgs),
+            isRunning: false,
+            isErrored: false,
+            isInterrupted: plannerInterrupted,
+          }
+          state.rows.push(toolRow)
+          state.feed.push({
+            role: 'tool',
+            text: rowText(formatFeedTool(toolName, unwrappedArgs), HEAD_CHARS),
+            ts,
+          })
+          slots.push({ rowAbsIdx, toolName })
+          state.unresolvedTools.push({ rowAbsIdx, hasLaterPlanner: false })
+          rowsMutated = true
+          feedMutated = true
+        }
+        state.activePlanner = {
+          totalCalls: calls.length,
+          pairedCount: 0,
+          calls: slots,
+        }
+      }
+      continue
+    }
+
+    if (step.type === 'ERROR_MESSAGE') {
+      // Any ERROR_MESSAGE in the current turn interrupts unresolved calls even when content is blank.
+      if (markTurnUnresolvedInterrupted(state)) {
+        rowsMutated = true
+      }
+      if (typeof step.content === 'string') {
+        const trimmed = step.content.trim()
+        if (trimmed !== '') {
+          const text = rowText(trimmed)
+          state.rows.push({ kind: 'notice', id: `notice-${stepIdx}`, text, command: null })
+          state.feed.push({ role: 'hud', text: `⚠️ ${text}`, ts })
+          rowsMutated = true
+          feedMutated = true
+        }
+      }
+    }
+  }
+
+  // Enforce ROW_LIMIT / FEED_LIMIT once per batch so even a large full rebuild stays O(N).
+  if (state.rows.length > ROW_LIMIT) {
+    const overflow = state.rows.length - ROW_LIMIT
+    state.rows = state.rows.slice(overflow)
+    state.dropped += overflow
+    if (state.unresolvedTools.length > 0) {
+      state.unresolvedTools = state.unresolvedTools.filter((entry) => entry.rowAbsIdx >= state.dropped)
+    }
+  }
+  if (state.feed.length > FEED_LIMIT) {
+    state.feed = state.feed.slice(state.feed.length - FEED_LIMIT)
+  }
+
+  return { rowsMutated, feedMutated }
 }
 
 /**
@@ -274,7 +639,7 @@ export interface ConvertedTranscript {
  * @param steps - Ordered transcript steps from `transcript_full.jsonl`.
  * @param sessionId - Owning Antigravity conversation ID.
  * @param isBusy - Whether a turn is currently running.
- * @param now - Current epoch ms used when step timestamps are absent.
+ * @param _now - Current epoch ms (retained for caller compatibility; timestamps come from step data).
  * @returns Schema-valid `TranscriptDocument`, `LiveDocument`, `FeedEntry[]`, and `stepCount`.
  */
 export function convertTranscript(
@@ -283,169 +648,351 @@ export function convertTranscript(
   isBusy: boolean,
   _now = Date.now(),
 ): ConvertedTranscript {
-  const rows: Row[] = []
-  const feed: FeedEntry[] = []
-  let lastTurnStartMs: number | undefined
-  let turnOutputTokens = 0
+  const acc = createEmptyAccumulator()
+  applyTranscriptSteps(acc, steps)
+  reconcileRunningFlags(acc, isBusy)
+  return {
+    transcript: buildTranscriptDocument(sessionId, acc),
+    live: buildLiveDocument(isBusy, acc.lastTurnStartMs, acc.turnOutputTokens),
+    feed: acc.feed,
+    stepCount: acc.stepCount,
+  }
+}
 
-  // Single O(N) reverse pass computes:
-  // 1) `lastTurnStartIdx`: the latest composer USER_INPUT index so only current-turn calls can be running;
-  // 2) `hasLaterErrorInTurn[i]` and `hasLaterPlannerInTurn[i]`: suffix flags within each turn so
-  //    unresolved calls never trigger an O(N^2) inner scan while holding bridge.lock.
-  let lastTurnStartIdx = -1
-  const hasLaterErrorInTurn = new Uint8Array(steps.length)
-  const hasLaterPlannerInTurn = new Uint8Array(steps.length)
-  let seenErrorInTurn = false
-  let seenPlannerInTurn = false
-  for (let idx = steps.length - 1; idx >= 0; idx -= 1) {
-    hasLaterErrorInTurn[idx] = seenErrorInTurn ? 1 : 0
-    hasLaterPlannerInTurn[idx] = seenPlannerInTurn ? 1 : 0
-    const candidate = steps[idx]
-    if (!candidate) continue
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isNonNegativeFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function isValidClipped(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    typeof value.head === 'string' &&
+    typeof value.lines === 'number' &&
+    Number.isFinite(value.lines) &&
+    typeof value.chars === 'number' &&
+    Number.isFinite(value.chars)
+  )
+}
+
+function isValidCachedRow(value: unknown): value is Row {
+  if (!isPlainObject(value) || typeof value.id !== 'string') return false
+  if (value.kind === 'prompt') {
+    return typeof value.text === 'string' && typeof value.origin === 'string'
+  }
+  if (value.kind === 'reply') {
+    return typeof value.text === 'string' && typeof value.isFirstOfReply === 'boolean'
+  }
+  if (value.kind === 'tool') {
     if (
-      candidate.type === 'USER_INPUT' &&
-      typeof candidate.content === 'string' &&
-      extractUserRequest(candidate.content)?.origin === 'composer'
+      typeof value.tool !== 'string' ||
+      !Object.hasOwn(value, 'input') ||
+      typeof value.isRunning !== 'boolean' ||
+      typeof value.isErrored !== 'boolean' ||
+      typeof value.isInterrupted !== 'boolean'
     ) {
-      if (lastTurnStartIdx === -1) {
-        lastTurnStartIdx = idx
-      }
-      seenErrorInTurn = false
-      seenPlannerInTurn = false
-    } else if (candidate.type === 'ERROR_MESSAGE') {
-      seenErrorInTurn = true
-    } else if (candidate.type === 'PLANNER_RESPONSE') {
-      seenPlannerInTurn = true
+      return false
     }
-  }
-
-  for (let i = 0; i < steps.length; i += 1) {
-    const step = steps[i]
-    if (!step) continue
-    const stepIdx = typeof step.step_index === 'number' ? step.step_index : i
-    const parsedTs = parseOptionalTimestamp(step.created_at)
-    // Use a deterministic step index when a transcript record has no created_at so repeated syncs
-    // of untimed steps produce byte-identical feed.jsonl entries and stable fold keys.
-    const ts = parsedTs ?? stepIdx
-
-    if (step.type === 'USER_INPUT' && typeof step.content === 'string') {
-      const extracted = extractUserRequest(step.content)
-      if (!extracted) continue
-      if (extracted.origin === 'composer') {
-        // Only publish startedAt when the transcript carries a real timestamp so repeated syncs
-        // never drift the turn start time forward.
-        lastTurnStartMs = parsedTs
-        turnOutputTokens = 0
-      }
-      const text = rowText(extracted.text)
-      rows.push({ kind: 'prompt', id: `prompt-${stepIdx}`, text, origin: extracted.origin })
-      feed.push({ role: 'you', text, ts })
-      continue
+    if (Object.hasOwn(value, 'output') && value.output !== undefined) {
+      return typeof value.output === 'string' || isValidClipped(value.output)
     }
-
-    if (step.type === 'PLANNER_RESPONSE') {
-      if (typeof step.output_tokens === 'number' && Number.isFinite(step.output_tokens)) {
-        turnOutputTokens += step.output_tokens
-      }
-      const content = typeof step.content === 'string' ? step.content.trim() : ''
-      if (content !== '') {
-        const text = rowText(content)
-        rows.push({ kind: 'reply', id: `reply-${stepIdx}`, text, isFirstOfReply: true })
-        feed.push({ role: 'agent', text, ts })
-      }
-      const calls = Array.isArray(step.tool_calls) ? step.tool_calls : []
-      if (calls.length > 0) {
-        // Pair immediately following GENERIC steps 1-to-1 by ordinal index with tool_calls.
-        const pairedResults: TranscriptStep[] = []
-        for (let offset = 1; offset <= calls.length && i + offset < steps.length; offset += 1) {
-          const candidate = steps[i + offset]
-          if (candidate?.type !== 'GENERIC') break
-          pairedResults.push(candidate)
-        }
-        const inCurrentTurn = i > lastTurnStartIdx
-        const tailIdx = i + pairedResults.length
-        const turnInterruptedAfter = hasLaterErrorInTurn[tailIdx] === 1
-        const hasLaterPlanner = hasLaterPlannerInTurn[tailIdx] === 1
-        for (let cIdx = 0; cIdx < calls.length; cIdx += 1) {
-          const call = calls[cIdx]
-          if (!call) continue
-          const toolName = typeof call.name === 'string' && call.name !== '' ? call.name : 'tool'
-          const unwrappedArgs = unwrapToolArgs(call.args)
-          const resultStep = pairedResults[cIdx]
-          const hasResult = resultStep !== undefined
-          const rawOutput = typeof resultStep?.content === 'string' ? resultStep.content : undefined
-          const errored = isToolResultError(toolName, resultStep)
-          const interrupted =
-            isInterruptedStatus(resultStep?.status) ||
-            (!hasResult && (isInterruptedStatus(step.status) || turnInterruptedAfter))
-          const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlanner
-          const toolEntry: ToolCall = {
-            tool: toolName,
-            input: clipValue(unwrappedArgs),
-            isRunning,
-            isErrored: errored,
-            isInterrupted: interrupted,
-            ...(rawOutput === undefined ? {} : { output: clipText(rawOutput) }),
-          }
-          rows.push({ kind: 'tool', id: `tool-${stepIdx}-${cIdx}`, ...toolEntry })
-          feed.push({ role: 'tool', text: rowText(formatFeedTool(toolName, unwrappedArgs), HEAD_CHARS), ts })
-        }
-        // Advance past the paired GENERIC steps so they are not reprocessed.
-        i += pairedResults.length
-      }
-      continue
-    }
-
-    if (step.type === 'ERROR_MESSAGE' && typeof step.content === 'string') {
-      const trimmed = step.content.trim()
-      if (trimmed === '') continue
-      const text = rowText(trimmed)
-      rows.push({ kind: 'notice', id: `notice-${stepIdx}`, text, command: null })
-      feed.push({ role: 'hud', text: `⚠️ ${text}`, ts })
-    }
+    return true
   }
-
-  const dropped = Math.max(0, rows.length - ROW_LIMIT)
-  const keptRows = dropped > 0 ? rows.slice(rows.length - ROW_LIMIT) : rows
-  const keptFeed = feed.length > FEED_LIMIT ? feed.slice(feed.length - FEED_LIMIT) : feed
-
-  const transcript: TranscriptDocument = {
-    v: 1,
-    sessionId,
-    dropped,
-    rows: keptRows,
+  if (value.kind === 'notice') {
+    return typeof value.text === 'string' && (value.command === null || typeof value.command === 'string')
   }
-  const live: LiveDocument = {
-    v: 1,
-    isBusy,
-    ...(isBusy && lastTurnStartMs !== undefined ? { startedAt: lastTurnStartMs } : {}),
-    ...(isBusy && turnOutputTokens > 0 ? { responseLength: turnOutputTokens * 4 } : {}),
-    ...(isBusy ? { spinner: { word: 'Working', suffix: '…', mode: 'responding' } } : {}),
-  }
+  return false
+}
 
-  return { transcript, live, feed: keptFeed, stepCount: steps.length }
+function isValidFeedEntry(value: unknown): value is FeedEntry {
+  return (
+    isPlainObject(value) &&
+    (value.role === 'you' || value.role === 'agent' || value.role === 'tool' || value.role === 'hud') &&
+    typeof value.text === 'string' &&
+    typeof value.ts === 'number' &&
+    Number.isFinite(value.ts)
+  )
 }
 
 /**
- * Read `transcriptPath` and publish Mirror documents atomically, rejecting stale out-of-order syncs.
+ * Validate and narrow a parsed `bridge/transcript-cache.json` payload at the disk boundary.
  *
- * Must be called under `bridge/bridge.lock`. When `overrideBusy` is undefined (e.g. `PostToolUse`),
- * preserves the current `busy` flag in `bridge/state.json` so a delayed hook never overwrites an
- * idle state written by `Stop`.
+ * Returns `undefined` on any missing field, schema mismatch, or invariant violation so callers
+ * cleanly fall back to a full transcript rebuild.
+ */
+export function parseTranscriptCache(raw: unknown): TranscriptCache | undefined {
+  if (!isPlainObject(raw)) return undefined
+  if (raw.v !== TRANSCRIPT_CACHE_VERSION) return undefined
+  if (typeof raw.sessionId !== 'string') return undefined
+  if (typeof raw.sourcePath !== 'string' || raw.sourcePath === '') return undefined
+  if (!isNonNegativeFinite(raw.dev) || !isNonNegativeFinite(raw.ino)) return undefined
+  if (
+    !isNonNegativeSafeInt(raw.offset) ||
+    !isNonNegativeSafeInt(raw.stepCount) ||
+    !isNonNegativeSafeInt(raw.dropped)
+  ) {
+    return undefined
+  }
+  if (typeof raw.turnOutputTokens !== 'number' || !Number.isFinite(raw.turnOutputTokens)) return undefined
+  if (
+    Object.hasOwn(raw, 'lastTurnStartMs') &&
+    raw.lastTurnStartMs !== undefined &&
+    (typeof raw.lastTurnStartMs !== 'number' || !Number.isFinite(raw.lastTurnStartMs))
+  ) {
+    return undefined
+  }
+  if (!Array.isArray(raw.rows) || raw.rows.length > ROW_LIMIT) return undefined
+  if (raw.dropped > 0 && raw.rows.length !== ROW_LIMIT) return undefined
+  if (!raw.rows.every(isValidCachedRow)) return undefined
+
+  if (!Array.isArray(raw.feed) || raw.feed.length > FEED_LIMIT) return undefined
+  if (!raw.feed.every(isValidFeedEntry)) return undefined
+
+  const rows = raw.rows
+  const dropped = raw.dropped
+  const totalRowsSeen = dropped + rows.length
+
+  if (!Array.isArray(raw.unresolvedTools)) return undefined
+  const unresolvedTools: UnresolvedToolRef[] = []
+  const unresolvedSet = new Set<number>()
+  for (const item of raw.unresolvedTools) {
+    if (
+      !isPlainObject(item) ||
+      !isNonNegativeSafeInt(item.rowAbsIdx) ||
+      typeof item.hasLaterPlanner !== 'boolean'
+    ) {
+      return undefined
+    }
+    if (item.rowAbsIdx < dropped || item.rowAbsIdx >= totalRowsSeen) return undefined
+    if (rows[item.rowAbsIdx - dropped]?.kind !== 'tool') return undefined
+    if (unresolvedSet.has(item.rowAbsIdx)) return undefined
+    unresolvedSet.add(item.rowAbsIdx)
+    unresolvedTools.push({ rowAbsIdx: item.rowAbsIdx, hasLaterPlanner: item.hasLaterPlanner })
+  }
+
+  let activePlanner: ActivePlannerState | null = null
+  if (raw.activePlanner !== null) {
+    if (!isPlainObject(raw.activePlanner)) return undefined
+    const ap = raw.activePlanner
+    if (!isNonNegativeSafeInt(ap.totalCalls) || ap.totalCalls === 0) return undefined
+    if (!isNonNegativeSafeInt(ap.pairedCount) || ap.pairedCount >= ap.totalCalls) return undefined
+    if (!Array.isArray(ap.calls) || ap.calls.length !== ap.totalCalls) return undefined
+    const calls: Array<PendingToolSlot | null> = []
+    for (let idx = 0; idx < ap.calls.length; idx += 1) {
+      const slot = ap.calls[idx]
+      if (slot === null) {
+        calls.push(null)
+        continue
+      }
+      if (
+        !isPlainObject(slot) ||
+        !isNonNegativeSafeInt(slot.rowAbsIdx) ||
+        typeof slot.toolName !== 'string' ||
+        slot.toolName === '' ||
+        slot.rowAbsIdx >= totalRowsSeen
+      ) {
+        return undefined
+      }
+      if (slot.rowAbsIdx >= dropped && rows[slot.rowAbsIdx - dropped]?.kind !== 'tool') {
+        return undefined
+      }
+      // Paired slots must already be removed from unresolvedTools; retained unpaired slots must be present.
+      if (idx < ap.pairedCount && unresolvedSet.has(slot.rowAbsIdx)) return undefined
+      if (idx >= ap.pairedCount && slot.rowAbsIdx >= dropped && !unresolvedSet.has(slot.rowAbsIdx)) {
+        return undefined
+      }
+      calls.push({ rowAbsIdx: slot.rowAbsIdx, toolName: slot.toolName })
+    }
+    activePlanner = {
+      totalCalls: ap.totalCalls,
+      pairedCount: ap.pairedCount,
+      calls,
+    }
+  }
+
+  return {
+    v: TRANSCRIPT_CACHE_VERSION,
+    sessionId: raw.sessionId,
+    sourcePath: raw.sourcePath,
+    dev: raw.dev,
+    ino: raw.ino,
+    offset: raw.offset,
+    stepCount: raw.stepCount,
+    dropped,
+    rows,
+    feed: raw.feed,
+    ...(typeof raw.lastTurnStartMs === 'number' ? { lastTurnStartMs: raw.lastTurnStartMs } : {}),
+    turnOutputTokens: raw.turnOutputTokens,
+    activePlanner,
+    unresolvedTools,
+  }
+}
+
+/** Read and validate `bridge/transcript-cache.json`, returning `undefined` when missing or invalid. */
+function readTranscriptCache(cachePath: string): TranscriptCache | undefined {
+  return parseTranscriptCache(readJson<unknown>(cachePath))
+}
+
+/** Persist `bridge/transcript-cache.json` atomically; log errors without failing an already-published sync. */
+function tryWriteTranscriptCache(p: BridgePaths, cache: TranscriptCache): void {
+  try {
+    atomicWrite(p.transcriptCache, JSON.stringify(cache))
+  } catch (err) {
+    logBridgeError(p, 'syncTranscript writeCache', err)
+  }
+}
+
+/**
+ * Read raw bytes `[startOffset, fileSize)` from an open file descriptor and parse only complete
+ * newline-terminated JSONL lines, leaving any trailing partial write unread.
+ */
+function readCompleteDeltaFromFd(fd: number, startOffset: number, fileSize: number): ReadDeltaResult {
+  const length = fileSize - startOffset
+  if (length <= 0) {
+    return { steps: [], nextOffset: startOffset, consumedCompleteBytes: false }
+  }
+  const buf = Buffer.allocUnsafe(length)
+  let bytesRead = 0
+  while (bytesRead < length) {
+    const n = fs.readSync(fd, buf, bytesRead, length - bytesRead, startOffset + bytesRead)
+    if (n <= 0) break
+    bytesRead += n
+  }
+  const slice = buf.subarray(0, bytesRead)
+  // Advance strictly to the last newline byte so a partial trailing write or split UTF-8 char waits cleanly.
+  const lastNewline = slice.lastIndexOf(0x0a)
+  if (lastNewline === -1) {
+    return { steps: [], nextOffset: startOffset, consumedCompleteBytes: false }
+  }
+  const completeBytes = slice.subarray(0, lastNewline + 1)
+  return {
+    steps: parseTranscriptLines(completeBytes.toString('utf8')),
+    nextOffset: startOffset + completeBytes.length,
+    consumedCompleteBytes: true,
+  }
+}
+
+/** Update `bridge/state.json.syncSeq` for the active session (monotonic unless the active file was reset/rotated). */
+function updateSyncSeq(
+  p: BridgePaths,
+  currentState: BridgeState | undefined,
+  sameSession: boolean,
+  prevSeq: number,
+  stepCount: number,
+  allowReset = false,
+): void {
+  if (sameSession && currentState) {
+    const nextSeq = allowReset ? stepCount : Math.max(prevSeq, stepCount)
+    if (nextSeq !== currentState.syncSeq) {
+      writeBridgeState(p, { ...currentState, syncSeq: nextSeq })
+    }
+  }
+}
+
+/** Publish a cache-hit sync when no new complete transcript lines arrived. */
+function publishWithoutNewSteps(
+  p: BridgePaths,
+  cache: TranscriptCache,
+  currentState: BridgeState | undefined,
+  sameSession: boolean,
+  prevSeq: number,
+  effectiveBusy: boolean,
+  overrideBusy: boolean | undefined,
+): boolean {
+  if (cache.stepCount < prevSeq) {
+    if (overrideBusy !== undefined) {
+      atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+    }
+    return false
+  }
+  const runningChanged = reconcileRunningFlags(cache, effectiveBusy)
+  if (runningChanged || !fs.existsSync(p.mirrorTranscript)) {
+    atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(cache.sessionId, cache)))
+  }
+  if (!fs.existsSync(p.feed)) {
+    atomicWrite(p.feed, formatFeedJsonl(cache.feed))
+  }
+  atomicWrite(
+    p.mirrorLive,
+    JSON.stringify(buildLiveDocument(effectiveBusy, cache.lastTurnStartMs, cache.turnOutputTokens)),
+  )
+  if (runningChanged) {
+    tryWriteTranscriptCache(p, cache)
+  }
+  updateSyncSeq(p, currentState, sameSession, prevSeq, cache.stepCount)
+  return true
+}
+
+/** Perform a full rebuild from byte 0 on an open transcript descriptor and publish outputs atomically. */
+function rebuildAndPublishFromFd(
+  p: BridgePaths,
+  fd: number,
+  fdStat: fs.Stats,
+  sessionId: string,
+  transcriptPath: string,
+  currentState: BridgeState | undefined,
+  sameSession: boolean,
+  prevSeq: number,
+  effectiveBusy: boolean,
+  overrideBusy: boolean | undefined,
+  isSameSourceReset: boolean,
+): boolean {
+  const delta = readCompleteDeltaFromFd(fd, 0, fdStat.size)
+  const rebuilt = createEmptyCache(sessionId, transcriptPath, fdStat.dev, fdStat.ino)
+  applyTranscriptSteps(rebuilt, delta.steps)
+  reconcileRunningFlags(rebuilt, effectiveBusy)
+  rebuilt.offset = delta.nextOffset
+
+  // Reject stale snapshot from a delayed hook (fewer steps than already published for this session)
+  // while still publishing any explicit busy/idle transition to mirror-live.json.
+  // An explicit truncation or inode replacement of the active sourcePath resets the file instead.
+  if (!isSameSourceReset && rebuilt.stepCount < prevSeq) {
+    if (overrideBusy !== undefined) {
+      atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+    }
+    return false
+  }
+
+  atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(sessionId, rebuilt)))
+  atomicWrite(
+    p.mirrorLive,
+    JSON.stringify(buildLiveDocument(effectiveBusy, rebuilt.lastTurnStartMs, rebuilt.turnOutputTokens)),
+  )
+  atomicWrite(p.feed, formatFeedJsonl(rebuilt.feed))
+  tryWriteTranscriptCache(p, rebuilt)
+  updateSyncSeq(p, currentState, sameSession, prevSeq, rebuilt.stepCount, isSameSourceReset)
+  return true
+}
+
+/**
+ * Incrementally read `transcriptPath` and publish Mirror documents atomically, rejecting stale syncs.
+ *
+ * Must be called under `bridge/bridge.lock`. Persists `(sourcePath, dev, ino, offset)` alongside bounded
+ * Mirror state in `bridge/transcript-cache.json` so appends read only O(delta) bytes and unchanged files
+ * skip reading `transcriptPath` altogether while still publishing `mirror-live.json` transitions. Falls
+ * back to a full rebuild whenever the cache is missing/corrupt or the file was replaced, truncated, or
+ * switched to a new session.
  *
  * @param p - Resolved bridge paths.
  * @param sessionId - Owning Antigravity conversation ID.
  * @param transcriptPath - Path to Antigravity's `transcript_full.jsonl`.
  * @param overrideBusy - Explicit busy state from `PreInvocation`/`Stop`, or undefined to preserve state.
- * @param now - Current epoch ms.
- * @returns True if Mirror files were updated, false if skipped (missing file or stale revision).
+ * @param _now - Current epoch ms (retained for caller compatibility).
+ * @returns True if Mirror files were synced, false if skipped (missing file or stale revision).
  */
 export function syncTranscript(
   p: BridgePaths,
   sessionId: string,
   transcriptPath: string | undefined,
   overrideBusy?: boolean,
-  now = Date.now(),
+  _now = Date.now(),
 ): boolean {
   if (!transcriptPath) {
     if (overrideBusy !== undefined) {
@@ -453,9 +1000,10 @@ export function syncTranscript(
     }
     return false
   }
-  let raw: string
+
+  let stat: fs.Stats
   try {
-    raw = fs.readFileSync(transcriptPath, 'utf8')
+    stat = fs.statSync(transcriptPath)
   } catch {
     // Still publish explicit idle/busy transitions (e.g. Stop clearing busy) while preserving the last readable transcript.
     if (overrideBusy !== undefined) {
@@ -463,21 +1011,18 @@ export function syncTranscript(
     }
     return false
   }
-  const steps = parseTranscriptLines(raw)
-  const currentState = readBridgeState(p)
-  const sameSession = currentState?.sessionId === sessionId
-  const prevSeq = sameSession && typeof currentState?.syncSeq === 'number' ? currentState.syncSeq : -1
-
-  // Reject stale snapshot from a delayed hook (fewer steps than already published for this session)
-  // while still publishing any explicit busy/idle transition to mirror-live.json.
-  if (steps.length < prevSeq) {
+  if (!stat.isFile()) {
     if (overrideBusy !== undefined) {
       atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
     }
     return false
   }
 
-  // Preserve idle state if Stop already transitioned busy -> false for this session
+  const currentState = readBridgeState(p)
+  const sameSession = currentState?.sessionId === sessionId
+  const prevSeq = sameSession && typeof currentState?.syncSeq === 'number' ? currentState.syncSeq : -1
+
+  // Preserve idle state if Stop already transitioned busy -> false for this session.
   let effectiveBusy = false
   if (overrideBusy !== undefined) {
     effectiveBusy = overrideBusy
@@ -485,18 +1030,100 @@ export function syncTranscript(
     effectiveBusy = currentState?.busy ?? false
   }
 
-  const converted = convertTranscript(steps, sessionId, effectiveBusy, now)
-  atomicWrite(p.mirrorTranscript, JSON.stringify(converted.transcript))
-  atomicWrite(p.mirrorLive, JSON.stringify(converted.live))
-  const feedText =
-    converted.feed.length === 0 ? '' : `${converted.feed.map((entry) => JSON.stringify(entry)).join('\n')}\n`
-  atomicWrite(p.feed, feedText)
+  const cached = readTranscriptCache(p.transcriptCache)
+  const isSameSourceCache =
+    cached !== undefined && cached.sessionId === sessionId && cached.sourcePath === transcriptPath
+  const canUseCache =
+    isSameSourceCache && cached.dev === stat.dev && cached.ino === stat.ino && stat.size >= cached.offset
 
-  if (sameSession && currentState) {
-    const nextSeq = Math.max(prevSeq, converted.stepCount)
-    if (nextSeq !== currentState.syncSeq) {
-      writeBridgeState(p, { ...currentState, syncSeq: nextSeq })
-    }
+  // Fast path: no new bytes appended -> skip opening/reading transcriptPath completely.
+  if (canUseCache && stat.size === cached.offset) {
+    return publishWithoutNewSteps(p, cached, currentState, sameSession, prevSeq, effectiveBusy, overrideBusy)
   }
-  return true
+
+  let fd: number
+  try {
+    fd = fs.openSync(transcriptPath, 'r')
+  } catch {
+    if (overrideBusy !== undefined) {
+      atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+    }
+    return false
+  }
+
+  try {
+    const fdStat = fs.fstatSync(fd)
+    if (!fdStat.isFile()) {
+      if (overrideBusy !== undefined) {
+        atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+      }
+      return false
+    }
+
+    // Re-verify inode/device/size on the opened descriptor to eliminate TOCTOU races with rotation/truncation.
+    if (
+      canUseCache &&
+      fdStat.dev === cached.dev &&
+      fdStat.ino === cached.ino &&
+      fdStat.size >= cached.offset
+    ) {
+      const delta = readCompleteDeltaFromFd(fd, cached.offset, fdStat.size)
+      if (!delta.consumedCompleteBytes) {
+        return publishWithoutNewSteps(
+          p,
+          cached,
+          currentState,
+          sameSession,
+          prevSeq,
+          effectiveBusy,
+          overrideBusy,
+        )
+      }
+
+      const mutation = applyTranscriptSteps(cached, delta.steps)
+      const runningChanged = reconcileRunningFlags(cached, effectiveBusy)
+      cached.offset = delta.nextOffset
+
+      if (cached.stepCount < prevSeq) {
+        if (overrideBusy !== undefined) {
+          atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+        }
+        return false
+      }
+
+      if (mutation.rowsMutated || runningChanged || !fs.existsSync(p.mirrorTranscript)) {
+        atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(sessionId, cached)))
+      }
+      if (mutation.feedMutated || !fs.existsSync(p.feed)) {
+        atomicWrite(p.feed, formatFeedJsonl(cached.feed))
+      }
+      atomicWrite(
+        p.mirrorLive,
+        JSON.stringify(buildLiveDocument(effectiveBusy, cached.lastTurnStartMs, cached.turnOutputTokens)),
+      )
+      tryWriteTranscriptCache(p, cached)
+      updateSyncSeq(p, currentState, sameSession, prevSeq, cached.stepCount)
+      return true
+    }
+
+    const isSameSourceReset =
+      isSameSourceCache &&
+      (fdStat.dev !== cached.dev || fdStat.ino !== cached.ino || fdStat.size < cached.offset)
+
+    return rebuildAndPublishFromFd(
+      p,
+      fd,
+      fdStat,
+      sessionId,
+      transcriptPath,
+      currentState,
+      sameSession,
+      prevSeq,
+      effectiveBusy,
+      overrideBusy,
+      isSameSourceReset,
+    )
+  } finally {
+    fs.closeSync(fd)
+  }
 }
