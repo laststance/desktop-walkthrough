@@ -64,6 +64,8 @@ export interface BridgeState {
   stopped: boolean
   sessionId: string
   at: number
+  /** Tells StatusHUD this Bridge maintains `bridge/tool-running` so it can tell thinking from acting. */
+  tools?: boolean
   /** Highest transcript step count / monotonic sync guard against out-of-order delayed hooks. */
   syncSeq?: number
 }
@@ -96,6 +98,7 @@ export interface BridgePaths {
   typing: string
   alive: string
   toolClass: string
+  toolRunning: string
   toolAt: string
   ack: string
   mirrorTranscript: string

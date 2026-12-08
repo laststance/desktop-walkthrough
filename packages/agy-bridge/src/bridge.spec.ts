@@ -1735,4 +1735,130 @@ describe('CodeRabbit review hardening regressions', () => {
       fs.chmodSync(roDir, 0o700)
     }
   })
+
+  // Value: protects=Antigravity Bridge writes tools: true to state.json, tracks overlapping tool calls in bridge/tool-running via PreToolUse/PostToolUse, and clears leftovers on SessionStart/PreInvocation/Stop;
+  //   fails_when=state.json omits tools: true, tool-running is missing/wrong across concurrent calls, or Stop/SessionStart leaves tool-running behind;
+  //   no_claim=StatusHUD UI rendering (verified in hud-acting-check and Cua VM)
+  it('maintains bridge/tool-running across overlapping tool calls and advertises tools: true in state.json', () => {
+    // Arrange
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_000_000
+    activateOwner(paths, 'conv-tools', 'gen-tools', t0)
+
+    // Act 1: SessionStart clears any leftover tool-running and writes tools: true
+    fs.writeFileSync(paths.toolRunning, JSON.stringify({ count: 1, class: 'other', startedAt: 1 }), 'utf8')
+    handleHookEvent(
+      'SessionStart',
+      { conversationId: 'conv-tools', rootConversationId: 'conv-tools' },
+      paths,
+      {
+        now: () => t0,
+      },
+    )
+    const stateAfterStart = JSON.parse(fs.readFileSync(paths.state, 'utf8')) as {
+      tools?: boolean
+      busy?: boolean
+    }
+    const existsAfterStart = fs.existsSync(paths.toolRunning)
+
+    // Act 2: PreInvocation starts turn (busy: true, tools: true, no tool-running -> HUD shows thinking)
+    handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-tools', rootConversationId: 'conv-tools', invocationNum: 0 },
+      paths,
+      { now: () => t0 + 10 },
+    )
+    const stateInTurn = JSON.parse(fs.readFileSync(paths.state, 'utf8')) as {
+      tools?: boolean
+      busy?: boolean
+    }
+
+    // Act 3: Overlapping PreToolUse calls (call-1 other, then call-2 skill)
+    handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-1', name: 'run_command', args: { CommandLine: 'git status' } },
+      },
+      paths,
+      { now: () => t0 + 100 },
+    )
+    const afterCall1 = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      startedAt: number
+    }
+    handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: {
+          id: 'call-2',
+          name: 'edit_file',
+          args: { Path: '/Users/someone/repository/desktop-walkthrough/hud/Bar.swift' },
+        },
+      },
+      paths,
+      { now: () => t0 + 200 },
+    )
+    const duringBoth = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      startedAt: number
+    }
+
+    // Act 4: call-2 finishes first -> reverts to call-1's class and startedAt
+    handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-2', name: 'edit_file', args: {} },
+      },
+      paths,
+      { now: () => t0 + 300 },
+    )
+    const afterCall2Ended = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      startedAt: number
+    }
+
+    // Act 5: call-1 finishes -> bridge/tool-running is removed
+    handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-1', name: 'run_command', args: {} },
+      },
+      paths,
+      { now: () => t0 + 400 },
+    )
+    const existsAfterAllDone = fs.existsSync(paths.toolRunning)
+
+    // Act 6: Stop clears any leftover tool-running marker
+    fs.writeFileSync(
+      paths.toolRunning,
+      JSON.stringify({ count: 1, class: 'other', startedAt: t0 + 500 }),
+      'utf8',
+    )
+    handleHookEvent('Stop', { conversationId: 'conv-tools', rootConversationId: 'conv-tools' }, paths, {
+      now: () => t0 + 600,
+    })
+    const existsAfterStop = fs.existsSync(paths.toolRunning)
+
+    // Assert
+    expect(stateAfterStart.tools).toBe(true)
+    expect(existsAfterStart).toBe(false)
+    expect(stateInTurn.tools).toBe(true)
+    expect(stateInTurn.busy).toBe(true)
+    expect(afterCall1).toMatchObject({ count: 1, class: 'other', startedAt: t0 + 100 })
+    expect(duringBoth).toMatchObject({ count: 2, class: 'skill', startedAt: t0 + 200 })
+    expect(afterCall2Ended).toMatchObject({ count: 1, class: 'other', startedAt: t0 + 100 })
+    expect(existsAfterAllDone).toBe(false)
+    expect(existsAfterStop).toBe(false)
+  })
 })

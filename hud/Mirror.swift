@@ -163,10 +163,12 @@ extension HUD {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             busyLabel.stringValue = "（Mod未接続）"
             modBusy = nil
+            modReportsTools = false
             return
         }
         let busy = obj["busy"] as? Bool ?? false
         modBusy = busy
+        modReportsTools = (obj["tools"] as? Bool) == true
         busyLabel.stringValue = busy ? "● 作業中" : "○ 待機中（メッセージ待ち）"
         busyLabel.textColor = busy ? NSColor.systemGreen : NSColor.systemYellow
     }

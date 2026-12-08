@@ -33,15 +33,30 @@ func reach(within limit: TimeInterval = 3, _ condition: () -> Bool) -> Bool {
 
 /// The files a session writes, written here in its place (paths from hud/HUD.swift).
 enum Session {
-    /// `bridge/state.json`: whether a turn runs.
-    static func busy(_ value: Bool) {
+    /// `bridge/state.json`: whether a turn runs, and whether the Bridge writes `bridge/tool-running`.
+    static func busy(_ value: Bool, tools: Bool = false) {
         try? FileManager.default.createDirectory(atPath: bridgeDir, withIntermediateDirectories: true)
-        try? "{\"busy\": \(value)}\n".write(toFile: statePath, atomically: true, encoding: .utf8)
+        let body = tools ? "{\"busy\": \(value), \"tools\": true}\n" : "{\"busy\": \(value)}\n"
+        try? body.write(toFile: statePath, atomically: true, encoding: .utf8)
     }
 
     /// `activity-action`: `dw` has just acted on the screen.
     static func act() {
         FileManager.default.createFile(atPath: actionStampPath, contents: Data())
+    }
+
+    /// `activity-narration`: `dw` has just narrated (`dw say`).
+    static func narrate() {
+        FileManager.default.createFile(atPath: narrationStampPath, contents: Data())
+    }
+
+    /// `bridge/tool-running`: present while a tool call executes; removed when none runs.
+    static func toolRunning(_ running: Bool, className: String = "other") {
+        if running {
+            try? "{\"count\": 1, \"class\": \"\(className)\", \"startedAt\": 1}\n".write(toFile: toolRunningPath, atomically: true, encoding: .utf8)
+        } else {
+            try? FileManager.default.removeItem(atPath: toolRunningPath)
+        }
     }
 
     /// `bridge/tool-class`: what the newest tool call of the turn is ("skill", "other").

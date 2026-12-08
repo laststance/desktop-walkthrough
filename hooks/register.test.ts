@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import { classifyTool, maskSecrets, showsToolOnBar } from './register'
 
 // Fake credentials are assembled at run time so secret scanners (gitleaks, gstack-redact) do not
@@ -305,4 +305,558 @@ test('the mirror leaves a page number and a sort key in a link readable', () => 
 
   // Assert
   expect(shown).toBe('https://app.test/items?page=12&sortkey=created_at&zipcode=1500001')
+})
+
+/**
+ * In-memory filesystem and session harness for testing hooks/register.ts timers, inbox retries,
+ * and tool-running markers deterministically with mock.clock.
+ */
+type TestHarness = {
+  home: string
+  bridge: string
+  files: Map<string, { text: string; mtimeMs: number }>
+  fsCalls: { op: string; path: string }[]
+  aborted: string[]
+  appended: string[]
+  submitted: string[]
+  clock: ReturnType<typeof mock.clock>
+  writeFile: (path: string, text: string, mtimeMs?: number) => void
+  appendFile: (path: string, text: string) => void
+  readFile: (path: string) => string | undefined
+  statBlocker: { set: (fn: ((path: string) => Promise<void>) | undefined) => void }
+  appendBehavior: { set: (fn: ((text: string) => Promise<string | undefined>) | undefined) => void }
+  submitBehavior: { set: (fn: ((text: string) => Promise<boolean | undefined>) | undefined) => void }
+  toolRunBehavior: { set: (fn: ((e: Record<string, unknown>) => Promise<unknown>) | undefined) => void }
+  toolCallBehavior: { set: (fn: ((e: Record<string, unknown>) => Promise<unknown>) | undefined) => void }
+  setRunningTurn: ($: Parameters<Parameters<typeof test>[1]>[0], turnId: string) => Promise<void>
+}
+
+async function setupBridgeHarness(
+  $: Parameters<Parameters<typeof test>[1]>[0],
+  on: Parameters<Parameters<typeof test>[1]>[1],
+  options: { preExistingToolRunning?: boolean; sessionId?: string } = {},
+): Promise<TestHarness> {
+  const home = '/virtual/dw-home'
+  const bridge = `${home}/bridge`
+  const sessionId = options.sessionId ?? 'sess-15'
+  const files = new Map<string, { text: string; mtimeMs: number }>()
+  const fsCalls: { op: string; path: string }[] = []
+  const aborted: string[] = []
+  const appended: string[] = []
+  const submitted: string[] = []
+  let onStat: ((path: string) => Promise<void>) | undefined
+  let onAppend: ((text: string) => Promise<string | undefined>) | undefined
+  let onSubmit: ((text: string) => Promise<boolean | undefined>) | undefined
+  let onToolRun: ((e: Record<string, unknown>) => Promise<unknown>) | undefined
+  let onToolCall: ((e: Record<string, unknown>) => Promise<unknown>) | undefined
+
+  const utf8Len = (s: string) => new TextEncoder().encode(s).byteLength
+  const utf8Slice = (s: string, offset: number, length: number) => {
+    const bytes = new TextEncoder().encode(s)
+    return new TextDecoder().decode(bytes.slice(offset, offset + length))
+  }
+
+  const writeFile = (path: string, text: string, mtimeMs = Date.now()) => {
+    files.set(path, { text, mtimeMs })
+  }
+  const appendFile = (path: string, text: string) => {
+    const prev = files.get(path)?.text ?? ''
+    files.set(path, { text: prev + text, mtimeMs: Date.now() })
+  }
+  const readFile = (path: string) => files.get(path)?.text
+
+  writeFile(`${home}/hud.alive`, String(Date.now() / 1000))
+  writeFile(`${bridge}/owner`, `${sessionId}\n`)
+  if (options.preExistingToolRunning) {
+    writeFile(`${bridge}/tool-running`, JSON.stringify({ count: 1, class: 'other', startedAt: 1 }))
+  }
+
+  const clock = mock.clock(on)
+  mock.env(on, { DW_HOME: home, HOME: '/virtual' })
+
+  on('session.start' as never, (_: unknown, e: unknown) => e as never)
+  on('turn.start' as never, (_: unknown, e: unknown) => e as never)
+  on('turn.complete' as never, (_: unknown, e: unknown) => e as never)
+  on('session.id' as never, () => ({ value: sessionId }) as never)
+  on('session.messages' as never, () => ({ value: [] }) as never)
+  on('fs.exists' as never, (_: unknown, e: { path: string }) => {
+    fsCalls.push({ op: 'exists', path: e.path })
+    return { value: files.has(e.path) } as never
+  })
+  on('fs.stat' as never, async (_: unknown, e: { path: string }) => {
+    fsCalls.push({ op: 'stat', path: e.path })
+    if (onStat) await onStat(e.path)
+    const entry = files.get(e.path)
+    if (!entry) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { size: utf8Len(entry.text), mtimeMs: entry.mtimeMs } } as never
+  })
+  on('fs.read' as never, (_: unknown, e: { path: string; offset?: number; length?: number }) => {
+    fsCalls.push({ op: 'read', path: e.path })
+    const entry = files.get(e.path)
+    if (!entry) throw new Error(`ENOENT: ${e.path}`)
+    const text =
+      typeof e.offset === 'number' && typeof e.length === 'number'
+        ? utf8Slice(entry.text, e.offset, e.length)
+        : entry.text
+    return { value: text } as never
+  })
+  on('fs.write' as never, (_: unknown, e: { path: string; text: string }) => {
+    fsCalls.push({ op: 'write', path: e.path })
+    files.set(e.path, { text: e.text, mtimeMs: Date.now() })
+    return { value: undefined } as never
+  })
+  on('fs.remove' as never, (_: unknown, e: { path: string }) => {
+    fsCalls.push({ op: 'remove', path: e.path })
+    files.delete(e.path)
+    return { value: undefined } as never
+  })
+  on('turn.abort' as never, (_: unknown, e: { turnId: string }) => {
+    aborted.push(e.turnId)
+    return { value: undefined } as never
+  })
+  on('session.append' as never, async (_: unknown, e: { message?: { content?: { text?: string }[] } }, next: (arg: unknown) => Promise<unknown>) => {
+    const text = e.message?.content?.[0]?.text ?? ''
+    if (onAppend) {
+      const deny = await onAppend(text)
+      if (deny !== undefined) return { deny } as never
+    }
+    appended.push(text)
+    return next(e) as never
+  })
+  on('prompt.submit' as never, async (_: unknown, e: { text?: string }) => {
+    const text = e.text ?? ''
+    if (onSubmit) {
+      const drop = await onSubmit(text)
+      if (drop) return { drop: true } as never
+    }
+    submitted.push(text)
+    return { text } as never
+  })
+  on('tool.run' as never, async (_: unknown, e: Record<string, unknown>) => {
+    if (onToolRun) return (await onToolRun(e)) as never
+    return { result: 'ok' } as never
+  })
+  on('tool.call' as never, async (_: unknown, e: Record<string, unknown>) => {
+    if (onToolCall) return (await onToolCall(e)) as never
+    return { result: 'ok' } as never
+  })
+
+  await $.session.start({ cwd: '/virtual', surface: 'cli', isInteractive: true })
+  return {
+    home,
+    bridge,
+    files,
+    fsCalls,
+    aborted,
+    appended,
+    submitted,
+    clock,
+    writeFile,
+    appendFile,
+    readFile,
+    statBlocker: { set: fn => { onStat = fn } },
+    appendBehavior: { set: fn => { onAppend = fn } },
+    submitBehavior: { set: fn => { onSubmit = fn } },
+    toolRunBehavior: { set: fn => { onToolRun = fn } },
+    toolCallBehavior: { set: fn => { onToolCall = fn } },
+    setRunningTurn: async (engine, turnId) => {
+      await engine.turn.start({ turnId } as never)
+    },
+  }
+}
+
+// Value: protects=a stop appended to control.jsonl aborts the running turn within one 100 ms fast-timer tick;
+//   fails_when=pollHud remains on the 600 ms loop so advancing 100 ms misses the stop;
+//   no_claim=how long Claude Code itself takes to unwind the aborted turn (real runtime behavior)
+test('a stop written to control.jsonl aborts the running turn at the next 100 ms tick', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-1')
+  await h.clock.advance(600)
+
+  // Act
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.aborted).toEqual(['turn-1'])
+  const ack = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string; offset?: number }
+  expect(ack.kind).toBe('control')
+  expect(ack.offset).toBe(15)
+})
+
+// Value: protects=an inbox message while a turn runs reaches session.append within one 100 ms tick with exact UTF-8 byte offset in ack;
+//   fails_when=pollHud waits 600 ms or omits/miscalculates ack.offset for multi-byte UTF-8 text;
+//   no_claim=when the model reads appended messages on its next API turn
+test('an inbox message during a running turn reaches session.append at the next 100 ms tick with UTF-8 byte offset ack', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-2')
+  await h.clock.advance(600)
+  const line = '{"text":"質問があります"}\n'
+  const expectedBytes = new TextEncoder().encode(line).byteLength
+
+  // Act
+  h.appendFile(`${h.bridge}/inbox.jsonl`, line)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.appended).toEqual(['The user sent this message from the HUD while you were working:\n質問があります'])
+  const ack = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string; offset?: number }
+  expect(ack.kind).toBe('inbox')
+  expect(ack.offset).toBe(expectedBytes)
+})
+
+// Value: protects=an inbox message while idle submits a new user prompt within one 100 ms tick, lifts stop, and writes ack.offset;
+//   fails_when=idle messages stay queued until 600 ms, fail to clear stop, or omit ack.offset;
+//   no_claim=real Claude Code prompt queue scheduling
+test('an inbox message while idle reaches prompt.submit at the next 100 ms tick and lifts stop', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.clock.advance(600)
+  const line = '{"text":"続けてください"}\n'
+  const expectedBytes = new TextEncoder().encode(line).byteLength
+
+  // Act
+  h.appendFile(`${h.bridge}/inbox.jsonl`, line)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.submitted).toEqual(['続けてください'])
+  expect(h.readFile(`${h.bridge}/stop`)).toBe('off')
+  const ack = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string; offset?: number }
+  expect(ack.kind).toBe('inbox')
+  expect(ack.offset).toBe(expectedBytes)
+})
+
+// Value: protects=an idle 100 ms fast-timer tick performs exactly two fs.stat calls (control.jsonl and inbox.jsonl) with zero exists/read calls;
+//   fails_when=readNewLines calls fs.exists before stat or reads unchanged files;
+//   no_claim=OS-level syscall count outside $.fs
+test('an idle 100 ms fast-timer tick makes exactly two fs.stat calls', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.clock.advance(600)
+  h.fsCalls.length = 0
+
+  // Act: advance 100 ms (not a multiple of 200 or 600 so only the 100 ms timer fires)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.fsCalls).toEqual([
+    { op: 'stat', path: `${h.bridge}/control.jsonl` },
+    { op: 'stat', path: `${h.bridge}/inbox.jsonl` },
+  ])
+})
+
+// Value: protects=a slow fast-timer tick never overlaps the next due tick and does not stall the timer afterwards;
+//   fails_when=a second tick starts while the first is still awaiting fs.stat, or fastPolling stays stuck true;
+//   no_claim=real disk stall timing
+test('a running fast-timer tick skips overlapping ticks and resumes on the next tick after settling', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-overlap')
+  await h.clock.advance(600)
+  let releaseStat!: () => void
+  let stalledOnce = false
+  h.statBlocker.set(async path => {
+    if (!stalledOnce && path === `${h.bridge}/control.jsonl`) {
+      stalledOnce = true
+      await new Promise<void>(resolve => {
+        releaseStat = resolve
+      })
+    }
+  })
+
+  // Act: first tick starts and stalls; second tick 100 ms later must skip
+  h.fsCalls.length = 0
+  await h.clock.advance(100)
+  const callsDuringStall = h.fsCalls.length
+  await h.clock.advance(100)
+  const callsAfterSkippedTick = h.fsCalls.length
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+  releaseStat()
+  await Promise.resolve()
+  await Promise.resolve()
+  await h.clock.advance(100)
+
+  // Assert
+  expect(callsDuringStall).toBe(1)
+  expect(callsAfterSkippedTick).toBe(1)
+  expect(h.aborted).toEqual(['turn-overlap'])
+})
+
+// Value: protects=transient session.append failures retry the same line without advancing offset or logging errors until delivery succeeds;
+//   fails_when=offset advances before session.append resolves, ack is written early, or errors.txt is written on recoverable failure;
+//   no_claim=real Claude Code API retry semantics
+test('an inbox message whose delivery throws twice is retried and delivered once on the third attempt', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-retry')
+  await h.clock.advance(600)
+  let attempts = 0
+  h.appendBehavior.set(async () => {
+    attempts += 1
+    if (attempts <= 2) return `transient-${attempts}`
+    return undefined
+  })
+  const line = '{"text":"再試行テスト"}\n'
+  const expectedBytes = new TextEncoder().encode(line).byteLength
+
+  // Act: ticks 1 and 2 fail, tick 3 succeeds
+  h.appendFile(`${h.bridge}/inbox.jsonl`, line)
+  await h.clock.advance(100)
+  const ackAfterFail1 = h.readFile(`${h.bridge}/ack`)
+  await h.clock.advance(100)
+  const ackAfterFail2 = h.readFile(`${h.bridge}/ack`)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(attempts).toBe(3)
+  expect(h.appended).toEqual(['The user sent this message from the HUD while you were working:\n再試行テスト'])
+  expect(ackAfterFail1).toBeUndefined()
+  expect(ackAfterFail2).toBeUndefined()
+  const ackAfterSuccess = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string; offset?: number }
+  expect(ackAfterSuccess.kind).toBe('inbox')
+  expect(ackAfterSuccess.offset).toBe(expectedBytes)
+  expect(h.readFile(`${h.bridge}/errors.txt`)).toBeUndefined()
+})
+
+// Value: protects=an inbox message that fails 5 times is skipped with one bridge/errors.txt line and a hud feed notice;
+//   fails_when=the line retries forever, skips before 5 tries, omits the error log, or omits the feed row;
+//   no_claim=how the HUD renders the feed row
+test('an inbox message that fails five times is skipped with one error line and a hud feed row', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-fail5')
+  await h.clock.advance(600)
+  let attempts = 0
+  h.appendBehavior.set(async () => {
+    attempts += 1
+    return 'permanent-failure'
+  })
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"失敗メッセージ"}\n')
+
+  // Act: 4 ticks fail without skipping; 5th skips; 6th does not retry
+  for (let i = 0; i < 4; i += 1) await h.clock.advance(100)
+  const errorsBefore5 = h.readFile(`${h.bridge}/errors.txt`)
+  await h.clock.advance(100)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(attempts).toBe(5)
+  expect(errorsBefore5).toBeUndefined()
+  const errorLines = (h.readFile(`${h.bridge}/errors.txt`) ?? '').trim().split('\n').filter(Boolean)
+  expect(errorLines.length).toBe(1)
+  const feedRows = (h.readFile(`${h.bridge}/feed.jsonl`) ?? '')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(l => JSON.parse(l) as { role: string; text: string })
+  expect(feedRows.some(r => r.role === 'hud' && r.text === '✉️ メッセージを渡せませんでした')).toBe(true)
+})
+
+// Value: protects=state.json written by the Bridge advertises tools: true so the HUD enables bridge/tool-running reads;
+//   fails_when=tools: true is missing from bridge/state.json;
+//   no_claim=HUD parsing of state.json (covered in Swift unit/acting checks)
+test('state.json written by this Bridge advertises tools: true', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+
+  // Act
+  await h.clock.advance(600)
+
+  // Assert
+  const state = JSON.parse(h.readFile(`${h.bridge}/state.json`) ?? '{}') as { tools?: boolean; sessionId?: string }
+  expect(state.tools).toBe(true)
+  expect(state.sessionId).toBe('sess-15')
+})
+
+// Value: protects=bridge/tool-running is written before next(e) in tool.run and removed after next(e) returns;
+//   fails_when=tool-running is absent during execution or left behind after completion;
+//   no_claim=real Claude Code tool dispatch timing
+test('bridge/tool-running exists during tool.run and is removed when next(e) returns', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  let seenDuringRun: string | undefined
+  h.toolRunBehavior.set(async () => {
+    seenDuringRun = h.readFile(`${h.bridge}/tool-running`)
+    return { result: 'ok' }
+  })
+
+  // Act
+  await $.tool.run({ tool: 'Bash', command: 'echo hi' } as never)
+
+  // Assert
+  const parsed = JSON.parse(seenDuringRun ?? '{}') as { count?: number; class?: string; startedAt?: number }
+  expect(parsed.count).toBe(1)
+  expect(parsed.class).toBe('other')
+  expect(typeof parsed.startedAt).toBe('number')
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
+})
+
+// Value: protects=bridge/tool-running is removed even when a running tool throws;
+//   fails_when=an exception inside next(e) leaves bridge/tool-running stuck on disk;
+//   no_claim=none beyond protects
+test('bridge/tool-running is removed when tool.run throws', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  let seenDuringRun: string | undefined
+  h.toolRunBehavior.set(async () => {
+    seenDuringRun = h.readFile(`${h.bridge}/tool-running`)
+    throw new Error('tool exploded')
+  })
+
+  // Act
+  let threw = false
+  try {
+    await $.tool.run({ tool: 'Bash', command: 'false' } as never)
+  } catch {
+    threw = true
+  }
+
+  // Assert
+  expect(threw).toBe(true)
+  expect(seenDuringRun).not.toBeUndefined()
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
+})
+
+// Value: protects=two overlapping tool.run calls show count 2 with the newer call's class, and revert to the older call when the newer ends first;
+//   fails_when=count or class/startedAt fails to revert to the remaining call when calls finish LIFO;
+//   no_claim=real concurrent tool execution in Claude Code
+test('two overlapping tool.run calls report count 2 and revert to the earlier call when the later call ends first', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  const resolvers: (() => void)[] = []
+  h.toolRunBehavior.set(async () => {
+    await new Promise<void>(resolve => {
+      resolvers.push(resolve)
+    })
+    return { result: 'ok' }
+  })
+
+  // Act: start call 1 (other), then call 2 (skill)
+  const call1 = $.tool.run({ tool: 'Bash', command: 'git status' } as never)
+  while (resolvers.length < 1) await Promise.resolve()
+  const afterFirst = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
+    count: number
+    class: string
+    startedAt: number
+  }
+  const call2 = $.tool.run({
+    tool: 'Edit',
+    file_path: '/Users/someone/repository/desktop-walkthrough/hud/Bar.swift',
+  } as never)
+  while (resolvers.length < 2) await Promise.resolve()
+  const duringBoth = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
+    count: number
+    class: string
+    startedAt: number
+  }
+  // End call 2 (newer) first
+  resolvers[1]!()
+  await call2
+  const afterSecondEnded = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
+    count: number
+    class: string
+    startedAt: number
+  }
+  // End call 1 last
+  resolvers[0]!()
+  await call1
+
+  // Assert
+  expect(afterFirst.count).toBe(1)
+  expect(afterFirst.class).toBe('other')
+  expect(duringBoth.count).toBe(2)
+  expect(duringBoth.class).toBe('skill')
+  expect(afterSecondEnded.count).toBe(1)
+  expect(afterSecondEnded.class).toBe('other')
+  expect(afterSecondEnded.startedAt).toBe(afterFirst.startedAt)
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
+})
+
+// Value: protects=two overlapping tool.run calls keep the newer call's class/startedAt when the earlier call ends first;
+//   fails_when=ending the earlier call removes tool-running or overwrites the newer call's metadata;
+//   no_claim=none beyond protects
+test('two overlapping tool.run calls keep the newer call when the earlier call ends first', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  const resolvers: (() => void)[] = []
+  h.toolRunBehavior.set(async () => {
+    await new Promise<void>(resolve => {
+      resolvers.push(resolve)
+    })
+    return { result: 'ok' }
+  })
+
+  // Act: start call 1 (other), then call 2 (skill), finish call 1 first
+  const call1 = $.tool.run({ tool: 'Bash', command: 'git status' } as never)
+  while (resolvers.length < 1) await Promise.resolve()
+  const call2 = $.tool.run({
+    tool: 'Edit',
+    file_path: '/Users/someone/repository/desktop-walkthrough/hud/Bar.swift',
+  } as never)
+  while (resolvers.length < 2) await Promise.resolve()
+  const duringBoth = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
+    count: number
+    class: string
+    startedAt: number
+  }
+  resolvers[0]!()
+  await call1
+  const afterFirstEnded = JSON.parse(h.readFile(`${h.bridge}/tool-running`) ?? '{}') as {
+    count: number
+    class: string
+    startedAt: number
+  }
+  resolvers[1]!()
+  await call2
+
+  // Assert
+  expect(duringBoth.count).toBe(2)
+  expect(afterFirstEnded.count).toBe(1)
+  expect(afterFirstEnded.class).toBe('skill')
+  expect(afterFirstEnded.startedAt).toBe(duringBoth.startedAt)
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
+})
+
+// Value: protects=a tool call paused at a permission prompt (in tool.call before tool.run) does not create bridge/tool-running;
+//   fails_when=tool.call writes tool-running instead of tool.run;
+//   no_claim=actual Claude Code permission UI behavior
+test('bridge/tool-running appears only in tool.run and not while only tool.call is running', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  let seenDuringToolCall: string | undefined
+  h.toolCallBehavior.set(async () => {
+    seenDuringToolCall = h.readFile(`${h.bridge}/tool-running`)
+    return { result: 'ok' }
+  })
+
+  // Act
+  await $.tool.call({ tool: 'Bash', command: 'echo perm' } as never)
+
+  // Assert
+  expect(seenDuringToolCall).toBeUndefined()
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
+})
+
+// Value: protects=taking over a HUD clears any leftover bridge/tool-running file from a previous owner;
+//   fails_when=a stale tool-running file left by an earlier crashed session stays after takeover;
+//   no_claim=none beyond protects
+test('a leftover bridge/tool-running file is removed when this session takes over the HUD', async ($, on) => {
+  // Arrange: start without owning the HUD, then another session leaves tool-running behind and this session becomes owner
+  const h = await setupBridgeHarness($, on, { sessionId: 'sess-takeover' })
+  h.writeFile(`${h.bridge}/owner`, 'other-session\n')
+  h.writeFile(`${h.bridge}/tool-running`, JSON.stringify({ count: 1, class: 'other', startedAt: 1 }))
+  await h.clock.advance(600)
+  const beforeTakeover = h.readFile(`${h.bridge}/tool-running`)
+
+  // Act: this session becomes the owner and takes over on the next 600 ms tick
+  h.writeFile(`${h.bridge}/owner`, 'sess-takeover\n')
+  await h.clock.advance(600)
+
+  // Assert
+  expect(beforeTakeover).not.toBeUndefined()
+  expect(h.readFile(`${h.bridge}/tool-running`)).toBeUndefined()
 })

@@ -37,9 +37,9 @@
 #                                  screenshots give them); the popup takes the side with room. One note at a time
 #   note --clear                   remove the popup (a new explainer page removes it too)
 #   gate                           only the stop / typing check
-#   ask "<question>" | ask --wait  one-click approval on the HUD: OK (exit 0) / キャンセル (1) / no answer yet (75)
+#   ask "<question>" | ask --wait  one-click approval on the HUD: OK (exit 0) / キャンセル (1) / no answer yet (75) / user message (76)
 #   wait-user "<what to do>" | wait-user --wait   the user does a step themselves (login, approval, reading):
-#                                  HUD shows 完了しました (exit 0) / できない・中断 (1) / no answer yet (75)
+#                                  HUD shows 完了しました (exit 0) / できない・中断 (1) / no answer yet (75) / user message (76)
 #     both take: --ok "<label>" --no "<label>"   other words on the two answers
 #                --button "<label>" (repeatable)  feedback buttons: a press reaches the agent as a message and
 #                                                 the question stays open (e.g. --button "読んでいます")
@@ -98,8 +98,29 @@ end_ad_session() {
   rm -f "$DW_HOME/ad_session"
 }
 
-hud_alive() { local pid; pid=$(cat "$DW_HOME/hud.pid" 2>/dev/null); [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
-stop_on() { [ "$(cat "$BRIDGE/stop" 2>/dev/null)" = on ]; }
+hud_alive() {
+  local pid=""
+  [ -f "$DW_HOME/hud.pid" ] || return 1
+  IFS= read -r pid < "$DW_HOME/hud.pid" || true
+  pid="${pid%$'\r'}"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+stop_on() {
+  local val=""
+  [ -f "$BRIDGE/stop" ] || return 1
+  IFS= read -r val < "$BRIDGE/stop" || true
+  val="${val%$'\r'}"
+  [ "$val" = on ]
+}
+
+# Current wall-clock time in milliseconds (used to bound 0.1 s loops cleanly without fork drift).
+now_ms() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time * 1000'; }
+
+# File size in bytes, or 0 when absent.
+file_size() {
+  [ -f "$1" ] || { echo 0; return 0; }
+  stat -f%z "$1" 2>/dev/null || echo 0
+}
 
 # The user can take the whole HUD off the screen with a shortcut (it keeps running). What is shown
 # meanwhile waits out of sight, so the agent is told. $1 = what was just shown ("the page").
@@ -119,9 +140,9 @@ gate() {
   # A flag left by a HUD that is gone is stale, so only a live HUD can make the agent wait
   while hud_alive && [ -f "$DW_HOME/typing" ]; do
     [ "$waited" = 0 ] && echo "✍️ the user is typing a message in the HUD: waiting" >&2
-    sleep 1; waited=$((waited + 1))
+    sleep 0.2; waited=$((waited + 1))
     if stop_on; then echo "⏹ stopped by the user: do not continue, wait for their message" >&2; exit 130; fi
-    if [ "$waited" -ge "$limit" ]; then echo "✍️ the user is still typing after ${limit}s: do nothing else; run 'dw gate' again to keep waiting" >&2; exit 75; fi
+    if [ "$waited" -ge $((limit * 5)) ]; then echo "✍️ the user is still typing after ${limit}s: do nothing else; run 'dw gate' again to keep waiting" >&2; exit 75; fi
   done
   [ "$waited" -gt 0 ] && { echo "▶ resumed" >&2; sleep 0.5; }
   return 0
@@ -1096,11 +1117,33 @@ cmd_step() {
 
 # ---- questions to the user ----------------------------------------------------------------------
 
+# Consume an answer for open question ID from ask-answer if present, exiting 0 (ok) or 1 (no).
+# Returns 1 without exiting when no matching answer is present yet.
+take_ask_answer() {
+  local id="$1" kind="$2" ok_label="$3" no_label="$4" ans=""
+  [ -f "$DW_HOME/ask-answer" ] || return 1
+  IFS= read -r ans < "$DW_HOME/ask-answer" || true
+  ans="${ans%$'\r'}"
+  [ "${ans%% *}" = "$id" ] || return 1
+  rm -f "$DW_HOME/ask-answer"
+  if [ "${ans##* }" = ok ]; then
+    journal "  → 「${ok_label}」"; echo "✅ ${ok_label}: the user answered yes / finished"
+    # After a hand-over the agent learns how much of the page was marked as read
+    [ "$kind" = wait-user ] && reading_brief
+    exit 0
+  fi
+  journal "  → 「${no_label}」"
+  echo "❌ ${no_label}: the user declined / could not do it: ask in the chat what happened"
+  exit 1
+}
+
 # A yes/no approval answered with one click on the HUD. The wait is bounded like gate(): exit 75 leaves
-# the question on screen, and "dw ask --wait" keeps waiting for the same question.
+# the question on screen, exit 76 means the user sent a message from the HUD while waiting, and
+# "dw ask --wait" keeps waiting for the same question.
 cmd_ask() {
-  local text="" id waited=0 gone=0 limit="${DW_ASK_WAIT:-90}" ans buttons=""
+  local text="" id waited=0 gone=0 limit="${DW_ASK_WAIT:-90}" buttons=""
   local ok_label="${DW_ASK_OK:-OK}" no_label="${DW_ASK_NO:-キャンセル}" icon="${DW_ASK_ICON:-❓}" kind="${DW_ASK_KIND:-ask}"
+  local inbox_size cur_inbox start_ms ack_start_ms ack_waited ack_raw last_ack_raw
   # Labels are the agent's to choose: --ok / --no rename the two answers, each --button adds a feedback
   # button whose press reaches the agent as a message while the question stays open
   while [ $# -gt 0 ]; do
@@ -1119,6 +1162,8 @@ cmd_ask() {
     [ -n "$id" ] || die "no pending question to wait for"
     # The words on the two answers belong to the question that is still open
     ok_label=$(jq -r '.ok // "OK"' "$DW_HOME/ask.json"); no_label=$(jq -r '.no // "キャンセル"' "$DW_HOME/ask.json")
+    # Return an answer already written for this open question before waiting again
+    take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
   else
     id="$(date +%s)-$$"
     rm -f "$DW_HOME/ask-answer"
@@ -1137,27 +1182,54 @@ cmd_ask() {
   # Tell the HUD someone is waiting; once this process is gone, a click is delivered as a chat message
   printf '%s' "$$" > "$DW_HOME/ask-waiter"
   trap 'rm -f "$DW_HOME/ask-waiter"' EXIT
+  inbox_size=$(file_size "$BRIDGE/inbox.jsonl")
+  start_ms=$(now_ms)
   while :; do
-    ans=$(cat "$DW_HOME/ask-answer" 2>/dev/null)
-    if [ "${ans%% *}" = "$id" ]; then
-      rm -f "$DW_HOME/ask-answer"
-      if [ "${ans##* }" = ok ]; then
-        journal "  → 「${ok_label}」"; echo "✅ ${ok_label}: the user answered yes / finished"
-        # After a hand-over the agent learns how much of the page was marked as read
-        [ "$kind" = wait-user ] && reading_brief
-        exit 0
-      fi
-      journal "  → 「${no_label}」"
-      echo "❌ ${no_label}: the user declined / could not do it: ask in the chat what happened"; exit 1
-    fi
+    take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
     # A typed message or ⏹ wins over the pending question
     if stop_on; then rm -f "$DW_HOME/ask.json"; echo "⏹ stopped by the user: do not continue, wait for their message" >&2; exit 130; fi
+    # A message appended to inbox.jsonl ends the wait so the agent can read and answer it right away
+    cur_inbox=$(file_size "$BRIDGE/inbox.jsonl")
+    if [ "$cur_inbox" -lt "$inbox_size" ]; then
+      inbox_size="$cur_inbox"
+    elif [ "$cur_inbox" -gt "$inbox_size" ]; then
+      ack_start_ms=$(now_ms)
+      ack_waited=0
+      last_ack_raw=""
+      while :; do
+        # Keep checking for a Prompt card answer while waiting for bridge/ack
+        take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
+        if stop_on; then rm -f "$DW_HOME/ask.json"; echo "⏹ stopped by the user: do not continue, wait for their message" >&2; exit 130; fi
+        if [ -f "$BRIDGE/ack" ]; then
+          ack_raw=$(read_trimmed "$BRIDGE/ack")
+          if [ -n "$ack_raw" ] && [ "$ack_raw" != "$last_ack_raw" ]; then
+            last_ack_raw="$ack_raw"
+            if printf '%s' "$ack_raw" | jq -e --argjson sz "$cur_inbox" '.kind == "inbox" and (.offset | type) == "number" and .offset >= $sz' >/dev/null 2>&1; then
+              break
+            fi
+          fi
+        fi
+        if [ "$ack_waited" -ge 20 ]; then break; fi
+        if [ "$ack_waited" -ge 16 ] && [ $(($(now_ms) - ack_start_ms)) -ge 2000 ]; then break; fi
+        sleep 0.1; ack_waited=$((ack_waited + 1))
+      done
+      # Remove ask-waiter first, then check ask-answer once more so a last-instant click is never lost to exit 76
+      rm -f "$DW_HOME/ask-waiter"
+      take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
+      echo "✉️ the user sent a message from the HUD while the question was open: read it and answer it first. The question stays on the HUD: run 'dw $kind --wait' afterwards to wait for it again" >&2
+      exit 76
+    fi
     # A HUD replaced by a new build is back within seconds, with the question still open: only a HUD
-    # that stays gone ends the wait
+    # that stays gone ends the wait (15 s = 150 ticks at 0.1 s)
     if hud_alive; then gone=0; else gone=$((gone + 1)); fi
-    [ "$gone" -ge 30 ] && { echo "❓ the HUD closed before an answer: ask in the chat instead" >&2; exit 3; }
-    [ "$waited" -ge $((limit * 2)) ] && { echo "⏳ no answer after ${limit}s (the question stays on the HUD; a later click arrives as a chat message): run 'dw $kind --wait' to keep waiting, or end the turn" >&2; exit 75; }
-    sleep 0.5; waited=$((waited + 1))
+    [ "$gone" -ge 150 ] && { echo "❓ the HUD closed before an answer: ask in the chat instead" >&2; exit 3; }
+    if [ "$waited" -ge $((limit * 10)) ] || { [ "$waited" -ge $((limit * 8)) ] && [ $(($(now_ms) - start_ms)) -ge $((limit * 1000)) ]; }; then
+      rm -f "$DW_HOME/ask-waiter"
+      take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
+      echo "⏳ no answer after ${limit}s (the question stays on the HUD; a later click arrives as a chat message): run 'dw $kind --wait' to keep waiting, or end the turn" >&2
+      exit 75
+    fi
+    sleep 0.1; waited=$((waited + 1))
   done
 }
 

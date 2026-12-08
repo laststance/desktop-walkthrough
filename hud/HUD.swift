@@ -83,6 +83,8 @@ let controlPath = "\(bridgeDir)/control.jsonl"
 let stopSwitchPath = "\(bridgeDir)/stop"
 /// What the newest tool call of the running turn is, by the bridge mod: "skill", "waiting" or "other".
 let toolClassPath = "\(bridgeDir)/tool-class"
+/// Present while one or more tool calls of the owning session are executing (`{ count, class, startedAt }`).
+let toolRunningPath = "\(bridgeDir)/tool-running"
 /// Touched by `dw` whenever it acts on the screen (keys, clicks, windows, terminal commands)…
 let actionStampPath = "\(stateDir)/activity-action"
 /// …and whenever it narrates (say, step, explain, note). Their times against the tool call's tell
@@ -230,6 +232,17 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var lastActivity: Activity?
     /// `busy` of the bridge's state file: true while a turn runs, nil without a bridge.
     var modBusy: Bool?
+    /// True when `bridge/state.json` advertises `tools: true` (Bridge writes `bridge/tool-running`).
+    var modReportsTools = false
+    /// When `.waiting` or `.stopped` last ended a walkthrough stretch (initialized to launch time so
+    /// stale `activity-action` / `activity-narration` files from earlier runs never trigger preparing).
+    var lastActivityEndedAt: Date? = Date()
+    /// When `ActivityRule.step`'s output first diverged from `lastActivity` across `.thinking`/`.other`.
+    var activityDiffersSince: Date?
+    /// Latest observed `toolRunning` value (`nil` for older Bridge without `tools: true`).
+    var lastToolRunning: Bool?
+    /// Latest activity shown on `stateBadge`, so narrow-bar `.preparing` updates when tool-running changes.
+    var lastBadgeActivity: Activity?
     /// One border window per screen, shown while the agent has the Mac (see Border.swift).
     var performingBorders: [NSPanel] = []
     /// What each border window's image was built for, by the window's index; nil before its first image.

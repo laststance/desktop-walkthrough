@@ -58,7 +58,7 @@ Everything the three parts say to each other goes through small files in the sta
    - build: `swiftc -O -swift-version 5 hud/*.swift -o <tmp>/StatusHUD`
    - give it a state folder of its own and start it: `<tmp>/StatusHUD <tmp state folder>`
    - drive it: `DW_HOME=<tmp state folder> scripts/dw …` (create `<tmp state folder>/bridge/owner` so that `dw` treats a walkthrough as active)
-   - stand in for the session by writing the files it would write (`bridge/state.json`, `bridge/tool-class`, `status.txt`, …)
+   - stand in for the session by writing the files it would write (`bridge/state.json` with `tools: true`, `bridge/tool-class`, `bridge/tool-running`, `status.txt`, …)
    - quit it: `touch <tmp state folder>/quit`
 4. Compare what is on screen with what was meant: `screencapture -x -R x,y,w,h file.png` for a still, and for anything that moves or changes over time `screencapture -V <seconds> out.mov`, then frames with `ffmpeg -i out.mov -vf fps=5 frame_%03d.png`.
 5. Put the new build in front of the user: `dw note --clear` (a note still on file is shown again at launch, on whichever desktop is active), `touch <state>/quit`, wait for the HUD to exit, then any `dw say`: it rebuilds and relaunches, with the explainer and the mirror open or closed as the user left them. A HUD the user quit from its settings is not relaunched (`hud-closed-by-user`): leave it closed and say so.

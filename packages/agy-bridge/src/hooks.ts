@@ -13,7 +13,9 @@ import { commitOffset, peekUnreadJsonl } from './cursor'
 import {
   appendModLog,
   atomicWrite,
+  clearToolRunning,
   commitPreToolHudState,
+  finishRunningTool,
   isAntigravityOwner,
   isHudAlive,
   isSameOwnership,
@@ -32,7 +34,7 @@ import type { AntigravityHookPayload, BridgePaths, HookEventName, HookResponse }
 
 /** Maximum seconds `PreToolUse` waits while the user is typing in the HUD (leaves margin under 120 s hook timeout). */
 const TYPING_WAIT_LIMIT_MS = 90_000
-const TYPING_POLL_MS = 500
+const TYPING_POLL_MS = 200
 
 /** Optional dependencies injected by tests or CLI (clock, sleep, stdout flush, locked PreTool HUD commit). */
 export interface HookRuntimeDeps {
@@ -335,6 +337,7 @@ export function handleHookEvent(
       appendModLog(p, conversationId, new Date(now()))
     }
     if (isAntigravityOwner(p, conversationId) && isHudAlive(p, now())) {
+      clearToolRunning(p)
       const existing = readBridgeState(p)
       writeBridgeState(p, {
         busy: false,
@@ -453,6 +456,7 @@ export function handleHookEvent(
           checkTyping,
           writeHud: true,
           lockTimeoutSec: remainingLockTimeoutSec(),
+          ...(payload.toolCall?.id ? { toolCallId: payload.toolCall.id } : {}),
           ...(toolClass === undefined ? {} : { toolClass }),
           ...(statusText === undefined ? {} : { statusText }),
           checkAskAbsent: true,
@@ -489,6 +493,7 @@ export function handleHookEvent(
   }
 
   if (event === 'PostToolUse') {
+    finishRunningTool(p, payload.toolCall?.id)
     if (hudUp) {
       trySyncTranscript(p, event, sid, payload.transcriptPath, undefined, now())
     }
@@ -501,6 +506,9 @@ export function handleHookEvent(
     const stopBeforeControl = isStopOn(p)
     const control = processControlBatch(p, now())
     const isNewTurn = payload.invocationNum === 0
+    if (isNewTurn && hudUp) {
+      clearToolRunning(p)
+    }
     // Step 2: a fresh user prompt from Antigravity chat lifts any pre-existing stop from an earlier turn.
     if (isNewTurn && stopBeforeControl && !control.freshStop) {
       atomicWrite(p.stop, 'off')
@@ -529,6 +537,7 @@ export function handleHookEvent(
       )
     }
     if (isStopOn(p)) {
+      clearToolRunning(p)
       tryWriteBridgeState(p, event, {
         busy: false,
         stopped: true,
@@ -587,6 +596,7 @@ export function handleHookEvent(
       )
     }
     if (isStopOn(p)) {
+      clearToolRunning(p)
       tryWriteBridgeState(p, event, {
         busy: false,
         stopped: true,
@@ -635,6 +645,7 @@ export function handleHookEvent(
     }
   }
 
+  clearToolRunning(p)
   writeBridgeState(p, {
     busy: false,
     stopped: isStopOn(p),
