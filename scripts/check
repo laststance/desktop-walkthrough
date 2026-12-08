@@ -12,6 +12,8 @@
 #                                   about a minute). Exit 3 when everything else passed and one of the two could
 #                                   not look ("not checked": no screen session, no captures allowed, or no page
 #                                   libraries): that is not a pass
+#        scripts/check --strict     pass --strict to scripts/dw-check: exit 3 when everything else passed and
+#                                   any dw-check case could not be set up ("not checked")
 #        scripts/check -h | --help  this text
 set -u
 failed=""
@@ -20,13 +22,15 @@ failed=""
 # may have been called by a path that is relative to the caller's folder
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 screen=0
-# Every argument is read before anything runs: a mistyped one after --screen stops the run too
+strict=0
+# Every argument is read before anything runs: a mistyped one after --screen or --strict stops the run too
 for argument in "$@"; do
   case "$argument" in
     --screen) screen=1 ;;
+    --strict) strict=1 ;;
     -h|--help) usage; exit 0 ;;
     # A usage error names what it did not understand, on standard error, before the usage text
-    *) echo "check: unknown argument: $argument (it takes --screen and -h)" >&2; usage >&2; exit 2 ;;
+    *) echo "check: unknown argument: $argument (it takes --screen, --strict and -h)" >&2; usage >&2; exit 2 ;;
   esac
 done
 cd "$(dirname "$0")/.." || exit 1
@@ -272,11 +276,29 @@ if [ -d node_modules ] && command -v pnpm >/dev/null 2>&1; then
 else
   echo "== workspace: skipped (run 'pnpm install' in this folder first)"
 fi
+not_checked=""
 # dw's plumbing, function by function (BSD stat and date: macOS)
 if [ "$(uname)" = Darwin ] && command -v jq >/dev/null 2>&1; then
-  run "dw: narration, records, resume, markers and the checks before the renderer" scripts/dw-check
+  dw_label="dw: narration, dw front, records, resume, markers and the checks before the renderer"
+  if [ "$strict" = 1 ]; then
+    printf '== %s\n' "$dw_label"
+    scripts/dw-check --strict
+    dw_status=$?
+    # Status 3: nothing failed, and at least one case was not checked. That is neither a failure nor a pass
+    if [ "$dw_status" = 3 ]; then
+      not_checked="${not_checked:+$not_checked and }scripts/dw-check (its last line says why)"
+    elif [ "$dw_status" != 0 ]; then
+      failed="$failed
+  - $dw_label"
+    fi
+  else
+    run "$dw_label" scripts/dw-check
+  fi
 else
   echo "== dw plumbing cases: skipped (they need macOS and jq)"
+  if [ "$strict" = 1 ]; then
+    not_checked="${not_checked:+$not_checked and }scripts/dw-check (needs macOS and jq)"
+  fi
 fi
 # WebKit lays out only for the user logged in at the screen: elsewhere (CI, another user over ssh) the renderer cannot run
 if [ "$(uname)" = Darwin ] && [ "$(stat -f %Su /dev/console 2>/dev/null)" = "$(id -un)" ] && command -v jq >/dev/null 2>&1; then
@@ -286,14 +308,13 @@ else
 fi
 
 # The real HUD, made to act: only when asked, because it shows on the screen of whoever runs this
-not_checked=""
 if [ "$screen" = 1 ]; then
   printf '== %s\n' "HUD: the acting check (scripts/hud-acting-check)"
   scripts/hud-acting-check
   acting=$?
   # Status 3: nothing failed, and the check could not look. That is neither a failure nor a pass
   if [ "$acting" = 3 ]; then
-    not_checked="scripts/hud-acting-check (its last line says why)"
+    not_checked="${not_checked:+$not_checked and }scripts/hud-acting-check (its last line says why)"
   elif [ "$acting" != 0 ]; then
     failed="$failed
   - HUD: the acting check"
