@@ -3121,6 +3121,21 @@ HANDOUT_DIST="$SKILL_DIR/packages/handout/dist"
 HANDOUT_PAGE_LIMIT_MS=30000
 HANDOUT_RUN_LIMIT_MS=600000
 
+# Per-page render limit for one export: real walkthroughs leave DW_HANDOUT_PAGE_LIMIT_MS unset and
+# keep HANDOUT_PAGE_LIMIT_MS (30 s); check suites (scripts/handout-check) may raise it under load.
+# Only positive integers up to 9 digits are accepted; anything else falls back to the 30 s default.
+handout_page_limit_ms() {
+  local raw="${DW_HANDOUT_PAGE_LIMIT_MS:-}"
+  case "$raw" in
+    ''|*[!0-9]*) printf '%s' "$HANDOUT_PAGE_LIMIT_MS"; return 0 ;;
+  esac
+  if [ "${#raw}" -gt 9 ] || [ "$((10#$raw))" -lt 1 ]; then
+    printf '%s' "$HANDOUT_PAGE_LIMIT_MS"
+  else
+    printf '%d' "$((10#$raw))"
+  fi
+}
+
 # A stopped export: the code and what to do about it, on one line
 handout_fail() { echo "handout: $1 $2"; }
 
@@ -3210,7 +3225,7 @@ cmd_handout() (
   # tmp is not local: the EXIT trap that removes the scratch folder runs after an exit has left the
   # function's scope, where a local would be unset (the folder holds copies of the pages)
   local name="" out="" dir listing attempt n page copy listed duplicate title section problems result status \
-    pages diagrams count line vendor_name vendor_url vendor_sum shown_out file
+    pages diagrams count line vendor_name vendor_url vendor_sum shown_out file page_limit_ms
   while [ $# -gt 0 ]; do
     case "$1" in
       --out) out="${2:?--out needs a path}"; shift 2 ;;
@@ -3388,9 +3403,10 @@ LIST
     | sed 's/: \(.*\)$/: HUD wording in text a Handout shows: 「\1」/' > "$tmp/warnings.txt"
   # parentPid: dw's own process ($$ is the same in this subshell), which the renderer watches: once dw
   # is gone (killed, its terminal closed) the renderer stops without publishing
+  page_limit_ms=$(handout_page_limit_ms)
   jq -n --slurpfile pages "$tmp/pages.jsonl" --arg name "$name" --arg dir "$dir" --arg explain "$EXPLAIN" \
     --arg template "$SKILL_DIR/explainer/page.html" --arg out "$out" --arg log "$DW_HOME/handout.log" \
-    --argjson pageMs "$HANDOUT_PAGE_LIMIT_MS" --argjson runMs "$HANDOUT_RUN_LIMIT_MS" --argjson parentPid "$$" \
+    --argjson pageMs "$page_limit_ms" --argjson runMs "$HANDOUT_RUN_LIMIT_MS" --argjson parentPid "$$" \
     '{v: 1, record: {name: $name, dir: $dir}, explainDir: $explain, template: $template, out: $out, log: $log,
       limits: {pageMs: $pageMs, runMs: $runMs}, parentPid: $parentPid, pages: $pages}' > "$tmp/input.json"
   if ! handout_renderer; then
