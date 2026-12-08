@@ -1616,7 +1616,7 @@ function startCodeLinks(post, valuesByAddress) {
     const codeLinks = startCodeLinks(post, valuesByAddress);
     window.dwPointer = (x, y) => { hoverLinks.at(x, y); codeLinks.at(x, y); };
   }
-  const report = { type: 'rendered', page: data.n, diagrams: diagrams.length, errors };
+  const report = { type: 'rendered', page: data.n, ...(typeof data.buildId === 'string' && data.buildId ? { buildId: data.buildId } : {}), diagrams: diagrams.length, errors };
   // The Handout's builder requires every library: one that did not load leaves plain text behind
   if (handout) {
     report.libs = [

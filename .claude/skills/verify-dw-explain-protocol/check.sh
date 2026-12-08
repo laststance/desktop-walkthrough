@@ -86,9 +86,13 @@ run() {
   fi
   if [ "$result" = "$expect" ]; then
     case "$cfg" in
-      holds) echo "HOLDS        $label ($(sed -n 's/.* \([0-9]*\) distinct states found.*/\1/p' "$out") states)" ;;
-      ack|ack-fresh) echo "KNOWN FINDING $label: the counterexample is in out/$cfg.out" ;;
       mutant-*) echo "CAUGHT       $label" ;;
+      *)
+        if [ "$expect" = holds ]; then
+          echo "HOLDS        $label ($(sed -n 's/.* \([0-9]*\) distinct states found.*/\1/p' "$out") states)"
+        else
+          echo "KNOWN FINDING $label: the counterexample is in out/$cfg.out"
+        fi ;;
     esac
   else
     echo "UNEXPECTED   $cfg: expected $expect, got $result (out/$cfg.out)"
@@ -96,10 +100,12 @@ run() {
   fi
 }
 run holds holds "NoNumberCollision, RecordMatchesPanel"
-run ack violated:AckSound "AckSound (F1: a confirmation another call removed)"
-run ack-fresh violated:AckFresh "AckFresh (F2: another version's report taken as the confirmation)"
+run ack holds "AckSound (per-build rendered report survives parallel calls and --clear)"
+run ack-fresh holds "AckFresh (wait matches both page and buildId)"
 run mutant-collision violated:NoNumberCollision "lock 7 let go after numbering breaks NoNumberCollision"
 run mutant-record violated:RecordMatchesPanel "lock 7 let go after numbering breaks RecordMatchesPanel"
+run mutant-ack violated:AckSound "shared rendered.json removed by other calls breaks AckSound"
+run mutant-ack-fresh violated:AckFresh "shared rendered.json matching page only breaks AckFresh"
 
 [ "$failed" = 0 ] || exit 1
 [ "$stale" = 0 ] || { echo "The model was checked against $sync; read the changes to the STALE units and the model together (SKILL.md, 'When the covered code changed')"; exit 2; }

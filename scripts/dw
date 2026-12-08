@@ -1900,10 +1900,11 @@ explain_problems() {
 # list it in the index. CURRENT is the page the panel shows afterwards. Problems of the audience
 # markers go to the file PROBLEMS (see explain_filter); a marker error stops before anything is
 # written (exit 1), a page whose HTML cannot be written is not listed (exit 2), and an index that
-# cannot be updated is exit 3. The HUD's pages carry the data they always did; a Handout page adds mode
-# "handout", which page.html renders for the Handout's builder
+# cannot be updated is exit 3. When BUILD_ID (8th argument) is non-empty, it is embedded in the
+# page's JSON data so the panel reports back which build rendered; callers that omit it (the HUD
+# golden and Handout exports) keep the exact page data they always wrote.
 explain_build() {
-  local n="$1" title="$2" step="$3" md="$4" current="$5" audience="${6:-hud}" problems="${7:-/dev/null}" file data shown
+  local n="$1" title="$2" step="$3" md="$4" current="$5" audience="${6:-hud}" problems="${7:-/dev/null}" build_id="${8:-}" file data shown
   file=$(printf 'pages/%03d.html' "$n")
   mkdir -p "$EXPLAIN/pages"
   shown="$EXPLAIN/pages/.shown.$$"
@@ -1913,8 +1914,8 @@ explain_build() {
   if [ -n "$(tail -c 1 "$md")" ]; then data=$(cat "$shown"); printf '%s' "$data" > "$shown"; fi
   # The page carries its data as JSON inside a <script>: "<" is escaped so no text can end that element
   data="$EXPLAIN/pages/.data.$$"
-  jq -cn --rawfile markdown "$shown" --arg title "$title" --arg step "$step" --argjson n "$n" --arg audience "$audience" \
-    '{n: $n, title: $title, step: $step, markdown: $markdown} + (if $audience == "handout" then {mode: "handout"} else {} end)' \
+  jq -cn --rawfile markdown "$shown" --arg title "$title" --arg step "$step" --argjson n "$n" --arg audience "$audience" --arg buildId "$build_id" \
+    '{n: $n, title: $title, step: $step, markdown: $markdown} + (if $audience == "handout" then {mode: "handout"} else {} end) + (if $buildId != "" then {buildId: $buildId} else {} end)' \
     | sed 's/</\\u003c/g' > "$data"
   rm -f "$shown"
   # The page is listed only once its HTML is in place: a build that cannot write it lists nothing
@@ -2507,7 +2508,7 @@ explain_code_clear() {
 # Show a long explanation as a page in the HUD's explainer panel. Pages are numbered and kept, so the
 # user can page back; --replace rewrites the newest page (to fix a diagram) instead of adding one.
 cmd_explain() {
-  local src="" title="" given replace=0 n file md step data i errors diagrams page="" shown request="" staged problems label built retry kept bound="" running taken_over
+  local src="" title="" given replace=0 n file md step data i errors diagrams page="" shown request="" staged problems label built retry kept bound="" running taken_over build_id rendered_report report candidate
   while [ $# -gt 0 ]; do
     case "$1" in
       --title)   title="${2:?--title needs a value}"; shift 2 ;;
@@ -2568,6 +2569,9 @@ cmd_explain() {
           release_lock 7
           die "explain --clear: the record was cleared, but the panel's index ($EXPLAIN/index.json) could not be replaced (check its permissions): the panel keeps every page; clear again once it can be replaced"
         fi
+        # Remove only the legacy latest-rendered file: per-build reports in $EXPLAIN/rendered/ belong
+        # to in-flight dw explain calls that already released lock 7 and remove their own file on exit
+        # (cmd_start wipes $EXPLAIN/rendered between walkthroughs).
         rm -f "$EXPLAIN/rendered.json"
         # What was read for their links goes with them (a cache, kept nowhere else)
         explain_code_clear
@@ -2615,10 +2619,10 @@ cmd_explain() {
   fi
   # Removed however dw ends from here (a stop, a lock it cannot take): the files are this call's alone
   # Two names, each quoted: a TMPDIR with a space in it never splits a path into others
-  DW_EXPLAIN_STAGED="$staged"; DW_EXPLAIN_PROBLEMS="$problems"
+  DW_EXPLAIN_STAGED="$staged"; DW_EXPLAIN_PROBLEMS="$problems"; DW_EXPLAIN_RENDERED=""
   # The report of explain_code_held, a third file of this call's, is removed with them
   EXPLAIN_CODE_REPORT=""
-  trap 'rm -f "$DW_EXPLAIN_STAGED" "$DW_EXPLAIN_PROBLEMS" "$EXPLAIN_CODE_REPORT"' EXIT
+  trap 'rm -f "$DW_EXPLAIN_STAGED" "$DW_EXPLAIN_PROBLEMS" "$EXPLAIN_CODE_REPORT" ${DW_EXPLAIN_RENDERED:+"$DW_EXPLAIN_RENDERED"}' EXIT
   label="$src"; [ "$src" = /dev/stdin ] && label="(standard input)"
   # A source that cannot be read (its permissions) is no empty page: nothing changes
   if ! cat "$src" > "$staged"; then
@@ -2667,14 +2671,19 @@ cmd_explain() {
   step=$(cat "$DW_HOME/step" 2>/dev/null)
   # A corrected page stays in the section it was written in
   [ -n "$page" ] && step=$(jq -r --argjson n "$page" '.pages[] | select(.n == $n) | .step' "$EXPLAIN/index.json")
-  rm -f "$EXPLAIN/rendered.json"
+  # Each build gets its own id and report file ($EXPLAIN/rendered/<buildId>.json): never remove
+  # rendered.json here, or another parallel dw explain call loses its confirmation (issue #10).
+  build_id=$(/usr/bin/uuidgen 2>/dev/null || true)
+  [ -n "$build_id" ] || build_id="$(now_ms)-$$-$RANDOM"
+  rendered_report="$EXPLAIN/rendered/$build_id.json"
+  DW_EXPLAIN_RENDERED="$rendered_report"
   mark_narration
   # A note belongs to what the page before was about: a new page takes its place
   [ -n "$page" ] || rm -f "$EXPLAIN/note.json" "$EXPLAIN/note-shown.json"
   # --back with a page: the request is in place before the page is listed, so the panel takes the new
   # page and steps behind the app in the same moment
   [ "$request" = back ] && printf 'back' > "$EXPLAIN/visibility-request"
-  explain_build "$n" "$title" "$step" "$md" "$(if [ -n "$page" ] && [ "$shown" != 0 ]; then printf '%s' "$shown"; else printf '%s' "$n"; fi)"
+  explain_build "$n" "$title" "$step" "$md" "$(if [ -n "$page" ] && [ "$shown" != 0 ]; then printf '%s' "$shown"; else printf '%s' "$n"; fi)" hud /dev/null "$build_id"
   built=$?
   if [ "$built" != 0 ]; then
     release_lock 7
@@ -2706,21 +2715,31 @@ cmd_explain() {
     explain_code_print
     return 0
   fi
-  # The page reports back once it rendered: a broken diagram is caught here, not by the reader
-  for ((i = 0; i < 20; i++)); do
-    [ "$(jq -r '.page // 0' "$EXPLAIN/rendered.json" 2>/dev/null)" = "$n" ] && break
-    sleep 0.5
+  # The page reports back once it rendered: a broken diagram is caught here, not by the reader.
+  # Match both page and buildId from this build's own report file (falling back to rendered.json for
+  # an older running HUD binary), reading the matched JSON once to avoid any race with a newer write.
+  report=""
+  for ((i = 0; i <= 20; i++)); do
+    for candidate in "$rendered_report" "$EXPLAIN/rendered.json"; do
+      [ -f "$candidate" ] || continue
+      if report=$(jq -ce --argjson n "$n" --arg bid "$build_id" 'select((type == "object") and .page == $n and .buildId == $bid)' "$candidate" 2>/dev/null); then
+        break 2
+      fi
+      report=""
+    done
+    [ "$i" -lt 20 ] && sleep 0.5
   done
-  if [ "$(jq -r '.page // 0' "$EXPLAIN/rendered.json" 2>/dev/null)" != "$n" ]; then
+  rm -f "$rendered_report"
+  if [ -z "$report" ]; then
     echo "explainer: page $n written, but the panel did not confirm it rendered (HUD closed?): $EXPLAIN/$file"
     explain_code_print
     return 3
   fi
-  diagrams=$(jq -r '.diagrams // 0' "$EXPLAIN/rendered.json"); errors=$(jq -r '.errors | length' "$EXPLAIN/rendered.json")
+  diagrams=$(jq -r '.diagrams // 0' <<< "$report"); errors=$(jq -r '(.errors // []) | length' <<< "$report")
   if [ "$errors" != 0 ]; then
     hidden_note "the page"
     echo "explainer: page $n shown with $errors problem(s): fix the source, then dw explain <file> --replace"
-    jq -r '.errors[] | "  - " + . | gsub("[[:cntrl:]]"; "")' "$EXPLAIN/rendered.json"
+    jq -r '(.errors // [])[] | "  - " + . | gsub("[[:cntrl:]]"; "")' <<< "$report"
     explain_code_print
     return 1
   fi
@@ -2913,7 +2932,7 @@ cmd_start() {
   if hud_alive; then touch "$DW_HOME/quit"; sleep 1.5; hud_alive && kill "$(cat "$DW_HOME/hud.pid")" 2>/dev/null; fi
   rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$DW_HOME/quit" "$DW_HOME/step"
   # A new walkthrough starts with an empty explainer (the HUD would open the previous one's last page)
-  rm -rf "$EXPLAIN/pages" "$EXPLAIN/index.json" "$EXPLAIN/rendered.json" "$EXPLAIN/note.json" "$EXPLAIN/note-shown.json" \
+  rm -rf "$EXPLAIN/pages" "$EXPLAIN/index.json" "$EXPLAIN/rendered.json" "$EXPLAIN/rendered" "$EXPLAIN/note.json" "$EXPLAIN/note-shown.json" \
     "$EXPLAIN/progress.json"
   # What was read for those pages' links goes too (under its own lock: a read may still be keeping one)
   explain_code_clear

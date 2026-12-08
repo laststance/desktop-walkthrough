@@ -8,8 +8,32 @@ import WebKit
 let explainDir = "\(stateDir)/explain"
 /// `{"current": N, "pages": [{"n", "title", "step", "file"}]}`, rewritten by `dw explain` for every page.
 let explainIndexPath = "\(explainDir)/index.json"
-/// Written when a page finished rendering: `{"page", "diagrams", "errors"}`. `dw explain` waits for it.
+/// Latest page render report: `{"page", "buildId"?, "diagrams", "errors"}` (kept for compatibility).
 let explainRenderedPath = "\(explainDir)/rendered.json"
+/// Per-build render reports (`<buildId>.json`) so parallel `dw explain` calls never erase or cross-consume confirmations.
+let explainRenderedDir = "\(explainDir)/rendered"
+
+/// Path of the per-build rendered report for `buildId`, or nil when `buildId` is empty, too long,
+/// or holds anything outside ASCII letters, digits, hyphens and underscores.
+///
+/// Why it exists: the page runs in WebKit and its `rendered` message is untrusted data, so `buildId`
+/// is validated before it becomes a file name under {@link explainRenderedDir}. Called by
+/// {@link Explainer.userContentController} on every `rendered` message.
+///
+/// @param buildId - The `buildId` echoed by `explainer/page.html` in its `rendered` report.
+/// @param directory - Folder for per-build reports (defaults to {@link explainRenderedDir}).
+/// @returns Absolute path `<directory>/<buildId>.json`, or nil when `buildId` is invalid.
+func explainRenderedReportPath(forBuildId buildId: String, in directory: String = explainRenderedDir) -> String? {
+    guard !buildId.isEmpty, buildId.utf8.count <= 128 else { return nil }
+    for byte in buildId.utf8 {
+        let isUpper = byte >= 65 && byte <= 90
+        let isLower = byte >= 97 && byte <= 122
+        let isDigit = byte >= 48 && byte <= 57
+        let isPunct = byte == 45 || byte == 95
+        if !(isUpper || isLower || isDigit || isPunct) { return nil }
+    }
+    return "\(directory)/\(buildId).json"
+}
 /// Explainer frame chosen by dragging ("x,y,width,height" in screen points).
 let explainFramePath = "\(stateDir)/explain-frame"
 /// `dw explain --hide` / `--show` / `--back` leave "hide", "show" or "back" here: the agent steps the
@@ -901,6 +925,13 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         switch type {
         case "rendered":
             if let data = try? JSONSerialization.data(withJSONObject: body) {
+                // Per-build confirmation first so parallel `dw explain` calls cannot erase or cross-consume acks.
+                if let buildId = body["buildId"] as? String,
+                   let reportPath = explainRenderedReportPath(forBuildId: buildId) {
+                    try? FileManager.default.createDirectory(atPath: explainRenderedDir, withIntermediateDirectories: true)
+                    try? data.write(to: URL(fileURLWithPath: reportPath), options: .atomic)
+                }
+                // Backwards-compatible latest report for any reader still checking rendered.json.
                 try? data.write(to: URL(fileURLWithPath: explainRenderedPath), options: .atomic)
             }
         case "copy":

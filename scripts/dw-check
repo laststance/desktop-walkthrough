@@ -2961,10 +2961,26 @@ make_code_files() {
   printf 'symlink' > "$dir/linked.txt.dw-type"
 }
 
-# sleep as a HUD that rendered the page at once: dw explain's wait finds $DW_CHECK_RENDERED (the panel's own
-# report, JSON) in rendered.json on its first look after a pause. Then "$@"
+# sleep as a HUD that rendered the page at once: reads the buildId embedded in the built page (as
+# page.html does) unless $DW_CHECK_RENDERED already specifies one, then writes the report to
+# rendered/<buildId>.json and rendered.json (as Explainer.swift does). Then "$@"
 panel_renders() {
-  sleep() { printf '%s\n' "$DW_CHECK_RENDERED" > "$DW_HOME/explain/rendered.json"; }
+  sleep() {
+    local p bid report
+    p=$(jq -r '.page // 0' <<< "$DW_CHECK_RENDERED" 2>/dev/null)
+    bid=$(jq -r '.buildId // ""' <<< "$DW_CHECK_RENDERED" 2>/dev/null)
+    if [ -z "$bid" ] && [ -n "$p" ] && [ "$p" != 0 ]; then
+      bid=$(awk '/<script id="dw-data"/{f=1;next} f{print;exit}' "$DW_HOME/explain/$(printf 'pages/%03d.html' "$p")" 2>/dev/null | jq -r '.buildId // ""' 2>/dev/null)
+    fi
+    if [ -n "$bid" ]; then
+      mkdir -p "$DW_HOME/explain/rendered"
+      report=$(jq -c --arg bid "$bid" '. + {buildId: $bid}' <<< "$DW_CHECK_RENDERED")
+      printf '%s\n' "$report" > "$DW_HOME/explain/rendered/$bid.json"
+      printf '%s\n' "$report" > "$DW_HOME/explain/rendered.json"
+    else
+      printf '%s\n' "$DW_CHECK_RENDERED" > "$DW_HOME/explain/rendered.json"
+    fi
+  }
   "$@"
 }
 
@@ -5648,6 +5664,215 @@ else
       fail "hud-preview-pointer-check S3: no-marker=$ptr_nm_code ($(head -n 1 "$ptr_refused/no-marker.out")); live-scratch=$ptr_ls_code ($(head -n 1 "$ptr_refused/live-scratch.out")); live-walkthrough=$ptr_lw_code ($(head -n 1 "$ptr_refused/live-walkthrough.out")); unsafe=$ptr_us_code ($(head -n 1 "$ptr_refused/unsafe-settings.out"))"
     fi
   fi
+fi
+
+echo
+echo "== dw explain rendered confirmation (issue #10: AckSound & AckFresh)"
+ack_home="$scratch/explain-ack"
+mkdir -p "$ack_home/bridge" "$ack_home/bin" "$ack_home/term" "$ack_home/explain/pages"
+printf '# 一枚目\n\n最初の本文\n' > "$ack_home/a.md"
+printf '# 二枚目\n\n二番目の本文\n' > "$ack_home/b.md"
+printf '# 一枚目改\n\n書き換えた本文\n' > "$ack_home/c.md"
+
+# Helper: extract the embedded JSON data line from a built explainer HTML page
+ack_page_data() {
+  awk '/<script id="dw-data"/{f=1;next} f{print;exit}' "$1" 2>/dev/null
+}
+
+# Value: protects=explain_build omits buildId when no 8th arg is passed (keeping HUD golden & Handout
+#   data unchanged), while cmd_explain embeds a distinct non-empty buildId in each build's DW_DATA;
+#   fails_when=explain_build injects buildId unconditionally (breaking HUD golden) or cmd_explain
+#   reuses/omits buildId across --replace builds;
+#   no_claim=WebKit rendering of page.html (covered by handout-check HUD golden)
+# Arrange
+rm -rf "$ack_home/explain"
+mkdir -p "$ack_home/explain/pages"
+printf '{"current":0,"pages":[]}\n' > "$ack_home/explain/index.json"
+# Act
+DW_HOME="$ack_home" in_dw explain_build 1 "黄金比較" "" "$ack_home/a.md" 1
+golden_has_bid=$(ack_page_data "$ack_home/explain/pages/001.html" | jq -r 'has("buildId")')
+rm -rf "$ack_home/explain"
+DW_HOME="$ack_home" in_dw cmd_explain "$ack_home/a.md"
+bid1=$(ack_page_data "$ack_home/explain/pages/001.html" | jq -r '.buildId // ""')
+DW_HOME="$ack_home" in_dw cmd_explain "$ack_home/c.md" --replace
+bid2=$(ack_page_data "$ack_home/explain/pages/001.html" | jq -r '.buildId // ""')
+# Assert
+if [ "$golden_has_bid" = false ] && [ -n "$bid1" ] && [ -n "$bid2" ] && [ "$bid1" != "$bid2" ]; then
+  pass "explain_build omits buildId for golden/handout calls; cmd_explain embeds a unique buildId per build"
+else
+  fail "buildId embedding: golden_has_bid=$golden_has_bid bid1=[$bid1] bid2=[$bid2]"
+fi
+
+# Value: protects=AckSound (F1): a parallel dw explain call does not erase or overwrite an earlier
+#   call's per-build rendered confirmation, and each call cleans up only its own per-build file;
+#   fails_when=cmd_explain still deletes rendered.json or waits only on the shared rendered.json;
+#   no_claim=Explainer.swift file writes (simulated by the sleep hook matching Explainer.swift's paths)
+# Arrange: on call 1's first wait pause, panel confirms page 1 (bid1), then call 2 builds page 2
+# (bid2) and panel overwrites rendered.json with page 2 (bid2) before call 1 checks again
+rm -rf "$ack_home/explain"
+parallel_explain_race() {
+  local seen=0
+  sleep() {
+    seen=$((seen + 1))
+    if [ "$seen" = 1 ]; then
+      local b1 b2
+      b1=$(awk '/<script id="dw-data"/{f=1;next} f{print;exit}' "$DW_HOME/explain/pages/001.html" | jq -r '.buildId')
+      mkdir -p "$DW_HOME/explain/rendered"
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":2,"errors":[]}\n' "$b1" > "$DW_HOME/explain/rendered/$b1.json"
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":2,"errors":[]}\n' "$b1" > "$DW_HOME/explain/rendered.json"
+      # Second parallel dw explain builds page 2 and panel overwrites rendered.json with page 2
+      (
+        sleep() { :; }
+        cmd_explain "$ack_home/b.md" >/dev/null 2>&1
+      )
+      b2=$(awk '/<script id="dw-data"/{f=1;next} f{print;exit}' "$DW_HOME/explain/pages/002.html" | jq -r '.buildId')
+      printf '{"type":"rendered","page":2,"buildId":"%s","diagrams":0,"errors":[]}\n' "$b2" > "$DW_HOME/explain/rendered/$b2.json"
+      printf '{"type":"rendered","page":2,"buildId":"%s","diagrams":0,"errors":[]}\n' "$b2" > "$DW_HOME/explain/rendered.json"
+      printf '%s\n' "$b1" > "$ack_home/b1"
+      printf '%s\n' "$b2" > "$ack_home/b2"
+    fi
+  }
+  "$@"
+}
+# Act
+DW_HOME="$ack_home" in_dw parallel_explain_race cmd_explain "$ack_home/a.md"
+b1=$(cat "$ack_home/b1" 2>/dev/null)
+b2=$(cat "$ack_home/b2" 2>/dev/null)
+# Assert: call 1 confirmed with exit 0 and its own diagram count, cleaned b1.json, left b2.json intact
+if [ "$code" = 0 ] && [ "$out" = "explainer: page 1 shown (一枚目; diagrams: 2)" ] \
+  && [ -n "$b1" ] && [ ! -e "$ack_home/explain/rendered/$b1.json" ] \
+  && [ -n "$b2" ] && [ -f "$ack_home/explain/rendered/$b2.json" ]; then
+  pass "parallel dw explain cannot erase or overwrite an earlier call's rendered confirmation (AckSound)"
+else
+  fail "parallel dw explain ack race (exit $code): $out / b1=$b1 b2=$b2 / files=$(ls "$ack_home/explain/rendered" 2>&1 | tr '\n' ' ')"
+fi
+
+# Value: protects=AckSound across --clear: a concurrent dw explain --clear removes rendered.json only
+#   and does not delete per-build confirmations in rendered/ that an in-flight waiter has yet to read;
+#   fails_when=cmd_explain --clear wipes $EXPLAIN/rendered/;
+#   no_claim=none beyond protects
+# Arrange
+rm -rf "$ack_home/explain"
+clear_during_wait() {
+  local seen=0
+  sleep() {
+    seen=$((seen + 1))
+    if [ "$seen" = 1 ]; then
+      local b1
+      b1=$(awk '/<script id="dw-data"/{f=1;next} f{print;exit}' "$DW_HOME/explain/pages/001.html" | jq -r '.buildId')
+      mkdir -p "$DW_HOME/explain/rendered"
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":1,"errors":[]}\n' "$b1" > "$DW_HOME/explain/rendered/$b1.json"
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":1,"errors":[]}\n' "$b1" > "$DW_HOME/explain/rendered.json"
+      ( cmd_explain --clear >/dev/null 2>&1 )
+    fi
+  }
+  "$@"
+}
+# Act
+DW_HOME="$ack_home" in_dw clear_during_wait cmd_explain "$ack_home/a.md"
+# Assert
+if [ "$code" = 0 ] && [ "$out" = "explainer: page 1 shown (一枚目; diagrams: 1)" ] \
+  && [ ! -e "$ack_home/explain/rendered.json" ]; then
+  pass "concurrent dw explain --clear leaves per-build confirmation intact for an in-flight waiter (AckSound)"
+else
+  fail "clear during wait (exit $code): $out"
+fi
+
+# Value: protects=AckFresh (F2): a report for the same page number with a different or missing buildId
+#   is never accepted as confirmation of this build;
+#   fails_when=cmd_explain matches .page without checking .buildId;
+#   no_claim=none beyond protects
+# Arrange
+rm -rf "$ack_home/explain"
+stale_report_only() {
+  sleep() {
+    mkdir -p "$DW_HOME/explain/rendered"
+    printf '{"type":"rendered","page":1,"buildId":"stale-other-build","diagrams":0,"errors":[]}\n' > "$DW_HOME/explain/rendered/stale-other-build.json"
+    printf '{"type":"rendered","page":1,"diagrams":0,"errors":[]}\n' > "$DW_HOME/explain/rendered.json"
+  }
+  "$@"
+}
+# Act
+DW_HOME="$ack_home" in_dw stale_report_only cmd_explain "$ack_home/a.md"
+# Assert: rejected -> exit 3 (did not confirm)
+if [ "$code" = 3 ] && grep -q 'did not confirm it rendered' <<< "$out"; then
+  pass "report with mismatched or missing buildId for the same page is rejected (AckFresh)"
+else
+  fail "stale report acceptance (exit $code): $out"
+fi
+
+# Value: protects=AckFresh (F2 reverse order): a --replace rewrite ignores a late error report from the
+#   earlier build of the same page and waits for its own buildId's report;
+#   fails_when=cmd_explain accepts the earlier build's report on page 1;
+#   no_claim=none beyond protects
+# Arrange
+rm -rf "$ack_home/explain"
+DW_HOME="$ack_home" in_dw cmd_explain "$ack_home/a.md"
+old_bid=$(ack_page_data "$ack_home/explain/pages/001.html" | jq -r '.buildId')
+late_old_then_new() {
+  local seen=0
+  sleep() {
+    seen=$((seen + 1))
+    mkdir -p "$DW_HOME/explain/rendered"
+    if [ "$seen" = 1 ]; then
+      # Late report from the earlier version of page 1 (with an error!)
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":1,"errors":["old broken diagram"]}\n' "$old_bid" > "$DW_HOME/explain/rendered/$old_bid.json"
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":1,"errors":["old broken diagram"]}\n' "$old_bid" > "$DW_HOME/explain/rendered.json"
+    elif [ "$seen" = 2 ]; then
+      # Report from the new replacement build of page 1
+      local new_bid
+      new_bid=$(awk '/<script id="dw-data"/{f=1;next} f{print;exit}' "$DW_HOME/explain/pages/001.html" | jq -r '.buildId')
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":3,"errors":[]}\n' "$new_bid" > "$DW_HOME/explain/rendered/$new_bid.json"
+      printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":3,"errors":[]}\n' "$new_bid" > "$DW_HOME/explain/rendered.json"
+    fi
+  }
+  "$@"
+}
+# Act
+DW_HOME="$ack_home" in_dw late_old_then_new cmd_explain "$ack_home/c.md" --replace
+# Assert: old error ignored, new build's clean report with diagrams: 3 accepted
+if [ "$code" = 0 ] && [ "$out" = "explainer: page 1 shown (一枚目改; diagrams: 3)" ]; then
+  pass "--replace ignores a late error report from the old build and confirms on its own buildId (AckFresh)"
+else
+  fail "late old report on --replace (exit $code): $out"
+fi
+
+# Value: protects=backwards compatibility when an older HUD binary writes only rendered.json (still
+#   carrying buildId echoed by page.html): cmd_explain confirms via rendered.json on exact (page, buildId);
+#   fails_when=cmd_explain stops checking rendered.json as a fallback;
+#   no_claim=parallel race guarantees under an older HUD binary
+# Arrange
+rm -rf "$ack_home/explain"
+legacy_hud_rendered_json_only() {
+  sleep() {
+    local b1
+    b1=$(awk '/<script id="dw-data"/{f=1;next} f{print;exit}' "$DW_HOME/explain/pages/001.html" | jq -r '.buildId')
+    printf '{"type":"rendered","page":1,"buildId":"%s","diagrams":1,"errors":[]}\n' "$b1" > "$DW_HOME/explain/rendered.json"
+  }
+  "$@"
+}
+# Act
+DW_HOME="$ack_home" in_dw legacy_hud_rendered_json_only cmd_explain "$ack_home/a.md"
+# Assert
+if [ "$code" = 0 ] && [ "$out" = "explainer: page 1 shown (一枚目; diagrams: 1)" ]; then
+  pass "cmd_explain confirms via rendered.json fallback when buildId matches (older running HUD)"
+else
+  fail "rendered.json fallback (exit $code): $out"
+fi
+
+# Value: protects=cmd_start cleans leftover per-build report files in $EXPLAIN/rendered/ between walkthroughs;
+#   fails_when=cmd_start only removes rendered.json and leaves $EXPLAIN/rendered/ behind;
+#   no_claim=none beyond protects
+# Arrange
+mkdir -p "$ack_home/explain/rendered"
+printf '{"type":"rendered","page":1,"buildId":"orphan","diagrams":0,"errors":[]}\n' > "$ack_home/explain/rendered/orphan.json"
+# Act
+DW_HOME="$ack_home" in_dw start_stand_ins cmd_start --name ack-clean
+# Assert
+if [ ! -e "$ack_home/explain/rendered" ] && [ ! -e "$ack_home/explain/rendered.json" ]; then
+  pass "dw start removes leftover per-build rendered reports between walkthroughs"
+else
+  fail "dw start cleanup (exit $code): $(ls -la "$ack_home/explain" 2>&1 | tr '\n' ' ')"
 fi
 
 # == summary
