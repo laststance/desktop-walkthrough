@@ -158,7 +158,7 @@ extension ActingCheck {
     /// alone then starts as before layouts; README.md's way back
     /// gives the next launch the bar from before the layout; a bar the HUD placed by itself, at a launch
     /// or by 位置と幅 → リセット, is in Default Layout at the next launch too; a bar saved off every connected
-    /// screen starts in Default Layout.
+    /// screen is shown in Default Layout and its files are left as they are.
     func firstLaunches() {
         let earlier = earlierFrames()
         let folder = firstLaunchFolder("first-launch", appliedBefore: false, frames: earlier)
@@ -445,28 +445,33 @@ extension ActingCheck {
         }
 
         // Value: protects=issue 14: a bar whose saved frame lies on no connected screen (Default Layout chosen on a
-        //   taller or wider display that is gone, or under another scaling) starts in Default Layout on the screen it
-        //   starts on, its stop button there, and keeps that frame in its three files;
-        //   fails_when=placeStatusBar restores the saved frame as it was saved: the bar starts above the screen's top
-        //   edge, where neither its stop button nor its settings can be pressed;
+        //   taller display that is gone, or under another scaling) is shown in Default Layout on the screen it starts on,
+        //   its stop button there, and its three files keep the saved frame byte for byte, for when that display is back
+        //   (and so that a launch whose copies into layout-before/ failed overwrites no original);
+        //   fails_when=placeStatusBar restores the saved frame as it was saved: the bar starts above every screen, where
+        //   neither its stop button nor its settings can be pressed; or the move onto the screen writes the bar's files
+        //   (saveBarFrame, or windowDidMove for a move that keeps the bar's size, which this fixture's size makes);
         //   why_new=every launch before restored a saved frame on the screen it was saved on;
-        //   seam=the bar's three files written by the check with a 2560 pt wide, 24 pt high frame 275 pt above this
-        //   screen's top edge (Default Layout of a 2560 x 1440 display over a 1117 pt one); a first launch of this
-        //   program on a folder of its own;
-        //   no_claim=a display unplugged while the HUD runs (nothing observes a change of the screens)
-        report.test("W56", "a bar saved off every connected screen, as Default Layout on a larger display leaves it, starts in Default Layout on this screen and keeps it there") { expect in
-            // Arrange: the layout applied before, and the bar's three files above this screen's top edge
-            let folder = firstLaunchFolder("off-screen", appliedBefore: true,
-                                           frames: ["hud-position": "\(Int(screen.minX)),\(Int(screen.maxY) + 275)", "hud-width": "2560", "hud-height": "24"])
+        //   seam=the bar's three files written by the check with Default Layout's own size on the main screen, 275 pt above
+        //   the top edge of the highest connected screen; a first launch of this program on a folder of its own;
+        //   no_claim=a display unplugged while the HUD runs (nothing observes a change of the screens); a fixture of
+        //   another size than the layout's (no windowDidMove: the same code path)
+        report.test("W56", "a bar saved off every connected screen, as Default Layout on a taller display leaves it, is shown in Default Layout on this screen, and its files keep the saved frame") { expect in
+            // Arrange: the layout applied before, and the bar's three files holding Default Layout's size above every screen
+            let layout = NSScreen.main.map { hud.defaultBarFrame(on: $0) } ?? .zero
+            let above = Int((NSScreen.screens.map(\.frame.maxY).max() ?? screen.maxY) + 275)
+            let files = ["hud-position": "\(Int(layout.minX)),\(above)", "hud-width": "\(Int(layout.width))", "hud-height": "\(Int(layout.height))"]
+            let folder = firstLaunchFolder("off-screen", appliedBefore: true, frames: files)
             // Act
             let launched = firstLaunch(in: folder)
-            let kept = savedBarFrame(in: folder)
             // Assert
             guard let launched else { return expect.isTrue(false, found: "no report (see \(folder)/first-launch.out and hud.log)", expected: "the launch's report") }
             expect.isTrue(same(launched.bar, launched.layoutBar), found: "the bar at \(launched.bar)", expected: "Default Layout's frame \(launched.layoutBar)")
             expect.isTrue(launched.screen.contains(launched.bar), found: "the bar at \(launched.bar), the screen at \(launched.screen)",
                           expected: "the whole bar on the screen")
-            expect.isTrue(same(kept, launched.layoutBar), found: "the bar's files after the launch: \(kept)", expected: "the layout's frame \(launched.layoutBar) in all three")
+            for name in ["hud-position", "hud-width", "hud-height"] {
+                expect.equal(try? String(contentsOfFile: "\(folder)/\(name)", encoding: .utf8), files[name], "\(name) after the launch, byte for byte")
+            }
         }
     }
 

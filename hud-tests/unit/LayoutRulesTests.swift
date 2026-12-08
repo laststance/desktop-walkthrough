@@ -457,31 +457,41 @@ func launchFrameTests(_ report: TestReport) {
         expect.equal(frame, CGRect(x: 0, y: 1049, width: 1728, height: 44), "the bar's frame")
     }
 
-    // Value: protects=issue 14: a bar saved in Default Layout on a larger display (2560 x 1440: its frame 0, 1392,
-    //   2560, 24), one across the top edge, or one on a display beside this one that is gone, is not on a 1728 x 1117
-    //   display, so its launch starts it in Default Layout there and not where its stop button cannot be pressed; a
-    //   bar the display holds from top to bottom is on it, this display's own layout and a bar dragged past the right
-    //   edge too;
+    // Value: protects=issue 14: a bar saved in Default Layout on a taller display (2560 x 1440: its frame 0, 1392,
+    //   2560, 24), one more than 1 pt across a top or bottom edge, or one on a display beside the main one that is gone
+    //   (touching an edge is not on it) is not on the connected displays, so its launch shows it in Default Layout and
+    //   not where its stop button cannot be pressed; a bar a display holds from top to bottom is on it, on a second
+    //   display left of the main one, 1 pt past an edge (rounding), and dragged past the right edge too;
     //   fails_when=the rule only asks whether the frame meets a screen (as the Explainer's saved frame does), so a bar
-    //   with 17 pt of its height above the top edge passes; or it asks for the whole frame, so a bar the user dragged
-    //   20 pt past the right edge is moved; or it is strict at the edges, so the layout's own frame fails;
+    //   with 17 pt above the top edge passes; or it asks for the whole frame, so a bar the user dragged 20 pt past the
+    //   right edge is moved; or it reads the first display alone; or its 1 pt is missing or reaches across, so a bar
+    //   touching a display it has gone from passes;
     //   why_new=every launch before restored a saved frame without asking where the screens are;
     //   seam=none, a pure function;
     //   no_claim=how placeStatusBar acts on the answer (hud-acting-check W56, W42)
-    report.test("U137", "a bar saved on a larger display, across the top edge or beside this display is off it; one this display holds from top to bottom is on it, past its right edge too") { expect in
-        // Arrange: the connected display, 1728 x 1117
-        let screens = [CGRect(x: 0, y: 0, width: 1728, height: 1117)]
+    report.test("U137", "a bar saved on a taller display, across an edge or beside the displays is off them; one a display holds from top to bottom is on it, past its right edge too") { expect in
+        // Arrange: the main display, 1728 x 1117, and a second one of 1920 x 1080 on its left
+        let main = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let screens = [main, CGRect(x: -1920, y: 0, width: 1920, height: 1080)]
         // Act and assert
         expect.equal(LayoutRule.isOnScreen(CGRect(x: 0, y: 1392, width: 2560, height: 24), screens: screens), false,
-                     "Default Layout of a 2560 x 1440 display, above this one's top edge")
+                     "Default Layout of a 2560 x 1440 display, above the main one's top edge")
         expect.equal(LayoutRule.isOnScreen(CGRect(x: 0, y: 1110, width: 1728, height: 24), screens: screens), false,
-                     "a bar with 17 pt of its height above the top edge")
-        expect.equal(LayoutRule.isOnScreen(CGRect(x: -1800, y: 1069, width: 1728, height: 24), screens: screens), false,
-                     "a bar on a display to the left that is gone")
+                     "a bar with 17 pt of its height above the main display's top edge")
+        expect.equal(LayoutRule.isOnScreen(CGRect(x: 0, y: 1094.5, width: 1728, height: 24), screens: screens), false,
+                     "a bar 1.5 pt above the main display's top edge")
+        expect.equal(LayoutRule.isOnScreen(CGRect(x: 0, y: -1.5, width: 1728, height: 24), screens: screens), false,
+                     "a bar 1.5 pt under the main display's bottom edge")
+        expect.equal(LayoutRule.isOnScreen(CGRect(x: 1728, y: 1069, width: 1728, height: 24), screens: screens), false,
+                     "a bar on a display right of the main one that is gone, touching its right edge")
+        expect.equal(LayoutRule.isOnScreen(CGRect(x: 0, y: 1094, width: 1728, height: 24), screens: screens), true,
+                     "a bar 1 pt above the main display's top edge (rounding)")
         expect.equal(LayoutRule.isOnScreen(CGRect(x: 0, y: 1069, width: 1728, height: 24), screens: screens), true,
-                     "this display's own Default Layout, edge to edge")
+                     "the main display's own Default Layout, edge to edge")
+        expect.equal(LayoutRule.isOnScreen(CGRect(x: -1920, y: 1032, width: 1920, height: 24), screens: screens), true,
+                     "Default Layout of the display on the left")
         expect.equal(LayoutRule.isOnScreen(CGRect(x: 20, y: 120, width: 1728, height: 24), screens: screens), true,
-                     "a bar dragged 20 pt past the right edge")
+                     "a bar dragged 20 pt past the main display's right edge")
     }
 }
 
