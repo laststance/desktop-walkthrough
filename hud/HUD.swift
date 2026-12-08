@@ -417,6 +417,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Sees another app coming to the front: Command-C there is that app's, whatever a release outside a
     /// code preview gave its selection (see {@link HUD.anotherAppActivated}).
     let copyActivationWatcher = AppActivationWatcher()
+    /// Sees pointer moves across the screen so the Status bar drops click-through on arrival (issue 8).
+    let pointerMoveWatcher = PointerMoveWatcher()
     /// Hide and show the whole HUD with the keys of the "hud.toggleKey" setting: the chord while the
     /// setting is modifier keys alone, the hot key while it is a key with modifiers (see {@link HUD.applyToggleKey}).
     let toggleChord = ModifierChord()
@@ -498,6 +500,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
             self?.updateActingLabel()
             self?.codePreviews.tick()
         }
+        // Update Status bar click-through on every pointer move as well; the 0.03 s timer stays for
+        // non-pointer changes (bar moves, resizes, buttons showing or hiding under a still pointer)
+        startBarPointerMonitor()
         Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.reloadFeed(force: false) }
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.updateTypingFlag() }
         // Every surface is built: the first launch of a HUD with layouts puts them in Default Layout once
@@ -726,10 +731,15 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Quit the HUD. Removes every flag that could keep the agent waiting (typing, mirror suspend)
     /// so automation never blocks on a HUD that is no longer there.
     @objc func quitHUD() {
+        pointerMoveWatcher.stop()
         for path in [typingPath, mirrorSuspendPath, quitRequestPath, pidPath, alivePath, hiddenPath] {
             try? FileManager.default.removeItem(atPath: path)
         }
         NSApp.terminate(nil)
+    }
+
+    deinit {
+        pointerMoveWatcher.stop()
     }
 
     /// Move HUD surfaces where `dw stage` asked: the explainer beside the app, the bar under it.
