@@ -243,6 +243,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var lastToolRunning: Bool?
     /// Latest activity shown on `stateBadge`, so narrow-bar `.preparing` updates when tool-running changes.
     var lastBadgeActivity: Activity?
+    /// When the narrow-bar `.preparing` badge's raw state first diverged from `lastBadgeActivity` across `.thinking`/`.other`.
+    var badgeDiffersSince: Date?
     /// One border window per screen, shown while the agent has the Mac (see Border.swift).
     var performingBorders: [NSPanel] = []
     /// What each border window's image was built for, by the window's index; nil before its first image.

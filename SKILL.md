@@ -101,7 +101,7 @@ The exit status is the answer, of these commands and of every `dw` command that 
 | 0 | the first answer (OK, 次へ, 完了しました) | go on; after a step of the user's own, check the result on screen |
 | 1 | the second answer (キャンセル, 質問・中断) | `$DW focus-chat` and ask in the chat what they need |
 | 75 | still unanswered, or the user is typing a message in the mirror | wait: `$DW ask --wait` / `$DW wait-user --wait` / `$DW gate`, and do nothing else. If you end the turn instead, a later click reaches you as a message |
-| 76 | the user sent a message from the HUD while the question was open | read and answer that message first; the question stays on the HUD — run `$DW ask --wait` / `$DW wait-user --wait` afterwards |
+| 76 | a HUD message was queued while the question was open (may be unconfirmed if ack timed out) | if the message reached the session, read and answer it first; otherwise check `bridge/errors.txt` or ask in chat. The question stays on the HUD — run `$DW ask --wait` / `$DW wait-user --wait` afterwards |
 | 130 | the user pressed stop | do nothing more; wait for their message |
 | 3 | the HUD is closed | ask in the chat |
 

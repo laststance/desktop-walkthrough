@@ -1143,7 +1143,7 @@ take_ask_answer() {
 cmd_ask() {
   local text="" id waited=0 gone=0 limit="${DW_ASK_WAIT:-90}" buttons=""
   local ok_label="${DW_ASK_OK:-OK}" no_label="${DW_ASK_NO:-キャンセル}" icon="${DW_ASK_ICON:-❓}" kind="${DW_ASK_KIND:-ask}"
-  local inbox_size cur_inbox start_ms ack_start_ms ack_waited ack_raw last_ack_raw
+  local inbox_size cur_inbox start_ms ack_start_ms ack_waited ack_raw last_ack_raw ack_confirmed
   # Labels are the agent's to choose: --ok / --no rename the two answers, each --button adds a feedback
   # button whose press reaches the agent as a message while the question stays open
   while [ $# -gt 0 ]; do
@@ -1157,6 +1157,9 @@ cmd_ask() {
   [ -n "$text" ] || die "usage: dw $kind \"<text>\" | dw $kind --wait"
   stop_on && { echo "⏹ stopped by the user: do not continue, wait for their message" >&2; exit 130; }
   hud_alive || { echo "❓ the HUD is not running: ask in the chat instead" >&2; exit 3; }
+  # Capture the inbox baseline BEFORE publishing ask.json or ask-waiter so feedback clicked as soon
+  # as the card appears is detected (and tests waiting on ask-waiter can append safely).
+  inbox_size=$(file_size "$BRIDGE/inbox.jsonl")
   if [ "$text" = "--wait" ]; then
     id=$(jq -r '.id // empty' "$DW_HOME/ask.json" 2>/dev/null)
     [ -n "$id" ] || die "no pending question to wait for"
@@ -1182,7 +1185,6 @@ cmd_ask() {
   # Tell the HUD someone is waiting; once this process is gone, a click is delivered as a chat message
   printf '%s' "$$" > "$DW_HOME/ask-waiter"
   trap 'rm -f "$DW_HOME/ask-waiter"' EXIT
-  inbox_size=$(file_size "$BRIDGE/inbox.jsonl")
   start_ms=$(now_ms)
   while :; do
     take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
@@ -1196,6 +1198,7 @@ cmd_ask() {
       ack_start_ms=$(now_ms)
       ack_waited=0
       last_ack_raw=""
+      ack_confirmed=0
       while :; do
         # Keep checking for a Prompt card answer while waiting for bridge/ack
         take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
@@ -1204,7 +1207,10 @@ cmd_ask() {
           ack_raw=$(read_trimmed "$BRIDGE/ack")
           if [ -n "$ack_raw" ] && [ "$ack_raw" != "$last_ack_raw" ]; then
             last_ack_raw="$ack_raw"
-            if printf '%s' "$ack_raw" | jq -e --argjson sz "$cur_inbox" '.kind == "inbox" and (.offset | type) == "number" and .offset >= $sz' >/dev/null 2>&1; then
+            # Verify the ack covers the new message range starting at inbox_size (rejecting an ack for a later message after a skipped failure)
+            if printf '%s' "$ack_raw" | jq -e --argjson sz "$cur_inbox" --argjson base "$inbox_size" \
+              '.kind == "inbox" and (.offset | type) == "number" and .offset >= $sz and ((.startOffset | type) != "number" or .startOffset <= $base)' >/dev/null 2>&1; then
+              ack_confirmed=1
               break
             fi
           fi
@@ -1213,10 +1219,14 @@ cmd_ask() {
         if [ "$ack_waited" -ge 12 ] && [ $(($(now_ms) - ack_start_ms)) -ge 2000 ]; then break; fi
         sleep 0.1; ack_waited=$((ack_waited + 1))
       done
-      # Remove ask-waiter first, then check ask-answer once more so a last-instant click is never lost to exit 76
+      # Remove ask-waiter first, then check ask-answer once more so a click written while ask-waiter existed is never lost
       rm -f "$DW_HOME/ask-waiter"
       take_ask_answer "$id" "$kind" "$ok_label" "$no_label" || true
-      echo "✉️ the user sent a message from the HUD while the question was open: read it and answer it first. The question stays on the HUD: run 'dw $kind --wait' afterwards to wait for it again" >&2
+      if [ "$ack_confirmed" = 1 ]; then
+        echo "✉️ the user sent a message from the HUD while the question was open: read it and answer it first. The question stays on the HUD: run 'dw $kind --wait' afterwards to wait for it again" >&2
+      else
+        echo "✉️ a HUD message was queued while the question was open, but delivery was not confirmed within 2 s: check whether it arrived in the session (or inspect bridge/errors.txt). The question stays on the HUD: run 'dw $kind --wait' afterwards to wait for it again" >&2
+      fi
       exit 76
     fi
     # A HUD replaced by a new build is back within seconds, with the question still open: only a HUD

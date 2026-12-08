@@ -4873,20 +4873,21 @@ else
   fail "DW_ASK_WAIT=2 dw ask: rc=$lim_rc elapsed=${t_lim_elapsed}ms ask_exists=$([ -f "$ask_home/ask.json" ] && echo yes || echo no)"
 fi
 
-# Value: protects=a line appended to inbox.jsonl plus a matching bridge/ack (kind=inbox, offset>=newSize) ends dw wait-user with exit 76 within 0.3 s and keeps ask.json;
+# Value: protects=a line appended to inbox.jsonl plus a matching bridge/ack (kind=inbox, startOffset<=base, offset>=newSize) ends dw wait-user with exit 76 within 0.3 s and keeps ask.json;
 #   fails_when=dw wait-user ignores inbox growth, waits 2 s despite a valid ack, deletes ask.json, or drops the stderr hint;
 #   no_claim=real Claude Code Bridge delivery latency (stand-in ack is written directly)
 rm -f "$ask_home/ask.json" "$ask_home/ask-answer" "$ask_home/ask-waiter" "$ask_home/bridge/inbox.jsonl" "$ask_home/bridge/ack"
 DW_HOME="$ask_home" DW_ASK_WAIT=10 scripts/dw wait-user "読んでください" > "$ask_home/m76.out" 2> "$ask_home/m76.err" &
 m76_pid=$!
+# ask-waiter is written only after inbox_size baseline is captured
 for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && [ -f "$ask_home/ask.json" ] && break; sleep 0.02; done
 t_m76_start=$(ask_ms)
 printf '{"text":"質問です"}\n' >> "$ask_home/bridge/inbox.jsonl"
 m76_sz=$(stat -f%z "$ask_home/bridge/inbox.jsonl")
-printf '{"kind":"inbox","at":%s,"offset":%s}\n' "$(ask_ms)" "$m76_sz" > "$ask_home/bridge/ack"
+printf '{"kind":"inbox","at":%s,"startOffset":0,"offset":%s}\n' "$(ask_ms)" "$m76_sz" > "$ask_home/bridge/ack"
 wait "$m76_pid"; m76_rc=$?
 t_m76_elapsed=$(( $(ask_ms) - t_m76_start ))
-if [ "$m76_rc" = 76 ] && [ -f "$ask_home/ask.json" ] && [ "$t_m76_elapsed" -le 300 ] && grep -q "run 'dw wait-user --wait' afterwards" "$ask_home/m76.err"; then
+if [ "$m76_rc" = 76 ] && [ -f "$ask_home/ask.json" ] && [ "$t_m76_elapsed" -le 300 ] && grep -q "read it and answer it first" "$ask_home/m76.err"; then
   pass "dw wait-user exits 76 within 0.3 s on inbox growth + matching ack offset (${t_m76_elapsed} ms)"
 else
   fail "dw wait-user exit 76 with ack: rc=$m76_rc elapsed=${t_m76_elapsed}ms err=$(cat "$ask_home/m76.err")"
@@ -4907,24 +4908,46 @@ else
   fail "dw wait-user --wait existing answer: rc=$w_rc elapsed=${t_w_elapsed}ms out=$(cat "$ask_home/wait_again.out") err=$(cat "$ask_home/wait_again.err")"
 fi
 
-# Value: protects=an older ack offset (smaller than new inbox size) does not count, so dw wait-user waits 2 s (±0.2 s) before exiting 76;
-#   fails_when=stale ack from an earlier message ends the wait early before delivery;
+# Value: protects=an older ack offset (smaller than new inbox size) does not count, so dw wait-user waits 2 s (±0.2 s) before exiting 76 with unconfirmed notice;
+#   fails_when=stale ack from an earlier message ends the wait early before delivery or falsely claims delivery confirmed;
 #   no_claim=none beyond protects
 rm -f "$ask_home/ask.json" "$ask_home/ask-answer" "$ask_home/ask-waiter" "$ask_home/bridge/inbox.jsonl" "$ask_home/bridge/ack"
 printf '{"text":"古いメッセージ"}\n' > "$ask_home/bridge/inbox.jsonl"
 old_sz=$(stat -f%z "$ask_home/bridge/inbox.jsonl")
-printf '{"kind":"inbox","at":%s,"offset":%s}\n' "$(ask_ms)" "$old_sz" > "$ask_home/bridge/ack"
+printf '{"kind":"inbox","at":%s,"startOffset":0,"offset":%s}\n' "$(ask_ms)" "$old_sz" > "$ask_home/bridge/ack"
 DW_HOME="$ask_home" DW_ASK_WAIT=10 scripts/dw wait-user "古いackテスト" > "$ask_home/oldack.out" 2> "$ask_home/oldack.err" &
 old_pid=$!
-for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && break; sleep 0.02; done
+for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && [ -f "$ask_home/ask.json" ] && break; sleep 0.02; done
 t_old_start=$(ask_ms)
 printf '{"text":"新しいメッセージ"}\n' >> "$ask_home/bridge/inbox.jsonl"
 wait "$old_pid"; old_rc=$?
 t_old_elapsed=$(( $(ask_ms) - t_old_start ))
-if [ "$old_rc" = 76 ] && [ "$t_old_elapsed" -ge 1800 ] && [ "$t_old_elapsed" -le 2200 ]; then
-  pass "stale ack with smaller offset does not count; dw wait-user exits 76 after 2 s ±0.2 s (${t_old_elapsed} ms)"
+if [ "$old_rc" = 76 ] && [ "$t_old_elapsed" -ge 1800 ] && [ "$t_old_elapsed" -le 2200 ] && grep -q "delivery was not confirmed" "$ask_home/oldack.err"; then
+  pass "stale ack with smaller offset does not count; dw wait-user exits 76 unconfirmed after 2 s ±0.2 s (${t_old_elapsed} ms)"
 else
-  fail "stale ack offset wait: rc=$old_rc elapsed=${t_old_elapsed}ms"
+  fail "stale ack offset wait: rc=$old_rc elapsed=${t_old_elapsed}ms err=$(cat "$ask_home/oldack.err")"
+fi
+
+# Value: protects=an ack for a later message B (startOffset > base) after message A was skipped does NOT confirm A's delivery;
+#   fails_when=offset>=cur_inbox alone treats a later message's ack as confirmation for a skipped message;
+#   no_claim=none beyond protects
+rm -f "$ask_home/ask.json" "$ask_home/ask-answer" "$ask_home/ask-waiter" "$ask_home/bridge/inbox.jsonl" "$ask_home/bridge/ack"
+DW_HOME="$ask_home" DW_ASK_WAIT=10 scripts/dw wait-user "スキップ後ackテスト" > "$ask_home/skipack.out" 2> "$ask_home/skipack.err" &
+skip_pid=$!
+for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && [ -f "$ask_home/ask.json" ] && break; sleep 0.02; done
+t_skip_start=$(ask_ms)
+printf '{"text":"失敗メッセージA"}\n' >> "$ask_home/bridge/inbox.jsonl"
+skip_a_sz=$(stat -f%z "$ask_home/bridge/inbox.jsonl")
+printf '{"text":"後続メッセージB"}\n' >> "$ask_home/bridge/inbox.jsonl"
+skip_b_sz=$(stat -f%z "$ask_home/bridge/inbox.jsonl")
+# Ack covers only B ([skip_a_sz, skip_b_sz)), not A starting at 0
+printf '{"kind":"inbox","at":%s,"startOffset":%s,"offset":%s}\n' "$(ask_ms)" "$skip_a_sz" "$skip_b_sz" > "$ask_home/bridge/ack"
+wait "$skip_pid"; skip_rc=$?
+t_skip_elapsed=$(( $(ask_ms) - t_skip_start ))
+if [ "$skip_rc" = 76 ] && [ "$t_skip_elapsed" -ge 1800 ] && [ "$t_skip_elapsed" -le 2200 ] && grep -q "delivery was not confirmed" "$ask_home/skipack.err"; then
+  pass "ack with startOffset past skipped message does not confirm delivery; exits 76 unconfirmed after 2 s (${t_skip_elapsed} ms)"
+else
+  fail "skipped message startOffset ack: rc=$skip_rc elapsed=${t_skip_elapsed}ms err=$(cat "$ask_home/skipack.err")"
 fi
 
 # Value: protects=a control ack does not satisfy inbox delivery, so dw wait-user waits 2 s (±0.2 s) before exiting 76;
@@ -4933,7 +4956,7 @@ fi
 rm -f "$ask_home/ask.json" "$ask_home/ask-answer" "$ask_home/ask-waiter" "$ask_home/bridge/inbox.jsonl" "$ask_home/bridge/ack"
 DW_HOME="$ask_home" DW_ASK_WAIT=10 scripts/dw wait-user "control ackテスト" > "$ask_home/ctrlack.out" 2> "$ask_home/ctrlack.err" &
 ctrl_pid=$!
-for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && break; sleep 0.02; done
+for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && [ -f "$ask_home/ask.json" ] && break; sleep 0.02; done
 t_ctrl_start=$(ask_ms)
 printf '{"text":"制御ackと別"}\n' >> "$ask_home/bridge/inbox.jsonl"
 ctrl_sz=$(stat -f%z "$ask_home/bridge/inbox.jsonl")
@@ -4946,26 +4969,28 @@ else
   fail "control ack wait: rc=$ctrl_rc elapsed=${t_ctrl_elapsed}ms"
 fi
 
-# Value: protects=an answer written to ask-answer while cmd_ask waits for bridge/ack returns exit 0 (not 76);
-#   fails_when=cmd_ask ignores ask-answer during the 2 s ack wait and exits 76 instead;
+# Value: protects=an answer written to ask-answer while cmd_ask waits for bridge/ack returns exit 0 promptly before the 2 s ack deadline;
+#   fails_when=cmd_ask ignores ask-answer during the 2 s ack wait (so it either exits 76 or only returns at the 2 s fallback);
 #   no_claim=none beyond protects
 rm -f "$ask_home/ask.json" "$ask_home/ask-answer" "$ask_home/ask-waiter" "$ask_home/bridge/inbox.jsonl" "$ask_home/bridge/ack"
 DW_HOME="$ask_home" DW_ASK_WAIT=10 scripts/dw ask "ack待ち中の回答テスト" > "$ask_home/during_ack.out" 2> "$ask_home/during_ack.err" &
 dack_pid=$!
 for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && [ -f "$ask_home/ask.json" ] && break; sleep 0.02; done
 dack_id=$(jq -r '.id' "$ask_home/ask.json" 2>/dev/null)
+t_dack_start=$(ask_ms)
 printf '{"text":"メッセージ先行"}\n' >> "$ask_home/bridge/inbox.jsonl"
 sleep 0.25
 printf '%s ok\n' "$dack_id" > "$ask_home/ask-answer"
 wait "$dack_pid"; dack_rc=$?
-if [ "$dack_rc" = 0 ]; then
-  pass "answer written while waiting for inbox ack returns exit 0 instead of 76"
+t_dack_elapsed=$(( $(ask_ms) - t_dack_start ))
+if [ "$dack_rc" = 0 ] && [ "$t_dack_elapsed" -lt 1200 ]; then
+  pass "answer written while waiting for inbox ack returns exit 0 before the 2 s deadline (${t_dack_elapsed} ms)"
 else
-  fail "answer during ack wait: rc=$dack_rc out=$(cat "$ask_home/during_ack.out") err=$(cat "$ask_home/during_ack.err")"
+  fail "answer during ack wait: rc=$dack_rc elapsed=${t_dack_elapsed}ms out=$(cat "$ask_home/during_ack.out") err=$(cat "$ask_home/during_ack.err")"
 fi
 
-# Value: protects=an answer written right as ask-waiter is removed before exit 76 is returned by the final re-check;
-#   fails_when=cmd_ask exits 76 without re-checking ask-answer after removing ask-waiter;
+# Value: protects=an answer written right as ask-waiter is removed by a matching ack (not the 10 s timeout) is returned by the final re-check;
+#   fails_when=cmd_ask exits 76 without re-checking ask-answer after removing ask-waiter, or only reaches teardown at the 10 s timeout;
 #   no_claim=uses an in_dw stand-in rm hook to deterministically hit the post-waiter-removal race window
 rm -f "$ask_home/ask.json" "$ask_home/ask-answer" "$ask_home/ask-waiter" "$ask_home/bridge/inbox.jsonl" "$ask_home/bridge/ack"
 DW_HOME="$ask_home" DW_ASK_WAIT=10 bash -c '
@@ -4984,33 +5009,40 @@ DW_HOME="$ask_home" DW_ASK_WAIT=10 bash -c '
   cmd_ask "終了直前の回答テスト"
 ' _ "$scratch/dwlib" > "$ask_home/race_ans.out" 2> "$ask_home/race_ans.err" &
 race_ans_pid=$!
-for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && break; sleep 0.02; done
+for _ in $(seq 1 50); do [ -f "$ask_home/ask-waiter" ] && [ -f "$ask_home/ask.json" ] && break; sleep 0.02; done
+t_race_start=$(ask_ms)
 printf '{"text":"競合メッセージ"}\n' >> "$ask_home/bridge/inbox.jsonl"
 race_sz=$(stat -f%z "$ask_home/bridge/inbox.jsonl")
-printf '{"kind":"inbox","at":%s,"offset":%s}\n' "$(ask_ms)" "$race_sz" > "$ask_home/bridge/ack"
+printf '{"kind":"inbox","at":%s,"startOffset":0,"offset":%s}\n' "$(ask_ms)" "$race_sz" > "$ask_home/bridge/ack"
 wait "$race_ans_pid"; race_ans_rc=$?
-if [ "$race_ans_rc" = 0 ]; then
-  pass "answer written after ask-waiter is removed is still returned instead of exit 76"
+t_race_elapsed=$(( $(ask_ms) - t_race_start ))
+if [ "$race_ans_rc" = 0 ] && [ "$t_race_elapsed" -lt 1500 ]; then
+  pass "answer written after matching-ack ask-waiter removal is returned promptly (${t_race_elapsed} ms)"
 else
-  fail "post-waiter-removal answer race: rc=$race_ans_rc out=$(cat "$ask_home/race_ans.out") err=$(cat "$ask_home/race_ans.err")"
+  fail "post-waiter-removal answer race: rc=$race_ans_rc elapsed=${t_race_elapsed}ms out=$(cat "$ask_home/race_ans.out") err=$(cat "$ask_home/race_ans.err")"
 fi
 
-# Value: protects=dw gate resumes within 0.2 s (+0.5 s settle) after the typing flag is removed;
+# Value: protects=dw gate resumes within 0.2 s (+0.5 s settle) after the typing flag is removed once gate is actively waiting;
 #   fails_when=gate still sleeps 1 s per poll so resuming takes > 0.9 s;
 #   no_claim=how long the HUD takes to clear the typing flag
 rm -f "$ask_home/typing" "$ask_home/bridge/stop"
 : > "$ask_home/typing"
 DW_HOME="$ask_home" DW_GATE_WAIT=10 scripts/dw gate > "$ask_home/gate.out" 2> "$ask_home/gate.err" &
 gate_pid=$!
-sleep 0.1
+# Confirm gate has entered its typing wait before removing the typing flag
+gate_entered=no
+for _ in $(seq 1 100); do
+  if grep -q "the user is typing" "$ask_home/gate.err" 2>/dev/null; then gate_entered=yes; break; fi
+  sleep 0.02
+done
 t_gate_start=$(ask_ms)
 rm -f "$ask_home/typing"
 wait "$gate_pid"; gate_rc=$?
 t_gate_elapsed=$(( $(ask_ms) - t_gate_start ))
-if [ "$gate_rc" = 0 ] && [ "$t_gate_elapsed" -le 850 ]; then
+if [ "$gate_entered" = yes ] && [ "$gate_rc" = 0 ] && [ "$t_gate_elapsed" -le 850 ]; then
   pass "dw gate resumes within 0.2 s + 0.5 s settle after typing flag is removed (${t_gate_elapsed} ms)"
 else
-  fail "dw gate fast resume: rc=$gate_rc elapsed=${t_gate_elapsed}ms err=$(cat "$ask_home/gate.err")"
+  fail "dw gate fast resume: entered=$gate_entered rc=$gate_rc elapsed=${t_gate_elapsed}ms err=$(cat "$ask_home/gate.err")"
 fi
 
 echo

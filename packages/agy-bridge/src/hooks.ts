@@ -497,7 +497,11 @@ export function handleHookEvent(
   }
 
   if (event === 'PostToolUse') {
-    finishRunningTool(p, payload.toolCall?.id)
+    try {
+      finishRunningTool(p, payload.toolCall?.id)
+    } catch (err) {
+      logBridgeError(p, 'PostToolUse finishRunningTool', err)
+    }
     if (hudUp) {
       trySyncTranscript(p, event, sid, payload.transcriptPath, undefined, now())
     }

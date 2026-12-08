@@ -248,14 +248,10 @@ exit 45 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || 
 exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
 exit 0 if $write_hud ne '1';
 my @st = stat($alive_p);
-exit 0 unless @st;
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
-my $mtime_ms = $st[9] * 1000;
-exit 0 unless ($age_now_ms - $mtime_ms) < $stale_ms;
-exit 43 if $check_typing eq '1' && -e $typing_p;
-atomic_write($tool_at_p, $now_ms);
-atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
-# Track running tool calls in bridge/tool-running so StatusHUD tells thinking from acting.
+my $hud_alive = (@st && ($age_now_ms - $st[9] * 1000) < $stale_ms) ? 1 : 0;
+exit 43 if $hud_alive && $check_typing eq '1' && -e $typing_p;
+# Track running tool calls independently of hud.alive freshness so a HUD restarting mid-call still sees it.
 {
   my @calls = ();
   if (open(my $rfh, '<:raw', $tool_running_p)) {
@@ -279,6 +275,9 @@ atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
   };
   atomic_write($tool_running_p, encode_json($doc));
 }
+exit 0 unless $hud_alive;
+atomic_write($tool_at_p, $now_ms);
+atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
 if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
   local $/;
   my $status_bytes = <STDIN>;
@@ -1799,7 +1798,11 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		};
 	}
 	if (event === "PostToolUse") {
-		finishRunningTool(p, payload.toolCall?.id);
+		try {
+			finishRunningTool(p, payload.toolCall?.id);
+		} catch (err) {
+			logBridgeError(p, "PostToolUse finishRunningTool", err);
+		}
 		if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, void 0, now());
 		return {
 			stdout: null,

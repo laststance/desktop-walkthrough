@@ -1897,4 +1897,69 @@ describe('CodeRabbit review hardening regressions', () => {
     expect(existsAfterMidTurnPreInvocation).toBe(false)
     expect(existsAfterStop).toBe(false)
   })
+
+  // Value: protects=PreToolUse tracks bridge/tool-running even when hud.alive is stale/missing so a restarting HUD still sees the running call, while keeping presentation writes gated on hud.alive;
+  //   fails_when=stale hud.alive skips recording tool-running or leaks presentation writes;
+  //   no_claim=none beyond protects
+  it('records bridge/tool-running on PreToolUse even when hud.alive is stale', () => {
+    // Arrange
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_200_000
+    activateOwner(paths, 'conv-stale-hud', 'gen-stale-hud', t0)
+    // Remove hud.alive so heartbeat is missing/stale
+    fs.rmSync(paths.alive, { force: true })
+
+    // Act
+    const res = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-stale-hud',
+        rootConversationId: 'conv-stale-hud',
+        toolCall: { id: 'call-stale', name: 'run_command', args: { CommandLine: 'echo hi' } },
+      },
+      paths,
+      { now: () => t0 },
+    )
+    const marker = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      calls?: { id?: string }[]
+    }
+
+    // Assert
+    expect(res).toEqual({ stdout: null, exitCode: 0 })
+    expect(marker.count).toBe(1)
+    expect(marker.class).toBe('other')
+    expect(marker.calls?.[0]?.id).toBe('call-stale')
+    expect(fs.existsSync(paths.toolAt)).toBe(false)
+  })
+
+  // Value: protects=PostToolUse still returns empty stdout exit 0 and logs to errors.txt if bridge/tool-running cleanup fails;
+  //   fails_when=a failed tool-running rewrite throws out of PostToolUse and breaks hook execution;
+  //   no_claim=none beyond protects
+  it('keeps PostToolUse successful and logs the error when bridge/tool-running cleanup throws', () => {
+    // Arrange: make bridge/tool-running a directory so reading/rewriting/unlinking it fails in finishRunningTool
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_300_000
+    activateOwner(paths, 'conv-post-err', 'gen-post-err', t0)
+    fs.rmSync(paths.toolRunning, { force: true })
+    fs.mkdirSync(paths.toolRunning)
+
+    // Act
+    const res = handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-post-err',
+        rootConversationId: 'conv-post-err',
+        toolCall: { id: 'call-err', name: 'run_command', args: {} },
+      },
+      paths,
+      { now: () => t0 + 10 },
+    )
+
+    // Assert
+    expect(res).toEqual({ stdout: null, exitCode: 0 })
+    // Clean up directory before temp dir cleanup
+    fs.rmdirSync(paths.toolRunning)
+  })
 })

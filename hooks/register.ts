@@ -70,6 +70,7 @@ const S = {
   seenMessage: undefined as string | undefined,
   inboxOffset: -1,
   controlOffset: -1,
+  anchoredOwnerKey: undefined as string | undefined,
   inboxFailedOffset: -1,
   inboxFailures: 0,
   runningTurn: undefined as string | undefined,
@@ -87,6 +88,7 @@ function resetSessionState() {
   S.seenMessage = undefined
   S.inboxOffset = -1
   S.controlOffset = -1
+  S.anchoredOwnerKey = undefined
   S.inboxFailedOffset = -1
   S.inboxFailures = 0
   S.runningTurn = undefined
@@ -389,7 +391,9 @@ type JsonlEntry = {
  *
  * Uses a single `stat` call on an idle tick (no `exists` check first; a missing file counts as empty).
  */
-async function readNewLines($: EngineInterface, path: string, offset: number) {
+type ReadLinesResult = { lines: JsonlEntry[]; offset: number; reset: boolean }
+
+async function readNewLines($: EngineInterface, path: string, offset: number): Promise<ReadLinesResult> {
   let size: number
   try {
     size = (await $.fs.stat(path)).size
@@ -449,24 +453,73 @@ async function syncFeed($: EngineInterface) {
   await pushFeed($, entries)
 }
 
+/** Identify the current walkthrough owner generation so brief HUD heartbeat hiccups keep offsets while takeovers/restarts re-anchor. */
+async function ownerGenerationKey($: EngineInterface, ownerPath: string): Promise<string> {
+  const sid = await $.session.id()
+  try {
+    const st = await $.fs.stat(ownerPath)
+    return `${sid}:${st.mtimeMs}`
+  } catch {
+    return `${sid}:0`
+  }
+}
+
+/** Current byte length of `control.jsonl` (0 if absent), used to detect Stops appended while a prompt submission is pending. */
+async function controlFileSize($: EngineInterface, controlPath: string): Promise<number> {
+  try {
+    return (await $.fs.stat(controlPath)).size
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Lift `bridge/stop` only when no newer `stop` command landed in `control.jsonl` while a prompt
+ * submission was in flight.
+ */
+async function liftStopIfSuperseded($: EngineInterface, p: Paths, controlSizeBefore: number) {
+  try {
+    const newer = await readNewLines($, p.control, Math.max(S.controlOffset, controlSizeBefore))
+    if (newer.lines.some(item => item.parsed?.cmd === 'stop')) return
+  } catch {
+    // If control.jsonl became unreadable while pending, keep Stop conservative rather than clearing it blindly
+    return
+  }
+  await $.fs.write(p.stop, 'off').catch(() => undefined)
+  await writeState($).catch(() => undefined)
+}
+
 /** Apply ⏹ stop / resume requests and deliver messages typed in the HUD. */
 async function pollHud($: EngineInterface) {
   const p = await paths($)
-  const control = await readNewLines($, p.control, S.controlOffset)
-  const inbox = await readNewLines($, p.inbox, S.inboxOffset)
-  if (control.lines.length === 0) S.controlOffset = control.offset
-  if (inbox.lines.length === 0) {
-    S.inboxOffset = inbox.offset
-    if (inbox.reset) {
-      S.inboxFailedOffset = -1
-      S.inboxFailures = 0
+  let control: ReadLinesResult = { lines: [], offset: S.controlOffset, reset: false }
+  let inbox: ReadLinesResult = { lines: [], offset: S.inboxOffset, reset: false }
+  let controlReadFailed = false
+  let inboxReadFailed = false
+  try {
+    control = await readNewLines($, p.control, S.controlOffset)
+    if (control.lines.length === 0) S.controlOffset = control.offset
+  } catch {
+    controlReadFailed = true
+  }
+  try {
+    inbox = await readNewLines($, p.inbox, S.inboxOffset)
+    if (inbox.lines.length === 0) {
+      S.inboxOffset = inbox.offset
+      if (inbox.reset) {
+        S.inboxFailedOffset = -1
+        S.inboxFailures = 0
+      }
     }
+  } catch {
+    inboxReadFailed = true
   }
   // Idle fast-timer path ends here after strictly two fs.stat calls (control.jsonl and inbox.jsonl).
-  if (control.lines.length === 0 && inbox.lines.length === 0) return
+  if ((controlReadFailed || control.lines.length === 0) && (inboxReadFailed || inbox.lines.length === 0)) return
   // Re-verify active ownership before mutating shared files or delivering to this session.
   if (!(await isActive($))) {
     S.wasActive = false
+    if (!(await isOwner($))) S.anchoredOwnerKey = undefined
     return
   }
 
@@ -485,7 +538,7 @@ async function pollHud($: EngineInterface) {
       // Immediate stop: end the running turn; tool.call refuses everything while the switch is on
       await abortRunningTurn($)
     }
-    await writeState($)
+    await writeState($).catch(() => undefined)
     // The HUD shows the press as "on its way" until this says the session took it
     await $.fs.write(p.ack, JSON.stringify({ kind: 'control', at: Date.now(), offset: S.controlOffset })).catch(() => undefined)
   }
@@ -508,6 +561,8 @@ async function pollHud($: EngineInterface) {
       S.inboxFailures = 0
       continue
     }
+    let submittedViaPrompt = false
+    let controlBeforeSubmit = 0
     try {
       if (S.runningTurn !== undefined && !(await isStopOn($))) {
         // Mid-turn: reaches the agent with its next request, like a message typed while it works
@@ -518,13 +573,13 @@ async function pollHud($: EngineInterface) {
           throw new Error(`session.append denied: ${result.deny}`)
         }
       } else {
-        // Idle (or stopped): submit first, and lift stop only once delivery succeeds
+        // Idle (or stopped): snapshot control.jsonl size before submit so a Stop pressed while pending is preserved
+        controlBeforeSubmit = await controlFileSize($, p.control)
         const result = (await $.prompt.submit({ text, asUser: true })) as { drop?: unknown } | undefined
         if (result?.drop !== undefined) {
           throw new Error('prompt.submit dropped')
         }
-        await $.fs.write(p.stop, 'off')
-        await writeState($)
+        submittedViaPrompt = true
       }
     } catch (err: unknown) {
       if (S.inboxFailedOffset === item.startOffset) {
@@ -539,18 +594,23 @@ async function pollHud($: EngineInterface) {
         S.inboxFailedOffset = -1
         S.inboxFailures = 0
         await appendError($, p.errors, `inbox delivery failed after ${MAX_INBOX_RETRIES} attempts: ${String(err)}`)
-        await pushFeed($, [{ role: 'hud', text: '✉️ メッセージを渡せませんでした', ts: Date.now() }])
+        await pushFeed($, [{ role: 'hud', text: '✉️ メッセージを渡せませんでした', ts: Date.now() }]).catch(() => undefined)
         continue
       }
       // Keep S.inboxOffset before this line and retry on the next fast-timer tick
       break
     }
-    // Advance offset and write ack only after session.append / prompt.submit succeeded
+    // Commit cursor immediately after the session accepted the message so auxiliary write errors never trigger a duplicate retry
     S.inboxOffset = item.endOffset
     S.inboxFailedOffset = -1
     S.inboxFailures = 0
-    await pushFeed($, [{ role: 'hud', text: `✉️ HUDから送信: ${text}`, ts: Date.now() }])
-    await $.fs.write(p.ack, JSON.stringify({ kind: 'inbox', at: Date.now(), offset: S.inboxOffset })).catch(() => undefined)
+    if (submittedViaPrompt) {
+      await liftStopIfSuperseded($, p, controlBeforeSubmit)
+    }
+    await pushFeed($, [{ role: 'hud', text: `✉️ HUDから送信: ${text}`, ts: Date.now() }]).catch(() => undefined)
+    await $.fs
+      .write(p.ack, JSON.stringify({ kind: 'inbox', at: Date.now(), startOffset: item.startOffset, offset: S.inboxOffset }))
+      .catch(() => undefined)
   }
 }
 
@@ -590,7 +650,14 @@ export const register: Register = on => {
       if (S.polling) return
       S.polling = true
       void (async () => {
-        if (!(await isActive($))) {
+        const ownerMatch = await isOwner($)
+        if (!ownerMatch) {
+          S.wasActive = false
+          S.anchoredOwnerKey = undefined
+          return
+        }
+        if (!(await isHudAlive($))) {
+          // Keep anchoredOwnerKey so a brief heartbeat hiccup preserves unread offsets on recovery
           S.wasActive = false
           return
         }
@@ -599,12 +666,16 @@ export const register: Register = on => {
         if (taking) {
           // Remove any leftover tool-running marker left by a previous session on takeover
           if (S.runningTools.length === 0) await $.fs.remove(p.toolRunning).catch(() => undefined)
-          // Unconditionally anchor HUD cursors at EOF on takeover (including re-takeover after another
-          // owner ran) so lines from another session are never replayed on the next 100 ms tick.
-          S.controlOffset = (await readNewLines($, p.control, -1)).offset
-          S.inboxOffset = (await readNewLines($, p.inbox, -1)).offset
-          S.inboxFailedOffset = -1
-          S.inboxFailures = 0
+          const ownerKey = await ownerGenerationKey($, p.owner)
+          // Re-anchor HUD cursors at EOF only on initial activation, takeover, or a fresh `dw start`
+          // generation; preserve unread offsets when the same owner recovers from a heartbeat hiccup.
+          if (S.anchoredOwnerKey !== ownerKey) {
+            S.controlOffset = (await readNewLines($, p.control, -1)).offset
+            S.inboxOffset = (await readNewLines($, p.inbox, -1)).offset
+            S.inboxFailedOffset = -1
+            S.inboxFailures = 0
+            S.anchoredOwnerKey = ownerKey
+          }
         }
         S.wasActive = true
         // `dw start` deletes the state file and waits for the owning session to write it back
@@ -651,13 +722,14 @@ export const register: Register = on => {
     return done
   })
 
-  // A prompt from the person (typed or sent from the HUD) lifts a stop once accepted, in the owning session only
+  // A prompt from the person (typed or sent from the HUD) lifts a prior stop once accepted, in the owning session only
   on('prompt.submit', async ($, e, next) => {
+    const p = await paths($)
+    const controlBefore = await controlFileSize($, p.control)
     const result = await next(e)
     const dropped = (result as { drop?: unknown } | undefined)?.drop !== undefined
     if (!dropped && (await isStopOn($)) && (await isOwner($))) {
-      await $.fs.write((await paths($)).stop, 'off')
-      await writeState($)
+      await liftStopIfSuperseded($, p, controlBefore)
     }
     return result
   })

@@ -646,21 +646,27 @@ extension HUD {
         let handoff = ActingRule.handoff(performing: activity == .performing, typing: lastMode == "typing")
         if let line = ActingRule.spokenLine(before: lastHandoff, after: handoff, modeLine: modeLine, agent: agentIdentity.label) { announce(line) }
         lastHandoff = handoff
-        let badge = ActivityRule.badgeActivity(for: activity, toolRunning: lastToolRunning)
-        if changed {
-            let button = activity == .performing || activity == .stopped
-            stopButton.isHidden = !button
-            stateBadge.isHidden = button
-            if !button {
-                stateBadge.show(badge)
-                lastBadgeActivity = badge
-            } else {
-                lastBadgeActivity = nil
+        let rawBadge = ActivityRule.badgeActivity(for: activity, toolRunning: lastToolRunning)
+        let button = activity == .performing || activity == .stopped
+        if button {
+            if changed {
+                stopButton.isHidden = false
+                stateBadge.isHidden = true
             }
-        } else if activity != .performing && activity != .stopped && badge != lastBadgeActivity {
-            // While preparing on a narrow bar, update the badge when tool-running starts or ends
-            stateBadge.show(badge)
-            lastBadgeActivity = badge
+            lastBadgeActivity = nil
+            badgeDiffersSince = nil
+        } else {
+            // Settle narrow-bar badge transitions between .thinking and .other for 2 s just like main activity
+            let settledBadge = ActivityRule.settle(raw: rawBadge, shown: lastBadgeActivity, differsSince: badgeDiffersSince, now: Date())
+            badgeDiffersSince = settledBadge.differsSince
+            if changed {
+                stopButton.isHidden = true
+                stateBadge.isHidden = false
+            }
+            if changed || settledBadge.shown != lastBadgeActivity {
+                stateBadge.show(settledBadge.shown)
+                lastBadgeActivity = settledBadge.shown
+            }
         }
         // Every tick, after the switches above: the preparing plate and the badge share a place, and
         // the bar's width and the notch, not the state alone, decide between them

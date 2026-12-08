@@ -311,6 +311,10 @@ test('the mirror leaves a page number and a sort key in a link readable', () => 
  * In-memory filesystem and session harness for testing hooks/register.ts timers, inbox retries,
  * and tool-running markers deterministically with mock.clock.
  */
+type HarnessTestBody = Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>
+type HarnessEngine = Parameters<HarnessTestBody>[0]
+type HarnessOn = Parameters<HarnessTestBody>[1]
+
 type TestHarness = {
   home: string
   bridge: string
@@ -324,16 +328,18 @@ type TestHarness = {
   appendFile: (path: string, text: string) => void
   readFile: (path: string) => string | undefined
   statBlocker: { set: (fn: ((path: string) => Promise<void>) | undefined) => void }
+  readBlocker: { set: (fn: ((path: string) => Promise<void>) | undefined) => void }
+  writeBlocker: { set: (fn: ((path: string, text: string) => Promise<void>) | undefined) => void }
   appendBehavior: { set: (fn: ((text: string) => Promise<string | undefined>) | undefined) => void }
   submitBehavior: { set: (fn: ((text: string) => Promise<boolean | undefined>) | undefined) => void }
   toolRunBehavior: { set: (fn: ((e: Record<string, unknown>) => Promise<unknown>) | undefined) => void }
   toolCallBehavior: { set: (fn: ((e: Record<string, unknown>) => Promise<unknown>) | undefined) => void }
-  setRunningTurn: ($: Parameters<Parameters<typeof test>[1]>[0], turnId: string) => Promise<void>
+  setRunningTurn: ($: HarnessEngine, turnId: string) => Promise<void>
 }
 
 async function setupBridgeHarness(
-  $: Parameters<Parameters<typeof test>[1]>[0],
-  on: Parameters<Parameters<typeof test>[1]>[1],
+  $: HarnessEngine,
+  on: HarnessOn,
   options: { preExistingToolRunning?: boolean; sessionId?: string } = {},
 ): Promise<TestHarness> {
   const home = '/virtual/dw-home'
@@ -345,6 +351,8 @@ async function setupBridgeHarness(
   const appended: string[] = []
   const submitted: string[] = []
   let onStat: ((path: string) => Promise<void>) | undefined
+  let onRead: ((path: string) => Promise<void>) | undefined
+  let onWrite: ((path: string, text: string) => Promise<void>) | undefined
   let onAppend: ((text: string) => Promise<string | undefined>) | undefined
   let onSubmit: ((text: string) => Promise<boolean | undefined>) | undefined
   let onToolRun: ((e: Record<string, unknown>) => Promise<unknown>) | undefined
@@ -374,74 +382,79 @@ async function setupBridgeHarness(
   const clock = mock.clock(on)
   mock.env(on, { DW_HOME: home, HOME: '/virtual' })
 
-  on('session.start' as never, (_: unknown, e: unknown) => e as never)
-  on('turn.start' as never, (_: unknown, e: unknown) => e as never)
-  on('turn.complete' as never, (_: unknown, e: unknown) => e as never)
-  on('session.id' as never, () => ({ value: sessionId }) as never)
-  on('session.messages' as never, () => ({ value: [] }) as never)
-  on('fs.exists' as never, (_: unknown, e: { path: string }) => {
+  // Cast once because claude-code/testing narrows on(event, handler) by literal event name;
+  // dynamic harness stubs intentionally accept custom event payloads for in-memory FS/turn mocks.
+  const hook = on as unknown as (event: string, fn: (...args: any[]) => unknown) => void
+  hook('session.start', (_: unknown, e: unknown) => e)
+  hook('turn.start', (_: unknown, e: unknown) => e)
+  hook('turn.complete', (_: unknown, e: unknown) => e)
+  hook('session.id', () => ({ value: sessionId }))
+  hook('session.messages', () => ({ value: [] }))
+  hook('fs.exists', (_: unknown, e: { path: string }) => {
     fsCalls.push({ op: 'exists', path: e.path })
-    return { value: files.has(e.path) } as never
+    return { value: files.has(e.path) }
   })
-  on('fs.stat' as never, async (_: unknown, e: { path: string }) => {
+  hook('fs.stat', async (_: unknown, e: { path: string }) => {
     fsCalls.push({ op: 'stat', path: e.path })
     if (onStat) await onStat(e.path)
     const entry = files.get(e.path)
     if (!entry) throw new Error(`ENOENT: ${e.path}`)
-    return { value: { size: utf8Len(entry.text), mtimeMs: entry.mtimeMs } } as never
+    return { value: { size: utf8Len(entry.text), mtimeMs: entry.mtimeMs } }
   })
-  on('fs.read' as never, (_: unknown, e: { path: string; offset?: number; length?: number }) => {
+  hook('fs.read', async (_: unknown, e: { path: string; offset?: number; length?: number }) => {
     fsCalls.push({ op: 'read', path: e.path })
+    if (onRead) await onRead(e.path)
     const entry = files.get(e.path)
     if (!entry) throw new Error(`ENOENT: ${e.path}`)
     const text =
       typeof e.offset === 'number' && typeof e.length === 'number'
         ? utf8Slice(entry.text, e.offset, e.length)
         : entry.text
-    return { value: text } as never
+    return { value: text }
   })
-  on('fs.write' as never, (_: unknown, e: { path: string; text: string }) => {
+  hook('fs.write', async (_: unknown, e: { path: string; text: string }) => {
     fsCalls.push({ op: 'write', path: e.path })
+    if (onWrite) await onWrite(e.path, e.text)
     files.set(e.path, { text: e.text, mtimeMs: Date.now() })
-    return { value: undefined } as never
+    return { value: undefined }
   })
-  on('fs.remove' as never, (_: unknown, e: { path: string }) => {
+  hook('fs.remove', (_: unknown, e: { path: string }) => {
     fsCalls.push({ op: 'remove', path: e.path })
     files.delete(e.path)
-    return { value: undefined } as never
+    return { value: undefined }
   })
-  on('turn.abort' as never, (_: unknown, e: { turnId: string }) => {
+  hook('turn.abort', (_: unknown, e: { turnId: string }) => {
     aborted.push(e.turnId)
-    return { value: undefined } as never
+    return { value: undefined }
   })
-  on('session.append' as never, async (_: unknown, e: { message?: { content?: { text?: string }[] } }, next: (arg: unknown) => Promise<unknown>) => {
+  hook('session.append', async (_: unknown, e: { message?: { content?: { text?: string }[] } }, next: (arg: unknown) => Promise<unknown>) => {
     const text = e.message?.content?.[0]?.text ?? ''
     if (onAppend) {
       const deny = await onAppend(text)
-      if (deny !== undefined) return { deny } as never
+      if (deny !== undefined) return { deny }
     }
     appended.push(text)
-    return next(e) as never
+    return next(e)
   })
-  on('prompt.submit' as never, async (_: unknown, e: { text?: string }) => {
+  hook('prompt.submit', async (_: unknown, e: { text?: string }) => {
     const text = e.text ?? ''
     if (onSubmit) {
       const drop = await onSubmit(text)
-      if (drop) return { drop: 'rejected' } as never
+      if (drop) return { drop: 'rejected' }
     }
     submitted.push(text)
-    return { text } as never
+    return { text }
   })
-  on('tool.run' as never, async (_: unknown, e: Record<string, unknown>) => {
-    if (onToolRun) return (await onToolRun(e)) as never
-    return { result: 'ok' } as never
+  hook('tool.run', async (_: unknown, e: Record<string, unknown>) => {
+    if (onToolRun) return await onToolRun(e)
+    return { result: 'ok' }
   })
-  on('tool.call' as never, async (_: unknown, e: Record<string, unknown>) => {
-    if (onToolCall) return (await onToolCall(e)) as never
-    return { result: 'ok' } as never
+  hook('tool.call', async (_: unknown, e: Record<string, unknown>) => {
+    if (onToolCall) return await onToolCall(e)
+    return { result: 'ok' }
   })
 
-  await $.session.start({ cwd: '/virtual', surface: 'cli', isInteractive: true })
+  await $.session.start({ cwd: '/virtual', surface: null, isInteractive: true })
   return {
     home,
     bridge,
@@ -455,6 +468,8 @@ async function setupBridgeHarness(
     appendFile,
     readFile,
     statBlocker: { set: fn => { onStat = fn } },
+    readBlocker: { set: (fn: ((path: string) => Promise<void>) | undefined) => { onRead = fn } },
+    writeBlocker: { set: (fn: ((path: string, text: string) => Promise<void>) | undefined) => { onWrite = fn } },
     appendBehavior: { set: fn => { onAppend = fn } },
     submitBehavior: { set: fn => { onSubmit = fn } },
     toolRunBehavior: { set: fn => { onToolRun = fn } },
@@ -568,21 +583,25 @@ test('a running fast-timer tick skips overlapping ticks and resumes on the next 
     }
   })
 
-  // Act: first tick starts and stalls; second tick 100 ms later must skip
+  // Act: first tick starts and stalls on empty control file; second tick 100 ms later must skip.
+  // Release stalled tick while control file is still empty, verify first tick did not abort anything,
+  // then append Stop and verify the NEXT tick aborts turn-overlap (proving fastPolling cleared).
   h.fsCalls.length = 0
   await h.clock.advance(100)
   const callsDuringStall = h.fsCalls.length
   await h.clock.advance(100)
   const callsAfterSkippedTick = h.fsCalls.length
-  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
   releaseStat()
   await Promise.resolve()
   await Promise.resolve()
+  const abortedAfterEmptyFirstTick = [...h.aborted]
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
   await h.clock.advance(100)
 
   // Assert
   expect(callsDuringStall).toBe(1)
   expect(callsAfterSkippedTick).toBe(1)
+  expect(abortedAfterEmptyFirstTick).toEqual([])
   expect(h.aborted).toEqual(['turn-overlap'])
 })
 
@@ -908,4 +927,97 @@ test('losing ownership stops HUD delivery immediately and re-takeover does not r
   expect(appendedWhileDisplaced).toEqual([])
   expect(h.aborted).toEqual([])
   expect(h.appended).toEqual([])
+})
+
+// Value: protects=an unreadable inbox.jsonl does not prevent a Stop in control.jsonl from aborting the running turn;
+//   fails_when=pollHud exits on inbox read failure before processing control.jsonl;
+//   no_claim=real OS filesystem permissions
+test('Stop in control.jsonl still aborts the running turn when reading inbox.jsonl throws', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-inbox-err')
+  await h.clock.advance(600)
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"unreadable"}\n')
+  h.readBlocker.set(async path => {
+    if (path === `${h.bridge}/inbox.jsonl`) throw new Error('EACCES')
+  })
+
+  // Act
+  h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.aborted).toEqual(['turn-inbox-err'])
+})
+
+// Value: protects=an auxiliary write failure (bridge/stop) after prompt.submit succeeds never retries or duplicates an accepted message;
+//   fails_when=pollHud catches auxiliary write errors in the delivery catch block and leaves inboxOffset behind;
+//   no_claim=none beyond protects
+test('an auxiliary stop write failure after prompt.submit succeeds does not retry the accepted message', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.clock.advance(600)
+  h.writeBlocker.set(async path => {
+    if (path === `${h.bridge}/stop`) throw new Error('EIO')
+  })
+
+  // Act
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"一度だけ送信"}\n')
+  await h.clock.advance(100)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.submitted).toEqual(['一度だけ送信'])
+})
+
+// Value: protects=a Stop appended to control.jsonl while prompt.submit is pending is NOT cleared when prompt.submit resolves;
+//   fails_when=pollHud unconditionally writes stop='off' after prompt.submit resolves, wiping a newer Stop;
+//   no_claim=none beyond protects
+test('a Stop appended while prompt.submit is pending stays on after submission resolves', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.clock.advance(600)
+  h.submitBehavior.set(async () => {
+    // Simulate user pressing Stop while prompt.submit is in flight
+    h.writeFile(`${h.bridge}/stop`, 'on')
+    h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"stop"}\n')
+    return false
+  })
+
+  // Act
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"送信中に停止"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.submitted).toEqual(['送信中に停止'])
+  expect(h.readFile(`${h.bridge}/stop`)).toBe('on')
+})
+
+// Value: protects=when the same owner recovers from a brief HUD heartbeat expiration, unread inbox messages are preserved and delivered (not skipped by EOF re-anchoring);
+//   fails_when=heartbeat recovery unconditionally re-anchors offsets to EOF even though ownership never changed;
+//   no_claim=none beyond protects
+test('same-owner heartbeat recovery preserves unread inbox offset and delivers messages written during the hiccup', async ($, on) => {
+  // Arrange: become active, then let hud.alive go stale without changing bridge/owner
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-hiccup')
+  await h.clock.advance(600)
+  h.writeFile(`${h.home}/hud.alive`, '0', Date.now() - 20_000)
+  await h.clock.advance(600)
+
+  // Act: HUD recovers and user sends a message before the slow tick runs
+  h.writeFile(`${h.home}/hud.alive`, String(Date.now() / 1000), Date.now())
+  const line = '{"text":"復旧直後のメッセージ"}\n'
+  const expectedBytes = new TextEncoder().encode(line).byteLength
+  h.appendFile(`${h.bridge}/inbox.jsonl`, line)
+  await h.clock.advance(600)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.appended).toEqual(['The user sent this message from the HUD while you were working:\n復旧直後のメッセージ'])
+  const ack = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string; startOffset?: number; offset?: number }
+  expect(ack.kind).toBe('inbox')
+  expect(ack.startOffset).toBe(0)
+  expect(ack.offset).toBe(expectedBytes)
 })
