@@ -79,7 +79,7 @@ The screen border and the acting label (`Claude using Mac`) show only while a wa
 | Command | Checks | Needs | Takes |
 | --- | --- | --- | --- |
 | `scripts/hud-unit` | the rules as plain functions (the U tests) and the label drawn off screen (the V tests) | `swiftc` | about 10 s |
-| `scripts/hud-acting-check` | the real HUD on a scratch state folder, made to act: what its own objects say (the W assertions) and what its own windows show (the R assertions); last, the `Layout` menu and Default Layout (W34 to W56, see "Checks for the layouts") | a logged-in macOS session; for R, Screen Recording allowed for the terminal | about a minute: a build of about 25 s, then a second status bar for about 40 s, the screen border for about 15 s of them, and in the last 20 s sixteen short launches of a HUD of its own (the first-launch cases), a bar for about a second each (measured in the macOS VM) |
+| `scripts/hud-acting-check` | the real HUD on a scratch state folder, made to act: what its own objects say (W1 to W28 acting, W29 to W33 plus W57 to W59 and W64 to W66 preparing, W60 to W63 Stop opening the Mirror and focusing its Input box) and what its own windows show (the R assertions); last, the `Layout` menu and Default Layout (W34 to W56, see "Checks for the layouts") | a logged-in macOS session; for R, Screen Recording allowed for the terminal | about a minute: a build of about 25 s, then a second status bar for about 45 s, the screen border for about 15 s of them, and in the last 20 s sixteen short launches of a HUD of its own (the first-launch cases), a bar for about a second each (measured in the macOS VM) |
 | `scripts/hud-acting-check --no-screen` | the same without R | a logged-in macOS session | a few seconds less |
 
 While editing the acting UI run `scripts/hud-unit`, then `scripts/hud-acting-check`. Before a commit run `scripts/check --screen`, which runs both with everything else. CI (the job `hud`) runs `scripts/hud-unit`, type-checks the acting check's sources and runs `scripts/hud-acting-check --no-screen` as its last step; when that step fails, the next one prints the `acting.log` of the kept folder.
@@ -105,6 +105,25 @@ A line reads `  ✓ <id> <name>` (passed), `  ✗ <id> <name>: <found>, expected
 | N1 | not checked: the window server gives the check's process no captures | allow Screen Recording for the terminal (System Settings, Privacy & Security, Screen & System Audio Recording), and run it again. A capture was also refused once for a moment and allowed a minute later: run it again before changing a setting. What a locked screen gives was not tried: a capture that fails while the permission stands is a failed R0, not N1 |
 
 A run that fails after its build, or is not checked, keeps its scratch folder and prints `hud-acting-check: kept <path>` on the line before the counts: the captures, `acting.log` (what the HUD wrote to standard error, Auto Layout complaints included) and `build.log`. A build that fails (S2) prints the compiler's errors instead and leaves no folder. `--keep` keeps the folder after a pass too. The display settings (Reduce motion, Reduce transparency, Increase contrast) do not stop the check: it reads them first and expects the form each selects.
+
+Preparing-label W assertions (`hud-tests/acting/Preparing.swift`, plus `W13` in `Wiring.swift`):
+
+| Id | What | When it fails |
+| --- | --- | --- |
+| W13 | the border, the acting label and the preparing label (`preparingLabel.animates`, `preparingLabel.increaseContrast`) follow Reduce motion, Reduce transparency and Increase contrast as this Mac has them (`Wiring.swift`) | the line carries the value found and the value expected |
+| W29 | a `dw` action then other work past the 6 s hold shows `Claude preparing` and gives the Mac back: no border, no stop button, no badge | the same |
+| W30 | `Claude` stays in place from acting to preparing: the plate starts where the acting plate started and the divider does not move | the same |
+| W31 | a bar too narrow for the preparing plate shows the badge `その他作業中`, never `待機中` or an empty slot, and the plate comes back with the width | the same |
+| W32 | VoiceOver hears the give-back once when preparing begins, and nothing when a skill edit, preparing again or the end of the turn follows | the same |
+| W33 | the live preparing label draws its dots one by one, 0.4 s each (three still dots with Reduce motion) | the same |
+| W57 | with `tools: true` and no tool call running, the bar draws the badge `考え中` | the same |
+| W58 | a narration (`dw say`) with no tool running holds acting for 6 s then shows `Claude preparing`, and on a narrow bar settles `考え中` to `その他作業中` after 2 s once a tool runs | the same |
+| W59 | after `Claude preparing`, the next `dw` action brings back the border, the acting plate and `停止`, hides the preparing plate, and VoiceOver says the takeover | the same |
+| W64 | under the display notch the preparing plate hides and shows the badge `その他作業中`, and comes back beside or below the notch (no notch: no hole, plate stays shown) | the same |
+| W65 | a HUD without the bridge (`bridge/state.json` absent, `modBusy == nil`) never shows `Claude preparing` after a `dw` action: past the 6 s hold it shows the badge `その他作業中` | the same |
+| W66 | typing in the Mirror while preparing keeps the `Claude preparing` plate, with no border, stop button, badge or handoff spoken | the same |
+
+`W60` to `W63` in `hud-tests/acting/StopMirrorFocus.swift` (with `U160` to `U166` in `hud-tests/unit/MirrorFocusRulesTests.swift`) cover pressing Stop to open the Mirror and focus its Input box.
 
 ## Checks for the code preview
 

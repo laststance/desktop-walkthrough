@@ -258,11 +258,13 @@ final class ActingCheck {
         // W13. Assert: the forms the display settings select
         var w13 = Expectation()
         w13.equal(hud.actingLabel.animates, !reduceMotion, "label animates (Reduce motion is \(reduceMotion ? "on" : "off"))")
+        w13.equal(hud.preparingLabel.animates, !reduceMotion, "preparing label animates (Reduce motion is \(reduceMotion ? "on" : "off"))")
         let scale = max(1, Int((NSScreen.screens.first?.backingScaleFactor ?? 1).rounded(.up)))
         let glow = borderImage(0)?.pixel(64 * scale, 10 * scale).alpha ?? 0
         w13.equal(glow > 0, glowExpected, "the image has a glow 10 pt in (Reduce transparency is \(reduceTransparency ? "on" : "off"), Increase contrast is \(increaseContrast ? "on" : "off"))")
         w13.equal(hud.actingLabel.increaseContrast, increaseContrast, "label in its Increase contrast form")
-        report.record("W13", "the border and the label follow Reduce motion, Reduce transparency and Increase contrast as this Mac has them", w13)
+        w13.equal(hud.preparingLabel.increaseContrast, increaseContrast, "preparing label in its Increase contrast form")
+        report.record("W13", "the border and both labels follow Reduce motion, Reduce transparency and Increase contrast as this Mac has them", w13)
 
         // W27. Written by the coverage audit of /gstack-ship.
         // Value: protects=the live HUD started on a settings.json with border.width 64 draws an 8 pt line and keeps the
