@@ -247,15 +247,19 @@ extension ActingCheck {
     // MARK: the surfaces
 
     private func mirrorResetUnderTheBar() {
-        // Value: protects=issue 14: with the bar in Default Layout a reset Mirror starts at the bar's lower
-        //   edge, not under the bar (its top was a fixed 33 pt under the screen's top);
-        //   fails_when=defaultMirrorFrame stops asking HUD.usableFrame, and the Mirror's header lies under the bar;
+        // Value: protects=issue 14: with the bar in Default Layout a reset Mirror is the top half of the room under the
+        //   bar: its upper edge at the bar's lower edge and its height half of what lies between that edge and the
+        //   screen's lower edge (its top was a fixed 33 pt under the screen's top);
+        //   fails_when=defaultMirrorFrame stops asking HUD.usableFrame: its last step (LayoutRule.cleared) still lowers
+        //   the upper edge to the bar's, but the Mirror keeps the height worked out from 33 pt under the screen's top,
+        //   less what lay under the bar; or its header lies under the bar;
         //   why_new=the Mirror's default frame never knew where the bar was;
         //   seam=settings.perform, as the card's リセット button calls it;
-        //   no_claim=a screen with a menu bar of 38 pt (the VM's is 24)
-        report.test("W40", "with the bar in Default Layout, ミラー → 位置とサイズ → リセット puts the Mirror's upper edge at the bar's lower edge") { expect in
+        //   no_claim=a screen with a menu bar of 38 pt (the VM's is smaller)
+        report.test("W40", "with the bar in Default Layout, ミラー → 位置とサイズ → リセット puts the Mirror's upper edge at the bar's lower edge, as high as half the room under it") { expect in
             // Arrange: the bar in the layout
             let inLayout = reachLayout()
+            let screen = NSScreen.main?.frame ?? .zero
             // Act
             settings.perform("mirror.reset")
             let mirror = hud.mirror.frame, bar = hud.panel.frame
@@ -264,6 +268,8 @@ extension ActingCheck {
             expect.isTrue(mirror.maxY <= bar.minY + 0.5, found: "the Mirror's upper edge at \(mirror.maxY), the bar's lower edge at \(bar.minY)",
                           expected: "the Mirror's upper edge at or under the bar's lower edge")
             expect.near(Double(mirror.maxY), Double(bar.minY), within: 0.5, "the Mirror's upper edge against the bar's lower edge (directly under it)")
+            expect.near(Double(mirror.height), Double(bar.minY - screen.minY) / 2, within: 0.5,
+                        "the Mirror's height against half the room between the bar's lower edge and the screen's lower edge")
         }
     }
 
