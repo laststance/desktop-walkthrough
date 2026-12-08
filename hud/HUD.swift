@@ -232,20 +232,35 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// `"<Agent> preparing"` on the same plate, at the acting plate's left edge, while the agent prepares
     /// the next stretch of a walkthrough and the Mac is the user's (see {@link Activity.preparing}).
     let preparingLabel = ActingLabel.preparing(agentLabel: AgentIdentity.current.label)
+    /// Compact blue ownership pill shown beside the stop button when the agent has the Mac but the
+    /// full acting plate cannot show (narrow bar < ~734 pt or plate under display notch).
+    let compactActingMark = CompactOwnershipMark(agentLabel: AgentIdentity.current.label)
     /// The trailing end of the bar: the plate with the stop button, or the state badge. It has one
     /// width in every state, so nothing left of it moves when the state changes (see {@link TrailingSlot}).
     let trailingSlot = NSLayoutGuide()
     /// Width of {@link HUD.trailingSlot}: set by {@link HUD.layoutBarForHeight} from the bar's width.
     var slotWidth: NSLayoutConstraint?
+    /// Trailing gap from `trailingSlot` to `resizeHandle` (`-6` normally; wider to keep stop clear of a notch).
+    var slotTrailingGap: NSLayoutConstraint?
+    /// Gap from `settingsButton` to `divider` (`-12` normally; wider to bridge icon buttons clear of a notch).
+    var controlsDividerGap: NSLayoutConstraint?
     /// True while the bar is wide enough for the acting label ({@link TrailingSlot.labelFits}).
     var actingLabelFits = false
     /// Whether the user was told that the agent has the Mac at the last refresh: a change is said to VoiceOver.
     var lastHandoff = false
+    /// Pending standalone VoiceOver give-back line held briefly ({@link ActingRule.giveBackDelay}) so
+    /// an incoming question (`確認：…`) replaces it instead of cutting it off mid-speech.
+    var pendingGiveBack: (line: String, deadline: TimeInterval)?
     var lastActivity: Activity?
     /// `busy` of the bridge's state file: true while a turn runs, nil without a bridge.
     var modBusy: Bool?
-    /// `turnId` of the running turn in `bridge/state.json` (nil when idle, absent, or without a bridge).
+    /// `turnId` of the running turn in `bridge/state.json` (nil when idle, absent, blank, or without a bridge):
+    /// attached to stop records in `control.jsonl` and used to detect a queued turn starting within one refresh.
     var modTurnId: String?
+    /// Timestamp (`at`) of the current `modTurnId` in `bridge/state.json`.
+    var modTurnStartedAt: Date?
+    /// Last `turnId` observed by {@link HUD.currentActivity}.
+    var lastActivityTurnId: String?
     /// True when `bridge/state.json` advertises `tools: true` (Bridge writes `bridge/tool-running`).
     var modReportsTools = false
     /// When `.waiting` or `.stopped` last ended a walkthrough stretch (initialized to launch time so
@@ -546,6 +561,7 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
             self?.updateKeyCast()
             self?.stepBorderFade()
             self?.updateActingLabel()
+            self?.flushPendingGiveBack()
             self?.codePreviews.tick()
         }
         // Update Status bar click-through on every pointer move as well; the 0.03 s timer stays for
@@ -657,6 +673,7 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     func toggleHidden() {
         hudHidden.toggle()
         if hudHidden {
+            pendingGiveBack = nil
             let keys = Shortcut(packed: settings.value("hud.toggleKey"))?.display ?? ""
             try? keys.write(toFile: hiddenPath, atomically: true, encoding: .utf8)
             settingsCard.dismiss()
@@ -667,6 +684,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
                 // Whichever input had the keyboard gives it back: the message box, or the page's Input box
                 if mirrorPage.webView.isHidden { input.returnFocus() } else { returnMirrorFocus() }
             }
+            // Clear typing flag synchronously before refresh() so mode updates cleanly while hidden
+            updateTypingFlag()
             // The bar's polling no longer runs: a resize cursor it had set would stay
             if barEdgeHovered {
                 barEdgeHovered = false
@@ -755,6 +774,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
         guard (notification.object as? NSPanel) === panel else { return }
         guard !suppressBarMoveSave && !isMovingSurfaces else { return }
+        // Recalculate notch clearance for the controls and plate whenever the bar is dragged
+        layoutBarForHeight()
         if NSEvent.pressedMouseButtons & 1 == 1 {
             // Mid-drag: update position without triggering layout-clear until release
             if !barShownForSavedFrameOffScreen {
@@ -764,6 +785,14 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
             return
         }
         handleBarMoved()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if (notification.object as? NSPanel) === mirror { updateTypingFlag() }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if (notification.object as? NSPanel) === mirror { updateTypingFlag() }
     }
 
     /// The bar's height changes while a chosen layout moves it: its controls follow at each step.

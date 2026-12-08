@@ -111,9 +111,10 @@ final class ActingLabel: NSView {
     var elapsed: TimeInterval { now() - shownAt }
     /// Dots after the words right now: 0 to 3 while it animates, all three while it stands still.
     var dotCount: Int { animates ? ActingTiming.dotCount(elapsed: elapsed) : ActingTiming.dotLimit }
-    /// Centre of the band right now as a fraction of the label's width; nil between two passes and
-    /// while the label stands still.
-    var bandCentre: Double? { animates ? ActingTiming.bandCentre(elapsed: elapsed) : nil }
+    /// Centre of the band right now as a fraction of the label's width; nil between two passes,
+    /// while the label stands still, or under "Increase contrast" (where resting letters are already
+    /// white so the band cannot be seen).
+    var bandCentre: Double? { (animates && !increaseContrast) ? ActingTiming.bandCentre(elapsed: elapsed) : nil }
 
     /// The light starts over whenever the label appears, whatever had hidden it.
     override var isHidden: Bool {
@@ -131,12 +132,18 @@ final class ActingLabel: NSView {
     /// Ask for a new drawing when the dots or the band have moved since the last one.
     ///
     /// Why it exists: the label has no timer of its own. {@link HUD.updateActingLabel} calls this on
-    /// the fast timer while the label can be seen; between two passes of the band only the dots
-    /// change, and nothing is drawn again until they do.
-    func advance() {
-        guard animates, !isHidden else { return }
+    /// the fast timer while the label can be seen; between two passes of the band (or under Increase
+    /// contrast where the band is invisible) only the dots change, and nothing is drawn again until
+    /// they do.
+    ///
+    /// @returns True when a redraw was requested.
+    @discardableResult
+    func advance() -> Bool {
+        guard animates, !isHidden else { return false }
         let dots = dotCount, centre = bandCentre
-        if drawn == nil || drawn?.dots != dots || drawn?.centre != centre { needsDisplay = true }
+        guard drawn == nil || drawn?.dots != dots || drawn?.centre != centre else { return false }
+        needsDisplay = true
+        return true
     }
 
     override var isFlipped: Bool { true }
@@ -146,7 +153,7 @@ final class ActingLabel: NSView {
         let clock = now()
         let moment = clock - shownAt
         let dots = animates ? ActingTiming.dotCount(elapsed: moment) : ActingTiming.dotLimit
-        let centre = animates ? ActingTiming.bandCentre(elapsed: moment) : nil
+        let centre = (animates && !increaseContrast) ? ActingTiming.bandCentre(elapsed: moment) : nil
         drawn = (dots, centre, clock)
 
         // The plate: an opaque capsule as high as the bar's controls
@@ -188,6 +195,53 @@ final class ActingLabel: NSView {
     }
 
     // Drawn by hand, so it says what it is. No notification per dot or per frame
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityLabel() -> String? { spokenName }
+}
+
+/// Compact ownership mark shown beside the stop button when the agent has the Mac but the full
+/// acting plate cannot show (bar narrower than ~734 pt, or full plate under the display notch).
+///
+/// Why it exists: with the screen border switched off on a narrow bar, nothing besides the red stop
+/// button said that the agent had the Mac. Fits inside the 36 pt of spare room in the 132 pt
+/// compact slot (left of the 88 pt stop button and 8 pt gap). Click-through like {@link ActingLabel}.
+final class CompactOwnershipMark: NSView {
+    /// Width of the compact pill in points (leaves the 132 pt slot unchanged: 28 + 8 + 88 = 124 <= 132).
+    static let width: CGFloat = 28
+    /// True with "Increase contrast": stronger rim around the pill.
+    var increaseContrast = false { didSet { if oldValue != increaseContrast { needsDisplay = true } } }
+    let spokenName: String
+
+    init(agentLabel: String = AgentIdentity.defaultLabel) {
+        self.spokenName = ActingTiming.spokenActingName(for: agentLabel)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+        translatesAutoresizingMaskIntoConstraints = false
+        toolTip = "\(agentLabel) が Mac を操作中"
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let plate = ActingTiming.plateColour
+        let radius = bounds.height / 2
+        NSColor(srgbRed: CGFloat(plate.red) / 255, green: CGFloat(plate.green) / 255,
+                blue: CGFloat(plate.blue) / 255, alpha: 1).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        NSColor.white.withAlphaComponent(increaseContrast ? ActingLabel.rim.increaseContrast : ActingLabel.rim.plain).setStroke()
+        let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius - 0.5, yRadius: radius - 0.5)
+        outline.lineWidth = 1
+        outline.stroke()
+        // Glowing-border blue dot (#409CFF) centered in the pill
+        let dot: CGFloat = min(10, bounds.height - 8)
+        let dotRect = NSRect(x: (bounds.width - dot) / 2, y: (bounds.height - dot) / 2, width: dot, height: dot)
+        NSColor(srgbRed: CGFloat(BorderGlow.red) / 255, green: CGFloat(BorderGlow.green) / 255,
+                blue: CGFloat(BorderGlow.blue) / 255, alpha: 1).setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+    }
+
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
     override func accessibilityLabel() -> String? { spokenName }

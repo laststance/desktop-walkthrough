@@ -1391,7 +1391,6 @@ test('a partial control.jsonl write while prompt.submit is pending keeps Stop on
   expect(h.submitted).toEqual(['部分書き込み中'])
   expect(h.readFile(`${h.bridge}/stop`)).toBe('on')
 })
-
 // Value: protects=isStaleStopCommand marks a stop stale only when bridge/stop is off and a non-empty turnId mismatches runningTurn;
 //   fails_when=legacy stop without turnId is dropped, matching turnId is dropped, or stop while bridge/stop is on is dropped;
 //   no_claim=pollControl IO wiring (covered by the integration tests below)
@@ -1508,4 +1507,70 @@ test('a delayed turn-1 stop does not abort turn-2 after an inbox message lifts b
   expect(h.aborted).toEqual([])
   const ack = JSON.parse(h.readFile(`${h.bridge}/ack`) ?? '{}') as { kind?: string }
   expect(ack.kind).toBe('inbox')
+})
+
+// Value: protects=SKILL_COMMAND classifies every skill check script (bare or under desktop-walkthrough/scripts/)
+//   and desktop-walkthrough/hud-tests as 'skill', while keeping dw and unrelated repos' scripts as 'other';
+//   fails_when=bare scripts/hud-unit or scripts/dw-check falls through to 'other', or dw is misclassified as 'skill';
+//   no_claim=shell parsing of multi-command pipelines beyond regex matching
+test('classifyTool recognizes all desktop-walkthrough check scripts and hud-tests without misclassifying dw or other repos', () => {
+  // Arrange
+  const skillCommands = [
+    'scripts/hud-unit',
+    './scripts/hud-acting-check --no-screen',
+    'scripts/hud-preview-check --no-screen',
+    'scripts/dw-check',
+    'scripts/handout-check',
+    'scripts/hud-golden diff',
+    'scripts/typecheck-hooks',
+    '/Users/someone/repository/desktop-walkthrough/scripts/dw-check',
+    '~/.claude/skills/desktop-walkthrough/scripts/handout-check',
+    '~/.claude/skills/desktop-walkthrough/scripts/hud-golden diff',
+    '/Users/someone/repository/desktop-walkthrough/scripts/typecheck-hooks',
+    'swiftc desktop-walkthrough/hud-tests/unit/main.swift',
+  ]
+  const otherCommands = [
+    '~/.claude/skills/desktop-walkthrough/scripts/dw say "こんにちは"',
+    '/Users/someone/repository/desktop-walkthrough/scripts/dw',
+    'scripts/deploy --prod',
+    './scripts/dw front Safari',
+  ]
+
+  // Act
+  const skillClasses = skillCommands.map(command => classifyTool('Bash', { command }))
+  const otherClasses = otherCommands.map(command => classifyTool('Bash', { command }))
+
+  // Assert
+  expect(skillClasses).toEqual(skillCommands.map(() => 'skill'))
+  expect(otherClasses).toEqual(otherCommands.map(() => 'other'))
+})
+
+// Value: protects=tool.call writes bridge/tool-at BEFORE waiting while bridge/typing exists, so a pre-existing
+//   GUI tool call never clears a newly sent HUD message's pending indicator once typing ends;
+//   fails_when=tool-at is written after the typing-wait loop instead of before it;
+//   no_claim=HUD-side mtime comparison (covered in HUD tests)
+test('tool.call writes bridge/tool-at before waiting for typing and does not rewrite it after typing ends', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.home}/typing`, '1')
+
+  // Act: start a GUI tool call while typing is on; advance 100 ms so it has written tool-at and entered the 500 ms sleep
+  const pending = $.tool.call({ tool: 'Bash', command: 'dw click @e1' } as never)
+  await h.clock.advance(100)
+  const toolAtDuringWait = h.readFile(`${h.bridge}/tool-at`)
+  const toolClassDuringWait = h.readFile(`${h.bridge}/tool-class`)
+  const writesDuringWait = h.fsCalls.filter(c => c.op === 'write' && c.path === `${h.bridge}/tool-at`).length
+  // End typing and let the 500 ms wait tick finish
+  h.files.delete(`${h.home}/typing`)
+  await h.clock.advance(500)
+  await pending
+  const toolClassAfterWait = h.readFile(`${h.bridge}/tool-class`)
+  const writesAfterWait = h.fsCalls.filter(c => c.op === 'write' && c.path === `${h.bridge}/tool-at`).length
+
+  // Assert
+  expect(toolAtDuringWait).not.toBeUndefined()
+  expect(toolClassDuringWait).toBeUndefined()
+  expect(toolClassAfterWait).toBe('other')
+  expect(writesDuringWait).toBe(1)
+  expect(writesAfterWait).toBe(1)
 })

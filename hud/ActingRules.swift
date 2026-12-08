@@ -141,6 +141,54 @@ enum MirrorTranscriptHeader {
     }
 }
 
+/// Safe clamping and formatting rules for persisted HUD settings.
+///
+/// Why it exists: `settings.json` can be edited by hand to out-of-range or huge numbers (e.g.
+/// `9.2e18`), which previously bypassed slider bounds on load and trapped `Int(_:)` at launch.
+/// Foundation-only so `scripts/hud-unit` tests every edge case without a screen.
+enum SettingsValueRule {
+    /// Clamp a loaded slider value to `[min, max]`, falling back to `defaultValue` when non-finite.
+    static func clampSlider(_ raw: Double, min: Double, max: Double, defaultValue: Double) -> Double {
+        guard raw.isFinite else { return defaultValue }
+        return Swift.min(max, Swift.max(min, raw))
+    }
+
+    /// Convert a Double to Int without trapping on NaN, infinity, or out-of-Int-range values (`>= 2^63`).
+    static func safeInt(_ raw: Double) -> Int? {
+        guard raw.isFinite else { return nil }
+        return Int(exactly: raw.rounded(.towardZero))
+    }
+
+    /// Format a percentage (e.g. `0.95 -> "95%"`) without ever trapping `Int(_:)`.
+    static func formatPercent(_ value: Double) -> String {
+        guard value.isFinite else { return "0%" }
+        let scaled = (value * 100).rounded()
+        if let whole = Int(exactly: scaled) { return "\(whole)%" }
+        return String(format: "%.0f%%", scaled)
+    }
+
+    /// Format a slider value with an optional unit (`"2 pt"`, `"0.5 pt"`, or `"95%"`) without trapping.
+    static func formatSliderValue(_ value: Double, unit: String?) -> String {
+        guard let unit else { return formatPercent(value) }
+        guard value.isFinite else { return "0 \(unit)" }
+        if value == value.rounded(), let whole = Int(exactly: value) {
+            return "\(whole) \(unit)"
+        }
+        return "\(String(format: "%g", value)) \(unit)"
+    }
+
+    /// Format a finite Double for `settings.json` without ever trapping `Int(_:)`; nil for NaN/Infinity.
+    static func formatJSONNumber(_ value: Double) -> String? {
+        guard value.isFinite else { return nil }
+        if value == value.rounded(), let whole = Int(exactly: value) {
+            return String(whole)
+        }
+        let fixed = String(format: "%.3f", value)
+            .replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
+        return fixed.hasSuffix(".") ? String(fixed.dropLast()) : fixed
+    }
+}
+
 /// What the session is doing, as the bar shows it at its trailing end.
 ///
 /// Here, with Foundation only, so the unit tests can replay a sequence of states through
@@ -219,16 +267,34 @@ enum ActivityRule {
     /// @param lastEndedAt - When `.waiting` or `.stopped` last occurred (ends any prior walkthrough stretch).
     /// @param now - This refresh's time.
     /// @param bridge - The bridge reports turns (its state file has `busy`).
+    /// @param turnChanged - True when `bridge/state.json` switched to a new `turnId` without an
+    ///   intervening `.waiting` tick (a queued turn started within one refresh).
+    /// @param turnStartedAt - Timestamp of the new turn's `state.json` (used with `turnChanged` to
+    ///   discard stale `actedAt` stamps written during the previous turn).
     static func step(raw: Activity, lastPerformingAt: Date?, actedAt: Date? = nil, lastEndedAt: Date? = nil,
-                     now: Date, bridge: Bool)
+                     now: Date, bridge: Bool, turnChanged: Bool = false, turnStartedAt: Date? = nil)
         -> (shown: Activity, lastPerformingAt: Date?, lastEndedAt: Date?) {
+        // A queued turn started within one refresh of the previous turn's end: the prior stretch ended
+        // even though no tick observed `.waiting`, so never carry its 6 s hold into the new turn.
+        let priorPerforming = turnChanged ? nil : lastPerformingAt
+        let effectiveEndedAt: Date? = {
+            guard turnChanged else { return lastEndedAt }
+            let boundary = turnStartedAt ?? now
+            if let lastEndedAt { return max(lastEndedAt, boundary) }
+            return boundary
+        }()
         let freshActed: Date? = {
             guard let actedAt else { return nil }
-            if let lastEndedAt, actedAt <= lastEndedAt { return nil }
+            if turnChanged {
+                // On a turn boundary only an action recorded at or after the new turn started counts
+                guard let turnStartedAt, actedAt >= turnStartedAt else { return nil }
+                return actedAt
+            }
+            if let effectiveEndedAt, actedAt <= effectiveEndedAt { return nil }
             return actedAt
         }()
         let stretchStart: Date? = {
-            switch (lastPerformingAt, freshActed) {
+            switch (priorPerforming, freshActed) {
             case let (last?, acted?): return max(last, acted)
             case let (last?, nil): return last
             case let (nil, acted?): return acted
@@ -240,7 +306,7 @@ enum ActivityRule {
             // Count the hold from the last refresh that saw performing (preserving legacy bridges and
             // long-running dw actions); short dw calls that end between refreshes arrive as .thinking
             // and anchor their 6 s hold at freshActed via stretchStart above.
-            return (.performing, now, lastEndedAt)
+            return (.performing, now, effectiveEndedAt)
         // Waiting and stopped mean it: the agent will not touch the screen until the user acts. They
         // end the stretch too: other work or thinking after them is no pause between two performed steps,
         // and showing it as acting would say (and tell VoiceOver) that the agent took the Mac
@@ -248,12 +314,12 @@ enum ActivityRule {
             return (raw, nil, now)
         case .skill, .other, .thinking, .preparing:
             let plain: Activity = raw == .skill ? .skill : (raw == .thinking ? .thinking : .other)
-            guard let last = stretchStart else { return (plain, nil, lastEndedAt) }
+            guard let last = stretchStart else { return (plain, nil, effectiveEndedAt) }
             // Within the hold the walkthrough still acts
-            if now.timeIntervalSince(last) < holdSeconds { return (.performing, last, lastEndedAt) }
+            if now.timeIntervalSince(last) < holdSeconds { return (.performing, last, effectiveEndedAt) }
             // Past it, other work or thinking is the agent preparing the next stretch. Without the bridge
             // there is no turn, so nothing would ever end the stretch: the plain state stays
-            return ((plain == .other || plain == .thinking) && bridge ? .preparing : plain, last, lastEndedAt)
+            return ((plain == .other || plain == .thinking) && bridge ? .preparing : plain, last, effectiveEndedAt)
         }
     }
 
@@ -410,6 +476,9 @@ enum ActingRule {
     static func givesBackLine(for agentLabel: String) -> String { "\(agentLabel) の操作が終わりました" }
     /// Points kept clear on either side of the display notch (the status line's hole uses it too).
     static let notchMargin = 10.0
+    /// Seconds to hold a VoiceOver give-back line so a question arriving in the same or next refresh
+    /// replaces it cleanly instead of cutting it off mid-speech.
+    static let giveBackDelay = 0.5
 
     /// True when the user is told that the agent has the Mac.
     ///
@@ -440,9 +509,23 @@ enum ActingRule {
     /// @param typing - The HUD's mode is `typing`.
     /// @param fits - The bar is wide enough for the label ({@link TrailingSlot.labelFits}).
     /// @param underNotch - The plate lies under the display notch ({@link ActingRule.underNotch}).
-    /// @returns True while the agent has the Mac and the plate has room in a place that can be read.
-    static func showsLabel(performing: Bool, typing: Bool, fits: Bool, underNotch: Bool) -> Bool {
-        handoff(performing: performing, typing: typing) && fits && !underNotch
+    /// @param hudHidden - The user has hidden the HUD with its shortcut (hiding resets the label clock on re-show).
+    /// @returns True while the agent has the Mac, the HUD is in sight, and the plate has room in a readable place.
+    static func showsLabel(performing: Bool, typing: Bool, fits: Bool, underNotch: Bool, hudHidden: Bool = false) -> Bool {
+        !hudHidden && handoff(performing: performing, typing: typing) && fits && !underNotch
+    }
+
+    /// True when the compact ownership mark beside the stop button shows on a narrow bar or when the
+    /// full plate is hidden under the display notch.
+    ///
+    /// @param performing - The session state is `.performing`.
+    /// @param typing - The HUD's mode is `typing`.
+    /// @param labelShown - True when the full acting plate is already visible.
+    /// @param markUnderNotch - True when the compact mark itself lies under a display notch.
+    /// @param hudHidden - True while the HUD is hidden with its shortcut.
+    /// @returns True while the agent has the Mac, the full plate is hidden, and the mark is visible.
+    static func showsCompactMark(performing: Bool, typing: Bool, labelShown: Bool, markUnderNotch: Bool, hudHidden: Bool = false) -> Bool {
+        !hudHidden && handoff(performing: performing, typing: typing) && !labelShown && !markUnderNotch
     }
 
     /// True when the preparing plate shows on the bar.
@@ -453,16 +536,17 @@ enum ActingRule {
     /// @param fits - The bar is wide enough for the acting label ({@link TrailingSlot.labelFits}); the
     ///   slot is then 241 points wide, and the 142-point preparing plate fits in it (V10).
     /// @param underNotch - The preparing plate lies under the display notch ({@link ActingRule.underNotch}).
-    /// @returns True while preparing, with room, away from the notch. While preparing without it, the
-    ///   state badge shows その他作業中 in the plate's place.
+    /// @param hudHidden - The user has hidden the HUD with its shortcut (hiding resets the label clock on re-show).
+    /// @returns True while preparing, with room, away from the notch, and HUD in sight. While preparing
+    ///   without it, the state badge shows その他作業中 / 考え中 in the plate's place.
     ///
     /// @example
     /// ```swift
     /// ActingRule.showsPreparingLabel(preparing: true, fits: true, underNotch: false)  // true
     /// ActingRule.showsPreparingLabel(preparing: true, fits: false, underNotch: false) // false: the badge shows
     /// ```
-    static func showsPreparingLabel(preparing: Bool, fits: Bool, underNotch: Bool) -> Bool {
-        preparing && fits && !underNotch
+    static func showsPreparingLabel(preparing: Bool, fits: Bool, underNotch: Bool, hudHidden: Bool = false) -> Bool {
+        !hudHidden && preparing && fits && !underNotch
     }
 
     /// True when the plate lies under the display notch widened by `margin` on its left and its right.
@@ -479,6 +563,16 @@ enum ActingRule {
         plate.intersects(notch.insetBy(dx: -margin, dy: 0))
     }
 
+    /// True when `rect` lies under any display's notch (a bar spanning two displays checks every display it touches).
+    static func underAnyNotch(rect: CGRect, notches: [CGRect], margin: Double = notchMargin) -> Bool {
+        notches.contains { underNotch(plate: rect, notch: $0, margin: margin) }
+    }
+
+    /// True when this transition is a standalone give-back (eligible for the short question-coalescing hold).
+    static func isGiveBack(before: Bool, after: Bool, modeLine: String?, hudHidden: Bool = false) -> Bool {
+        !hudHidden && before && !after && modeLine == nil
+    }
+
     /// The one line VoiceOver hears at a refresh: control of the Mac changing hands, a changed
     /// mode's own line, or both in one sentence.
     ///
@@ -492,6 +586,9 @@ enum ActingRule {
     /// @param before - {@link ActingRule.handoff} at the previous refresh.
     /// @param after - {@link ActingRule.handoff} now.
     /// @param modeLine - The status line of a mode that changed in this refresh; nil when the mode did not change.
+    /// @param agent - Agent name for the announcement.
+    /// @param hudHidden - True while the HUD is hidden with its shortcut: stay silent so announcements
+    ///   never talk over "HUD を隠しました" or fire out of sight.
     /// @returns The line to announce, or nil when there is nothing to say.
     ///
     /// @example
@@ -499,7 +596,9 @@ enum ActingRule {
     /// ActingRule.spokenLine(before: false, after: true, modeLine: "Safari を開きます")
     /// // "Claude が Mac を操作します。Safari を開きます"
     /// ```
-    static func spokenLine(before: Bool, after: Bool, modeLine: String?, agent: String = AgentIdentity.defaultLabel) -> String? {
+    static func spokenLine(before: Bool, after: Bool, modeLine: String?, agent: String = AgentIdentity.defaultLabel,
+                           hudHidden: Bool = false) -> String? {
+        guard !hudHidden else { return nil }
         let takes = !before && after
         let takesText = takesLine(for: agent)
         let givesBackText = givesBackLine(for: agent)
@@ -564,5 +663,111 @@ enum TrailingSlot {
     ///   width when the label does not fit.
     static func width(plateWidth: Double, labelFits: Bool) -> Double {
         labelFits ? max(badgeWidth, plateWidth + gap + stopWidth) : badgeWidth
+    }
+
+    /// Notch-clearance plan for the bar's trailing controls: whether the full plate slot is used
+    /// and any extra horizontal offsets needed to keep the stop button and icon buttons clear of a
+    /// display notch.
+    struct NotchControlPlan: Equatable {
+        /// True when the trailing slot keeps the full width (241 pt+); false for compact (132 pt).
+        let useFullSlot: Bool
+        /// Extra points between `trailingSlot` and `resizeHandle` to move the stop button clear of a notch.
+        let slotTrailingInset: Double
+        /// Extra points between `settingsButton` and `divider` to move the icon buttons clear of a notch.
+        let controlsExtraGap: Double
+    }
+
+    /// Compute notch-safe trailing slot and control offsets for a bar at `barFrame`.
+    ///
+    /// Why it exists: the notch rules previously covered only the status text and the acting plate,
+    /// leaving the icon buttons and stop button behind the camera housing when the bar was dragged
+    /// near the notch (and leaving a narrow status span completely blank under the notch). Called
+    /// by {@link HUD.layoutBarForHeight} and {@link HUD.windowDidMove}.
+    ///
+    /// @param barFrame - The bar's frame in screen points.
+    /// @param plateWidth - Wider of the acting and preparing plate widths.
+    /// @param hasAskButton - True while the prompt hand button is shown on the bar.
+    /// @param notches - Notch rectangles of every display the bar touches, in screen points.
+    /// @param margin - Horizontal clearance around each notch ({@link ActingRule.notchMargin}).
+    /// @returns Plan describing whether to keep the full slot and any notch-avoidance offsets.
+    static func plan(barFrame: CGRect, plateWidth: Double, hasAskButton: Bool,
+                     notches: [CGRect], margin: Double = ActingRule.notchMargin) -> NotchControlPlan {
+        let baseFits = labelFits(barWidth: Double(barFrame.width), plateWidth: plateWidth)
+        let activeNotches = notches.filter { barFrame.minY < $0.maxY && barFrame.maxY > $0.minY }
+        guard !activeNotches.isEmpty else {
+            return NotchControlPlan(useFullSlot: baseFits, slotTrailingInset: 0, controlsExtraGap: 0)
+        }
+
+        // Fixed bar layout constants matching buildStatusBar():
+        // resizeHandle(12) + gap(6) + slot + gap(12) + divider(1) + gap(12) + icons(126 or 170) + gap(12) + status + gap(4) + grip(34)
+        let iconsWidth = 126.0 + (hasAskButton ? 44.0 : 0.0)
+        let minControlsX = Double(barFrame.minX) + 34.0 + 4.0 + 12.0
+
+        func stopRect(trailingInset: Double) -> CGRect {
+            let slotMaxX = Double(barFrame.maxX) - 18.0 - trailingInset
+            return CGRect(x: slotMaxX - stopWidth, y: Double(barFrame.minY), width: stopWidth, height: Double(barFrame.height))
+        }
+
+        func iconsRect(slotW: Double, trailingInset: Double, extraGap: Double) -> CGRect {
+            let slotMaxX = Double(barFrame.maxX) - 18.0 - trailingInset
+            let iconsMaxX = slotMaxX - slotW - 25.0 - extraGap
+            return CGRect(x: iconsMaxX - iconsWidth, y: Double(barFrame.minY), width: iconsWidth, height: Double(barFrame.height))
+        }
+
+        func statusHasReadableSpan(slotW: Double, trailingInset: Double, extraGap: Double) -> Bool {
+            let statusMinX = Double(barFrame.minX) + 38.0
+            let statusMaxX = Double(iconsRect(slotW: slotW, trailingInset: trailingInset, extraGap: extraGap).minX) - 12.0
+            guard statusMaxX > statusMinX + 24.0 else { return false }
+            // Check every notch against the status span using StatusLabel's 24 pt minimum readable span
+            for notch in activeNotches {
+                let holeMin = Double(notch.minX) - margin
+                let holeMax = Double(notch.maxX) + margin
+                if holeMin < statusMaxX && holeMax > statusMinX {
+                    let leftSpan = max(0, holeMin - statusMinX)
+                    let rightSpan = max(0, statusMaxX - holeMax)
+                    if leftSpan <= 24.0 && rightSpan <= 24.0 { return false }
+                }
+            }
+            return true
+        }
+
+        // 1. If the stop button lies under a notch, shift the trailing slot left of that notch
+        let rawStop = stopRect(trailingInset: 0)
+        if let hitNotch = activeNotches.first(where: { ActingRule.underNotch(plate: rawStop, notch: $0, margin: margin) }) {
+            let neededInset = max(0, Double(rawStop.maxX) - (Double(hitNotch.minX) - margin))
+            let shiftedIcons = iconsRect(slotW: badgeWidth, trailingInset: neededInset, extraGap: 0)
+            if Double(shiftedIcons.minX) >= minControlsX {
+                return NotchControlPlan(useFullSlot: false, slotTrailingInset: neededInset, controlsExtraGap: 0)
+            }
+        }
+
+        // 2. Stop button clears the notch: check whether full slot pushes icon buttons into a notch
+        //    or leaves the status line completely swallowed by the notch
+        var useFull = baseFits
+        let fullW = width(plateWidth: plateWidth, labelFits: true)
+        if useFull {
+            let fullIcons = iconsRect(slotW: fullW, trailingInset: 0, extraGap: 0)
+            let fullIconsHit = activeNotches.contains { ActingRule.underNotch(plate: fullIcons, notch: $0, margin: margin) }
+            let fullStatusBlocked = !statusHasReadableSpan(slotW: fullW, trailingInset: 0, extraGap: 0)
+                && statusHasReadableSpan(slotW: badgeWidth, trailingInset: 0, extraGap: 0)
+            if fullIconsHit || fullStatusBlocked {
+                useFull = false
+            }
+        }
+
+        // 3. If the icon buttons STILL lie under a notch in the chosen slot, bridge them left of it
+        let chosenSlotW = width(plateWidth: plateWidth, labelFits: useFull)
+        let currentIcons = iconsRect(slotW: chosenSlotW, trailingInset: 0, extraGap: 0)
+        if let hitNotch = activeNotches.first(where: { ActingRule.underNotch(plate: currentIcons, notch: $0, margin: margin) }) {
+            // Re-evaluate against compact slot first so the divider stays as close as possible
+            let compactIcons = iconsRect(slotW: badgeWidth, trailingInset: 0, extraGap: 0)
+            let neededGap = max(0, Double(compactIcons.maxX) - (Double(hitNotch.minX) - margin))
+            let shiftedIcons = iconsRect(slotW: badgeWidth, trailingInset: 0, extraGap: neededGap)
+            if Double(shiftedIcons.minX) >= minControlsX {
+                return NotchControlPlan(useFullSlot: false, slotTrailingInset: 0, controlsExtraGap: neededGap)
+            }
+        }
+
+        return NotchControlPlan(useFullSlot: useFull, slotTrailingInset: 0, controlsExtraGap: 0)
     }
 }

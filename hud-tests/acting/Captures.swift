@@ -238,7 +238,7 @@ extension ActingCheck {
         clock.now = appeared + phase + periods * ActingTiming.period
         let elapsed = clock.now - appeared
         let dots = hud.actingLabel.animates ? ActingTiming.dotCount(elapsed: elapsed) : ActingTiming.dotLimit
-        let centre = hud.actingLabel.animates ? ActingTiming.bandCentre(elapsed: elapsed) : nil
+        let centre = (hud.actingLabel.animates && !hud.actingLabel.increaseContrast) ? ActingTiming.bandCentre(elapsed: elapsed) : nil
         reach(within: 1) { self.labelDrew(dots: dots, centre: centre) }
         // The window server shows the new frame a moment after it was drawn
         spin(0.3)

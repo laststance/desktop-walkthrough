@@ -327,12 +327,13 @@ export type ToolClass = 'skill' | 'waiting' | 'other'
 const SKILL_FILE = /(skills|repository)\/desktop-walkthrough\/|\.config\/desktop-walkthrough\/notes\.md/
 /**
  * A Bash command that works on the skill rather than with it: it names a source folder of the
- * skill or one of its checks (`scripts/check`, `scripts/hud-unit`, `scripts/hud-acting-check`),
+ * skill or any script under `desktop-walkthrough/scripts/` except `dw`, runs one of the skill's
+ * check scripts from inside the skill folder (`scripts/hud-unit`, `scripts/dw-check`, …),
  * changes into the skill folder, builds or runs the HUD binary, or drives a scratch HUD.
  * Merely calling `…/desktop-walkthrough/scripts/dw` is using the skill and does not match.
  */
 const SKILL_COMMAND =
-  /desktop-walkthrough\/(hud|hooks|explainer|references|\.claude-plugin|SKILL\.md|README\.md|scripts\/(check|hud-unit|hud-acting-check))|cd\s+\S*(skills|repository)\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/
+  /desktop-walkthrough\/(hud|hud-tests|hooks|explainer|references|\.claude-plugin|SKILL\.md|README\.md|scripts\/(?!dw(?![\w-]))[\w-]+)|(?:^|[\s;&|(])(?:\.\/)?scripts\/(hud-unit|hud-acting-check|hud-preview-check|hud-golden|dw-check|handout-check|typecheck-hooks)(?![\w-])|cd\s+\S*(skills|repository)\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/
 /** A Bash command that blocks until the user answers on the HUD. */
 const WAIT_COMMAND = /(^|[\s;&|(/])dw["']?\s+(wait-user|ask)\b|\$\{?DW\}?["']?\s+(wait-user|ask)\b/
 /** Tools that exist to wait: for the user, for a timer, for a background task. */
@@ -948,6 +949,10 @@ export const register: Register = on => {
       const input = e as unknown as Record<string, unknown>
       const command = e.tool === 'Bash' && typeof input.command === 'string' ? input.command : ''
       const isGuiCommand = GUI_COMMAND.test(command)
+      const p = await paths($)
+      // Write tool-at BEFORE waiting for typing so a call that started before a new HUD message
+      // never clears that message's pending "応答を待っています…" bar once the wait ends
+      if (await isHudAlive($)) await $.fs.write(p.toolAt, String(Date.now())).catch(() => undefined)
       // GUI automation waits while the person types a message in the HUD
       if (isGuiCommand) {
         while (await shouldWait($)) {
@@ -957,9 +962,6 @@ export const register: Register = on => {
       }
       // `dw say` narrates in the person's language; only un-narrated tools get this generic line,
       // never over an open question and never for a tool that only looks
-      const p = await paths($)
-      // Any tool call is a reaction: it ends the delivery progress of a press the HUD is still showing
-      if (await isHudAlive($)) await $.fs.write(p.toolAt, String(Date.now())).catch(() => undefined)
       // The class of this call, for the state badge of the bar
       const toolClass = classifyTool(e.tool, input)
       if (toolClass !== undefined && (await isHudAlive($))) await $.fs.write(p.toolClass, toolClass).catch(() => undefined)

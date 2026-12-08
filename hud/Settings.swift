@@ -167,11 +167,21 @@ final class SettingsStore {
         if let data = FileManager.default.contents(atPath: path),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             for (key, value) in object {
-                if let number = value as? NSNumber { values[key] = number.doubleValue }
+                guard let number = value as? NSNumber else { continue }
+                let raw = number.doubleValue
+                guard raw.isFinite else { continue }
+                values[key] = Self.clampLoaded(key, raw)
             }
         } else {
             unparseableOnLoad = true
         }
+    }
+
+    /// Clamp a loaded slider setting to its declared range so hand-edited out-of-range values
+    /// (including huge numbers like 9.2e18) never leak into the UI or draw paths.
+    private static func clampLoaded(_ id: String, _ raw: Double) -> Double {
+        guard let setting = setting(id), case let .slider(min, max, _) = setting.kind else { return raw }
+        return SettingsValueRule.clampSlider(raw, min: min, max: max, defaultValue: setting.defaultValue)
     }
 
     /// Current value, or the registry default when it was never changed.
@@ -181,12 +191,13 @@ final class SettingsStore {
 
     /// Store a value (sliders are clamped and snapped to their step) and tell observers.
     func set(_ id: String, _ raw: Double) {
+        guard raw.isFinite else { return }
         var next = raw
         if let setting = Self.setting(id), case let .slider(min, max, step) = setting.kind {
             next = Swift.min(max, Swift.max(min, (raw / step).rounded() * step))
         }
         next = (next * 1000).rounded() / 1000
-        guard abs(value(id) - next) > 0.0001 else { return }
+        guard next.isFinite, abs(value(id) - next) > 0.0001 else { return }
         values[id] = next
         save()
         NotificationCenter.default.post(name: Self.changed, object: self, userInfo: ["id": id])
@@ -214,18 +225,9 @@ final class SettingsStore {
                 return
             }
         }
-        let lines = values.sorted { $0.key < $1.key }.map { key, value -> String in
-            // Avoid Int(value) trapping on huge hand-edited values like 1e20
-            let text: String
-            if let whole = Int(exactly: value) {
-                text = String(whole)
-            } else if value.isFinite, value == value.rounded() {
-                text = String(format: "%.0f", value)
-            } else if value.isFinite {
-                text = String(format: "%.3f", value).replacingOccurrences(of: "\\.?0+$", with: "", options: .regularExpression)
-            } else {
-                text = "0"
-            }
+        let lines = values.sorted { $0.key < $1.key }.compactMap { key, value -> String? in
+            // Avoid Int(value) trapping on huge hand-edited values like 1e20 or 9.2e18
+            guard let text = SettingsValueRule.formatJSONNumber(value) else { return nil }
             return "  \"\(key)\": \(text)"
         }
         let json = "{\n" + lines.joined(separator: ",\n") + "\n}\n"
@@ -236,13 +238,15 @@ final class SettingsStore {
     private func migrateLegacyFlags(in dir: String) {
         let fm = FileManager.default
         func number(_ name: String) -> Double? {
-            (try? String(contentsOfFile: "\(dir)/\(name)", encoding: .utf8)).flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            (try? String(contentsOfFile: "\(dir)/\(name)", encoding: .utf8))
+                .flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .flatMap { $0.isFinite ? $0 : nil }
         }
         if fm.fileExists(atPath: "\(dir)/mirror-off") { values["mirror.visible"] = 0 }
         if fm.fileExists(atPath: "\(dir)/mirror-fold-off") { values["mirror.fold"] = 0 }
         if fm.fileExists(atPath: "\(dir)/hud-flash-off") { values["bar.flash"] = 0 }
-        if let opacity = number("mirror-opacity") { values["mirror.opacity"] = opacity }
-        if let zoom = number("mirror-zoom") { values["mirror.zoom"] = zoom }
+        if let opacity = number("mirror-opacity") { values["mirror.opacity"] = Self.clampLoaded("mirror.opacity", opacity) }
+        if let zoom = number("mirror-zoom") { values["mirror.zoom"] = Self.clampLoaded("mirror.zoom", zoom) }
         if !values.isEmpty { save() }
         // The flag files are superseded by settings.json
         for name in ["mirror-off", "mirror-fold-off", "hud-flash-off", "mirror-opacity", "mirror-zoom"] {

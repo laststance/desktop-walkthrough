@@ -115,25 +115,36 @@ final class CheckClock {
 
 // MARK: endings
 
-/// What the process writes when a signal ends it: prepared ahead, because a signal handler may
-/// only call a few functions.
-private var endingMessage: [CChar] = []
+/// Pre-allocated C buffer written by the signal handler (async-signal-safe: no Swift Array bridging).
+private var endingMessagePtr: UnsafePointer<CChar>?
+private var endingMessageLen: Int = 0
 
-/// End the run with a line that says where the evidence is, when the process crashes or runs too long.
+/// End the run with a line that says where the evidence is, when the process crashes, is interrupted
+/// (SIGINT, SIGTERM, SIGHUP), or runs too long.
 ///
 /// Why it exists: the script becomes this program, so no wrapper is left to say what happened. A
-/// crash or a hang would otherwise end without a last line and with a scratch HUD nobody explains.
+/// crash, signal or hang would otherwise end without a last line and with a scratch HUD nobody
+/// explains. Sets O_NONBLOCK on stdout before writing so a full unread pipe never blocks `_exit`.
 ///
 /// @param folder - The scratch folder, named in the line.
 /// @param limit - Seconds after which the run ends itself, whatever it is doing.
 func installEndings(folder: String, limit: UInt32) {
-    endingMessage = Array(("hud-acting-check: the check's process was ended by a signal (a crash, or \(limit) s passed) and nothing of it is left on screen; "
-        + "kept \(folder): read acting.log there, then run the check again\n").utf8CString)
-    for number in [SIGALRM, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT] {
-        signal(number) { _ in
-            // The trailing zero byte is not written
-            _ = write(STDOUT_FILENO, endingMessage, endingMessage.count - 1)
-            _exit(1)
+    let text = "hud-acting-check: the check's process was ended by a signal (interrupted, crashed, or \(limit) s passed) and nothing of it is left on screen; "
+        + "kept \(folder): read acting.log there, then run the check again\n"
+    if let dup = strdup(text) {
+        endingMessagePtr = UnsafePointer(dup)
+        endingMessageLen = strlen(dup)
+    }
+    for number in [SIGINT, SIGTERM, SIGHUP, SIGALRM, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT] {
+        signal(number) { sig in
+            if let ptr = endingMessagePtr, endingMessageLen > 0 {
+                // Non-blocking write: a caller holding stdout open without reading must never stall exit
+                let flags = fcntl(STDOUT_FILENO, F_GETFL, 0)
+                if flags >= 0 { _ = fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) }
+                _ = write(STDOUT_FILENO, ptr, endingMessageLen)
+            }
+            let code: Int32 = (sig == SIGINT || sig == SIGTERM || sig == SIGHUP) ? (128 + sig) : 1
+            _exit(code)
         }
     }
     alarm(limit)

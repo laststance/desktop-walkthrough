@@ -1,14 +1,16 @@
-// Shape, colour and fade of the screen border as plain functions: the outline's distance field,
-// the fall-off of the glow, the stretchable image Border.swift hands to a layer, and one step of
-// the fade. Foundation only: scripts/hud-unit compiles this file without the rest of the HUD.
+// Shape, colour, lineWidth and fade of the screen border as plain functions: the outline's distance
+// field, the fall-off of the glow, the bounded lineWidth, the stretchable image Border.swift hands
+// to a layer, and one step of the fade. Foundation only: scripts/hud-unit compiles this file without
+// the rest of the HUD.
 import Foundation
 
 /// The glowing blue border around every screen while the agent has the Mac.
 ///
 /// Why it exists: the border is drawn from one small image that a layer stretches over the screen,
-/// and the image's pixels are numbers a test can check without a screen (U11 to U17). The numbers
-/// were measured from the owner's reference capture. Read by {@link HUD.updatePerformingBorder},
-/// which builds the image per screen, and by {@link HUD.stepBorderFade}.
+/// and the image's pixels are numbers a test can check without a screen (U11 to U17, U22 to U25).
+/// The numbers were measured from the owner's reference capture. Read by
+/// {@link HUD.updatePerformingBorder}, which builds the image per screen, and by
+/// {@link HUD.stepBorderFade}.
 enum BorderGlow {
     /// The border's colour as sRGB bytes (`#409CFF`), line and glow alike.
     ///
@@ -31,6 +33,12 @@ enum BorderGlow {
     static let side = 129.0
     /// Seconds the border takes to fade in or out.
     static let fade = 0.2
+    /// Width of the dark keyline inside the border when the glow is off (Increase contrast / Reduce
+    /// transparency), in points: lifts contrast on white pages past 3:1 (the blue line alone is 2.8:1).
+    static let keylineWidth = 1.0
+    /// Opacity of the dark inner keyline (black at 60%: 5.7:1 against white, and < 255 alpha so it
+    /// stays distinct from the solid outer line).
+    static let keylineAlpha = 0.6
 
     /// Distance from a point to the outline of a rounded square.
     ///
@@ -111,21 +119,43 @@ enum BorderGlow {
     static func pixels(scale: Int, lineWidth: Double, glow: Bool) -> [UInt8] {
         let scale = max(1, scale)
         let count = Int(side) * scale
+        let pixelHalf = 0.5 / Double(scale)
         var bytes = [UInt8](repeating: 0, count: count * count * 4)
         for row in 0..<count {
             for column in 0..<count {
-                // The pixel's centre, in points
+                // The pixel's centre and depth interval across the outline, in points
                 let x = (Double(column) + 0.5) / Double(scale)
                 let y = (Double(row) + 0.5) / Double(scale)
                 let inside = depth(x: x, y: y, side: side, radius: cornerRadius)
-                // A pixel that the outline crosses takes a part of the line: a smooth corner
-                let coverage = min(max(inside * Double(scale) + 0.5, 0), 1)
-                let opacity = alpha(depth: max(inside, 0), lineWidth: lineWidth, glow: glow) * coverage
+                let hi = inside + pixelHalf
+                guard hi > 0 else { continue }
+                let lo = max(0, inside - pixelHalf)
+                // Fraction of this pixel inside the solid blue line [0, lineWidth]: gives partial
+                // coverage on both the outer corner and the inner edge (so 1.5 pt differs from 1 pt on 1x)
+                let lineFrac = max(0, min(hi, lineWidth) - lo) * Double(scale)
+                let afterLineLo = max(lo, lineWidth)
+                let afterLineLen = max(0, hi - afterLineLo)
+                let blueOpacity: Double
+                let totalOpacity: Double
+                if glow {
+                    // Fraction past the line contributes the glow sampled at that sub-interval's midpoint
+                    let glowFrac = afterLineLen * Double(scale)
+                    let glowAlpha = glowFrac > 0 ? alpha(depth: (afterLineLo + hi) / 2, lineWidth: lineWidth, glow: true) : 0
+                    blueOpacity = lineFrac + glowFrac * glowAlpha
+                    totalOpacity = blueOpacity
+                } else {
+                    // Without the glow (Increase contrast / Reduce transparency), a 1 pt dark inner
+                    // keyline right inside the line keeps non-text contrast >= 3:1 over white pages
+                    let keyHi = min(hi, lineWidth + keylineWidth)
+                    let keyFrac = max(0, keyHi - afterLineLo) * Double(scale)
+                    blueOpacity = lineFrac
+                    totalOpacity = lineFrac + keyFrac * keylineAlpha
+                }
                 let offset = (row * count + column) * 4
-                bytes[offset] = UInt8((Double(red) * opacity).rounded())
-                bytes[offset + 1] = UInt8((Double(green) * opacity).rounded())
-                bytes[offset + 2] = UInt8((Double(blue) * opacity).rounded())
-                bytes[offset + 3] = UInt8((255 * opacity).rounded())
+                bytes[offset] = UInt8((Double(red) * blueOpacity).rounded())
+                bytes[offset + 1] = UInt8((Double(green) * blueOpacity).rounded())
+                bytes[offset + 2] = UInt8((Double(blue) * blueOpacity).rounded())
+                bytes[offset + 3] = UInt8((255 * totalOpacity).rounded())
             }
         }
         return bytes

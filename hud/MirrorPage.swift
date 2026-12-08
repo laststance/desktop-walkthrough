@@ -65,6 +65,8 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var canFocusPendingInput: () -> Bool = { true }
     /// Called whenever focusInput() dispatches focus to the web view (used by acting checks to observe focus delivery).
     var onFocusDispatched: (() -> Void)?
+    /// The Input box went from empty to holding a draft or back.
+    var onDraft: ((Bool) -> Void)?
 
     private static let externalSchemes: Set<String> = ["http", "https", "phpstorm", "jetbrains", "vscode", "cursor"]
 
@@ -164,6 +166,14 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         onFocusDispatched?()
     }
 
+    /// Clear focus from the page's Input box (called on submit/release so `typing` clears at once).
+    func clearFocus() {
+        isFocused = false
+        hasDraft = false
+        guard isReady else { return }
+        webView.evaluateJavaScript("document.activeElement && document.activeElement.blur && document.activeElement.blur()")
+    }
+
     /// The page is a local file; a clicked link to anything else opens in the app that handles it.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -221,7 +231,9 @@ final class MirrorPage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         case "focus":
             isFocused = body["isFocused"] as? Bool ?? false
             onFocus?(isFocused)
-        case "draft": hasDraft = body["hasDraft"] as? Bool ?? false
+        case "draft":
+            hasDraft = body["hasDraft"] as? Bool ?? false
+            onDraft?(hasDraft)
         default: break
         }
     }

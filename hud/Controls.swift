@@ -346,11 +346,26 @@ final class CapsuleButton: NSButton {
     }
 }
 
+/// Button cell that raises the leading SF Symbol by 1 pt so `stop.fill` and `arrow.uturn.backward`
+/// sit optically centered beside 14 pt bold Japanese text (`停止` / `解除`).
+private final class StopButtonCell: NSButtonCell {
+    override func drawImage(_ image: NSImage, withFrame frame: NSRect, in controlView: NSView) {
+        var adjusted = frame
+        // NSButton is flipped (origin at top-left): -1 pt lifts the symbol into alignment with the title
+        adjusted.origin.y -= 1
+        super.drawImage(image, withFrame: adjusted, in: controlView)
+    }
+}
+
 /// The one-click stop control at the trailing end of the bar.
 ///
 /// Why it exists: stopping the agent must not need a menu. It is red, labelled and set apart from the
 /// other buttons so it is easy to hit and hard to hit by accident. Built and owned by {@link HUD}.
 final class StopButton: NSButton {
+    override class var cellClass: AnyClass? {
+        get { StopButtonCell.self }
+        set {}
+    }
     var isHovered = false { didSet { if oldValue != isHovered { updateLook() } } }
     /// True while the mouse button is held on it.
     private var isPressed = false { didSet { if oldValue != isPressed { updateLook() } } }
@@ -424,16 +439,18 @@ final class StopButton: NSButton {
 /// off look alike. Used by {@link SettingRow} for every toggle setting.
 final class HUDSwitch: NSControl {
     var isOn = false { didSet { if oldValue != isOn { needsDisplay = true } } }
+    override var isEnabled: Bool { didSet { if oldValue != isEnabled { needsDisplay = true } } }
 
     override var intrinsicContentSize: NSSize { NSSize(width: 36, height: 20) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
         let radius = bounds.height / 2
-        (isOn ? primaryFill : NSColor.white.withAlphaComponent(0.24)).setFill()
+        let alpha: CGFloat = isEnabled ? 1 : 0.45
+        (isOn ? primaryFill.withAlphaComponent(alpha) : NSColor.white.withAlphaComponent(0.24 * alpha)).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
         let knob = bounds.height - 4
-        NSColor.white.setFill()
+        NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.65).setFill()
         NSBezierPath(ovalIn: NSRect(x: isOn ? bounds.maxX - knob - 2 : 2, y: 2, width: knob, height: knob)).fill()
     }
 
@@ -441,11 +458,12 @@ final class HUDSwitch: NSControl {
     override func mouseDown(with event: NSEvent) {}
 
     override func mouseUp(with event: NSEvent) {
-        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        guard isEnabled, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
         flip()
     }
 
     private func flip() {
+        guard isEnabled else { return }
         isOn.toggle()
         sendAction(action, to: target)
     }
@@ -453,11 +471,15 @@ final class HUDSwitch: NSControl {
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .checkBox }
     override func accessibilityValue() -> Any? { isOn ? 1 : 0 }
-    override func accessibilityPerformPress() -> Bool { flip(); return true }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        flip()
+        return true
+    }
 }
 
 /// Text of a percentage value, e.g. "95%".
-func percentText(_ value: Double) -> String { "\(Int((value * 100).rounded()))%" }
+func percentText(_ value: Double) -> String { SettingsValueRule.formatPercent(value) }
 
 /// Text of a slider's value as its row shows it.
 ///
@@ -465,9 +487,7 @@ func percentText(_ value: Double) -> String { "\(Int((value * 100).rounded()))%"
 /// @param setting - The setting the value belongs to; its `unit` chooses the form.
 /// @returns The number with the unit ("2 pt", "0.5 pt"), or a percentage ("95%") for a setting without a unit.
 func sliderValueText(_ value: Double, of setting: Setting) -> String {
-    guard let unit = setting.unit else { return percentText(value) }
-    let number = value == value.rounded() ? String(Int(value)) : String(format: "%g", value)
-    return "\(number) \(unit)"
+    SettingsValueRule.formatSliderValue(value, unit: setting.unit)
 }
 
 /// Small secondary heading used above a group of rows.
@@ -486,6 +506,8 @@ func sectionHeading(_ title: String) -> NSTextField {
 final class SettingRow: NSView {
     let setting: Setting
     private let store: SettingsStore
+    private let baseTitle: String
+    private let titleLabel = NSTextField(labelWithString: "")
     private var toggle: HUDSwitch?
     private var slider: NSSlider?
     private var valueLabel: NSTextField?
@@ -500,6 +522,7 @@ final class SettingRow: NSView {
     init(_ setting: Setting, store: SettingsStore, compact: Bool, useShortTitle: Bool = false) {
         self.setting = setting
         self.store = store
+        self.baseTitle = useShortTitle ? (setting.short ?? setting.title) : setting.title
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -510,7 +533,8 @@ final class SettingRow: NSView {
         icon.setContentHuggingPriority(.required, for: .horizontal)
         icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
 
-        let title = NSTextField(labelWithString: useShortTitle ? (setting.short ?? setting.title) : setting.title)
+        let title = titleLabel
+        title.stringValue = baseTitle
         title.font = NSFont.systemFont(ofSize: 13)
         title.textColor = .labelColor
         title.lineBreakMode = .byTruncatingTail
@@ -616,6 +640,14 @@ final class SettingRow: NSView {
     /// Show the stored value; called after any setting changed (from here or elsewhere).
     func sync() {
         toggle?.isOn = store.isOn(setting.id)
+        if setting.id == "bar.shimmer" {
+            // "Reduce Motion" in macOS System Settings overrides bar.shimmer: show why it stands still
+            let overridden = DisplayOptions.reduceMotion
+            toggle?.isEnabled = !overridden
+            titleLabel.stringValue = overridden ? "\(baseTitle)（Reduce Motion で停止中）" : baseTitle
+            titleLabel.textColor = overridden ? .secondaryLabelColor : .labelColor
+            toolTip = overridden ? "macOS の System Settings → Accessibility → Display → Reduce Motion がオンのため停止しています" : nil
+        }
         if let slider, abs(slider.doubleValue - store.value(setting.id)) > 0.0001 { slider.doubleValue = store.value(setting.id) }
         // "Reduce transparency" makes every surface opaque: the see-through sliders then do nothing
         slider?.isEnabled = !(DisplayOptions.reduceTransparency && setting.id.hasSuffix(".opacity"))
@@ -629,7 +661,7 @@ final class SettingRow: NSView {
     private func syncChoice() {
         guard let choice, case let .choice(options) = setting.kind else { return }
         // What the HUD says is in effect; the stored value for a setting the HUD says nothing about
-        let current = store.current[setting.id].map { $0() } ?? Int(store.value(setting.id))
+        let current = store.current[setting.id].map { $0() } ?? SettingsValueRule.safeInt(store.value(setting.id))
         let title = current.flatMap { options.indices.contains($0) ? options[$0] : nil } ?? "選択…"
         // A pull-down's title is its first item's
         choice.setTitle(title)
@@ -1258,10 +1290,9 @@ struct Shortcut: Equatable {
         self.modifiers = modifiers
     }
 
-    /// @param packed - A value from {@link Shortcut.packed}. 0 (no shortcut) gives nil.
+    /// @param packed - A value from {@link Shortcut.packed}. 0 (no shortcut) or out-of-range values give nil.
     init?(packed: Double) {
-        let value = Int(packed)
-        guard value > 0 else { return nil }
+        guard let value = SettingsValueRule.safeInt(packed), value > 0 else { return nil }
         keyCode = value % 1000
         modifiers = value / 1000
     }

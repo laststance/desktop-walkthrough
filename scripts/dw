@@ -63,7 +63,7 @@
 #   term close [-n NAME]           close that terminal window (refused while a command runs)
 set -u
 
-SKILL_DIR="${SKILL_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+SKILL_DIR="${SKILL_DIR:-${DW_SKILL_DIR:-$(cd "$(dirname "$0")/.." && pwd)}}"
 DW_HOME="${DW_HOME:-$HOME/.local/state/desktop-walkthrough}"
 BRIDGE="$DW_HOME/bridge"
 HUD_BIN="$DW_HOME/bin/StatusHUD"
@@ -135,9 +135,12 @@ hidden_note() {
 
 # Honor the HUD before acting: stop aborts (exit 130), a message being typed in the HUD waits.
 # The wait is bounded so a tool call never hangs the session: exit 75 means "still typing".
+DW_GATE_INBOX_SIZE=""
 gate() {
   local waited=0 limit="${DW_GATE_WAIT:-100}"
   if stop_on; then echo "⏹ stopped by the user: do not continue, wait for their message" >&2; exit 130; fi
+  # Snapshot inbox size at gate entry so a message sent between later looks ends the command (exit 75)
+  DW_GATE_INBOX_SIZE=$(file_size "$BRIDGE/inbox.jsonl")
   # A flag left by a HUD that is gone is stale, so only a live HUD can make the agent wait
   while hud_alive && [ -f "$DW_HOME/typing" ]; do
     [ "$waited" = 0 ] && echo "✍️ the user is typing a message in the HUD: waiting" >&2
@@ -145,22 +148,30 @@ gate() {
     if stop_on; then echo "⏹ stopped by the user: do not continue, wait for their message" >&2; exit 130; fi
     if [ "$waited" -ge $((limit * 5)) ]; then echo "✍️ the user is still typing after ${limit}s: do nothing else; run 'dw gate' again to keep waiting" >&2; exit 75; fi
   done
-  [ "$waited" -gt 0 ] && { echo "▶ resumed" >&2; sleep 0.5; }
+  if [ "$waited" -gt 0 ]; then
+    echo "▶ resumed" >&2
+    sleep 0.5
+    # Look once more after the half-second pause so typing resumed, stop pressed, or a message sent
+    # during that pause ends the command before it acts
+    yield_to_user
+  fi
   return 0
 }
 
 # Give way to the user in the middle of a command: end it when they have begun to type a message in the HUD
-# (exit 75) or pressed stop (exit 130).
-# Why: gate() asks once, before a command starts. dw front then works on for about 10 s when the window does
-# not come to the front, and a user who began to type meanwhile lost the focus to its next step. It ends where
-# gate() waits: what they write may change what the agent is to do, and the agent reads it only once the
-# command is over. Called by cmd_front and dock_click right before each step that takes the focus, and by
-# cmd_front while it waits for an app and before it answers.
+# (exit 75), sent one since gate() ran (exit 75), or pressed stop (exit 130).
+# Why: gate() asks once, before a command starts. Acting commands then make external calls that take
+# hundreds of milliseconds to seconds, and a user who starts typing or sends a message meanwhile must
+# not lose focus or have another action run before the agent reads what they wrote.
 yield_to_user() {
   if stop_on; then echo "⏹ stopped by the user: do not continue, wait for their message" >&2; exit 130; fi
   # As in gate(): a flag left by a HUD that is gone is stale
   if hud_alive && [ -f "$DW_HOME/typing" ]; then
-    echo "✍️ the user has begun to type a message in the HUD, so this ends here: do nothing else; run 'dw gate' to wait for them, and read the message before you go on" >&2
+    echo "✍️ the user has begun to type a message in the HUD, so this ends here: do nothing else; run 'dw gate' to wait for them, read their message (if they sent one), then run this command again" >&2
+    exit 75
+  fi
+  if [ -n "${DW_GATE_INBOX_SIZE:-}" ] && [ "$(file_size "$BRIDGE/inbox.jsonl")" -gt "$DW_GATE_INBOX_SIZE" ]; then
+    echo "✍️ the user sent a message in the HUD, so this ends here: read their message before you go on" >&2
     exit 75
   fi
 }
@@ -1250,11 +1261,13 @@ cmd_ask() {
 # so a question that needs explanation or several options can be answered there.
 cmd_focus_chat() {
   local owner tty id harness chat
+  gate
   harness=$(read_trimmed "$BRIDGE/harness")
   [ -n "$harness" ] || harness=$(detect_harness)
   owner="${CLAUDE_PID:-$(read_trimmed "$DW_HOME/owner.pid")}"
   tty=$([ -n "$owner" ] && ps -o tty= -p "$owner" 2>/dev/null | tr -d ' ')
   if [ -n "$tty" ] && [ "$tty" != "??" ]; then
+    yield_to_user
     rm -f "$DW_HOME/ask.json"
     printf '%s\n' "💬 チャットで質問しています。ターミナルで答えてください" > "$DW_HOME/status.txt"
     id=$(osascript - "/dev/$tty" <<'OSA' 2>/dev/null
@@ -1284,12 +1297,14 @@ OSA
   if [ "$harness" = "antigravity" ]; then
     chat=$(read_trimmed "$DW_HOME/chat_window")
     [ -n "$chat" ] || chat=$(window_for_antigravity)
+    yield_to_user
     rm -f "$DW_HOME/ask.json"
     printf '%s\n' "💬 チャットで質問しています。Antigravity で答えてください" > "$DW_HOME/status.txt"
     if [ -n "$chat" ] && ad focus-window --window-id "w-$chat" >/dev/null 2>&1; then
       echo "chat in front: Antigravity window w-$chat"
       return 0
     fi
+    yield_to_user
     if open -a Antigravity >/dev/null 2>&1; then
       echo "chat in front: Antigravity"
       return 0
@@ -1404,13 +1419,13 @@ dock_click() {
   local ref
   ref=$(ad snapshot --surface dock -i --compact 2>/dev/null | jq -r --arg a "$1" '[.. | objects | select(.name? == $a) | .ref_id][0] // empty')
   [ -n "$ref" ] || return 1
-  # Finding the icon takes time of its own: give way after it, right before the click
+  # Finding the icon takes time of its own: give way after it, right before the click (bounded wait)
   yield_to_user
-  ad click "$ref" >/dev/null 2>&1
+  ad click "$ref" --timeout-ms 1000 >/dev/null 2>&1
 }
 
 cmd_front() {
-  local target="${1:?usage: dw front <w-ID|App> [App]}" app="${2:-}" i front=""
+  local target="${1:?usage: dw front <w-ID|App> [App]}" app="${2:-}" i front="" focused=""
   gate; mark_action
   # Each step below that takes the focus gives way first: the user may have begun to type meanwhile
   if [[ "$target" == w-* ]]; then
@@ -1428,14 +1443,22 @@ cmd_front() {
       done
     fi
   elif ! is_focused "$target"; then
-    dock_click "$target" || { yield_to_user; ad launch "$target" --activate >/dev/null 2>&1; }
-    for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.4; is_focused "$target" && break; yield_to_user; done
+    # Start the process without stealing focus first, look again, then activate with a short timeout
+    dock_click "$target" || {
+      yield_to_user
+      ad launch "$target" >/dev/null 2>&1
+      yield_to_user
+      ad launch "$target" --activate --timeout 1000 >/dev/null 2>&1
+    }
+    for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.4; yield_to_user; is_focused "$target" && break; done
   fi
-  # So does the answer: while the user types, the HUD is in front, and a target that is not there failed at nothing
+  # Query the focused window BEFORE the final yield so a user who types or stops during focused_brief
+  # still gets 75 or 130 instead of a misleading 0 or 1
   is_focused "$target" && front=1
+  focused=$(focused_brief)
   yield_to_user
-  [ -n "$front" ] || die "could not bring $target to the front (focused: $(focused_brief))"
-  echo "front: $(focused_brief)"
+  [ -n "$front" ] || die "could not bring $target to the front (focused: $focused)"
+  echo "front: $focused"
 }
 
 # Parse the trailing "--in <target>" shared by press and click-xy, and verify focus
@@ -1460,17 +1483,29 @@ cmd_keycast() {
 
 cmd_press() {
   local combo="${1:?usage: dw press <combo> --in <w-ID|App>}"; shift
-  gate; require_focus "$@"; mark_action
+  gate; require_focus "$@"
+  # Give way after the focus check so an unsent key is never drawn on keycast or sent
+  yield_to_user
+  mark_action
   # Shown as the key goes out: the focus check has passed, so the key is about to be delivered
   keycast "$combo"
   if [[ "$2" == w-* ]]; then ad press "$combo" --window-id "$2"; else ad press "$combo" --app "$2"; fi | jq -c '{ok, error: .error.code}'
 }
 
 cmd_click_xy() {
-  local xy="${1:?usage: dw click-xy <X,Y> --in <w-ID|App>}"; shift
-  gate; require_focus "$@"; mark_action
+  local xy="${1:?usage: dw click-xy <X,Y> --in <w-ID|App>}" rc=0; shift
+  gate; require_focus "$@"
+  yield_to_user
+  mark_action
   # The mirror and the note float above apps and would swallow a click that lands on them
   touch "$DW_HOME/mirror-suspend"; sleep 0.45
+  # Yield right before the click, always removing mirror-suspend so the user's input box never stays hidden
+  (yield_to_user)
+  rc=$?
+  if [ "$rc" != 0 ]; then
+    rm -f "$DW_HOME/mirror-suspend"
+    exit "$rc"
+  fi
   ad --headed mouse-click --xy "$xy" | jq -c '{ok, error: .error.code}'
   sleep 0.3; rm -f "$DW_HOME/mirror-suspend"
 }
@@ -1528,17 +1563,22 @@ layout_in_other_display() {
 }
 
 cmd_layout() {
-  local left="${1:?usage: dw layout <left w-ID> <right w-ID>}" right="${2:?usage: dw layout <left w-ID> <right w-ID>}" w h top
-  gate; mark_action
-  w=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
-  h=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
+  local left="${1:?usage: dw layout <left w-ID> <right w-ID>}" right="${2:?usage: dw layout <left w-ID> <right w-ID>}" displays w h top
+  gate
+  displays=$(ad list-displays 2>/dev/null)
+  w=$(printf '%s' "$displays" | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
+  h=$(printf '%s' "$displays" | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
   [ -n "$w" ] && [ "$w" != null ] && [ -n "$h" ] && [ "$h" != null ] || die "could not read the display size"
   # Under the Status bar while it is in Default Layout on the primary display, else 33 pt under the top
   top=$(layout_top "$h") || true
+  yield_to_user
+  mark_action
   local half=$((w / 2)) id x
   for pair in "$left:0" "$right:$half"; do
     id=${pair%%:*}; x=${pair##*:}
+    yield_to_user
     ad move-window --window-id "$id" --x "$x" --y "$top" >/dev/null 2>&1 || die "cannot move $id (on another desktop? run: dw front $id)"
+    yield_to_user
     ad resize-window --window-id "$id" --width "$half" --height $((h - top)) >/dev/null 2>&1
   done
   echo "layout: $left | $right (${half}pt each)"
@@ -1552,10 +1592,11 @@ cmd_layout() {
 # windows start at 33 pt down to the Dock and the bar stays on that other display.
 cmd_stage() {
   local win="${1:?usage: dw stage <w-ID> [explainer width in percent of the screen, default 42]}" pct="${2:-42}"
-  local w h top strip=68 dock=0 ew aw keep_bar="" bar_note="status bar under the app"
-  gate; mark_action
-  w=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
-  h=$(ad list-displays 2>/dev/null | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
+  local displays w h top strip=68 dock=0 ew aw keep_bar="" bar_note="status bar under the app"
+  gate
+  displays=$(ad list-displays 2>/dev/null)
+  w=$(printf '%s' "$displays" | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
+  h=$(printf '%s' "$displays" | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
   [ -n "$w" ] && [ "$w" != null ] && [ -n "$h" ] && [ "$h" != null ] || die "could not read the display size"
   if top=$(layout_top "$h"); then
     strip=0; keep_bar=1; bar_note="status bar under the menu bar"
@@ -1567,8 +1608,12 @@ cmd_stage() {
     dock=$(( $(defaults read com.apple.dock tilesize 2>/dev/null || echo 64) + 20 ))
   fi
   ew=$((w * pct / 100)); aw=$((w - ew))
+  yield_to_user
+  mark_action
   ad move-window --window-id "$win" --x 0 --y "$top" >/dev/null 2>&1 || die "cannot move $win (on another desktop? run: dw front $win)"
+  yield_to_user
   ad resize-window --window-id "$win" --width "$aw" --height $((h - top - strip - dock)) >/dev/null 2>&1
+  yield_to_user
   # HUD frames are in screen points from the bottom-left corner; the HUD applies the request on its next tick.
   # A bar in Default Layout (on this display or another) is not moved: the request carries no bar
   jq -n --argjson aw "$aw" --argjson ew "$ew" --argjson h "$h" --argjson top "$top" --argjson dock "$dock" --arg keep "$keep_bar" \
@@ -1599,11 +1644,14 @@ term_require() {
 # Close the walkthrough terminal and forget it. A window the user already closed is only forgotten:
 # its record would otherwise answer every later `dw clear` with "no longer exists".
 cmd_term_close() {
+  # `dw clear` closes idle terminals after the HUD has gone (also after a stop); standalone calls honor gate
+  [ "${DW_CLEAR_CLOSING:-0}" = 1 ] || gate
   [ -n "$(term_id)" ] || die "no walkthrough terminal '$term_name': run dw term open first"
   if ! term_exists; then
     rm -rf "$(term_dir)"; echo "terminal '$term_name' was already closed: its record is removed"; return 0
   fi
   term_busy && die "terminal '$term_name' is still running a command"
+  [ "${DW_CLEAR_CLOSING:-0}" = 1 ] || yield_to_user
   osascript -e "tell application \"Terminal\" to close window id $(term_id)" >/dev/null 2>&1
   rm -rf "$(term_dir)"; echo "closed terminal '$term_name'"
 }
@@ -1623,11 +1671,13 @@ cmd_term_open() {
   local dir="${1:-$PWD}" out id tty pid shell hook sf
   gate
   mkdir -p "$(term_dir)"; sf="$(term_dir)/status"
+  yield_to_user
   out=$(osascript -e 'tell application "Terminal" to do script ""' 2>&1) || die "cannot drive Terminal.app (grant Automation permission): $out"
   id=$(printf '%s' "$out" | sed -n 's/.*window id \([0-9][0-9]*\).*/\1/p')
   [ -n "$id" ] || die "unexpected answer from Terminal: $out"
   echo "$id" > "$(term_dir)/window"
   sleep 1.2
+  yield_to_user
   tty=$(osascript -e "tell application \"Terminal\" to return tty of (first tab of window id $id)" 2>/dev/null)
   pid=$(ps -t "${tty#/dev/}" -o pid=,comm= | awk '$2 ~ /(^|[-\/])(fish|zsh|bash|sh)$/ {print $1; exit}')
   [ -n "$pid" ] || die "no shell found on $tty"
@@ -1641,6 +1691,7 @@ cmd_term_open() {
     bash) hook="PROMPT_COMMAND='echo \$? > $sf;'\"\${PROMPT_COMMAND:-}\"" ;;
     *)    hook="" ;;
   esac
+  yield_to_user
   term_send "cd $(printf '%q' "$dir")${hook:+; $hook}; clear"
   sleep 0.8
   echo "terminal[$term_name]: w-$id $tty shell=$shell pid=$pid${hook:+ (exit-status hook installed)}"
@@ -1650,13 +1701,16 @@ cmd_term_open() {
 cmd_term_run() {
   local cmd="$*"
   [ -n "$cmd" ] || die "usage: dw term run [-n NAME] \"<command>\""
-  gate; mark_action
+  gate
   term_require
   term_busy && die "terminal '$term_name' is busy with a running command: dw term check"
+  # Give way right before sending so no command runs and no journal line is left if the user typed or stopped
+  yield_to_user
+  mark_action
   rm -f "$(term_dir)/status" "$(term_dir)/journaled"
   printf '%s' "$cmd" > "$(term_dir)/last_cmd"
-  journal "\`\$ ${cmd}\`"
   term_send "$cmd" || die "could not reach Terminal window $(term_id)"
+  journal "\`\$ ${cmd}\`"
   echo "started: $cmd"
 }
 
@@ -1814,7 +1868,7 @@ explain_rebuild() {
 # Words a page uses for the HUD itself mean nothing to a reader of a Handout: outside a hud-only block
 # they give a warning, never a stop. The list is kept by hand beside the labels in hud/*.swift, plus
 # the words real pages used for the surfaces (the first page of a walkthrough explains how to steer it)
-HANDOUT_HUD_WORDS="HUD|解説パネル|このパネル|右のパネル|左のパネル|ステータスバー|カードの|ミラー|緑の枠|青い枠|読んだ ▼|先へ ▼|理解した|完了しました|できない・中断|質問・中断|本のボタン"
+HANDOUT_HUD_WORDS="HUD|解説パネル|このパネル|右のパネル|左のパネル|ステータスバー|カードの|ミラー|緑の枠|青い枠|Claude using Mac|Claude preparing|Antigravity using Mac|Antigravity preparing|読んだ ▼|先へ ▼|理解した|完了しました|できない・中断|質問・中断|本のボタン"
 
 # Print SRC's text for AUDIENCE (hud or handout) and append one line per problem to the file PROBLEMS:
 # "error<TAB>LINE<TAB>text" for a marker without its partner or written another way, and for the
@@ -3436,7 +3490,7 @@ cmd_clear() {
   for d in "$DW_HOME"/term/*/; do
     [ -d "$d" ] || continue
     name=$(basename "$d")
-    ( "$0" term close -n "$name" ) 2>&1 | sed 's/^/  /'
+    ( DW_CLEAR_CLOSING=1 "$0" term close -n "$name" ) 2>&1 | sed 's/^/  /'
   done
   echo "cleared: nothing of the walkthrough is left on screen (files you edited and app windows stay as they are)"
 }

@@ -74,7 +74,13 @@ final class StatusLabel: NSView {
                 // Where this row may hold text: all of it, or the parts beside the hole
                 var spans: [(from: CGFloat, to: CGFloat)] = [(0, bounds.width)]
                 if let hole, hole.minY < y + lineHeight, hole.maxY > y, hole.minX < bounds.width, hole.maxX > 0 {
-                    spans = [(0, max(0, hole.minX)), (min(bounds.width, hole.maxX), bounds.width)].filter { $0.to - $0.from > 24 }
+                    let candidates: [(from: CGFloat, to: CGFloat)] = [(0, max(0, hole.minX)), (min(bounds.width, hole.maxX), bounds.width)]
+                    spans = candidates.filter { $0.to - $0.from > 24 }
+                    // If the notch leaves both sides <= 24 pt on this row, keep the wider side (> 8 pt)
+                    // instead of dropping the status line completely
+                    if spans.isEmpty, let best = candidates.max(by: { ($0.to - $0.from) < ($1.to - $1.from) }), best.to - best.from > 8 {
+                        spans = [best]
+                    }
                 }
                 for (index, span) in spans.enumerated() where start < text.length {
                     let isLast = row == rows - 1 && index == spans.count - 1
@@ -112,25 +118,39 @@ final class StatusLabel: NSView {
 extension HUD {
     // MARK: status bar
 
-    /// The display notch of the bar's screen, in screen points; nil on a display without one.
-    ///
-    /// Why it exists: two things on the bar must stay out from under the camera housing, the status
-    /// text and the acting label's plate, and each asks where the notch is. Called by
-    /// {@link HUD.notchHole} and {@link HUD.updateActingLabelVisibility} on every refresh tick.
-    func notchRect() -> NSRect? {
-        guard let screen = panel.screen, screen.safeAreaInsets.top > 0,
+    /// The display notch of one screen, in screen points; nil on a display without one.
+    private static func notchRect(on screen: NSScreen) -> NSRect? {
+        guard screen.safeAreaInsets.top > 0,
               let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea else { return nil }
         let notch = NSRect(x: left.maxX, y: screen.frame.maxY - screen.safeAreaInsets.top,
                            width: right.minX - left.maxX, height: screen.safeAreaInsets.top)
         return notch.width > 0 ? notch : nil
     }
 
-    /// Part of the status text that the display notch would hide (in the label's coordinates, origin
-    /// at its top left), when the bar sits beside the notch; nil on a display without one or with the bar elsewhere.
+    /// Display notches of every screen the bar currently touches, in screen points.
+    ///
+    /// Why it exists: a bar spanning two displays can have its plate or controls under the second
+    /// display's notch even when `panel.screen` has none. Read by {@link HUD.notchHole},
+    /// {@link HUD.layoutBarForHeight}, {@link HUD.updateActingLabelVisibility} and
+    /// {@link HUD.updatePreparingLabelVisibility}.
+    func notchRects() -> [NSRect] {
+        let frame = panel.frame
+        let screens = frame.isEmpty ? (panel.screen.map { [$0] } ?? []) : NSScreen.screens.filter { $0.frame.intersects(frame) }
+        return screens.compactMap { Self.notchRect(on: $0) }
+    }
+
+    /// The display notch of the bar's screen, in screen points; nil on a display without one.
+    ///
+    /// Kept for callers (such as W17 in hud-tests/acting) asking for the bar's primary screen notch.
+    func notchRect() -> NSRect? {
+        panel.screen.flatMap { Self.notchRect(on: $0) } ?? notchRects().first
+    }
+
+    /// Part of the status text that a display notch would hide (in the label's coordinates, origin
+    /// at its top left), when the bar sits beside a notch; nil on displays without one or with the bar elsewhere.
     func notchHole() -> NSRect? {
-        guard let notch = notchRect() else { return nil }
         let text = screenRect(of: label)
-        guard text.intersects(notch) else { return nil }
+        guard let notch = notchRects().first(where: { text.intersects($0) }) else { return nil }
         let margin = CGFloat(ActingRule.notchMargin)
         return NSRect(x: notch.minX - margin - text.minX, y: text.maxY - notch.maxY, width: notch.width + margin * 2, height: notch.height)
     }
@@ -195,8 +215,9 @@ extension HUD {
             plate.now = { [unowned self] in self.actingClock() }
             plate.isHidden = true
         }
+        compactActingMark.isHidden = true
         applyActingLabelLook()
-        for v in [grip, statusIcon, label, askButton, explainButton, mirrorButton, settingsButton, divider, actingLabel, preparingLabel, stopButton, stateBadge, resizeHandle] as [NSView] {
+        for v in [grip, statusIcon, label, askButton, explainButton, mirrorButton, settingsButton, divider, actingLabel, preparingLabel, compactActingMark, stopButton, stateBadge, resizeHandle] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             box.addSubview(v)
         }
@@ -212,6 +233,10 @@ extension HUD {
         box.addLayoutGuide(trailingSlot)
         let slot = trailingSlot.widthAnchor.constraint(equalToConstant: StateBadge.width)
         slotWidth = slot
+        let trailingGap = trailingSlot.trailingAnchor.constraint(equalTo: resizeHandle.leadingAnchor, constant: -6)
+        slotTrailingGap = trailingGap
+        let controlsGap = settingsButton.trailingAnchor.constraint(equalTo: divider.leadingAnchor, constant: -12)
+        controlsDividerGap = controlsGap
         // No width and no gap while it is hidden: the status line keeps that room
         let askSlot = askButton.widthAnchor.constraint(equalToConstant: 0)
         let askGap = askButton.trailingAnchor.constraint(equalTo: explainButton.leadingAnchor, constant: 0)
@@ -248,7 +273,7 @@ extension HUD {
             mirrorButton.centerYAnchor.constraint(equalTo: box.centerYAnchor),
             mirrorButton.widthAnchor.constraint(equalToConstant: 38),
             mirrorButton.heightAnchor.constraint(equalToConstant: 36),
-            settingsButton.trailingAnchor.constraint(equalTo: divider.leadingAnchor, constant: -12),
+            controlsGap,
             settingsButton.centerYAnchor.constraint(equalTo: box.centerYAnchor),
             settingsButton.widthAnchor.constraint(equalToConstant: 38),
             settingsButton.heightAnchor.constraint(equalToConstant: 36),
@@ -256,7 +281,7 @@ extension HUD {
             divider.centerYAnchor.constraint(equalTo: box.centerYAnchor),
             divider.widthAnchor.constraint(equalToConstant: 1),
             divider.heightAnchor.constraint(equalToConstant: 26),
-            trailingSlot.trailingAnchor.constraint(equalTo: resizeHandle.leadingAnchor, constant: -6),
+            trailingGap,
             slot,
             stopButton.trailingAnchor.constraint(equalTo: trailingSlot.trailingAnchor),
             stopButton.centerYAnchor.constraint(equalTo: box.centerYAnchor),
@@ -273,6 +298,11 @@ extension HUD {
             actingLabel.centerYAnchor.constraint(equalTo: box.centerYAnchor),
             actingLabel.widthAnchor.constraint(equalToConstant: actingLabel.plateWidth),
             actingLabel.heightAnchor.constraint(equalTo: stopButton.heightAnchor),
+            // Compact ownership pill shown in the 132 pt slot's spare space when the full plate is hidden
+            compactActingMark.trailingAnchor.constraint(equalTo: stopButton.leadingAnchor, constant: -CGFloat(TrailingSlot.gap)),
+            compactActingMark.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+            compactActingMark.widthAnchor.constraint(equalToConstant: CompactOwnershipMark.width),
+            compactActingMark.heightAnchor.constraint(equalTo: stopButton.heightAnchor),
             // The preparing plate starts where the acting plate starts on a bar with room for both
             // (the slot is then the acting plate, the gap and the stop button): "Claude" stays in place
             // from acting to preparing, and only the words after it and the stop button change
@@ -337,10 +367,15 @@ extension HUD {
         label.font = NSFont.systemFont(ofSize: min(17, max(13, (h - 8) * 0.42 + 2)), weight: .bold)
         gripLabel.font = NSFont.systemFont(ofSize: min(22, max(12, h * 0.42)), weight: .bold)
         statusIcon.symbolConfiguration = .init(pointSize: label.font.pointSize, weight: .semibold)
-        // Measure the wider of the two plates so neither acting nor preparing ever overflows the slot
+        // Measure the wider of the two plates so neither acting nor preparing ever overflows the slot,
+        // and keep the stop button, icon buttons and status line clear of any display notch
         let plate = Double(max(actingLabel.plateWidth, preparingLabel.plateWidth))
-        actingLabelFits = TrailingSlot.labelFits(barWidth: Double(panel.frame.width), plateWidth: plate)
+        let notchPlan = TrailingSlot.plan(barFrame: panel.frame, plateWidth: plate,
+                                          hasAskButton: !askButton.isHidden, notches: notchRects())
+        actingLabelFits = notchPlan.useFullSlot
         slotWidth?.constant = CGFloat(TrailingSlot.width(plateWidth: plate, labelFits: actingLabelFits))
+        slotTrailingGap?.constant = -CGFloat(6.0 + notchPlan.slotTrailingInset)
+        controlsDividerGap?.constant = -CGFloat(12.0 + notchPlan.controlsExtraGap)
         // At once, not on the next tick: a plate left showing would lie over the buttons of a bar made narrower
         updateActingLabelVisibility()
         updatePreparingLabelVisibility()
@@ -574,6 +609,8 @@ extension HUD {
             askButton.isActive = false
             askButton.badgeColor = nil
         }
+        // Showing or hiding the prompt button changes the icon cluster's width near the display notch
+        if !notchRects().isEmpty { layoutBarForHeight() }
     }
 
     /// True when the bar takes the pointer at a point on screen: over a control or a handle.
@@ -742,8 +779,13 @@ extension HUD {
         lastToolRunning = toolRunning
         let actedAt = [mtime(actionStampPath), mtime(narrationStampPath)].compactMap { $0 }.max()
         let raw = rawActivity(toolRunning: toolRunning, runningInfo: runningInfo, now: now)
+        // A queued turn starting within one refresh of the previous turn's end carries a new turnId
+        // even though no refresh tick saw busy == false: end the previous turn's acting hold cleanly
+        let turnChanged = lastActivityTurnId != nil && modTurnId != nil && lastActivityTurnId != modTurnId
+        if let modTurnId { lastActivityTurnId = modTurnId } else if modBusy == nil { lastActivityTurnId = nil }
         let step = ActivityRule.step(raw: raw, lastPerformingAt: lastPerformingAt, actedAt: actedAt,
-                                     lastEndedAt: lastActivityEndedAt, now: now, bridge: modBusy != nil)
+                                     lastEndedAt: lastActivityEndedAt, now: now, bridge: modBusy != nil,
+                                     turnChanged: turnChanged, turnStartedAt: modTurnStartedAt)
         lastPerformingAt = step.lastPerformingAt
         lastActivityEndedAt = step.lastEndedAt
         let settled = ActivityRule.settle(raw: step.shown, shown: lastActivity, differsSince: activityDiffersSince, now: now)
@@ -796,10 +838,22 @@ extension HUD {
         // Every tick: a screen that was connected or rearranged gets its border too
         updatePerformingBorder()
         updateActingLabelVisibility()
-        // One line for VoiceOver per refresh: a change of hands, a changed mode's own line, or both
+        // One line for VoiceOver per refresh: silent while the HUD is hidden (never cuts off
+        // "HUD を隠しました"), and a standalone give-back is held briefly so an arriving question
+        // ("確認：…") replaces it cleanly instead of cutting it off mid-speech.
         let handoff = ActingRule.handoff(performing: activity == .performing, typing: lastMode == "typing")
-        if let line = ActingRule.spokenLine(before: lastHandoff, after: handoff, modeLine: modeLine, agent: agentIdentity.label) { announce(line) }
+        if hudHidden {
+            pendingGiveBack = nil
+        } else if ActingRule.isGiveBack(before: lastHandoff, after: handoff, modeLine: modeLine, hudHidden: false) {
+            pendingGiveBack = (ActingRule.givesBackLine(for: agentIdentity.label), actingClock() + ActingRule.giveBackDelay)
+        } else if let line = ActingRule.spokenLine(before: lastHandoff, after: handoff, modeLine: modeLine,
+                                                   agent: agentIdentity.label, hudHidden: false) {
+            // A takeover or mode change supersedes any delayed give-back still waiting
+            pendingGiveBack = nil
+            announce(line)
+        }
         lastHandoff = handoff
+        flushPendingGiveBack()
         let rawBadge = ActivityRule.badgeActivity(for: activity, toolRunning: lastToolRunning)
         let button = activity == .performing || activity == .stopped
         if button {
@@ -827,6 +881,19 @@ extension HUD {
         updatePreparingLabelVisibility()
     }
 
+    /// Speak a delayed give-back line once its hold window has passed without a question arriving.
+    /// Called on the fast timer and on every refresh tick.
+    func flushPendingGiveBack() {
+        guard let pending = pendingGiveBack else { return }
+        guard !hudHidden else {
+            pendingGiveBack = nil
+            return
+        }
+        guard actingClock() >= pending.deadline else { return }
+        pendingGiveBack = nil
+        announce(pending.line)
+    }
+
     /// Show the preparing plate while the agent prepares the next stretch of a walkthrough and the
     /// plate has room in a place that can be read; the state badge (その他作業中) stands in otherwise.
     ///
@@ -834,28 +901,38 @@ extension HUD {
     /// when the bar's frame changes. {@link ActingRule.showsPreparingLabel} decides.
     func updatePreparingLabelVisibility() {
         let plate = screenRect(of: preparingLabel)
-        let underNotch = notchRect().map { ActingRule.underNotch(plate: plate, notch: $0, margin: ActingRule.notchMargin) } ?? false
+        let underNotch = ActingRule.underAnyNotch(rect: plate, notches: notchRects(), margin: ActingRule.notchMargin)
         let preparing = lastActivity == .preparing
-        let shows = ActingRule.showsPreparingLabel(preparing: preparing, fits: actingLabelFits, underNotch: underNotch)
-        // Set only on a change: the label's light starts over each time it appears
+        let shows = ActingRule.showsPreparingLabel(preparing: preparing, fits: actingLabelFits,
+                                                   underNotch: underNotch, hudHidden: hudHidden)
+        // Set only on a change: the label's light starts over each time it appears (including HUD re-show)
         if preparingLabel.isHidden == shows { preparingLabel.isHidden = !shows }
         // While preparing the badge takes the place of a plate without room; in every other state
         // applyActivity has set it
-        if preparing, stateBadge.isHidden != shows { stateBadge.isHidden = shows }
+        if preparing, !hudHidden, stateBadge.isHidden != shows { stateBadge.isHidden = shows }
     }
 
     /// Show the acting label's plate while the agent has the Mac and the plate has room in a place
-    /// that can be read; hide it otherwise.
+    /// that can be read; show the compact ownership mark when the full plate cannot fit; hide both
+    /// otherwise (including while the HUD is hidden so the label's clock restarts on re-show).
     ///
     /// Called by {@link HUD.applyActivity} on every refresh tick and by {@link HUD.layoutBarForHeight}
-    /// when the bar's frame changes. {@link ActingRule.showsLabel} decides.
+    /// when the bar's frame changes. {@link ActingRule.showsLabel} and
+    /// {@link ActingRule.showsCompactMark} decide.
     func updateActingLabelVisibility() {
+        let notches = notchRects()
         let plate = screenRect(of: actingLabel)
-        let underNotch = notchRect().map { ActingRule.underNotch(plate: plate, notch: $0, margin: ActingRule.notchMargin) } ?? false
-        let shows = ActingRule.showsLabel(performing: lastActivity == .performing, typing: lastMode == "typing",
-                                          fits: actingLabelFits, underNotch: underNotch)
-        // Set only on a change: the label's light starts over each time it appears
+        let underNotch = ActingRule.underAnyNotch(rect: plate, notches: notches, margin: ActingRule.notchMargin)
+        let performing = lastActivity == .performing
+        let typing = lastMode == "typing"
+        let shows = ActingRule.showsLabel(performing: performing, typing: typing,
+                                          fits: actingLabelFits, underNotch: underNotch, hudHidden: hudHidden)
+        // Set only on a change: the label's light starts over each time it appears (including HUD re-show)
         if actingLabel.isHidden == shows { actingLabel.isHidden = !shows }
+        let markUnderNotch = ActingRule.underAnyNotch(rect: screenRect(of: compactActingMark), notches: notches, margin: ActingRule.notchMargin)
+        let showsMark = ActingRule.showsCompactMark(performing: performing, typing: typing, labelShown: shows,
+                                                    markUnderNotch: markUnderNotch, hudHidden: hudHidden)
+        if compactActingMark.isHidden == showsMark { compactActingMark.isHidden = !showsMark }
     }
 
     /// Ask the acting label and the preparing label for their next frame. Called by the fast timer;
@@ -878,6 +955,7 @@ extension HUD {
             plate.animates = animates
             plate.increaseContrast = DisplayOptions.increaseContrast
         }
+        compactActingMark.increaseContrast = DisplayOptions.increaseContrast
     }
 
     /// The chat button: bring the mirror here when it is open on another desktop, otherwise show or hide it.

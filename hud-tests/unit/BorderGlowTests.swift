@@ -1,4 +1,4 @@
-// Unit tests of hud/BorderGlow.swift (U11 to U17, U22 to U25): the border's line, its glow, its rounded
+// Unit tests of hud/BorderGlow.swift (U11 to U17, U22 to U25, U230 to U231): the border's line, its glow, its rounded
 // outline, the stretchable image (on a Retina screen too), the fade, when the glow is left out, and how
 // wide the line may be. Expected values of the opacity are compared within
 // 0.0005, other decimals within 1e-9 unless a test says otherwise.
@@ -34,6 +34,7 @@ func borderGlowRetinaTests(_ report: TestReport) {
         let bytes = BorderGlow.pixels(scale: 2, lineWidth: 2, glow: true)
         func pixel(_ column: Int, _ row: Int) -> [Int] {
             let offset = (row * side + column) * 4
+            guard offset >= 0, offset + 4 <= bytes.count else { return [] }
             return bytes[offset..<(offset + 4)].map { Int($0) }
         }
         let justInsideTheLine = pixel(128, 4)
@@ -52,8 +53,8 @@ func borderGlowRetinaTests(_ report: TestReport) {
 func borderGlowWidthTests(_ report: TestReport) {
     // Value: protects=a settings.json edited by hand to a border.width far above the slider's 8 pt draws an 8-point
     //   line, and the thin and "Increase contrast" floors still hold;
-    //   fails_when=lineWidth() loses its upper bound (the screen turns visibly blue from about 18 pt, solid from 65 pt) or
-    //   one of its floors;
+    //   fails_when=lineWidth() loses its upper bound (the screen is faintly tinted (1/255) from about 18 pt,
+    //   visibly blue from about 40 pt, solid from about 65 pt) or one of its floors;
     //   why_new=the store hands a stored number over as it is and only the slider clamps, so nothing else bounds it;
     //   seam=none;
     //   no_claim=what the settings card prints for such a value (the stored number)
@@ -93,6 +94,7 @@ func borderGlowWidthTests(_ report: TestReport) {
         let bytes = BorderGlow.pixels(scale: 1, lineWidth: widest, glow: true)
         func pixel(_ column: Int, _ row: Int) -> [Int] {
             let offset = (row * 129 + column) * 4
+            guard offset >= 0, offset + 4 <= bytes.count else { return [] }
             return bytes[offset..<(offset + 4)].map { Int($0) }
         }
         // Assert
@@ -171,6 +173,7 @@ func borderGlowTests(_ report: TestReport) {
         let bytes = BorderGlow.pixels(scale: 1, lineWidth: 2, glow: true)
         func pixel(_ column: Int, _ row: Int) -> [Int] {
             let offset = (row * side + column) * 4
+            guard offset >= 0, offset + 4 <= bytes.count else { return [] }
             return bytes[offset..<(offset + 4)].map { Int($0) }
         }
         let glow = pixel(64, 10)
@@ -199,5 +202,69 @@ func borderGlowTests(_ report: TestReport) {
         expect.near(lastStep, 1, within: 1e-9, "opacity one tick after 0.9")
         expect.near(downward, 0, within: 1e-9, "opacity one tick after 0.1 on the way out")
         expect.near(atOnce, 1, within: 1e-9, "opacity with a fade of no length")
+    }
+}
+
+/// U230 and U231: half-point border widths on 1x screens and the dark inner keyline without glow.
+func borderGlowFollowupTests(_ report: TestReport) {
+    // Value: protects=half-point slider stops (1.5 pt, 2.5 pt) on a 1x screen produce distinct inner-edge pixels
+    //   instead of snapping to the nearest integer point;
+    //   fails_when=pixels() samples only pixel centres so 1.5 pt draws identically to 1 pt or 2 pt on 1x;
+    //   no_claim=window server compositing
+    report.test("U230", "on a 1x screen half-point border widths draw distinct anti-aliased inner edges from integer widths") { expect in
+        // Arrange
+        let side = 129
+        func pixel(_ bytes: [UInt8], _ column: Int, _ row: Int) -> [Int] {
+            let offset = (row * side + column) * 4
+            guard offset >= 0, offset + 4 <= bytes.count else { return [] }
+            return bytes[offset..<(offset + 4)].map { Int($0) }
+        }
+        // Act: inspect row 1 (depth 1..2 pt) across 1.0, 1.5, 2.0 pt, and row 2 (depth 2..3 pt) across 2.0, 2.5, 3.0 pt
+        let plain10 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 1.0, glow: false), 64, 1)
+        let plain15 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 1.5, glow: false), 64, 1)
+        let plain20 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 2.0, glow: false), 64, 1)
+        let glow10 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 1.0, glow: true), 64, 1)
+        let glow15 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 1.5, glow: true), 64, 1)
+        let glow20 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 2.0, glow: true), 64, 1)
+        let glow25Row2 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 2.5, glow: true), 64, 2)
+        let glow20Row2 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 2.0, glow: true), 64, 2)
+        let glow30Row2 = pixel(BorderGlow.pixels(scale: 1, lineWidth: 3.0, glow: true), 64, 2)
+        // Assert
+        expect.equal(plain10, [0, 0, 0, 153], "1.0 pt without glow at row 1 (keyline)")
+        expect.equal(plain15, [32, 78, 128, 204], "1.5 pt without glow at row 1 (half line + half keyline)")
+        expect.equal(plain20, [64, 156, 255, 255], "2.0 pt without glow at row 1 (solid line)")
+        expect.isTrue(glow10[3] < glow15[3] && glow15[3] < glow20[3],
+                      found: "alphas at row 1 with glow: 1.0=\(glow10[3]), 1.5=\(glow15[3]), 2.0=\(glow20[3])",
+                      expected: "strictly increasing alpha from 1.0 to 1.5 to 2.0 pt")
+        expect.isTrue(glow20Row2[3] < glow25Row2[3] && glow25Row2[3] < glow30Row2[3],
+                      found: "alphas at row 2 with glow: 2.0=\(glow20Row2[3]), 2.5=\(glow25Row2[3]), 3.0=\(glow30Row2[3])",
+                      expected: "strictly increasing alpha from 2.0 to 2.5 to 3.0 pt")
+    }
+
+    // Value: protects=without glow (Increase contrast / Reduce transparency), a 1 pt dark inner keyline lifts
+    //   contrast on white past 3:1 while staying < 255 alpha and clearing to transparent past lineWidth + 1 pt;
+    //   fails_when=keyline is missing, opaque (breaking solid-line width checks), or leaks past lineWidth + 1 pt;
+    //   no_claim=live Increase contrast display setting (verified manually)
+    report.test("U231", "without glow a 1 pt dark keyline sits right inside the blue line and clears past lineWidth + 1 pt") { expect in
+        // Arrange
+        let side = 258
+        // Act
+        let bytes = BorderGlow.pixels(scale: 2, lineWidth: 2, glow: false)
+        func pixel(_ column: Int, _ row: Int) -> [Int] {
+            let offset = (row * side + column) * 4
+            guard offset >= 0, offset + 4 <= bytes.count else { return [] }
+            return bytes[offset..<(offset + 4)].map { Int($0) }
+        }
+        let lineLastRow = pixel(128, 3)
+        let keylineFirstRow = pixel(128, 4)
+        let keylineSecondRow = pixel(128, 5)
+        let justPastKeyline = pixel(128, 6)
+        let middle = pixel(128, 128)
+        // Assert: black at 60% over white has contrast 5.74:1 (>= 3:1) and alpha 153 (< 255)
+        expect.equal(lineLastRow, [64, 156, 255, 255], "last half-point of 2 pt solid blue line")
+        expect.equal(keylineFirstRow, [0, 0, 0, 153], "first half-point of 1 pt dark keyline")
+        expect.equal(keylineSecondRow, [0, 0, 0, 153], "second half-point of 1 pt dark keyline")
+        expect.equal(justPastKeyline, [0, 0, 0, 0], "pixel at 3.25 pt is completely clear")
+        expect.equal(middle, [0, 0, 0, 0], "stretched middle is completely clear")
     }
 }

@@ -93,7 +93,7 @@ A line reads `  ✓ <id> <name>` (passed), `  ✗ <id> <name>: <found>, expected
 
 | Id | What | When it fails or is not checked |
 | --- | --- | --- |
-| U | the plain functions | a rule or its number changed: change the function and its test together, on purpose, or put the constant back |
+| U | the plain functions (U1 to U25, U71 to U77, U138 to U151, U230 to U241 for the acting UI and follow-ups) | a rule or its number changed: change the function and its test together, on purpose, or put the constant back |
 | V | the label as drawn off screen | the drawing no longer follows the rules |
 | S1 | `swiftc` is installed (printed only when it fails) | `xcode-select --install` |
 | S2 | the check builds (printed only when it fails) | the compiler's errors follow the line |
@@ -104,7 +104,7 @@ A line reads `  ✓ <id> <name>` (passed), `  ✗ <id> <name>: <found>, expected
 | N0 | not checked: no screen session (as over ssh) | run it in a logged-in macOS session |
 | N1 | not checked: the window server gives the check's process no captures | allow Screen Recording for the terminal (System Settings, Privacy & Security, Screen & System Audio Recording), and run it again. A capture was also refused once for a moment and allowed a minute later: run it again before changing a setting. What a locked screen gives was not tried: a capture that fails while the permission stands is a failed R0, not N1 |
 
-A run that fails after its build, or is not checked, keeps its scratch folder and prints `hud-acting-check: kept <path>` on the line before the counts: the captures, `acting.log` (what the HUD wrote to standard error, Auto Layout complaints included) and `build.log`. A build that fails (S2) prints the compiler's errors instead and leaves no folder. `--keep` keeps the folder after a pass too. The display settings (Reduce motion, Reduce transparency, Increase contrast) do not stop the check: it reads them first and expects the form each selects.
+A run that fails after S3, or is not checked, keeps its scratch folder and prints `hud-acting-check: kept <path>` on the line before the counts: the captures, `acting.log` (what the HUD wrote to standard error, Auto Layout complaints included) and `build.log`. A build that fails (S2) prints the compiler's errors instead and leaves no folder; a folder refused at S3 (wrong/missing marker, live HUD, or unsafe settings) is left untouched as it was and is not named as kept. The check program also caps its own lifetime at 180 s (30 s for `--first-launch`), and handles `SIGINT`, `SIGTERM`, `SIGHUP` and crashes by printing one `kept <path>` line and exiting non-zero. `--keep` keeps the folder after a pass too. The display settings (Reduce Motion, Reduce Transparency, Increase Contrast) do not stop the check: it reads them first and expects the form each selects.
 
 Preparing-label W assertions (`hud-tests/acting/Preparing.swift`, plus `W13` in `Wiring.swift`):
 

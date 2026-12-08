@@ -7,9 +7,21 @@
 # the same pages through the Handout renderer in HUD mode and requires the same #content, the same
 # reading-mark blocks and the same render report.
 #
-# Usage: scripts/hud-golden capture   rebuild fixtures/hud-golden/baseline with the current dw and
-#                                     page.html; run it only when a change to HUD rendering is intended
+# Usage: scripts/hud-golden capture       rebuild fixtures/hud-golden/baseline with the current dw and
+#                                         page.html; run it only when a change to HUD rendering is intended
+#        scripts/hud-golden -h | --help   this text
 set -u
+# The header comment above is the usage text. Read it before changing folders below: the script
+# may have been called by a path that is relative to the caller's folder
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+case "${1:-}" in
+  capture) ;;
+  -h|--help) usage; exit 0 ;;
+  *)
+    [ -n "${1:-}" ] && echo "hud-golden: unknown argument: $1 (it takes capture and -h)" >&2
+    usage >&2
+    exit 2 ;;
+esac
 cd "$(dirname "$0")/.." || exit 1
 SKILL_DIR=$(pwd)
 # DW_GOLDEN_DIR: a copy of the fixtures to capture into instead (scripts/dw-check checks capture there)
@@ -98,7 +110,4 @@ capture() {
   echo "hud-golden: $count page(s) built into $GOLDEN/baseline/pages"
 }
 
-case "${1:-}" in
-  capture) capture ;;
-  *)       awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;
-esac
+capture
