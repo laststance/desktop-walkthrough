@@ -116,7 +116,15 @@ Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
     let uptimeAfter = ProcessInfo.processInfo.systemUptime
     s4.isTrue(uptimeBefore <= previewsClock && previewsClock <= uptimeAfter, found: "the previews' clock reads \(previewsClock)",
               expected: "the system's uptime in seconds, between \(uptimeBefore) and \(uptimeAfter)")
-    s4.equal(hud.codePreviews.pointer(), NSEvent.mouseLocation, "where the previews read the pointer")
+    // The pointer is read between two readings of NSEvent.mouseLocation, so a pointer moved between them fails nothing
+    let pointerBefore = NSEvent.mouseLocation
+    let previewsPointer = hud.codePreviews.pointer()
+    let pointerAfter = NSEvent.mouseLocation
+    let inPointerBracket = previewsPointer == pointerBefore || previewsPointer == pointerAfter
+        || ((min(pointerBefore.x, pointerAfter.x)...max(pointerBefore.x, pointerAfter.x)).contains(previewsPointer.x)
+            && (min(pointerBefore.y, pointerAfter.y)...max(pointerBefore.y, pointerAfter.y)).contains(previewsPointer.y))
+    s4.isTrue(inPointerBracket, found: "the previews read the pointer at \(previewsPointer)",
+              expected: "NSEvent.mouseLocation, between \(pointerBefore) and \(pointerAfter)")
     s4.equal(hud.codePreviews.hearsClicks, true, "the previews hear a mouse-down in any app")
     guard drawn, paged else {
         report.record("S4", "the scratch HUD shows its bar and page 1, holds no system-wide shortcut, and its previews run on the real pointer and clock", s4)

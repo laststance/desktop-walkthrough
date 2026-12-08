@@ -1217,23 +1217,36 @@ function isCodeLinkHref(href) {
 function startCodeLinks(post, valuesByAddress) {
   /** Where the pointer is, or null when it is gone. */
   let place = null;
+  /** The code link with keyboard/VoiceOver focus, or null. */
+  let focused = null;
   /** The last link and box the HUD was told ("" = it was told there is none). */
   let told = '';
 
-  function at(x, y) {
-    place = x === undefined ? null : { x, y };
-    const under = place && document.elementFromPoint(x, y);
+  function clearTold() {
+    if (told !== '') { told = ''; post({ type: 'codeLink', href: null }); }
+  }
+
+  function linkAt(x, y) {
+    const under = document.elementFromPoint(x, y);
     const link = under && under.closest ? under.closest('a[href]') : null;
-    const href = link ? link.getAttribute('href') : null;
-    if (!isCodeLinkHref(href)) {
-      if (told !== '') { told = ''; post({ type: 'codeLink', href: null }); }
-      return;
-    }
+    if (!link) return null;
+    const href = link.getAttribute('href');
+    if (!isCodeLinkHref(href)) return null;
     // A link broken over two lines has two boxes: the one the pointer is in is where the link is
     const box = [...link.getClientRects()].find(b => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom)
       || link.getBoundingClientRect();
+    return { link, href, box };
+  }
+
+  function keyOf(href, box) {
     const rect = [box.left, box.top, box.width, box.height].map(value => Math.round(value * 10) / 10);
-    const now = `${href}\n${rect.join(',')}`;
+    return { rect, key: `${href}\n${rect.join(',')}` };
+  }
+
+  function reportLink(link, box) {
+    const href = link ? link.getAttribute('href') : null;
+    if (!isCodeLinkHref(href)) { clearTold(); return; }
+    const { rect, key: now } = keyOf(href, box);
     if (now === told) return;
     told = now;
     const message = { type: 'codeLink', href, rect };
@@ -1248,12 +1261,66 @@ function startCodeLinks(post, valuesByAddress) {
     post(message);
   }
 
-  // The page moves under a pointer that stands still: what is under it is read again once the scroll is over
+  function at(x, y) {
+    place = x === undefined ? null : { x, y };
+    const hit = place ? linkAt(x, y) : null;
+    if (!hit) {
+      if (focused && isCodeLinkHref(focused.getAttribute('href'))) {
+        reportLink(focused, focused.getBoundingClientRect());
+        return;
+      }
+      clearTold();
+      return;
+    }
+    reportLink(hit.link, hit.box);
+  }
+
+  function recheck() {
+    told = '';
+    if (place) at(place.x, place.y);
+    else if (focused) reportLink(focused, focused.getBoundingClientRect());
+  }
+
+  // Keyboard or VoiceOver focus on a code link reports it without needing a pointer
+  addEventListener('focusin', event => {
+    const target = event.target;
+    const link = target && target.closest ? target.closest('a[href]') : null;
+    if (link && isCodeLinkHref(link.getAttribute('href'))) {
+      focused = link;
+      reportLink(link, link.getBoundingClientRect());
+    } else if (focused) {
+      focused = null;
+      if (place) at(place.x, place.y);
+      else clearTold();
+    }
+  });
+  addEventListener('focusout', () => {
+    if (!focused) return;
+    focused = null;
+    if (place) at(place.x, place.y);
+    else clearTold();
+  });
+
+  // The page moves under a pointer that stands still: clear any pending link whose target moved or
+  // left the pointer so no preview opens mid-scroll, then read again once the scroll is over. Keep
+  // a link that was already sampled at its post-scroll rect (e.g. async scroll event after scrollIntoView)
   let scrolled = 0;
-  const again = () => { if (place) at(place.x, place.y); };
-  addEventListener('scroll', () => { clearTimeout(scrolled); scrolled = setTimeout(again, CODE_LINK_SCROLLED_MS); }, { capture: true, passive: true });
+  const again = () => {
+    if (place) at(place.x, place.y);
+    else if (focused) reportLink(focused, focused.getBoundingClientRect());
+  };
+  addEventListener('scroll', () => {
+    if (told !== '') {
+      const hit = place ? linkAt(place.x, place.y)
+        : (focused && isCodeLinkHref(focused.getAttribute('href'))
+          ? { href: focused.getAttribute('href'), box: focused.getBoundingClientRect() } : null);
+      if (!hit || keyOf(hit.href, hit.box).key !== told) clearTold();
+    }
+    clearTimeout(scrolled);
+    scrolled = setTimeout(again, CODE_LINK_SCROLLED_MS);
+  }, { capture: true, passive: true });
   addEventListener('resize', again);
-  return { at };
+  return { at, recheck };
 }
 </script>
 <!-- hud: code links end -->
@@ -1615,6 +1682,7 @@ function startCodeLinks(post, valuesByAddress) {
     // The same pointer tells the HUD which code link it is on (the code preview)
     const codeLinks = startCodeLinks(post, valuesByAddress);
     window.dwPointer = (x, y) => { hoverLinks.at(x, y); codeLinks.at(x, y); };
+    window.dwRecheckCodeLink = () => { codeLinks.recheck(); };
   }
   const report = { type: 'rendered', page: data.n, ...(typeof data.buildId === 'string' && data.buildId ? { buildId: data.buildId } : {}), diagrams: diagrams.length, errors };
   // The Handout's builder requires every library: one that did not load leaves plain text behind

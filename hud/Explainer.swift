@@ -12,6 +12,8 @@ let explainIndexPath = "\(explainDir)/index.json"
 let explainRenderedPath = "\(explainDir)/rendered.json"
 /// Per-build render reports (`<buildId>.json`) so parallel `dw explain` calls never erase or cross-consume confirmations.
 let explainRenderedDir = "\(explainDir)/rendered"
+/// Written by `dw explain --clear`: a changed value means every page was cleared between two ticks.
+let explainClearedPath = "\(explainDir)/.dw-cleared"
 
 /// Path of the per-build rendered report for `buildId`, or nil when `buildId` is empty, too long,
 /// or holds anything outside ASCII letters, digits, hyphens and underscores.
@@ -209,6 +211,8 @@ final class PageSelection {
     /// False once the reader clicked anywhere else: the selection is still drawn, and Command-C
     /// belongs to the app they went to.
     private var isCurrent = false
+    /// True after a click outside this panel until the next click inside, drag start, or page reset.
+    private var clickedOutsideSinceInteraction = false
     /// When a selection drag was let go outside a code preview with text selected, on
     /// {@link PageSelection.clock}: the selection owns Command-C from then without the pointer on the
     /// panel ({@link ownsCopyAfterRelease}), until a click anywhere, another app coming to the front,
@@ -230,6 +234,8 @@ final class PageSelection {
     /// The clock {@link PageSelection.releasedAt} is read on, in seconds. A code preview's selection
     /// reads the previews' own ({@link CodePreviews.clock}), which the preview check holds.
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// The pasteboard {@link PageSelection.copy} writes to. A property so preview checks can use a scratch pasteboard.
+    var pasteboard: () -> NSPasteboard = { .general }
 
     /// Must be created before the web view loads its first page: the report script is added to pages loaded afterwards.
     init(panel: NSPanel, webView: WKWebView) {
@@ -250,10 +256,13 @@ final class PageSelection {
         return NSWindow.windowNumber(at: pointer(), belowWindowWithWindowNumber: 0) == panel.windowNumber
     }
 
-    /// The page reported its selection. Only the reader changes it, so it is theirs to copy now.
+    /// The page reported its selection. A late debounced report after a click elsewhere must not reclaim Command-C.
     func update(text reported: String) {
+        let previous = text
+        let wasCurrent = isCurrent
         text = reported
-        isCurrent = !reported.isEmpty
+        isCurrent = selectionUpdateIsCurrent(reported: reported, previous: previous, wasCurrent: wasCurrent,
+                                             clickedOutsideSinceInteraction: clickedOutsideSinceInteraction)
         onChange?()
     }
 
@@ -261,6 +270,7 @@ final class PageSelection {
     func reset() {
         text = ""
         isCurrent = false
+        clickedOutsideSinceInteraction = false
         releasedAt = nil
         onChange?()
     }
@@ -270,6 +280,7 @@ final class PageSelection {
     /// pointer decides.
     func clicked(inside: Bool) {
         isCurrent = inside
+        clickedOutsideSinceInteraction = !inside
         releasedAt = nil
         // A click elsewhere, also one between a drag's press and its release's message: that release takes no key
         if !inside { wentElsewhereAt = clock() }
@@ -290,6 +301,7 @@ final class PageSelection {
     /// The page of a code preview reported the start of a selection drag. Called by
     /// {@link CodePreviewPanel} at the page's `{type: "drag", active: true}`.
     func dragBegan() {
+        clickedOutsideSinceInteraction = false
         dragBeganAt = clock()
     }
 
@@ -322,9 +334,15 @@ final class PageSelection {
             onChange?()
         }
         guard !text.isEmpty, let webView else { return }
-        let board = NSPasteboard.general
-        let before = board.changeCount
+        let board = pasteboard()
         let plain = text
+        // A scratch pasteboard in checks must not call NSText.copy(_:), which writes NSPasteboard.general
+        if board !== NSPasteboard.general {
+            board.clearContents()
+            board.setString(plain, forType: .string)
+            return
+        }
+        let before = board.changeCount
         // The page's own Copy, as its context menu does it: formatted text and plain text
         NSApp.sendAction(#selector(NSText.copy(_:)), to: webView, from: nil)
         // The page copies in its own process and may refuse a view that has no focus: the text it reported is the fallback
@@ -519,6 +537,10 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// `current` of the last index read: a change means `dw explain` added a page.
     private var announced = 0
     private var indexStamp: Date?
+    /// Last seen `.dw-cleared` stamp: detects `--clear` followed by a new page 1 between two ticks.
+    private var clearedToken: String?
+    /// True while a page load is in flight so queued `codeLink` messages from the replaced page are dropped.
+    private var isLoadingPage = false
     /// The page's selection, for Command-C (see {@link PageSelection}).
     private(set) lazy var selection = PageSelection(panel: panel, webView: webView)
     /// Where the pointer is on the page, for its hover links (see {@link PagePointer}).
@@ -526,6 +548,8 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// How much of the page is marked as read (see Reading.swift): the count in the header, the line under it.
     private let readChip = ReadChip()
     private let progressLine = ProgressLine()
+    /// Opens an external link in another app; replaceable in checks so no browser opens.
+    var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// The page reported a change of its reading marks (`{type: "reading", …}`).
     var onReading: (([String: Any]) -> Void)?
     /// A page finished loading: the number of the page on screen.
@@ -537,6 +561,8 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// A page was loaded (true), or the panel was shown or put away (false): a code preview that
     /// follows a link of the page goes with it (see {@link CodePreviews.explainerChanged}).
     var onChange: ((Bool) -> Void)?
+    /// `dw explain --clear` ran since the previous tick, even if a new page 1 replaced it before the next tick.
+    var onCleared: (() -> Void)?
     /// The area of a screen the panel may take: {@link HUD.usableFrame}, handed over by the HUD
     /// before {@link Explainer.attach}. The whole screen until then.
     var usableFrame: (NSScreen) -> NSRect = { $0.frame }
@@ -654,8 +680,9 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
             webView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -6),
             webView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -6),
         ])
-        // 28 points square: the system's size for a control on the Mac
+        // 28 points square: the system's size for a control on the Mac; exact frame keeps every hover square uniform
         for button in [listButton, prevButton, nextButton, zoomOut, zoomIn, closeButton] {
+            button.hasExactFrame = true
             button.widthAnchor.constraint(equalToConstant: 28).isActive = true
             button.heightAnchor.constraint(equalToConstant: 28).isActive = true
         }
@@ -664,6 +691,7 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         panel.contentView = root
         // Pages that were there before this launch (a new build, the agent restarted) are not news:
         // the newest one is loaded again, and the panel stays open or closed as the user left it
+        clearedToken = (try? String(contentsOfFile: explainClearedPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         indexStamp = mtime(explainIndexPath)
         announced = readIndex()
         if announced > 0 { show(announced) }
@@ -686,6 +714,11 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
                 settings.set("explain.visible", 1)
                 raise = true
             }
+        }
+        let latestCleared = (try? String(contentsOfFile: explainClearedPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let latestCleared, !latestCleared.isEmpty, latestCleared != clearedToken {
+            clearedToken = latestCleared
+            onCleared?()
         }
         let stamp = mtime(explainIndexPath)
         if stamp != indexStamp {
@@ -732,12 +765,14 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         setProgress(read: 0, total: 0, animated: false)
         guard let page = pages.first(where: { $0.n == n }) else {
             shown = 0
+            isLoadingPage = false
             webView.loadHTMLString("", baseURL: nil)
             updateHeader()
             onChange?(true)
             return
         }
         shown = n
+        isLoadingPage = true
         // Read access to the whole folder: pages load the shared libraries from `vendor/`
         webView.loadFileURL(URL(fileURLWithPath: "\(explainDir)/\(page.file)"), allowingReadAccessTo: URL(fileURLWithPath: explainDir, isDirectory: true))
         updateHeader()
@@ -964,8 +999,8 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
         if url.scheme == "about" || (url.isFileURL && url.path.hasPrefix(explainDir)) { decisionHandler(.allow); return }
-        if navigationAction.navigationType == .linkActivated, let scheme = url.scheme, Self.externalSchemes.contains(scheme) {
-            NSWorkspace.shared.open(url)
+        if navigationAction.navigationType == .linkActivated, isAllowedExplainerExternalScheme(url.scheme) {
+            open(url)
         }
         decisionHandler(.cancel)
     }
@@ -976,7 +1011,7 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "rendered":
-            if let data = try? JSONSerialization.data(withJSONObject: body) {
+            if let data = sanitizeRenderedReport(body) {
                 // Per-build confirmation first so parallel `dw explain` calls cannot erase or cross-consume acks.
                 if let buildId = body["buildId"] as? String,
                    let reportPath = explainRenderedReportPath(forBuildId: buildId) {
@@ -995,6 +1030,13 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         case "reading":
             onReading?(body)
         case "codeLink":
+            // Drop queued messages from a replaced or loading page
+            guard !isLoadingPage, shown > 0 else { return }
+            if let senderURL = message.frameInfo.request.url, senderURL.isFileURL,
+               let expectedFile = pages.first(where: { $0.n == shown })?.file,
+               senderURL.lastPathComponent != URL(fileURLWithPath: expectedFile).lastPathComponent {
+                return
+            }
             // What the page says is data: a link without a box on screen is no link
             let box = screenRect(pageRect: body["rect"])
             onCodeLink?(box == nil ? nil : body["href"] as? String, box ?? .zero,
@@ -1014,9 +1056,24 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         return webView.screenRect(ofPage: NSRect(x: v[0], y: v[1], width: v[2], height: v[3]))
     }
 
+    /// New document committed: the replaced page is gone, so messages from the new page may be accepted
+    /// before `didFinish` fires (inline scripts run between `didCommit` and `didFinish`).
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        isLoadingPage = false
+    }
+
     /// A page finished loading: the HUD gives it back what is kept for it (see Reading.swift).
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoadingPage = false
         if shown > 0 { onPageLoaded?(shown) }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        isLoadingPage = false
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        isLoadingPage = false
     }
 
     // MARK: reading marks

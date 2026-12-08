@@ -64,6 +64,16 @@ final class CodeHeaderControl: HoverCursorView {
 
     /// Called for a press: a click, or VoiceOver's press.
     var onPress: (() -> Void)?
+    /// False when there is nothing to act on (e.g. header lines for a notice): acts as a plain label and drag handle.
+    var isInteractive = true {
+        didSet {
+            if oldValue != isInteractive {
+                isHovered = false
+                isPressed = false
+                render()
+            }
+        }
+    }
     /// What the control reads.
     var text = "" { didSet { if oldValue != text { render() } } }
     var colour: NSColor { didSet { render() } }
@@ -76,6 +86,8 @@ final class CodeHeaderControl: HoverCursorView {
     private var pressed: NSEvent?
     /// The text is underlined while the pointer is on it: it is a control, not a title.
     private var isHovered = false { didSet { if oldValue != isHovered { render() } } }
+    /// True while the mouse button is held down on an interactive control, dimming its text as pressed feedback.
+    private(set) var isPressed = false { didSet { if oldValue != isPressed { render() } } }
 
     /// - Parameters:
     ///   - breakMode: How a text too long for its room is cut.
@@ -102,7 +114,7 @@ final class CodeHeaderControl: HoverCursorView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    override var hoverCursor: NSCursor { .pointingHand }
+    override var hoverCursor: NSCursor { isInteractive ? .pointingHand : .arrow }
     /// One click must act even though the panel is never the key window.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     /// The whole control takes the mouse, its label included.
@@ -110,15 +122,23 @@ final class CodeHeaderControl: HoverCursorView {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        isHovered = true
+        if isInteractive { isHovered = true }
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
         isHovered = false
+        if pressed == nil { isPressed = false }
     }
 
-    override func mouseDown(with event: NSEvent) { pressed = event }
+    override func mouseDown(with event: NSEvent) {
+        guard isInteractive else {
+            window?.performDrag(with: event)
+            return
+        }
+        pressed = event
+        isPressed = true
+    }
 
     override func mouseDragged(with event: NSEvent) {
         guard let down = pressed else { return }
@@ -126,20 +146,23 @@ final class CodeHeaderControl: HoverCursorView {
         guard moved >= Self.dragDistance else { return }
         // A drag: the window follows the pointer from here, and the release presses nothing
         pressed = nil
+        isPressed = false
         window?.performDrag(with: down)
     }
 
     override func mouseUp(with event: NSEvent) {
         super.mouseUp(with: event)
+        isPressed = false
         guard pressed != nil else { return }
         pressed = nil
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onPress?() }
+        if isInteractive, bounds.contains(convert(event.locationInWindow, from: nil)) { onPress?() }
     }
 
     override func isAccessibilityElement() -> Bool { !text.isEmpty }
-    override func accessibilityRole() -> NSAccessibility.Role? { .button }
-    override func accessibilityLabel() -> String? { help.isEmpty ? text : "\(text)、\(help)" }
+    override func accessibilityRole() -> NSAccessibility.Role? { isInteractive ? .button : .staticText }
+    override func accessibilityLabel() -> String? { (isInteractive && !help.isEmpty) ? "\(text)、\(help)" : text }
     override func accessibilityPerformPress() -> Bool {
+        guard isInteractive else { return false }
         onPress?()
         return true
     }
@@ -147,8 +170,9 @@ final class CodeHeaderControl: HoverCursorView {
     private func render() {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = breakMode
-        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: colour, .paragraphStyle: paragraph]
-        if isHovered { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        let foreground = isPressed ? colour.withAlphaComponent(0.65) : colour
+        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: foreground, .paragraphStyle: paragraph]
+        if isInteractive && isHovered { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         label.attributedStringValue = NSAttributedString(string: text, attributes: attributes)
     }
 }
@@ -177,14 +201,12 @@ struct CodePreviewRelease {
 final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler, NSWindowDelegate {
     private static let pinLabel = "コードをピン留め"
     private static let unpinLabel = "ピン留めを外す"
-    /// Background of the code (`#0d1117`) and of the header (`#161b22`): the page paints the same two.
-    private static let pageColour = NSColor(srgbRed: 13 / 255, green: 17 / 255, blue: 23 / 255, alpha: 1)
-    private static let headerColour = NSColor(srgbRed: 22 / 255, green: 27 / 255, blue: 34 / 255, alpha: 1)
-    private static let pathColour = NSColor(srgbRed: 230 / 255, green: 237 / 255, blue: 243 / 255, alpha: 1)
     /// Side of the pin and close buttons' squares, in the 32 pt header.
     private static let buttonSide: CGFloat = 26
     /// Seconds a page is given to paint before its rows are shown anyway (its window is covered, the display sleeps).
     private static let paintWait = 0.25
+    /// Seconds a page is given to post `{type: "shown"}` before the panel treats the load as failed.
+    private static let shownWait = 5.0
 
     private enum PageState { case none, loading, ready }
 
@@ -195,8 +217,10 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// The header is a drag handle wherever it is not a control: left of the path, and right of the lines.
     private let leadGrip = DragHandle()
     private let grip = DragHandle()
+    /// Displays `owner/repo@ref` quietly inside `grip`, yielding gracefully on narrow headers.
+    private let repoRefLabel = NSTextField(labelWithString: "")
     private let icon = NSImageView()
-    private let pathControl = CodeHeaderControl(font: .monospacedSystemFont(ofSize: 12, weight: .regular), colour: CodePreviewPanel.pathColour,
+    private let pathControl = CodeHeaderControl(font: .monospacedSystemFont(ofSize: 12, weight: .regular), colour: CodePreviewPalette.path,
                                                 breakMode: .byTruncatingMiddle, yields: true)
     private let linesControl = CodeHeaderControl(font: .monospacedSystemFont(ofSize: 12, weight: .semibold), colour: explainAccent,
                                                  breakMode: .byClipping, yields: false)
@@ -216,6 +240,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     private(set) var content: CodePreviewContent?
     /// What the copy button puts on the clipboard; nil while there is none to copy.
     private var copyable: String?
+    /// Base label of the copy button for the current file (e.g. "L289–307 をコピー").
+    private var copyBaseLabel = ""
     /// True once its page has drawn {@link CodePreviewPanel.content}: until then the panel shows its header over an empty page.
     private(set) var isDrawn = false
     private(set) var isPinned = false
@@ -232,6 +258,10 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     private var page = PageState.none
     /// Number of the content sent to the page last: the page answers with it, and an answer for an older one is dropped.
     private var requestID = 0
+    /// Number of web-process terminations seen while displaying the current request.
+    private var terminationsForRequest = 0
+    /// Cancels a wedged load when `{type: "shown"}` never arrives.
+    private var shownWatchdog: DispatchWorkItem?
     /// The call that draws the content. Kept: a page that loads again (a reload, a new web process) draws it again.
     private var request: String?
     /// Origin the HUD last gave the panel: a different origin later means the reader dragged it.
@@ -280,11 +310,11 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         root.layer?.cornerRadius = surfaceCornerRadius
         root.layer?.masksToBounds = true
         // The colour the page paints: while the page draws, the panel already looks as it will
-        root.layer?.backgroundColor = Self.pageColour.cgColor
+        root.layer?.backgroundColor = CodePreviewPalette.page.cgColor
         strip.wantsLayer = true
-        strip.layer?.backgroundColor = Self.headerColour.cgColor
+        strip.layer?.backgroundColor = CodePreviewPalette.header.cgColor
         rule.wantsLayer = true
-        rule.layer?.backgroundColor = NSColor(srgbRed: 240 / 255, green: 246 / 255, blue: 252 / 255, alpha: 0.1).cgColor
+        rule.layer?.backgroundColor = CodePreviewPalette.rule.hudCG
 
         webView.navigationDelegate = self
         webView.configuration.userContentController.add(self, name: "dw")
@@ -295,7 +325,12 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         webView.pageZoom = CGFloat(settings.value("explain.zoom"))
 
         icon.image = NSImage(systemSymbolName: "chevron.left.forwardslash.chevron.right", accessibilityDescription: nil)
-        icon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        icon.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
+        repoRefLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        repoRefLabel.textColor = CodePreviewPalette.muted
+        repoRefLabel.lineBreakMode = .byTruncatingTail
+        repoRefLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        repoRefLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         leadGrip.toolTip = "ドラッグでコードを移動"
         grip.toolTip = "ドラッグでコードを移動"
         pathControl.help = "GitHub で開く"
@@ -324,6 +359,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         // The symbol sits inside the grip, so a drag that starts on it moves the panel too
         icon.translatesAutoresizingMaskIntoConstraints = false
         leadGrip.addSubview(icon)
+        repoRefLabel.translatesAutoresizingMaskIntoConstraints = false
+        grip.addSubview(repoRefLabel)
         let header = CodePreviewLayout.header
         NSLayoutConstraint.activate([
             strip.topAnchor.constraint(equalTo: root.topAnchor),
@@ -355,6 +392,9 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             gripToPin,
             // Never so narrow that a long path leaves nothing to drag the panel by
             grip.widthAnchor.constraint(greaterThanOrEqualToConstant: 12),
+            repoRefLabel.leadingAnchor.constraint(equalTo: grip.leadingAnchor, constant: 6),
+            repoRefLabel.trailingAnchor.constraint(lessThanOrEqualTo: grip.trailingAnchor, constant: -4),
+            repoRefLabel.centerYAnchor.constraint(equalTo: grip.centerYAnchor),
 
             // 26 pt squares, 3 pt inside the header's top and bottom and 4 pt inside the panel's
             // edge: clear of the outline, of its rounded corner and of the rule under the header
@@ -387,6 +427,8 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     func applyLook() {
         root.layer?.borderColor = explainAccent.hudCG
         root.layer?.borderWidth = surfaceBorderWidth
+        rule.layer?.backgroundColor = CodePreviewPalette.rule.hudCG
+        repoRefLabel.textColor = CodePreviewPalette.muted
         icon.contentTintColor = explainAccent
         linesControl.colour = explainAccent
         pinButton.activeTint = explainAccent
@@ -411,15 +453,26 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         isDragging = false
         dragButtonUpSince = nil
         selection.reset()
+        terminationsForRequest = 0
+        shownWatchdog?.cancel()
+        shownWatchdog = nil
+        panel.title = content.link.path
+        panel.setAccessibilityTitle(content.link.path)
         pathControl.text = content.link.path
-        pathControl.toolTip = "GitHub で開く：\(content.link.owner)/\(content.link.repo) @ \(content.link.ref.prefix(12))"
+        pathControl.toolTip = "\(content.link.path) — GitHub で開く（\(content.link.owner)/\(content.link.repo) @ \(content.link.ref.prefix(12))）"
+        repoRefLabel.stringValue = "\(content.link.owner)/\(content.link.repo)@\(content.link.ref.prefix(7))"
+        let hasCode = content.notice == nil
         linesControl.text = codeLinesLabel(content.link.lines)
         linesControl.isHidden = content.link.lines == nil
+        linesControl.isInteractive = hasCode
+        linesControl.help = hasCode ? "リンクの行に戻る" : ""
+        linesControl.toolTip = hasCode ? "リンクの行に戻る" : nil
         // The copy button: no feedback of the file shown before, what this one copies, and what it says it copies
         copyButton.endFlash()
         copyable = copyText(text: content.text, lines: content.link.lines, isNotice: content.notice != nil)
         let copyName = copyLabel(lines: content.link.lines, fileLines: codeLineCount(content.text))
-        copyButton.toolTip = copyName
+        copyBaseLabel = copyName
+        copyButton.toolTip = copyToolTip(baseLabel: copyName, hasSelection: false)
         copyButton.setAccessibilityLabel(copyName)
         showCopyButton(copyable != nil)
         isDrawn = false
@@ -442,8 +495,10 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             "values": valuesPayload,
             "source": sourceValue,
         ]
-        request = (try? JSONSerialization.data(withJSONObject: object)).flatMap { String(data: $0, encoding: .utf8) }
-            .map { "window.dwCode && dwCode(\($0))" }
+        request = JSONSerialization.isValidJSONObject(object)
+            ? (try? JSONSerialization.data(withJSONObject: object)).flatMap { String(data: $0, encoding: .utf8) }
+                .map { "window.dwCode && dwCode(\($0))" }
+            : nil
 
         // Concealed before it is ordered in: a preview that opens while the HUD is hidden never shows
         panel.setConcealed(exists(mirrorSuspendPath))
@@ -465,6 +520,7 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
 
     /// Move or resize the panel without that counting as a drag by the reader.
     func place(_ frame: NSRect) {
+        guard isValidPanelFrame(frame) else { return }
         placedOrigin = frame.origin
         panel.setFrame(frame, display: true)
         panel.invalidateShadow()
@@ -473,6 +529,7 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     /// Hand the content to the page, loading the page first when it is not there.
     private func send() {
         guard let request else { return }
+        armShownWatchdog(for: requestID)
         switch page {
         case .ready:
             webView.evaluateJavaScript(request)
@@ -486,8 +543,21 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         }
     }
 
+    /// Close a wedged load if `{type: "shown"}` never arrives within {@link shownWait}.
+    private func armShownWatchdog(for id: Int) {
+        shownWatchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, id == self.requestID, self.content != nil, !self.isDrawn else { return }
+            self.pageFailed()
+        }
+        shownWatchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.shownWait, execute: item)
+    }
+
     /// The page has the content in its document: show the code once the page has painted it.
     private func reveal(_ id: Int) {
+        shownWatchdog?.cancel()
+        shownWatchdog = nil
         let lift = { [weak self] in
             guard let self, id == self.requestID, self.content != nil, !self.isDrawn else { return }
             self.isDrawn = true
@@ -504,6 +574,13 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     func dismiss() {
         content = nil
         copyable = nil
+        copyBaseLabel = ""
+        terminationsForRequest = 0
+        shownWatchdog?.cancel()
+        shownWatchdog = nil
+        panel.title = ""
+        panel.setAccessibilityTitle("")
+        repoRefLabel.stringValue = ""
         // No timer of the copy button outlives what the panel showed
         copyButton.endFlash()
         request = nil
@@ -524,9 +601,11 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     func setPinned(_ pinned: Bool) {
         isPinned = pinned
         pinButton.isActive = pinned
+        pinButton.state = pinned ? .on : .off
         let label = pinned ? Self.unpinLabel : Self.pinLabel
         pinButton.toolTip = label
         pinButton.setAccessibilityLabel(label)
+        pinButton.setAccessibilityValue(NSNumber(value: pinned))
     }
 
     /// Out of the way while `dw click-xy` clicks, and while the reader has hidden the HUD. Called on every refresh tick.
@@ -563,7 +642,13 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
             dragButtonUpSince = nil
             return false
         }
-        return stepLostDrag(buttonUpSince: &dragButtonUpSince, buttonDown: buttonDown, now: now)
+        let wasButtonUp = dragButtonUpSince != nil
+        let lost = stepLostDrag(buttonUpSince: &dragButtonUpSince, buttonDown: buttonDown, now: now)
+        if !wasButtonUp && dragButtonUpSince != nil {
+            // Stop scrolling on first sight of button-up while keeping the 0.3 s window for a real release
+            pauseDragScroll()
+        }
+        return lost
     }
 
     func endLostDrag(at point: NSPoint) {
@@ -580,19 +665,25 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         webView.mouseUp(with: release)
     }
 
+    /// Stop the page's drag scroll loop immediately when the HUD first sees the primary button up.
+    func pauseDragScroll() {
+        guard isDragging else { return }
+        evaluate("window.dwStopDragScroll && dwStopDragScroll()")
+    }
+
     @objc private func pinTapped() { onPin?(self) }
     @objc private func closeTapped() { onClose?(self) }
 
     /// The copy button was pressed: the code goes on the clipboard, and for 1.2 s the button shows, and
-    /// its tooltip says, whether it went there ({@link CopyFeedback}). Its accessibility label still names
-    /// what a press copies, and VoiceOver is told the result once. A second press copies again and
-    /// starts the 1.2 s over.
+    /// its tooltip says, whether it went there ({@link CopyFeedback}). A failure keeps its tooltip until
+    /// the next press or another file so looking back later still shows it failed. Its accessibility label
+    /// still names what a press copies, and VoiceOver is told the result once.
     @objc private func copyTapped() {
         guard let copyable else { return }
         let feedback = CopyFeedback(wrote: onCopy?(copyable) ?? false)
         // The checkmark in the explainer's accent; the triangle of a failure in the system's yellow
         copyButton.flash(symbol: feedback.symbol, tint: feedback == .copied ? explainAccent : .systemYellow, toolTip: feedback.label,
-                         seconds: CopyFeedback.seconds)
+                         seconds: CopyFeedback.seconds, keepToolTip: feedback == .failed)
         onAnnounce?(feedback.label)
     }
 
@@ -606,11 +697,11 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         onDragged?(self)
     }
 
-    /// The preview's page is a local file and has no link to follow: nothing else is ever loaded.
+    /// The preview's page is `code.html` alone: never navigate to another local page or remote URL.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
-        decisionHandler(url.scheme == "about" || (url.isFileURL && url.path.hasPrefix(explainDir)) ? .allow : .cancel)
+        decisionHandler(isAllowedCodePreviewURL(url, codePagePath: codePagePath) ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -621,18 +712,28 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { pageFailed() }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { pageFailed() }
 
-    /// The page's process ended: the page loads again and draws what the panel shows.
+    /// The page's process ended: reload up to the per-request cap, then close so a crashing file cannot loop forever.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         page = .none
         // The page that reported the drag and selection is gone and will never report their end
         isDragging = false
         dragButtonUpSince = nil
         selection.reset()
-        if content != nil { send() }
+        shownWatchdog?.cancel()
+        shownWatchdog = nil
+        guard content != nil else { return }
+        terminationsForRequest += 1
+        if shouldReloadAfterTermination(count: terminationsForRequest) {
+            send()
+        } else {
+            pageFailed()
+        }
     }
 
     /// Without its page a preview has nothing to show: it closes, and the link opens GitHub as before.
     private func pageFailed() {
+        shownWatchdog?.cancel()
+        shownWatchdog = nil
         page = .none
         if content != nil { onClose?(self) }
     }
@@ -643,7 +744,11 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "selection":
-            selection.update(text: body["text"] as? String ?? "")
+            let reported = body["text"] as? String ?? ""
+            selection.update(text: reported)
+            if copyable != nil, !copyButton.hasFlashToolTip {
+                copyButton.toolTip = copyToolTip(baseLabel: copyBaseLabel, hasSelection: !reported.isEmpty)
+            }
         case "drag":
             // Drop any press or release still queued from a file drawn before the current one
             guard content != nil, codePreviewMessageID(body["id"]) == requestID else { return }
@@ -738,6 +843,8 @@ final class CodePreviews {
     var hearsClicks = true
     /// A preview's selection changed what Command-C may copy (see {@link HUD.updateCopyHotKey}).
     var onSelectionChange: (() -> Void)?
+    /// Topmost window number at a screen point: a point inside a covered preview does not count as on it.
+    var topWindowAt: (NSPoint) -> Int = { NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: 0) }
     /// The area of a screen a preview may take: {@link HUD.usableFrame}, handed over by the HUD at
     /// launch. The whole screen until then.
     var usableFrame: (NSScreen) -> NSRect = { $0.frame }
@@ -770,6 +877,7 @@ final class CodePreviews {
             self?.linkChanged(href: href, rect: rect, values: values, source: source)
         }
         explainer.onChange = { [weak self] pageLoaded in self?.explainerChanged(pageLoaded: pageLoaded) }
+        explainer.onCleared = { [weak self] in self?.closeAll() }
     }
 
     /// The explainer's page said which link is under the pointer.
@@ -805,11 +913,16 @@ final class CodePreviews {
             _ = hover.step(now: clock(), point: pointer(), link: nil, unpinned: nil, pinned: [])
             return
         }
+        let pt = pointer()
         let following = unpinned.flatMap { panel in panel.link.map { (panel.panel.frame, $0) } }
+        let isCovered = unpinned.map { panel in
+            panel.panel.frame.contains(pt) && topWindowAt(pt) != panel.panel.windowNumber
+        } ?? false
         // A selection drag in any preview (unpinned or pinned), as its page reported it, while the primary
         // button has stayed down: a drag out of a pinned preview holds hover off, and a lost end cannot hold it
         let held = panels.contains(where: \.isDragHeld) && buttons() & 1 == 1
-        switch hover.step(now: clock(), point: pointer(), link: link, unpinned: following, pinned: pinned.compactMap(\.link), held: held) {
+        switch hover.step(now: clock(), point: pt, link: link, unpinned: following, pinned: pinned.compactMap(\.link),
+                          held: held, isCovered: isCovered) {
         case .none: break
         case let .show(link, anchor): show(link, anchor: anchor)
         case .closeUnpinned: closeUnpinned()
@@ -885,30 +998,40 @@ final class CodePreviews {
         wasWanted = wanted
     }
 
-    /// The "explain.codePreview" setting changed: switched off, every preview closes.
+    /// The "explain.codePreview" setting changed: switched off, every preview closes; switched on, recheck the link under the pointer.
     func settingChanged() {
-        guard !settings.isOn("explain.codePreview") else { return }
+        if settings.isOn("explain.codePreview") {
+            explainer?.evaluate("window.dwRecheckCodeLink && dwRecheckCodeLink()")
+            return
+        }
         link = nil
         closeAll()
     }
 
-    /// The zoom of the reading surfaces changed: each preview keeps its rows and its top-left corner.
+    /// The zoom of the reading surfaces changed: pinned previews keep their top-left corner; an unpinned
+    /// preview is re-placed so zooming never covers the link it follows.
     func applyZoom() {
         let zoom = CGFloat(settings.value("explain.zoom"))
         for panel in panels {
             panel.applyZoom(zoom)
             guard let content = panel.content else { continue }
-            let visible = (panel.panel.screen ?? NSScreen.main).map(usableFrame) ?? panel.panel.frame
-            let size = codePreviewSize(rows: content.rows, zoom: zoom, visible: visible, room: panel.panel.frame.width, minRows: content.minRows)
-            panel.place(codePreviewResized(panel.panel.frame, to: size, visible: visible))
+            if panel.isPinned {
+                let visible = (panel.panel.screen ?? NSScreen.main).map(usableFrame) ?? panel.panel.frame
+                let size = codePreviewSize(rows: content.rows, zoom: zoom, visible: visible, room: panel.panel.frame.width, minRows: content.minRows)
+                panel.place(codePreviewResized(panel.panel.frame, to: size, visible: visible))
+            } else {
+                panel.place(frame(for: content, in: panel))
+            }
         }
     }
 
     func applyLook() { for panel in panels { panel.applyLook() } }
 
     /// A mouse button went down somewhere, in any app: outside the preview that follows the pointer, that closes it.
+    /// Concealed previews (`dw click-xy`, hidden HUD) are never closed by clicks performed while out of sight.
     func mouseDown() {
-        guard let panel = unpinned, !panel.panel.frame.contains(pointer()) else { return }
+        guard !isConcealed, !hudHidden, !exists(mirrorSuspendPath),
+              let panel = unpinned, !panel.panel.frame.contains(pointer()) else { return }
         close(panel)
     }
 
@@ -938,16 +1061,22 @@ final class CodePreviews {
                                isValuesNote: false, values: [:], valueSource: nil,
                                mayArrive: CodePreviewNotice.mayArrive(status: status))
         }
-        switch codeEntry(key: link.key, index: FileManager.default.contents(atPath: codeIndexPath)) {
+        switch codeEntry(key: link.key, index: readPlainFile(atPath: codeIndexPath, maxBytes: 4_194_304)) {
         case .absent:
             return notice(nil)
         case let .unreadable(status):
             return notice(status)
         case let .ok(file):
-            // The index says the file was kept: one that is gone, too large or no text reads as not read
-            guard let data = FileManager.default.contents(atPath: "\(codeFilesDir)/\(file)"), !data.isEmpty, data.count <= codeFileLimit,
-                  let text = String(data: data, encoding: .utf8) else { return notice("unread") }
-            let fileLines = codeLineCount(text)
+            // The index says the file was kept: one that is gone, non-regular, too large or no text reads as not read
+            guard let data = readPlainFile(atPath: "\(codeFilesDir)/\(file)", maxBytes: codeFileLimit), !data.isEmpty,
+                  let raw = String(data: data, encoding: .utf8) else { return notice("unread") }
+            let fileLines = codeLineCount(raw)
+            if fileLines > CodePreviewLayout.maxRows {
+                return CodePreviewContent(link: link, anchor: anchor, text: "", open: 1...2, marked: nil,
+                                          notice: [CodePreviewNotice.tooManyRows(fileLines: fileLines), CodePreviewNotice.second],
+                                          note: nil, isValuesNote: false, values: [:], valueSource: nil, mayArrive: false)
+            }
+            let text = maskCodeSecrets(raw)
             let noteInfo = codePreviewNote(lines: link.lines, fileLines: fileLines, values: link.values, source: link.valueSource)
             let activeValues = (noteInfo?.isValues == true) ? link.values.filter { $0.key >= 1 && $0.key <= fileLines } : [:]
             let activeSource = activeValues.isEmpty ? nil : (link.valueSource ?? .example)
@@ -1011,6 +1140,7 @@ final class CodePreviews {
         panel.selection.onChange = { [weak self] in self?.onSelectionChange?() }
         // A selection's ownership of Command-C after a release is timed on the previews' clock, which the check holds
         panel.selection.clock = { [weak self] in self?.clock() ?? ProcessInfo.processInfo.systemUptime }
+        panel.selection.pasteboard = { [weak self] in self?.pasteboard ?? .general }
         panels.append(panel)
         return panel
     }
@@ -1038,8 +1168,8 @@ final class CodePreviews {
         // Where the button was let go; the pointer only when the page gave no place it can hold
         let place = release.place ?? pointer()
         guard pinsOnRelease(inside: panel.panel.frame.contains(place), selectionEmpty: !release.selected) else { return }
-        // The preview that follows the pointer is kept; a pinned one stays as it is
-        if unpinned === panel { pin(panel) }
+        // The preview that follows the pointer is kept without evicting explicitly pinned previews
+        if unpinned === panel { pin(panel, fromRelease: true) }
         // The text the release left: Command-C can copy it before the page's own report of the selection
         if let text = release.text, !text.isEmpty { panel.selection.update(text: text) }
         // Copying is why the selection is kept: Command-C reaches it before the pointer is back on the preview
@@ -1047,14 +1177,14 @@ final class CodePreviews {
     }
 
     /// Keep the preview that follows the pointer: it stays until its ✕ is pressed.
-    private func pin(_ panel: CodePreviewPanel) {
+    private func pin(_ panel: CodePreviewPanel, fromRelease: Bool = false) {
         guard unpinned === panel else { return }
         unpinned = nil
         clickWatcher.stop()
         panel.setPinned(true)
         pinned.append(panel)
-        // One more than the limit: the one pinned first goes
-        while pinned.count > CodePreviewTiming.pinLimit { close(pinned[0]) }
+        // One more than the limit: the one pinned first goes (never evicted by a selection release)
+        while shouldEvictOldestPin(pinnedCount: pinned.count, fromRelease: fromRelease) { close(pinned[0]) }
     }
 
     private func close(_ panel: CodePreviewPanel) {

@@ -504,24 +504,51 @@ extension PreviewCheck {
             drag(from: start, to: below, in: panel)
             leave(to: panel.panel.convertPoint(toScreen: below))
             let scrolling = reach { self.scrollTop(of: panel).top > opened + 100 }
+            // Read both ends (anchor and focus) and text of the selection to verify endLostDrag keeps them intact
+            let selectionQuery = """
+            (() => {
+              const sel = getSelection();
+              const rowOf = n => {
+                const el = n && (n.nodeType === 1 ? n : n.parentElement);
+                return el && el.closest ? (el.closest('.row')?.dataset.line || '') : '';
+              };
+              return [rowOf(sel.anchorNode), sel.anchorOffset, rowOf(sel.focusNode), sel.focusOffset, String(sel)].join('|');
+            })()
+            """
             // Act: the button goes up and no release reaches the preview; 0.3 s on the previews' clock
             holdButton(false)
             letTicksRun()
+            let scrollBeforeEnd = scrollTop(of: panel).top
+            let selBeforeEnd = text(panel, selectionQuery)
             advance(0.3)
             let dragging = panel.isDragging
             // The page and WebKit take the end in their own process; then two readings 0.3 s apart on the real clock
             spin(0.1)
             let first = scrollTop(of: panel)
+            let selAfterEnd = text(panel, selectionQuery)
             spin(0.3)
             let second = scrollTop(of: panel)
+            let selLater = text(panel, selectionQuery)
             let pinned = panel.isPinned
             startOver()
+            let beforeParts = selBeforeEnd.split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+            let afterParts = selAfterEnd.split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
             // Assert
             expect.equal(scrolling, true, "the code scrolled down 100 px or more while the button was held")
             expect.equal(dragging, false, "the panel's drag 0.3 s after the button went up")
             expect.isTrue(first.top < first.most, found: "scrollTop \(first.top) of \(first.most)", expected: "short of the end: the drag ended while there was more to scroll")
             expect.equal(second.top, first.top, "scrollTop 0.3 s after the first reading")
             expect.equal(pinned, false, "the preview is pinned")
+            expect.equal(beforeParts.first, "290", "selection anchor stays on row 290 before endLostDrag")
+            expect.equal(Array(afterParts.prefix(2)), Array(beforeParts.prefix(2)), "selection anchor (row and offset) stays identical across endLostDrag")
+            expect.isTrue((Int(afterParts.count > 2 ? afterParts[2] : "") ?? 0) >= (Int(beforeParts.count > 2 ? beforeParts[2] : "") ?? 1)
+                          && !(afterParts.last ?? "").isEmpty,
+                          found: "selection after endLostDrag \(selAfterEnd)",
+                          expected: "non-empty selection with focus at or past its pre-end row")
+            if first.top == scrollBeforeEnd {
+                expect.equal(selAfterEnd, selBeforeEnd, "both ends and text of selection unchanged across endLostDrag")
+            }
+            expect.equal(selLater, selAfterEnd, "both ends (anchor, focus) and text of selection stay identical 0.3 s after endLostDrag")
         }
     }
 
@@ -800,6 +827,43 @@ extension PreviewCheck {
             expect.isTrue(first.top < first.most, found: "scrollTop \(first.top) of \(first.most)", expected: "short of the end: the drag ended while there was more to scroll")
             expect.equal(second.top, first.top, "scrollTop 0.3 s after the first reading")
             expect.equal(pinned, false, "the preview is pinned")
+        }
+    }
+
+    func copiesSelectionWithCommandC() {
+        // Value: protects=PageSelection.copy() for a selection dragged out of a preview: writes the selected code
+        //   (without row numbers) to the scratch pasteboard, leaves NSPasteboard.general untouched, and ends
+        //   post-release Command-C ownership after copying;
+        //   fails_when=PageSelection.copy() writes nothing, includes row numbers, touches NSPasteboard.general,
+        //   or leaves post-release ownership active after the copy;
+        //   why_new=W33 and W35 checked canCopy only, without invoking PageSelection.copy();
+        //   seam=PageSelection.pasteboard (set to previews.pasteboard in CodePreviews);
+        //   no_claim=macOS global hotkey dispatch for Command-C
+        report.test("W47", "Command-C copies a preview's selected code without row numbers onto the scratch pasteboard and ends post-release ownership") { expect in
+            // Arrange
+            startOver()
+            guard let panel = dragOutAndLetGo() else {
+                expect.isTrue(false, found: "no preview of Board.tsx#L289-L307 pinned by the release", expected: "the preview, pinned")
+                startOver()
+                return
+            }
+            let ready = reach { panel.selection.canCopy }
+            let expectedSelection = text(panel, "String(getSelection())")
+            previews.pasteboard.clearContents()
+            let generalCountBefore = NSPasteboard.general.changeCount
+            // Act
+            panel.selection.copy()
+            let copied = clipboard
+            let generalCountAfter = NSPasteboard.general.changeCount
+            let afterCopy = copyState(of: panel)
+            giveBackThePointer(panel)
+            startOver()
+            // Assert
+            expect.equal(ready, true, "selection owns Command-C after release outside")
+            expect.isTrue(!expectedSelection.isEmpty, found: "empty selection", expected: "non-empty selected code")
+            expect.equal(copied, expectedSelection, "scratch pasteboard holds the selected code without row numbers")
+            expect.equal(generalCountAfter, generalCountBefore, "NSPasteboard.general changeCount is untouched")
+            expect.equal(afterCopy, [false, false], "post-release Command-C ownership ends once copied")
         }
     }
 }

@@ -7,8 +7,8 @@ import {
   scriptBetween,
 } from './pages'
 
-/** What `startCodeLinks` returns: the pointer is at a point of the viewport, or (no arguments) it is gone. */
-export type CodeLinkPointer = { at(x?: number, y?: number): void }
+/** What `startCodeLinks` returns: pointer tracking and recheck. */
+export type CodeLinkPointer = { at(x?: number, y?: number): void; recheck(): void }
 
 /** Values attached to one GitHub address (without fragment) by `drawValues`. */
 export type AddressValues = { values: [number, string][]; source: string }

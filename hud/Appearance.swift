@@ -49,6 +49,21 @@ var explainAccent: NSColor {
 }
 /// Border and heading colour of the note, so it is not mistaken for the explainer or the mirror.
 let noteAccent = NSColor.systemYellow
+
+/// Shared palette of the Code preview panel, matching `:root` in `explainer/code.html`.
+enum CodePreviewPalette {
+    static let page = NSColor(srgbRed: 13 / 255, green: 17 / 255, blue: 23 / 255, alpha: 1)
+    static let header = NSColor(srgbRed: 22 / 255, green: 27 / 255, blue: 34 / 255, alpha: 1)
+    static let path = NSColor(srgbRed: 230 / 255, green: 237 / 255, blue: 243 / 255, alpha: 1)
+    static var muted: NSColor {
+        DisplayOptions.increaseContrast
+            ? NSColor(srgbRed: 177 / 255, green: 186 / 255, blue: 196 / 255, alpha: 1)
+            : NSColor(srgbRed: 139 / 255, green: 148 / 255, blue: 158 / 255, alpha: 1)
+    }
+    static var rule: NSColor {
+        NSColor(srgbRed: 240 / 255, green: 246 / 255, blue: 252 / 255, alpha: DisplayOptions.increaseContrast ? 0.35 : 0.1)
+    }
+}
 /// Corner radius of every floating surface (explainer, note, mirror, prompt card, settings card).
 let surfaceCornerRadius: CGFloat = 14
 /// Width of the outline of every surface (bar, explainer, note, mirror, prompt card, settings card):

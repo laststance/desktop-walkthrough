@@ -165,9 +165,16 @@ workspace() {
 }
 
 # The committed builds are what their sources build (eng D4): the HUD and dw load packages/*/dist as
-# committed, so a fix in a source that was never rebuilt would never run. Runs after the workspace build
+# committed, so a fix in a source that was never rebuilt would never run. Runs after the workspace build.
+# Skips cleanly when this copy of the skill lives inside an unrelated outer git repository.
 committed_builds() {
-  local changed
+  local top here changed
+  top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  here=$(pwd -P)
+  if [ -z "$top" ] || { [ "$here" != "$top" ] && [ "$here" != "$top/skills/desktop-walkthrough" ]; }; then
+    echo "skipped: this copy of the skill is not at the root or skills/desktop-walkthrough of its git repository (${top:-none})"
+    return 0
+  fi
   # A pathspec git expands, not the shell: a build folder that is gone entirely is matched too
   changed=$(git status --porcelain -- ':(glob)packages/*/dist/**')
   [ -z "$changed" ] && return 0

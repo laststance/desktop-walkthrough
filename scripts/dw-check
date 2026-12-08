@@ -2860,8 +2860,39 @@ case "$mode" in
   token) printf 'gh: HTTP 401: Bad credentials (token %s)\n' "$DW_CHECK_GH_TOKEN" >&2; exit 1 ;;
   token-404) printf 'gh: Not Found (HTTP 404), sent with token %s\n' "$DW_CHECK_GH_TOKEN" >&2; exit 1 ;;
   garbage) printf 'this is not JSON\n'; exit 0 ;;
+  too-large-403)
+    printf '{"message":"This API returns blobs up to 1 MB in size. The requested blob is too large to fetch via the API.","errors":[{"resource":"Blob","field":"data","code":"too_large"}]}\n'
+    printf 'gh: This API returns blobs up to 1 MB in size. The requested blob is too large to fetch via the API (HTTP 403)\n' >&2
+    exit 1 ;;
+  bad-base64) printf '{"type":"file","size":10,"encoding":"base64","content":"!!!bad-base64!!!"}\n'; exit 0 ;;
+  short-base64) printf '{"type":"file","size":100,"encoding":"base64","content":"aGVsbG8="}\n'; exit 0 ;;
+  ignore-term)
+    trap '' ALRM TERM
+    echo "$$" > "$DW_CHECK_GH_PIDS"
+    /bin/bash -c 'trap "" TERM; sleep 60' &
+    echo "$!" >> "$DW_CHECK_GH_PIDS"
+    wait
+    : > "$DW_CHECK_GH_DONE"
+    exit 1 ;;
   clears) rm -rf "$DW_HOME/explain/code" ;;
+  clears-gen)
+    rm -rf "$DW_HOME/explain/code"
+    printf 'cleared-mid-read\n' > "$DW_HOME/explain/.dw-code-gen" ;;
 esac
+# Commit-existence probe (repos/<owner>/<repo>/commits/<ref>) used after a 404 on contents
+if commit_parsed=$(perl -e '
+  $ARGV[0] =~ m{\Arepos/([^/]+)/([^/]+)/commits/([^?&]*)\z} or exit 1;
+  my @part = ($1, $2, $3);
+  for (@part) { s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge }
+  print join("\t", @part);' "${2:-}"); then
+  IFS=$'\t' read -r owner repo ref <<< "$commit_parsed"
+  if [ -d "$DW_CHECK_GH_ROOT/$owner/$repo/$ref" ]; then
+    printf '{"sha":"0123456789abcdef0123456789abcdef01234567"}\n'
+    exit 0
+  fi
+  printf 'gh: Not Found (HTTP 404)\n' >&2
+  exit 1
+fi
 parsed=$(perl -e '
   $ARGV[0] =~ m{\Arepos/([^/]+)/([^/]+)/contents/(.*)\?ref=([^&]*)\z} or exit 1;
   my @part = ($1, $2, $3, $4);
@@ -2901,7 +2932,7 @@ in_folder() { cd "$1" || return 1; shift; "$@"; }
 dw_in() {
   local dir="$1"
   shift
-  PATH="$cw/bin:$PATH" TMPDIR="$cw/tmp" DW_CHECK_REAL_GIT="$real_git" DW_CHECK_GIT_CALLS="$cw/git-calls" \
+  PATH="$cw/bin:$PATH" TMPDIR="$cw/tmp" DW_SSH_CONFIG="$cw/ssh_config" DW_CHECK_REAL_GIT="$real_git" DW_CHECK_GIT_CALLS="$cw/git-calls" \
     DW_CHECK_GH_CALLS="$cw/gh-calls" DW_CHECK_GH_ROOT="$cw/gh-root" in_dw in_folder "$dir" "$@"
 }
 
@@ -3007,7 +3038,7 @@ dw_in_without_gh() {
   mkdir -p "$cw/bin-without-gh"
   cp "$cw/bin/git" "$cw/bin-without-gh/git"
   for tool in jq perl; do ln -s "$(command -v "$tool")" "$cw/bin-without-gh/$tool"; done
-  PATH="$cw/bin-without-gh:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$cw/tmp" DW_CHECK_REAL_GIT="$real_git" DW_CHECK_GIT_CALLS="$cw/git-calls" \
+  PATH="$cw/bin-without-gh:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$cw/tmp" DW_SSH_CONFIG="$cw/ssh_config" DW_CHECK_REAL_GIT="$real_git" DW_CHECK_GIT_CALLS="$cw/git-calls" \
     in_dw in_folder "$dir" "$@"
 }
 
@@ -3024,6 +3055,7 @@ statuses_of() {
 # holds the same commit and an origin that only ends like acme/shop (https://github.com/notacme/shop.git), and
 # work/docs-only is a folder without a .git entry: neither may be taken for the clone
 build_code_world() {
+  printf 'Host work\n  HostName github.com\n\nHost Work-GH\n  HostName github.com\n' > "$cw/ssh_config"
   make_code_files "$cw/files"
   mkdir -p "$cw/work/app" "$cw/work/shop" "$cw/work/docs-only"
   printf 'not a clone\n' > "$cw/work/docs-only/README"
@@ -3062,6 +3094,7 @@ explain_code_cases() {
   explain_code_cases_cache
   explain_code_cases_failures
   explain_code_cases_pages
+  explain_code_cases_followups
 }
 
 # A1, A2: a clone beside the current repository
@@ -3228,11 +3261,11 @@ explain_code_cases_gh() {
   link_page "$cw/page.md" "https://github.com/acme/shop/blob/$far_commit/src/b.ts#L1"
   # Act
   dw_in "$app" explain_code 1 "$cw/page.md"
-  # Assert (2): the clone was asked for the commit (git cat-file -e), not for the file's bytes
+  # Assert (2): the clone was asked for the commit (git rev-parse --verify), not for the file's bytes
   entry="acme/shop@$far_commit:src/b.ts"
   git_blobs=$(grep -c "${tab}cat-file${tab}blob${tab}" "$cw/git-calls")
   if [ "$(index_field "$entry" status)" = ok ] && [ "$(index_field "$entry" source)" = gh ] && [ "$git_blobs" = 0 ] \
-    && grep -Fq "${tab}cat-file${tab}-e${tab}$far_commit^{commit}" "$cw/git-calls" \
+    && grep -Fq "${tab}rev-parse${tab}--verify${tab}--quiet${tab}$far_commit^{commit}" "$cw/git-calls" \
     && [ "$(cut -f4 "$cw/gh-calls")" = "repos/acme/shop/contents/src/b.ts?ref=$far_commit" ]; then
     pass "a clone that lacks the commit leaves the file to gh and its bytes are never asked of the clone"
   else
@@ -3284,6 +3317,9 @@ explain_code_cases_gh() {
   gitx -C "$ws/remote/acme/shop.git" config uploadpack.allowFilter true
   gitx -C "$ws/remote/acme/shop.git" config uploadpack.allowAnySHA1InWant true
   gitx clone -q --filter=blob:none --no-checkout "file://$ws/remote/acme/shop.git" "$ws/shop" > /dev/null 2>&1
+  # Give origin a github.com URL while keeping local fetchability via insteadOf so GIT_NO_LAZY_FETCH is still tested
+  gitx -C "$ws/shop" remote set-url origin "https://github.com/acme/shop.git"
+  gitx -C "$ws/shop" config "url.file://$ws/remote/.insteadOf" "https://github.com/"
   lacking_made=$(objects_lacking "$ws/shop" "$commit")
   gitx -C "$ws/shop" cat-file blob "$commit:src/b.ts" > /dev/null 2>&1
   lacking_before=$(objects_lacking "$ws/shop" "$commit")
@@ -3297,9 +3333,9 @@ explain_code_cases_gh() {
   rm -f "$cw/gh-root/acme/shop/$commit"
   result="$(statuses_of "acme/shop@$commit:" src/a.ts src/b.ts missing.ts src/dir)$(index_field "acme/shop@$commit:src/a.ts" source)/$(index_field "acme/shop@$commit:src/b.ts" source)"
   if [ "$lacking_made" -gt 1 ] && [ "$lacking_before" = "$((lacking_made - 1))" ] && [ "$lacking_after" = "$lacking_before" ] \
-    && [ "$result" = "src/a.ts=ok src/b.ts=ok missing.ts=unread src/dir=not-a-file gh/clone" ] \
+    && [ "$result" = "src/a.ts=ok src/b.ts=ok missing.ts=missing src/dir=not-a-file gh/clone" ] \
     && cmp -s "$cw/files/src/a.ts" "$DW_HOME/explain/code/files/$(index_field "acme/shop@$commit:src/a.ts" file)" \
-    && [ "$(cut -f4 "$cw/gh-calls" | tr '\n' ' ')" = "repos/acme/shop/contents/src/a.ts?ref=$commit repos/acme/shop/contents/missing.ts?ref=$commit " ]; then
+    && [ "$(cut -f4 "$cw/gh-calls" | tr '\n' ' ')" = "repos/acme/shop/contents/src/a.ts?ref=$commit repos/acme/shop/contents/missing.ts?ref=$commit repos/acme/shop/commits/$commit " ]; then
     pass "a clone made with a filter is not made to fetch: what it lacks is read through gh, what it holds from it, and nothing arrives in it"
   else
     fail "clone made with a filter: objects it lacked when made $lacking_made, before $lacking_before, after $lacking_after; $result / gh: $(cut -f4 "$cw/gh-calls" | tr '\n' ' ')"
@@ -3346,12 +3382,12 @@ explain_code_cases_gh() {
     "https://github.com/acme/lib/blob/v2.0/emoji.txt" "https://github.com/acme/lib/blob/v2.0/linked.txt"
   # Act
   dw_in "$cw/empty" explain_code 1 "$cw/page.md"
-  # Assert (2): the same statuses, but a path GitHub says 404 for is unread (it cannot tell a missing path from a repository it may not read)
+  # Assert (2): the same statuses; a 404 whose commit exists on GitHub is missing (matching local clones)
   result=$(statuses_of "acme/lib@v2.0:" missing.ts src/dir big.txt exact.txt empty.txt bin.dat nul-at-7999.dat nul-at-8000.dat latin1.txt surrogate.txt above-10ffff.txt emoji.txt linked.txt)
-  if [ "$result" = "missing.ts=unread src/dir=not-a-file big.txt=too-large exact.txt=ok empty.txt=empty bin.dat=binary nul-at-7999.dat=binary nul-at-8000.dat=ok latin1.txt=not-utf8 surrogate.txt=not-utf8 above-10ffff.txt=not-utf8 emoji.txt=ok linked.txt=not-a-file " ] \
+  if [ "$result" = "missing.ts=missing src/dir=not-a-file big.txt=too-large exact.txt=ok empty.txt=empty bin.dat=binary nul-at-7999.dat=binary nul-at-8000.dat=ok latin1.txt=not-utf8 surrogate.txt=not-utf8 above-10ffff.txt=not-utf8 emoji.txt=ok linked.txt=not-a-file " ] \
     && [ "$(index_field "acme/lib@v2.0:exact.txt" bytes)" = 1048576 ] && [ "$(index_field "acme/lib@v2.0:exact.txt" source)" = gh ] \
-    && [ "$(index_field "acme/lib@v2.0:missing.ts" reason)" = "GitHub answered 404: the path or the commit is not there, or the account gh uses cannot read the repository" ]; then
-    pass "gh's files are told apart the same way, and a 404 is unread with its reason, never missing"
+    && [ "$(index_field "acme/lib@v2.0:missing.ts" reason)" = "the path is not in that commit" ]; then
+    pass "gh's files are told apart the same way as a clone's, including missing when the commit exists"
   else
     fail "statuses from gh: $result / $(index_field "acme/lib@v2.0:missing.ts" reason)"
   fi
@@ -3537,7 +3573,7 @@ explain_code_cases_report() {
   second_gh=$(lines_of "$cw/gh-calls")
   # Assert
   if [ "$first_blobs" = 2 ] && [ "$first_gh" = 1 ] && [ "$second_blobs" = 0 ] && [ "$second_gh" = 0 ] \
-    && [ "$git_commands" = "cat-file config rev-parse " ] && [ "$(lines_of "$cw/git-calls")" = 0 ] && [ "$locks" = "free " ]; then
+    && [ "$git_commands" = "cat-file config ls-tree rev-parse " ] && [ "$(lines_of "$cw/git-calls")" = 0 ] && [ "$locks" = "free " ]; then
     pass "a second dw explain of a page whose files are ok at 40-hex commits runs git cat-file blob and gh zero times"
   else
     fail "second run: first blobs/gh $first_blobs/$first_gh, second $second_blobs/$second_gh, git commands [$git_commands], locks [$locks], git calls left: $(lines_of "$cw/git-calls")"
@@ -3561,8 +3597,8 @@ explain_code_cases_report() {
   dw_in "$app" explain_code 2 "$cw/page2.md"
   fourth_blobs=$(grep -c "${tab}cat-file${tab}blob${tab}" "$cw/git-calls"); fourth_gh=$(lines_of "$cw/gh-calls")
   rm -rf "$cw/gh-root/acme/ghost"
-  # Assert: the tag is read each time (it can move), the unread file each time until it is ok, the ok file never
-  if [ "$first_blobs/$first_gh" = 1/1 ] && [ "$second_blobs/$second_gh" = 1/1 ] && [ "$third_blobs/$third_gh" = 1/1 ] \
+  # Assert: the tag is read each time (it can move), the unread file each time (contents + commit probe) until it is ok, the ok file never
+  if [ "$first_blobs/$first_gh" = 1/2 ] && [ "$second_blobs/$second_gh" = 1/2 ] && [ "$third_blobs/$third_gh" = 1/1 ] \
     && [ "$fourth_blobs/$fourth_gh" = 1/0 ] && [ "$(index_field "acme/ghost@$lib_commit:README.md" status)" = ok ]; then
     pass "an unread entry and a file at a tag are read again; an unread file that gh can now answer is read once more, then kept"
   else
@@ -3790,7 +3826,7 @@ explain_code_cases_cache() {
   # Act
   dw_in "$app" explain_code 1 "$cw/page.md"
   # Assert (4)
-  if [ "$(index_field "acme/shop@$commit:src/a.ts" status)" = unread ] && [ "$(index_field "acme/shop@$commit:src/a.ts" reason)" = "the cache is full: dw explain --clear empties it" ] \
+  if [ "$(index_field "acme/shop@$commit:src/a.ts" status)" = unread ] && [ "$(index_field "acme/shop@$commit:src/a.ts" reason)" = "the cache is full: dw explain --clear-code empties it" ] \
     && [ "$(ls "$DW_HOME/explain/code/files")" = 9999.txt ]; then
     pass "a cache whose highest file is 9999.txt is full: the next file is unread, with the way out in its reason"
   else
@@ -4149,6 +4185,283 @@ explain_code_cases_pages() {
     pass "prepare_assets copies explainer/code.html to the explainer's folder"
   else
     fail "prepare_assets (exit $code: $out): $(ls -la "$DW_HOME/explain/code.html" explainer/code.html 2>&1 | tr '\n' ' ')"
+  fi
+}
+
+# Issue #9 follow-ups: budget, toggle, resume order, remote matching, symlink/submodule modes,
+# gh 403 too_large / bad base64 / KILL after ignored TERM, clear-code, dw end, concurrency, link/report edge cases
+explain_code_cases_followups() {
+  local ws2 sym_commit pid_alive pid waited before_file after_file target outer
+
+  # F1 + F2: gh HTTP 403 too_large -> too-large; bad-base64 & short-base64 -> unread (never ok)
+  link_page "$cw/page.md" "https://github.com/acme/lib/blob/$lib_commit/big.txt"
+  fresh_state
+  DW_CHECK_GH_MODE=too-large-403 dw_in "$cw/empty" explain_code 1 "$cw/page.md"
+  result="$(index_field "acme/lib@$lib_commit:big.txt" status)"
+  fresh_state
+  DW_CHECK_GH_MODE=bad-base64 dw_in "$cw/empty" explain_code 1 "$cw/page.md"
+  result="$result/$(index_field "acme/lib@$lib_commit:big.txt" status)"
+  fresh_state
+  DW_CHECK_GH_MODE=short-base64 dw_in "$cw/empty" explain_code 1 "$cw/page.md"
+  result="$result/$(index_field "acme/lib@$lib_commit:big.txt" status)"
+  if [ "$result" = "too-large/unread/unread" ]; then
+    pass "gh 403 too_large is too-large, and bad or short base64 is unread rather than kept"
+  else
+    fail "gh 403/base64 statuses: $result"
+  fi
+
+  # F3 (C6): gh ignoring ALRM and TERM (with a descendant also ignoring TERM) is KILLed 2 s later; bad DW_CODE_WAIT falls back to 10
+  fresh_state
+  link_page "$cw/page.md" "https://github.com/acme/ghost/blob/$lib_commit/README.md"
+  DW_CODE_WAIT=1 DW_CHECK_GH_MODE=ignore-term DW_CHECK_GH_PIDS="$cw/gh-pids" DW_CHECK_GH_DONE="$cw/gh-done" dw_in "$cw/empty" explain_code 1 "$cw/page.md"
+  pid_alive=0
+  for pid in $(cat "$cw/gh-pids" 2>/dev/null); do
+    waited=0
+    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 30 ]; do sleep 0.1; waited=$((waited + 1)); done
+    kill -0 "$pid" 2>/dev/null && pid_alive=$((pid_alive + 1))
+  done
+  if [ "$pid_alive" = 0 ] && [ ! -e "$cw/gh-done" ] && [ "$(wc -l < "$cw/gh-pids" | tr -d ' ')" = 2 ] \
+    && [ "$(index_field "acme/ghost@$lib_commit:README.md" reason)" = "GitHub did not answer" ]; then
+    pass "a gh that ignores SIGTERM (with a child ignoring SIGTERM) is SIGKILLed cleanly"
+  else
+    fail "C6 ignore-term: alive=$pid_alive done=$([ -e "$cw/gh-done" ] && echo yes || echo no) pids=$(wc -l < "$cw/gh-pids" 2>/dev/null | tr -d ' ') reason=$(index_field "acme/ghost@$lib_commit:README.md" reason)"
+  fi
+  # Bad DW_CODE_WAIT falls back to 10
+  in_dw check_code_wait_defaults
+  if [ "$code" = 0 ] && [ "$out" = "10 10 10 10 7" ]; then
+    pass "invalid DW_CODE_WAIT values (0, negative, non-numeric, huge) fall back to 10 seconds"
+  else
+    fail "DW_CODE_WAIT fallback (exit $code): $out"
+  fi
+
+  # F4: per-run time budget stops reading and prints N code link(s) not read
+  fresh_state
+  link_page "$cw/page.md" "$C/src/a.ts#L1" "$C/src/b.ts#L1"
+  CODE_DEADLINE=0 dw_in "$app" explain_code 1 "$cw/page.md"
+  if [ "$out" = "explainer: page 1: 2 code links not read (time budget reached)" ] && [ "$(lines_of "$cw/git-calls")" = 0 ] && [ "$(lines_of "$cw/gh-calls")" = 0 ]; then
+    pass "when the per-run code budget is reached, explain_code stops reading and prints how many links were skipped"
+  else
+    fail "code budget (git=$(lines_of "$cw/git-calls") gh=$(lines_of "$cw/gh-calls")): $out"
+  fi
+
+  # F5: explain.codePreview = 0 skips reading in cmd_explain, explain_rebuild, and cmd_resume
+  fresh_state
+  printf '{"explain.codePreview": 0}\n' > "$DW_HOME/settings.json"
+  link_page "$cw/page.md" "$C/src/a.ts#L1" "https://github.com/acme/lib/blob/v2.0/lib/Parser.php#L1"
+  dw_in "$app" cmd_explain "$cw/page.md"
+  result="$(lines_of "$cw/git-calls")/$(lines_of "$cw/gh-calls")/$([ -e "$DW_HOME/explain/code" ] && echo present || echo absent)"
+  arrange_rebuild "$C/src/a.ts#L1" "$C/src/b.ts#L1"
+  printf '{"explain.codePreview": 0}\n' > "$DW_HOME/settings.json"
+  dw_in "$app" explain_rebuild
+  result="$result $(lines_of "$cw/git-calls")/$(lines_of "$cw/gh-calls")/$([ -e "$DW_HOME/explain/code" ] && echo present || echo absent)"
+  arrange_record "$C/src/a.ts#L1" "$C/src/b.ts#L1"
+  printf '{"explain.codePreview": 0}\n' > "$DW_HOME/settings.json"
+  dw_in "$app" start_stand_ins cmd_resume code-resume
+  result="$result $(lines_of "$cw/git-calls")/$(lines_of "$cw/gh-calls")/$([ -e "$DW_HOME/explain/code" ] && echo present || echo absent)"
+  rm -f "$DW_HOME/settings.json"
+  if [ "$result" = "0/0/absent 0/0/absent 0/0/absent" ]; then
+    pass "with explain.codePreview off, dw explain, --rebuild and dw resume skip reading code links"
+  else
+    fail "explain.codePreview off (explain / rebuild / resume): $result"
+  fi
+
+  # F6: dw resume reads code AFTER launch_hud
+  arrange_record "$C/README.md" "$C/src/b.ts"
+  rm -f "$cw/resume-order"
+  DW_CHECK_ORDER="$cw/resume-order" dw_in "$app" resume_order_stand_ins cmd_resume code-resume
+  if [ "$code" = 0 ] && [ "$(head -n 1 "$cw/resume-order" 2>/dev/null)" = "launch_hud" ] \
+    && grep -Fxq "explain_code" "$cw/resume-order" 2>/dev/null \
+    && [ "$(index_field "acme/shop@$commit:src/a.ts" status)" = ok ]; then
+    pass "dw resume launches the HUD before reading restored pages' code links"
+  else
+    fail "resume order (exit $code): $(tr '\n' ',' < "$cw/resume-order" 2>/dev/null)"
+  fi
+
+  # F7: code_remote_matches rejects non-GitHub host, extra path segment, and unconfigured/wrong-case SSH alias, while preserving mixed-case SSH aliases
+  in_dw check_remote_matches "$cw/ssh_config"
+  if [ "$code" = 0 ] && [ "$out" = "ok ok ok ok ok no no no no no" ]; then
+    pass "clone remote matching requires github.com (or case-exact SSH alias resolving to it) and exact owner/repo path"
+  else
+    fail "remote matching (exit $code): $out"
+  fi
+
+  # F8: clone symlink (120000) and submodule/gitlink (160000) -> not-a-file; branch link prefers origin/<branch> over unpushed local branch
+  ws2="$cw/modes-repo"
+  rm -rf "$ws2"
+  mkdir -p "$ws2/app" "$ws2/shop"
+  cp -R "$cw/work/app/." "$ws2/app/"
+  (
+    cd "$ws2/shop" && gitx init -q . && gitx remote add origin https://github.com/acme/shop.git \
+      && printf 'from-origin\n' > branch.txt \
+      && ln -s branch.txt link.txt \
+      && gitx add branch.txt link.txt \
+      && gitx update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,submod \
+      && gitx commit -q -m base \
+      && gitx update-ref refs/remotes/origin/main HEAD \
+      && printf 'unpushed-local\n' > branch.txt \
+      && gitx add branch.txt \
+      && gitx commit -q -m local-only
+  )
+  sym_commit=$(gitx -C "$ws2/shop" rev-parse refs/remotes/origin/main)
+  fresh_state
+  link_page "$cw/page.md" "https://github.com/acme/shop/blob/$sym_commit/link.txt" \
+    "https://github.com/acme/shop/blob/$sym_commit/submod" \
+    "https://github.com/acme/shop/blob/main/branch.txt"
+  dw_in "$ws2/app" explain_code 1 "$cw/page.md"
+  file=$(index_field "acme/shop@main:branch.txt" file)
+  if [ "$(index_field "acme/shop@$sym_commit:link.txt" status)" = not-a-file ] \
+    && [ "$(index_field "acme/shop@$sym_commit:submod" status)" = not-a-file ] \
+    && [ "$(index_field "acme/shop@main:branch.txt" status)" = ok ] \
+    && [ "$(cat "$DW_HOME/explain/code/files/$file" 2>/dev/null)" = "from-origin" ]; then
+    pass "clones mark symlinks (120000) and submodules (160000) as not-a-file and prefer origin/<branch> over unpushed local commits"
+  else
+    fail "clone modes/branch: link=$(index_field "acme/shop@$sym_commit:link.txt" status) submod=$(index_field "acme/shop@$sym_commit:submod" status) branch=$(cat "$DW_HOME/explain/code/files/$file" 2>/dev/null)"
+  fi
+
+  # F9: moved tag drops superseded NNNN.txt; --clear-code clears cache while keeping pages; dw end clears cache
+  fresh_state
+  link_page "$cw/page.md" "https://github.com/acme/shop/blob/v1.0/src/b.ts"
+  dw_in "$app" cmd_explain "$cw/page.md"
+  before_file=$(index_field "acme/shop@v1.0:src/b.ts" file)
+  dw_in "$app" explain_code 1 "$cw/page.md"
+  after_file=$(index_field "acme/shop@v1.0:src/b.ts" file)
+  result="$([ "$before_file" != "$after_file" ] && [ ! -e "$DW_HOME/explain/code/files/$before_file" ] && [ -f "$DW_HOME/explain/code/files/$after_file" ] && echo dropped || echo kept)"
+  dw_in "$app" cmd_explain --clear-code
+  result="$result/$([ ! -e "$DW_HOME/explain/code" ] && [ -f "$DW_HOME/explain/pages/001.html" ] && echo clear-code-ok || echo clear-code-bad)"
+  dw_in "$app" explain_code 1 "$cw/page.md"
+  dw_in "$app" start_stand_ins cmd_end
+  result="$result/$([ ! -e "$DW_HOME/explain/code" ] && echo end-removed || echo end-kept)"
+  if [ "$result" = "dropped/clear-code-ok/end-removed" ]; then
+    pass "re-reading a tag drops its superseded file, --clear-code clears cache without removing pages, and dw end removes explain/code/"
+  else
+    fail "cache lifecycle (tag/clear-code/end): $result (before=$before_file after=$after_file)"
+  fi
+
+  # F10: clear during in-flight read (generation bump) discards write; transient unread never overwrites ok
+  fresh_state
+  link_page "$cw/page.md" "https://github.com/acme/lib/blob/v2.0/lib/Parser.php#L1"
+  DW_CHECK_GH_MODE=clears-gen dw_in "$cw/empty" explain_code 1 "$cw/page.md"
+  result="$([ ! -e "$DW_HOME/explain/code" ] && echo discarded || echo resurrected)"
+  # Publish ok, then try to keep an unread result for the same key: ok must survive
+  fresh_state
+  dw_in "$cw/empty" explain_code 1 "$cw/page.md"
+  before_file=$(index_field "acme/lib@v2.0:lib/Parser.php" file)
+  DW_CHECK_GH_MODE=token dw_in "$cw/empty" explain_code 1 "$cw/page.md"
+  after_file=$(index_field "acme/lib@v2.0:lib/Parser.php" file)
+  if [ "$result" = discarded ] && [ "$(index_field "acme/lib@v2.0:lib/Parser.php" status)" = ok ] && [ "$before_file" = "$after_file" ]; then
+    pass "a clear during an in-flight read is never undone, and a failed read never replaces an ok entry"
+  else
+    fail "concurrency guards: clear=$result status=$(index_field "acme/lib@v2.0:lib/Parser.php" status) file=$before_file->$after_file"
+  fi
+
+  # F11: link edge cases (&amp;, ] inside (...), Unicode space after bare URL, #L0000000001) and C1 control stripped in report
+  in_dw check_link_edge_cases
+  if [ "$code" = 0 ] && [ "$out" = "ok" ]; then
+    pass "link scan decodes &amp;, allows ] in (...), stops before Unicode spaces, accepts leading-zero lines, and strips C1 controls"
+  else
+    fail "link/report edge cases (exit $code): $out"
+  fi
+
+  # F12: prepare_assets refuses symlink at explain/code.html; scripts/check skips committed_builds inside an outer git repo
+  fresh_state
+  rm -f "$cw/symlink-target.html"
+  ln -s "$cw/symlink-target.html" "$DW_HOME/explain/code.html"
+  mkdir -p "$DW_HOME/sounds"
+  printf '{}\n' > "$DW_HOME/sounds/sounds.json"
+  in_dw prepare_assets
+  target=$([ ! -e "$cw/symlink-target.html" ] && [ -L "$DW_HOME/explain/code.html" ] && echo safe || echo clobbered)
+  outer="$cw/outer-repo"
+  rm -rf "$outer"
+  mkdir -p "$outer/vendor/my-copy/packages/mirror/dist"
+  gitx -C "$outer" init -q .
+  cp scripts/check "$outer/vendor/my-copy/check"
+  result=$(cd "$outer/vendor/my-copy" && /bin/bash -c 'sed -n "/^committed_builds() {$/,/^}$/p" check > fn.sh; source fn.sh; committed_builds' 2>&1)
+  if [ "$target" = safe ] && grep -q 'skipped' <<< "$result"; then
+    pass "prepare_assets never writes through a symlink at code.html, and scripts/check skips committed_builds in an outer git repo"
+  else
+    fail "symlink/outer-repo: target=$target check=$result"
+  fi
+}
+
+# Helper for F3: check DW_CODE_WAIT validation defaults
+check_code_wait_defaults() {
+  printf '%s %s %s %s %s\n' \
+    "$(DW_CODE_WAIT=0 code_wait)" \
+    "$(DW_CODE_WAIT=-5 code_wait)" \
+    "$(DW_CODE_WAIT=abc code_wait)" \
+    "$(DW_CODE_WAIT=9999 code_wait)" \
+    "$(DW_CODE_WAIT=7 code_wait)"
+}
+
+# Helper for F6: record order of launch_hud vs explain_code during cmd_resume
+resume_order_stand_ins() {
+  start_stand_ins_inner() {
+    need() { :; }
+    hud_alive() { return 1; }
+    end_ad_session() { :; }
+    agent-desktop() { return 0; }
+    owner_pid() { :; }
+    window_for_tty() { :; }
+    focused_brief() { :; }
+    launch_hud() { echo "launch_hud" >> "$DW_CHECK_ORDER"; }
+    explain_code() {
+      echo "explain_code" >> "$DW_CHECK_ORDER"
+      ( explain_code_run "$@" )
+      local st=$?
+      # shellcheck disable=SC2034
+      [ "$st" != 7 ] || CODE_GH_STOPPED=1
+      return 0
+    }
+    "$@"
+  }
+  start_stand_ins_inner "$@"
+}
+
+# Helper for F7: check code_remote_matches host & exact path rules (including case-sensitive OpenSSH Host aliases)
+check_remote_matches() {
+  local cfg="$1" res="" url
+  for url in \
+    "https://github.com/acme/shop.git" \
+    "git@github.com:acme/shop.git" \
+    "git@work:acme/shop.git" \
+    "git@Work-GH:Acme/Shop.git" \
+    "ssh://git@Work-GH/acme/shop" \
+    "git@work-gh:acme/shop.git" \
+    "https://gitlab.com/acme/shop.git" \
+    "https://github.com/extra/acme/shop.git" \
+    "git@evil:acme/shop.git" \
+    "git@-oProxyCommand=bad:acme/shop.git"; do
+    if DW_SSH_CONFIG="$cfg" code_remote_matches "$url" acme shop; then
+      res="${res}ok "
+    else
+      res="${res}no "
+    fi
+  done
+  printf '%s\n' "${res% }"
+}
+
+# Helper for F11: check link scan edge cases and C1 control stripping in explain_code_report
+check_link_edge_cases() {
+  local amp bracket unicode zero report_out work_tmp
+  amp=$(printf '[a](https://github.com/acme/shop/blob/main/a&amp;b.ts#L1)\n' | code_links | cut -f 5-7)
+  bracket=$(printf '[a](https://github.com/acme/shop/blob/main/foo]bar.ts#L2)\n' | code_links | cut -f 5-7)
+  unicode=$(printf '参照 https://github.com/acme/shop/blob/main/src/a.ts　次の文\n' | code_links | cut -f 5-7)
+  zero=$(printf '[a](https://github.com/acme/shop/blob/main/src/a.ts#L0000000001)\n' | code_links | cut -f 5-7)
+  work_tmp=$(mktemp -d)
+  CODE_WORK="$work_tmp"
+  perl -e 'print "k\tmissing\t-\tbad\xC2\x9Bcsi\n"' > "$CODE_WORK/results.tsv"
+  perl -e 'print "k\tacme\tshop\tmain\ta\xC2\x9Bb.ts\t1\t1\n"' > "$CODE_WORK/links.tsv"
+  report_out=$(explain_code_report 1)
+  rm -rf "$work_tmp"
+  if [ "$amp" = "$(printf 'a&b.ts\t1\t1')" ] \
+    && [ "$bracket" = "$(printf 'foo]bar.ts\t2\t2')" ] \
+    && [ "$unicode" = "$(printf 'src/a.ts\t-\t-')" ] \
+    && [ "$zero" = "$(printf 'src/a.ts\t1\t1')" ] \
+    && grep -Fq 'ab.ts#L1: badcsi' <<< "$report_out" \
+    && ! printf '%s' "$report_out" | perl -ne 'exit 0 if /\xC2[\x80-\x9F]/; END { exit 1 }'; then
+    echo ok
+  else
+    printf 'amp=[%s] bracket=[%s] unicode=[%s] zero=[%s] report=[%s]\n' "$amp" "$bracket" "$unicode" "$zero" "$report_out"
   fi
 }
 

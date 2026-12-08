@@ -634,6 +634,46 @@ describe('the page scrolls while a selection is dragged near or past an edge of 
     // Assert
     expect(step).toEqual({ dx: 20, dy: 0 })
   })
+
+  test('an unarmed edge flush with the screen edge pulls gently at 2 px a frame when held on the edge', () => {
+    // Arrange: pointer on the code's top edge (y 6), top edge unarmed
+    const onTopEdge = { x: 380, y: 6 }
+
+    // Act: without screen edge vs held at screen top edge
+    const offScreenEdge = dragScrollStep(onTopEdge, AREA, TOP_NOT_ARMED)
+    const atScreenTop = dragScrollStep(onTopEdge, AREA, TOP_NOT_ARMED, { top: true })
+    const insideBandAtScreenTop = dragScrollStep({ x: 380, y: 16 }, AREA, TOP_NOT_ARMED, { top: true })
+
+    // Assert
+    expect(offScreenEdge).toEqual({ dx: 0, dy: 0 })
+    expect(atScreenTop).toEqual({ dx: 0, dy: -2 })
+    expect(insideBandAtScreenTop).toEqual({ dx: 0, dy: 0 })
+  })
+})
+
+describe('highlighting thresholds on large or degenerate files', () => {
+  test('skips highlight.js above 256 KiB and above 20,000 rows, returning escaped plain rows', () => {
+    // Arrange
+    let calls = 0
+    const spyHljs = {
+      getLanguage: () => ({}),
+      highlight: () => {
+        calls += 1
+        return { value: '<span>highlighted</span>' }
+      },
+    }
+    const overBytes = `const x = "<tag>";\n${'a'.repeat(256 * 1024)}\n`
+    const overRows = `${'\n'.repeat(20_001)}<a>\n`
+
+    // Act
+    const byBytes = rowsHtml(overBytes, 'ts', spyHljs)
+    const byRows = rowsHtml(overRows, 'ts', spyHljs)
+
+    // Assert
+    expect(calls).toBe(0)
+    expect(byBytes[0]).toBe('const x = "&lt;tag&gt;";')
+    expect(byRows[20_001]).toBe('&lt;a&gt;')
+  })
 })
 
 describe('the highlight.js these specs run', () => {

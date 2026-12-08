@@ -69,8 +69,8 @@ func codeLinkTests(_ report: TestReport) {
             return found == row.expected ? nil : "\(row.url) read as \(String(describing: found))"
         }
         // Assert
-        expect.equal(rows.count, 49, "rows in fixtures/code-links/links.tsv")
-        expect.equal(rows.filter { $0.expected != nil }.count, 27, "rows that are code links")
+        expect.equal(rows.count, 50, "rows in fixtures/code-links/links.tsv")
+        expect.equal(rows.filter { $0.expected != nil }.count, 28, "rows that are code links")
         expect.equal(wrong, [], "links read otherwise than the list says")
     }
 
@@ -927,13 +927,27 @@ func codeLinkBoxTests(_ report: TestReport) {
     //   no_claim=that Explainer.screenRect asks this function before its arithmetic (hud-preview-check W22); what
     //   AppKit does with a window frame that is not a number (an exception, seen by the review in a process of its own)
     report.test("U70", "numbers that no page can hold are no box of a link: beyond a million pixels, infinite, not a number, a negative size, three numbers or text") { expect in
-        // Arrange
+        // Arrange: each position and kind is isolated so a regression in any single bound fails its own row
         let values: [(String, Any?)] = [
             ("a top and a height at the end of the number range", [0, 9e307, 0, 9e307] as [NSNumber]),
-            ("a left edge one pixel beyond the limit", [1_000_001, 0, 10, 10] as [NSNumber]),
-            ("a top edge one pixel beyond the limit, above the view", [0, -1_000_001, 10, 10] as [NSNumber]),
-            ("an infinite width", [0, 0, NSNumber(value: Double.infinity), 10]),
-            ("a height that is not a number", [0, 0, 10, NSNumber(value: Double.nan)]),
+            ("left beyond +limit", [1_000_001, 0, 10, 10] as [NSNumber]),
+            ("left beyond -limit", [-1_000_001, 0, 10, 10] as [NSNumber]),
+            ("top beyond +limit", [0, 1_000_001, 10, 10] as [NSNumber]),
+            ("top beyond -limit", [0, -1_000_001, 10, 10] as [NSNumber]),
+            ("width beyond +limit", [0, 0, 1_000_001, 10] as [NSNumber]),
+            ("height beyond +limit", [0, 0, 10, 1_000_001] as [NSNumber]),
+            ("left +infinity", [NSNumber(value: Double.infinity), 0, 10, 10]),
+            ("left -infinity", [NSNumber(value: -Double.infinity), 0, 10, 10]),
+            ("top +infinity", [0, NSNumber(value: Double.infinity), 10, 10]),
+            ("top -infinity", [0, NSNumber(value: -Double.infinity), 10, 10]),
+            ("width +infinity", [0, 0, NSNumber(value: Double.infinity), 10]),
+            ("width -infinity", [0, 0, NSNumber(value: -Double.infinity), 10]),
+            ("height +infinity", [0, 0, 10, NSNumber(value: Double.infinity)]),
+            ("height -infinity", [0, 0, 10, NSNumber(value: -Double.infinity)]),
+            ("left NaN", [NSNumber(value: Double.nan), 0, 10, 10]),
+            ("top NaN", [0, NSNumber(value: Double.nan), 10, 10]),
+            ("width NaN", [0, 0, NSNumber(value: Double.nan), 10]),
+            ("height NaN", [0, 0, 10, NSNumber(value: Double.nan)]),
             ("a negative width", [0, 0, -1, 10] as [NSNumber]),
             ("a negative height", [0, 0, 10, -1] as [NSNumber]),
             ("three numbers", [0, 0, 10] as [NSNumber]),
@@ -942,10 +956,13 @@ func codeLinkBoxTests(_ report: TestReport) {
         ]
         // Act
         let taken = values.filter { codeLinkPageBox($0.1) != nil }.map { $0.0 }
-        let atTheLimit = codeLinkPageBox([1_000_000, -1_000_000, 1_000_000, 0] as [NSNumber])
+        let atLimits = [
+            codeLinkPageBox([1_000_000, -1_000_000, 1_000_000, 0] as [NSNumber]),
+            codeLinkPageBox([-1_000_000, 1_000_000, 0, 1_000_000] as [NSNumber]),
+        ]
         // Assert
         expect.equal(taken, [], "values taken as a box")
-        expect.equal(atTheLimit, [1_000_000, -1_000_000, 1_000_000, 0], "a box exactly at the limit")
+        expect.equal(atLimits, [[1_000_000, -1_000_000, 1_000_000, 0], [-1_000_000, 1_000_000, 0, 1_000_000]], "boxes at both extreme valid corners")
     }
 }
 
@@ -1411,7 +1428,6 @@ func copyFeedbackTests(_ report: TestReport) {
         expect.equal([feedback.symbol, feedback.label], ["exclamationmark.triangle", "コピーできませんでした"], "symbol and label")
     }
 }
-
 /// U152 to U156: debugger-style values decoded from `codeLink`, preview identity with values, and note-row height.
 func codePreviewValuesTests(_ report: TestReport) {
     // Value: protects=issue 16, eng decision 2: valid [row, text] pairs and known source decode intact, while malformed pairs (wrong shape, non-number, boolean, 2^63 overflow, empty text) are dropped without trapping and missing values return empty + nil source;
@@ -1680,5 +1696,328 @@ func codePreviewEdgeTests(_ report: TestReport) {
         expect.equal([failed, succeeded], [false, true], "return values for failed then succeeded write")
         expect.equal(afterFailure, "before", "clipboard restored after failed write")
         expect.equal(clipboard, "new code", "clipboard holds new code after successful write")
+    }
+}
+
+/// U200 to U211: follow-up guards and rules for Code preview (issue #9).
+func codePreviewFollowupTests(_ report: TestReport) {
+    // Value: protects=rule 4 over a full-width explainer inspects pinned previews (`taken`) and clears them
+    //   without covering the link's row before falling back;
+    //   fails_when=rule 4 ignores `taken`, stacking the new preview right on top of a pinned preview even when
+    //   free space exists in the below/above halves;
+    //   no_claim=multi-column placement beside the explainer (U55 to U63)
+    report.test("U200", "over a full-width explainer, a new preview clears pinned previews without covering the link row") { expect in
+        // Arrange: a full-width explainer where no side has room, link near the middle, and one pinned preview directly below the link
+        let wideExplainer = screen
+        let link = CGRect(x: 400, y: 540, width: 180, height: 18)
+        let size = CGSize(width: 720, height: 184)
+        let pinnedBelow = CGRect(x: 10, y: 350, width: 720, height: 184)
+        let pinnedBelowAndAbove = [
+            CGRect(x: 10, y: 8, width: 720, height: 526),
+            CGRect(x: 10, y: 564, width: 720, height: 507),
+        ]
+        // Act
+        let clearedBelow = codePreviewFrame(size: size, link: link, firstLinkedRowOffset: 108, explainer: wideExplainer,
+                                            visible: screen, taken: [pinnedBelow], minHeight: 104)
+        let noRoomFallback = codePreviewFrame(size: size, link: link, firstLinkedRowOffset: 108, explainer: wideExplainer,
+                                              visible: screen, taken: pinnedBelowAndAbove, minHeight: 104)
+        // Assert
+        expect.equal(clearedBelow.intersects(pinnedBelow), false, "placed preview does not intersect the pinned one")
+        expect.equal(clearedBelow.intersects(link), false, "placed preview does not cover the link row")
+        expect.equal(screen.contains(clearedBelow), true, "placed preview stays inside visible screen")
+        expect.equal(clearedBelow.height, 184, "keeps full height when room exists below the pinned preview")
+        expect.equal(noRoomFallback.intersects(link), false, "fallback still keeps the link row uncovered")
+        expect.equal(screen.contains(noRoomFallback), true, "fallback stays inside visible screen")
+    }
+
+    // Value: protects=CodePreviewPanel.place against non-finite, non-positive, or out-of-range frames that would
+    //   raise an AppKit NSWindow exception;
+    //   fails_when=NaN, Infinity, zero/negative dimensions, or huge coordinates are accepted;
+    //   no_claim=which screen the panel lands on
+    report.test("U201", "isValidPanelFrame accepts finite positive frames inside the bounds and rejects NaN, Infinity, non-positive sizes, and huge coordinates") { expect in
+        // Arrange
+        let frames: [(String, CGRect)] = [
+            ("valid normal", CGRect(x: 100, y: 200, width: 720, height: 544)),
+            ("valid negative origin (second screen)", CGRect(x: -1440, y: -200, width: 360, height: 84)),
+            ("zero width", CGRect(x: 10, y: 10, width: 0, height: 100)),
+            ("negative height", CGRect(x: 10, y: 10, width: 100, height: -1)),
+            ("NaN origin", CGRect(x: CGFloat.nan, y: 10, width: 100, height: 100)),
+            ("infinite width", CGRect(x: 10, y: 10, width: CGFloat.infinity, height: 100)),
+            ("origin beyond limit", CGRect(x: 1_000_001, y: 10, width: 100, height: 100)),
+            ("height beyond limit", CGRect(x: 10, y: 10, width: 100, height: 1_000_001)),
+        ]
+        // Act
+        let results = frames.map { isValidPanelFrame($0.1) }
+        // Assert
+        expect.equal(results, [true, true, false, false, false, false, false, false], "valid panel frames")
+    }
+
+    // Value: protects=navigation gates for CodePreviewPanel (only exact code.html) and Explainer (only the 6
+    //   allowed external schemes);
+    //   fails_when=code preview navigates to another local file or remote URL, or Explainer opens file:/javascript:/data:;
+    //   no_claim=how NSWorkspace opens an allowed URL
+    report.test("U202", "isAllowedCodePreviewURL allows only code.html and isAllowedExplainerExternalScheme allows only the six browser/IDE schemes") { expect in
+        // Arrange
+        let codePage = "/tmp/dw-state/explain/code.html"
+        let urls = [
+            URL(fileURLWithPath: "/tmp/dw-state/explain/code.html"),
+            URL(fileURLWithPath: "/tmp/dw-state/explain/./code.html"),
+            URL(fileURLWithPath: "/tmp/dw-state/explain/page-1.html"),
+            URL(fileURLWithPath: "/tmp/dw-state/settings.json"),
+            URL(string: "https://github.com/acme/shop")!,
+        ]
+        let schemes: [String?] = ["http", "HTTPS", "phpstorm", "JetBrains", "vscode", "cursor", "file", "javascript", "data", "mailto", nil]
+        // Act
+        let allowedURLs = urls.map { isAllowedCodePreviewURL($0, codePagePath: codePage) }
+        let allowedSchemes = schemes.map(isAllowedExplainerExternalScheme)
+        // Assert
+        expect.equal(allowedURLs, [true, true, false, false, false], "allowed code preview URLs")
+        expect.equal(allowedSchemes, [true, true, true, true, true, true, false, false, false, false, false], "allowed explainer external schemes")
+    }
+
+    // Value: protects=a crashing WKWebView content process cannot reload infinitely;
+    //   fails_when=the reload cap of 2 per request is removed or off by one;
+    //   no_claim=WebKit firing webViewWebContentProcessDidTerminate
+    report.test("U203", "shouldReloadAfterTermination allows at most 2 reloads per request") { expect in
+        // Arrange
+        let counts = [0, 1, 2, 3, 4]
+        // Act
+        let reloads = counts.map { shouldReloadAfterTermination(count: $0) }
+        // Assert
+        expect.equal(reloads, [false, true, true, false, false], "reload allowed for termination counts 0..4")
+    }
+
+    // Value: protects=an unpinned preview covered by another app's window does not stay open forever just because
+    //   the pointer lies inside its hidden rectangle;
+    //   fails_when=isCovered is ignored and the pointer over the covering window still counts as on the preview;
+    //   no_claim=CGWindowListCopyWindowInfo ordering on screen
+    report.test("U204", "an unpinned preview covered by another window closes 0.4 seconds after the pointer rests over it") { expect in
+        // Arrange: pointer rests inside boardFrame, but another window covers it
+        var hover = CodePreviewHover()
+        let onTheCoveredPreview = CGPoint(x: 600, y: 400)
+        // Act
+        let steps = [
+            hover.step(now: 100.0, point: onTheCoveredPreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], isCovered: true),
+            hover.step(now: 100.37, point: onTheCoveredPreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], isCovered: true),
+            hover.step(now: 100.4, point: onTheCoveredPreview, link: nil, unpinned: (boardFrame, boardLink), pinned: [], isCovered: true),
+        ]
+        // Assert
+        expect.equal(steps, [.none, .none, .closeUnpinned], "covered preview closes after 0.4 s rest")
+    }
+
+    // Value: protects=releasing a drag selection outside an unpinned preview never silently closes a file the
+    //   reader explicitly pinned (issue #9 comment 2 #1);
+    //   fails_when=fromRelease: true evicts the oldest pin past 4, or explicit pin stops capping at 4;
+    //   no_claim=pin array ordering inside CodePreviews
+    report.test("U205", "shouldEvictOldestPin evicts past 4 for explicit pins but never for a selection release") { expect in
+        // Arrange
+        let cases: [(Int, Bool)] = [(4, false), (5, false), (4, true), (5, true), (6, true)]
+        // Act
+        let evict = cases.map { shouldEvictOldestPin(pinnedCount: $0.0, fromRelease: $0.1) }
+        // Assert
+        expect.equal(evict, [false, true, false, false, false], "evict oldest pin for explicit (4, 5) and release (4, 5, 6)")
+    }
+
+    // Value: protects=when code is selected inside a preview, the copy button tooltip clarifies that pressing it
+    //   copies the link range rather than the selection (issue #9 comment 2 #2);
+    //   fails_when=the tooltip stays identical while text is selected or adds suffix to an empty label;
+    //   no_claim=Command-C copying the selection
+    report.test("U206", "copyToolTip clarifies that the button copies the link range when text is selected") { expect in
+        // Arrange
+        let base = "L10–12 をコピー"
+        // Act
+        let tips = [
+            copyToolTip(baseLabel: base, hasSelection: false),
+            copyToolTip(baseLabel: base, hasSelection: true),
+            copyToolTip(baseLabel: "", hasSelection: true),
+        ]
+        // Assert
+        expect.equal(tips, ["L10–12 をコピー", "L10–12 をコピー（選択部分ではなくリンク範囲）", ""], "copy button tooltips")
+    }
+
+    // Value: protects=a late 60 ms debounced selection report arriving after the reader clicked outside the panel
+    //   cannot reclaim Command-C ownership (issue #9 comment 3 #4);
+    //   fails_when=selectionUpdateIsCurrent returns true when clickedOutsideSinceInteraction is true;
+    //   no_claim=WKWebView debounce timing
+    report.test("U207", "selectionUpdateIsCurrent rejects a late selection report after clicking outside the panel") { expect in
+        // Arrange / Act
+        let results = [
+            selectionUpdateIsCurrent(reported: "let x = 1", previous: "", wasCurrent: false, clickedOutsideSinceInteraction: true),
+            selectionUpdateIsCurrent(reported: "let x = 1", previous: "", wasCurrent: false, clickedOutsideSinceInteraction: false),
+            selectionUpdateIsCurrent(reported: "", previous: "let x = 1", wasCurrent: true, clickedOutsideSinceInteraction: false),
+        ]
+        // Assert
+        expect.equal(results, [false, true, false], "selection update current flags")
+    }
+
+    // Value: protects=Explainer rendered-report handler against non-JSON JS payloads (NaN, Infinity, Date) that
+    //   would otherwise throw an uncatchable Objective-C NSInvalidArgumentException;
+    //   fails_when=non-finite numbers or unexpected values crash JSONSerialization or drop valid fields;
+    //   no_claim=dw reading rendered.json
+    report.test("U208", "sanitizeRenderedReport strips non-JSON values and preserves valid page, diagrams, errors, and buildId") { expect in
+        // Arrange
+        let dirty: [String: Any] = [
+            "type": "rendered",
+            "page": Double.nan,
+            "diagrams": Double.infinity,
+            "errors": ["bad mermaid", 42, Date()],
+            "extra": Date(),
+        ]
+        let clean: [String: Any] = [
+            "type": "rendered",
+            "page": 3,
+            "diagrams": 2,
+            "errors": ["warn"],
+            "buildId": "b-42",
+        ]
+        let overflowAndBool: [String: Any] = [
+            "type": "rendered",
+            "page": 1e20,
+            "diagrams": NSNumber(value: true),
+            "errors": [],
+        ]
+        let maxDouble: [String: Any] = [
+            "type": "rendered",
+            "page": Double.greatestFiniteMagnitude,
+            "diagrams": -1e20,
+            "errors": [],
+        ]
+        // Act
+        let dirtyData = sanitizeRenderedReport(dirty)
+        let cleanData = sanitizeRenderedReport(clean)
+        let overflowData = sanitizeRenderedReport(overflowAndBool)
+        let maxDoubleData = sanitizeRenderedReport(maxDouble)
+        let dirtyObj = dirtyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let cleanObj = cleanData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let overflowObj = overflowData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let maxDoubleObj = maxDoubleData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        // Assert
+        expect.equal(dirtyObj?["page"] as? Int, 0, "NaN page falls back to 0")
+        expect.equal(dirtyObj?["diagrams"] as? Int, 0, "Infinity diagrams falls back to 0")
+        expect.equal(dirtyObj?["errors"] as? [String], ["bad mermaid"], "non-string errors dropped")
+        expect.equal(dirtyObj?["extra"] == nil, true, "extra non-JSON key omitted")
+        expect.equal(cleanObj?["page"] as? Int, 3, "valid page preserved")
+        expect.equal(cleanObj?["diagrams"] as? Int, 2, "valid diagrams preserved")
+        expect.equal(cleanObj?["errors"] as? [String], ["warn"], "valid errors preserved")
+        expect.equal(cleanObj?["buildId"] as? String, "b-42", "buildId preserved")
+        expect.equal(overflowObj?["page"] as? Int, 0, "1e20 page falls back to 0 without trapping")
+        expect.equal(overflowObj?["diagrams"] as? Int, 0, "boolean true diagrams is rejected and falls back to 0")
+        expect.equal(maxDoubleObj?["page"] as? Int, 0, "greatestFiniteMagnitude falls back to 0 without trapping")
+        expect.equal(maxDoubleObj?["diagrams"] as? Int, 0, "negative out-of-range double falls back to 0")
+    }
+
+    // Value: protects=HUD file reads of index.json and cached code files against symlinks, directories, FIFOs,
+    //   and files over the size limit;
+    //   fails_when=readPlainFile follows a symlink, blocks on a FIFO, or accepts a file exceeding maxBytes;
+    //   no_claim=permissions of the state directory itself
+    report.test("U209", "readPlainFile reads regular files within maxBytes and refuses symlinks, directories, FIFOs, and oversized files") { expect in
+        // Arrange
+        let fm = FileManager.default
+        let dir = NSTemporaryDirectory() + "dw-u209-\(UUID().uuidString)"
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: dir) }
+        let regular = "\(dir)/ok.txt"
+        let big = "\(dir)/big.txt"
+        let link = "\(dir)/link.txt"
+        let fifo = "\(dir)/pipe.fifo"
+        let missing = "\(dir)/missing.txt"
+        try? "hello\n".write(toFile: regular, atomically: true, encoding: .utf8)
+        try? String(repeating: "a", count: 32).write(toFile: big, atomically: true, encoding: .utf8)
+        try? fm.createSymbolicLink(atPath: link, withDestinationPath: regular)
+        _ = mkfifo(fifo, 0o600)
+        // Act
+        let readOk = readPlainFile(atPath: regular, maxBytes: 16).flatMap { String(data: $0, encoding: .utf8) }
+        let readBig = readPlainFile(atPath: big, maxBytes: 16)
+        let readLink = readPlainFile(atPath: link, maxBytes: 16)
+        let readDir = readPlainFile(atPath: dir, maxBytes: 16)
+        let readFifo = readPlainFile(atPath: fifo, maxBytes: 16)
+        let readMissing = readPlainFile(atPath: missing, maxBytes: 16)
+        // Assert
+        expect.equal(readOk, "hello\n", "regular file within maxBytes")
+        expect.equal([readBig == nil, readLink == nil, readDir == nil, readFifo == nil, readMissing == nil],
+                     [true, true, true, true, true],
+                     "oversized, symlink, directory, FIFO, and missing files all return nil")
+    }
+
+    // Value: protects=Code previews mask literal secret shapes (aligned with hooks/secrets.ts) while keeping exact
+    //   line counts so linked line numbers never shift and normal code/placeholders remain untouched;
+    //   fails_when=any major secret family leaks unmasked, a multi-line private key collapses lines, or normal
+    //   code / pagination tokens / placeholder references get mangled;
+    //   no_claim=every exotic provider token not covered by hooks/secrets.ts
+    report.test("U210", "maskCodeSecrets masks secret shapes while preserving line count and normal code") { expect in
+        // Arrange: assemble fake credentials at run time (like hooks/secrets.test.ts) so secret scanners do not flag this public test file
+        let beginKey = ["-----BEGIN", "RSA PRIVATE", "KEY-----"].joined(separator: " ")
+        let endKey = ["-----END", "RSA PRIVATE", "KEY-----"].joined(separator: " ")
+        let jwtSample = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "abc123def456ghi"].joined(separator: ".")
+        let ghSample = ["ghp", "1234567890abcdefghijklmnop"].joined(separator: "_")
+        let oaiSample = ["sk", "proj", "abc123def456ghi789jkl012"].joined(separator: "-")
+        let awsSample = ["AKIA", "1234567890ABCDEF"].joined()
+        let hookSample = ["https://hooks.slack.com/services", "T12345678", "B12345678", "abcdefghijklmnopqrstuvwx"].joined(separator: "/")
+        let dbSample = ["postgres", "://admin:", "SuperSecret99", "@", "db.example.com/app"].joined()
+        let envSample = ["API_KEY", "secretValue12345"].joined(separator: "=")
+        let privateKey = [
+            "const key = `",
+            beginKey,
+            "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhgw",
+            "secondLineOfKeyData1234567890abcdefghijklmnopqrstuvwx",
+            endKey,
+            "`",
+        ].joined(separator: "\n")
+        let secrets = [
+            "Authorization: Bearer abc123DEF456ghi789",
+            "const jwt = '\(jwtSample)'",
+            "const gh = '\(ghSample)'",
+            "const oai = '\(oaiSample)'",
+            "const aws = '\(awsSample)'",
+            "const hook = '\(hookSample)'",
+            "const db = '\(dbSample)'",
+            envSample,
+            "{\"client_secret\": \"mySecretVal987654\"}",
+        ].joined(separator: "\n")
+        let truncatedTrailingNewline = "\(beginKey)\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhgw\n"
+        let truncatedWithCodeAfter = truncatedTrailingNewline + "const after = \"hi\";\n"
+        let safe = [
+            "const next = 'https://api.example.com/list?page_token=abc123def456ghi789'",
+            "API_KEY=$MY_ENV_VAR",
+            "export const row = (x: number) => x + 1",
+        ].joined(separator: "\n")
+        // Act
+        let maskedKey = maskCodeSecrets(privateKey)
+        let maskedTruncated = maskCodeSecrets(truncatedTrailingNewline)
+        let maskedTruncatedAfter = maskCodeSecrets(truncatedWithCodeAfter)
+        let maskedSecrets = maskCodeSecrets(secrets)
+        let maskedSafe = maskCodeSecrets(safe)
+        // Assert
+        expect.equal(codeLineCount(maskedKey), codeLineCount(privateKey), "multi-line private key keeps exact line count")
+        expect.equal(maskedKey.contains("MIIEpAIBAA"), false, "private key body removed")
+        expect.equal(maskedKey.contains(beginKey), true, "private key begin header kept")
+        expect.equal(maskedKey.contains(endKey), true, "private key end footer kept")
+        expect.equal(codeLineCount(maskedTruncated), 2, "2-line truncated key ending in newline stays 2 lines")
+        expect.equal(maskedTruncated, "\(beginKey)•••\n•••\n", "no mask emitted after trailing newline")
+        expect.equal(codeLineCount(maskedTruncatedAfter), 3, "truncated key followed by code keeps 3 lines")
+        expect.equal(maskedTruncatedAfter, "\(beginKey)•••\n•••\nconst after = \"hi\";\n", "following code line is untouched")
+        expect.equal(maskedSecrets.contains("abc123DEF456ghi789"), false, "Bearer token masked")
+        expect.equal(maskedSecrets.contains("eyJzdWIi"), false, "JWT masked")
+        expect.equal(maskedSecrets.contains("1234567890abcdefghijklmnop"), false, "GitHub PAT masked")
+        expect.equal(maskedSecrets.contains("abc123def456ghi789jkl012"), false, "OpenAI key masked")
+        expect.equal(maskedSecrets.contains("1234567890ABCDEF"), false, "AWS key masked")
+        expect.equal(maskedSecrets.contains("abcdefghijklmnopqrstuvwx"), false, "Slack webhook masked")
+        expect.equal(maskedSecrets.contains("SuperSecret99"), false, "DB password masked")
+        expect.equal(maskedSecrets.contains("secretValue12345"), false, "env API_KEY masked")
+        expect.equal(maskedSecrets.contains("mySecretVal987654"), false, "JSON secret masked")
+        expect.equal(codeLineCount(maskedSecrets), codeLineCount(secrets), "secret masking keeps exact line count")
+        expect.equal(maskedSafe, safe, "pagination token, env reference, and normal code stay unchanged")
+    }
+
+    // Value: protects=the 20,000-row DOM cap notice matches CodePreviewLayout.maxRows;
+    //   fails_when=maxRows changes silently or tooManyRows drops the file line count or cap;
+    //   no_claim=code.html's own MAX_DISPLAY_ROWS fallback (packages/codepreview dwCode.spec)
+    report.test("U211", "CodePreviewNotice.tooManyRows reports both total lines and the 20,000-row limit") { expect in
+        // Arrange / Act
+        let maxRows = CodePreviewLayout.maxRows
+        let notice = CodePreviewNotice.tooManyRows(fileLines: 25_000)
+        // Assert
+        expect.equal(maxRows, 20_000, "maximum rows drawn in a preview")
+        expect.equal(notice, "行数が多いため表示しません（全 25000 行・上限 20000 行）", "tooManyRows notice text")
     }
 }

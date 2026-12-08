@@ -27,6 +27,8 @@ export type MountedCodePage = {
   dwToLines(): void
   /** `window.dwEndDrag`, as the page defines it: the HUD ends a drag whose release never reached the page. */
   dwEndDrag(reason: string): void
+  /** `window.dwStopDragScroll`, as the page defines it: stops the drag loop without ending the drag. */
+  dwStopDragScroll(): void
   /** Everything the page posted on the `dw` channel, in order. */
   posted: Posted[]
   /** The animation frames the page asked for and that have not run. */
@@ -119,14 +121,23 @@ export function mountCodePage(options: { hljs?: Hljs | null; hud?: boolean } = {
   const dwCode = Reflect.get(globalThis, 'dwCode') as MountedCodePage['dwCode']
   const dwToLines = Reflect.get(globalThis, 'dwToLines') as MountedCodePage['dwToLines']
   const dwEndDrag = Reflect.get(globalThis, 'dwEndDrag') as MountedCodePage['dwEndDrag']
-  if (typeof dwCode !== 'function' || typeof dwToLines !== 'function' || typeof dwEndDrag !== 'function') {
+  const dwStopDragScroll = Reflect.get(globalThis, 'dwStopDragScroll') as MountedCodePage['dwStopDragScroll']
+  if (
+    typeof dwCode !== 'function' ||
+    typeof dwToLines !== 'function' ||
+    typeof dwEndDrag !== 'function' ||
+    typeof dwStopDragScroll !== 'function'
+  ) {
     unmountCodePage()
-    throw new Error('the page defines no window.dwCode, window.dwToLines and window.dwEndDrag')
+    throw new Error(
+      'the page defines no window.dwCode, window.dwToLines, window.dwEndDrag and window.dwStopDragScroll',
+    )
   }
   return {
     dwCode,
     dwToLines,
     dwEndDrag,
+    dwStopDragScroll,
     posted,
     frames,
     runFrames: (now = 0) => {
@@ -144,6 +155,9 @@ export function unmountCodePage(): void {
   Reflect.deleteProperty(globalThis, 'dwCode')
   Reflect.deleteProperty(globalThis, 'dwToLines')
   Reflect.deleteProperty(globalThis, 'dwEndDrag')
+  Reflect.deleteProperty(globalThis, 'dwStopDragScroll')
+  document.body.className = ''
+  document.documentElement.style.removeProperty('--note-height')
   document.head.innerHTML = ''
   document.body.innerHTML = ''
   document.title = ''
