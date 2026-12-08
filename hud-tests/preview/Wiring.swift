@@ -356,7 +356,7 @@ final class PreviewCheck {
         guard let panel else { return "no preview" }
         return text(panel, """
         (() => {
-          const top = (document.getElementById('note') ? 20 : 0) + 6, bottom = innerHeight - 6;
+          const top = (document.getElementById('note') ? 20 : 0) + 6, bottom = (document.documentElement.clientHeight || innerHeight) - 6;
           const whole = [...document.querySelectorAll('.row')].filter(row => {
             const box = row.getBoundingClientRect();
             return box.top >= top - 0.5 && box.bottom <= bottom + 0.5;
@@ -503,7 +503,7 @@ final class PreviewCheck {
             let marked = text(panel, "[...document.querySelectorAll('.row.linked')].map(row => row.dataset.line).join(',')")
             let opensOn = text(panel, "document.scrollingElement.scrollTop")
             let firstRow = text(panel, "(() => { const page = document.scrollingElement; page.scrollTop = 0; return page.scrollTop + ',' + document.querySelector('.row[data-line=\"1\"]').getBoundingClientRect().top; })()")
-            let lastRow = text(panel, "(() => { const page = document.scrollingElement; page.scrollTop = page.scrollHeight; return String(document.querySelector('.row[data-line=\"581\"]').getBoundingClientRect().bottom <= innerHeight); })()")
+            let lastRow = text(panel, "(() => { const page = document.scrollingElement; page.scrollTop = page.scrollHeight; return String(document.querySelector('.row[data-line=\"581\"]').getBoundingClientRect().bottom <= (document.documentElement.clientHeight || innerHeight)); })()")
             let pressedLines = pressText("L289–307", in: panel)
             let backOn = text(panel, "document.scrollingElement.scrollTop")
             let pressedPath = pressText("src/board/Board.tsx", in: panel)

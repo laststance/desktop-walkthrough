@@ -52,7 +52,7 @@ extension PreviewCheck {
     ///   row or gave no answer within 3 s.
     func place(row line: Int, x: CGFloat, in panel: CodePreviewPanel) -> NSPoint? {
         guard let web = views(WKWebView.self, in: panel.panel.contentView).first else { return nil }
-        let answer = text(panel, "(() => { const row = document.querySelector('.row[data-line=\"\(line)\"]'); if (!row) return ''; const box = row.getBoundingClientRect(); return (box.top + box.height / 2) + ',' + innerWidth; })()")
+        let answer = text(panel, "(() => { const row = document.querySelector('.row[data-line=\"\(line)\"]'); if (!row) return ''; const box = row.getBoundingClientRect(); return (box.top + box.height / 2) + ',' + (document.documentElement.clientWidth || innerWidth); })()")
         let numbers = answer.split(separator: ",").compactMap { Double($0) }
         guard numbers.count == 2 else { return nil }
         let cssX = x >= 0 ? Double(x) : numbers[1] + Double(x)
