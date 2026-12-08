@@ -23,10 +23,10 @@ Each surface has one job. Put each thing on the surface that fits it.
 | --- | --- | --- | --- |
 | Status bar | what you are doing right now, in one line | `$DW step`, `$DW say`; un-narrated tool calls show their description | drag it, resize it, put it under the menu bar with Default Layout (settings → Layout) |
 | End of the bar and screen border | whose turn the Mac is (see below) | nothing: it is derived from what you do | press stop |
-| Explainer panel | the reasoning: numbered pages of Markdown, code and diagrams | `$DW explain` | page back, zoom, copy a selection (Command-C), mark each block as read, bring it forward with the book button |
-| Note popup | a few sentences beside the thing they explain | `$DW note` | drag it, copy from it, press 理解した (the note then goes), close it |
-| Code preview | the code a link to the lines points at, beside the explainer | nothing: `$DW explain` reads the code as it builds the page | rest the pointer on the link, scroll it, copy the linked lines with the button in its header, drag a selection (the code scrolls with it) and copy it (Command-C), pin it, drag it, close it, switch it off in the settings |
-| Prompt card | a question, its two answers and feedback buttons | `$DW ask`, `$DW wait-user` | answer, give feedback, park it at a screen edge, send it behind the explainer with a click in the explainer, show or hide it and call it to another desktop with the hand button |
+| Explainer panel | the reasoning: numbered pages of Markdown, code and diagrams | `$DW explain` | page back, zoom, copy selection (Command-C), mark blocks read, raise via book button |
+| Note popup | a few sentences beside the thing they explain | `$DW note` | drag, copy, press 理解した (dismisses note), close |
+| Code preview | the code a link to the lines points at, beside the explainer | nothing: `$DW explain` reads the code as it builds the page | hover link, scroll, copy linked lines via header button, drag-select (auto-scrolls) + Command-C, pin, drag, close, toggle in settings |
+| Prompt card | a question, its two answers and feedback buttons | `$DW ask`, `$DW wait-user` | answer, give feedback, park at screen edge, tuck behind explainer (click explainer), toggle or summon to current desktop with hand button |
 | Delivery line | that a press is on its way, then that it arrived | nothing: your first action after a press completes it | |
 | Key display | the keys you send, large at the bottom-left corner of the screen for a few seconds (⌘V, ⇧↓ ×3) | `$DW press`; `$DW keycast` for a key sent another way | switch it off in the settings |
 | Mirror | the conversation with its input box (Claude Code TUI redraw, or Antigravity step transcript) | nothing: the bridge fills it | write to you; Esc in the empty box stops your turn |
@@ -41,12 +41,12 @@ Stop (red button or ⌃⌥⌘.), mirror, input box, closing, and hiding (right �
 
 ## Start
 
-1. `$DW doctor`, then fix what it reports before working around it. A broken tool is repaired from its own docs and issue tracker first; a workaround comes only after that fails.
-2. Ask in the chat with AskUserQuestion whether this walkthrough needs explainer pages, before anything appears on the HUD. Two answers: **with pages** (pages and notes carry the reasoning; for something to understand, such as a codebase, a design or a framework) and **bar only** (narration on the bar; for a one-off procedure, such as installing or setting something up). Mark the one that fits the request as recommended. With bar only, show no pages or notes for the whole run and skip `$DW stage`; the user can ask for pages later. Skip the question on `$DW resume`, and when the request already says which one.
+1. Run `$DW doctor` and fix findings before working around them; check the tool's docs and issue tracker first, workaround only if repair fails.
+2. Before showing the HUD, ask in chat (`AskUserQuestion`) whether the walkthrough needs pages: **with pages** (pages/notes explain reasoning, e.g., codebase, design, framework) or **bar only** (bar narration only, e.g., install/setup; skip pages, notes, and `$DW stage` unless asked later). Recommend the fit. Skip on `$DW resume` or if already specified.
 3. `$DW start --name <name>` launches the HUD, names the walkthrough's record and prints the environment: chat window (never send input there), input method, focused window, bridge state. To take up a paused walkthrough, `$DW resume <name>` instead: see `references/records.md`.
 4. The session bridge (mirror, input box, stop, bar state) loads via this plugin's hooks (`hooks/register.ts` on Claude Code, root `hooks.json` on Antigravity). If `$DW start` prints `bridge: not loaded in this session`, ask the user to run `/reload-plugins` (Claude Code) or enable `desktop-walkthrough` in Plugins Manager and start a new conversation (Antigravity), then carry on: the status bar and settings still work, while mirror/inbox/mid-command stop do not.
 5. Discover, never assume: `$DW windows` for window ids (they change on every relaunch), the app's own keymap or menu bar for shortcuts, the tutorial's real text for what to type. Read the screen before asking the user for a fact it already shows (a verified domain, an account name), and move through an app's own navigation instead of guessed URLs.
-6. Put everything the user must watch on one desktop: create new windows there instead of chasing windows on other desktops. When code runs behind a UI step, show both: `$DW layout <editor> <app>`. When the walkthrough teaches why and not only how (a codebase, a design, a framework), `$DW stage <app window>` puts the app on the left, the explainer on the right and the bar in a strip under the app. While the status bar is in Default Layout on the primary display (under the menu bar: its line ends with `status bar under the menu bar`) it stays there, and the app and the explainer start under it and reach down to the Dock; `$DW layout` starts both windows under it too (with the bar in Default Layout on another display, windows place as before and the bar stays there). That is a first proposal: once the user has arranged things their own way, work with their arrangement.
+6. Keep watched windows on one desktop (open new ones there). Show code beside UI with `$DW layout <editor> <app>`. When teaching why (codebase, design, framework), `$DW stage <app window>` puts app left, explainer right, and bar below the app. In Default Layout on the primary display (line ends with `status bar under the menu bar`), the bar stays under the menu bar and both `$DW stage` and `$DW layout` start windows below it down to the Dock (on another display, windows place as before and the bar stays there). Respect any later user rearrangement.
 7. With pages, put the first page in front of the user within the first minutes (what will happen, in what order, how to steer); credentials, snapshots and helper scripts are prepared while they read. With bar only, start the first step: the bar says what is happening.
 
 ## Each step
@@ -81,7 +81,7 @@ One selection and one note per idea: move both as the explanation moves. A new n
 
 Nothing secret goes on a page or in a note.
 
-Avoid forced analogies and rewordings of your own, on the bar, on a page and in a note (calling the point where two call paths reach one function a 「合流」, a "merge"). A word the user cannot find in the code or in the official documentation explains nothing. Use the names the code and the documentation use, and say what the thing takes, what it returns and what it does.
+Never coin analogies or rewordings on the bar, pages, or notes (e.g. calling a shared callee 「合流」). Use exact names from code and official docs, and state inputs, outputs, and behavior.
 
 ## Wait and ask
 
