@@ -1,0 +1,220 @@
+#!/bin/bash
+# hud-preview-pointer-check — the real HUD on a scratch state folder, driven by the real pointer (CGEvent) over an inert backdrop.
+#
+# Why it exists: scripts/hud-preview-check hands mouse events to a preview's web view in process,
+# which cannot see window-server event ordering (issue #12: a selection dragged out of a preview and
+# let go while still moving queued a move that WebKit read with no button held right before the
+# release). This opt-in check drives the real pointer through CGEvent (.cghidEventTap) over an inert
+# fullscreen backdrop so stray presses never hit user apps, and refuses to run while a live
+# walkthrough HUD is active.
+# It moves the user's pointer, covers every display with a dark inert backdrop and shows a scratch
+# HUD with code previews for about a minute; it is not run by scripts/check --screen. Run it only
+# while hands are off the Mac, or inside a macOS VM. The user's clipboard items and pointer position
+# are saved before the run and restored afterwards.
+# references/developing.md, "Checks for the code preview", says what P1 to P4 and S0 to S5 / N0 to N4 cover.
+#
+# Usage: scripts/hud-preview-pointer-check [--captures] [--keep]
+#          --captures    also save pictures of the preview's own window (screencapture -l <id>, only
+#                        while that window is on screen) into the scratch folder, and keep the folder.
+#                        Screen Recording must be allowed for the terminal; no assertion reads them
+#          --keep        keep the scratch folder after a pass too. A run that fails after its build
+#                        always keeps it and prints its path; a build that fails (S2) prints the
+#                        compiler's errors instead and leaves no folder
+#        scripts/hud-preview-pointer-check -h | --help   this text
+#
+# Exit: 0 every assertion held
+#       1 an assertion, the live-HUD guard (S0), or a setup step (S1 to S5) failed
+#       2 an unknown argument
+#       3 not checked, and nothing failed: N0, no screen session (as over ssh); N2, WebKit lays out
+#         no page for this process (it does only for the user logged in at the screen); N3, the
+#         libraries that render an explainer page are not there and could not be fetched; N4,
+#         Accessibility is not allowed for this terminal (needed to post CGEvent input)
+set -u
+
+# The header comment above is the usage text. It is read before the folder changes below: the script
+# may have been called by a path that is relative to the caller's folder
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+flags=()
+for argument in "$@"; do
+  case "$argument" in
+    --captures|--keep) flags+=("$argument") ;;
+    -h|--help) usage; exit 0 ;;
+    # A usage error names what it did not understand, on standard error, before the usage text
+    *) echo "hud-preview-pointer-check: unknown argument: $argument (it takes --captures, --keep and -h)" >&2; usage >&2; exit 2 ;;
+  esac
+done
+cd "$(dirname "$0")/.." || exit 1
+
+# The check's last line counts the time from here, the build included
+HUD_CHECK_STARTED=$(date +%s)
+export HUD_CHECK_STARTED
+
+# The last two lines of a run that could not look, and its exit status
+not_checked() {
+  echo "hud-preview-pointer-check: 0 passed in $(($(date +%s) - HUD_CHECK_STARTED)).0 s"
+  echo "hud-preview-pointer-check: not checked: $1"
+  exit 3
+}
+# The last two lines of a run that a guard or setup step ended, and its exit status
+setup_failed() {
+  echo "  ✗ $1"
+  echo "hud-preview-pointer-check: 1 of 1 failed in $(($(date +%s) - HUD_CHECK_STARTED)).0 s"
+  exit 1
+}
+
+# Read a live PID from a state folder's hud.pid, or return 1 when absent, non-numeric, or not running
+live_hud_pid() {
+  local pid=""
+  [ -f "$1/hud.pid" ] || return 1
+  { IFS= read -r pid < "$1/hud.pid"; } 2>/dev/null || true
+  pid="${pid%$'\r'}"
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null && printf '%s' "$pid"
+}
+
+# S0: refuse immediately while a walkthrough's own HUD is running, before building or touching the screen
+live_state="${DW_HOME:-$HOME/.local/state/desktop-walkthrough}"
+if live_pid=$(live_hud_pid "$live_state"); then
+  setup_failed "S0 live-hud: a walkthrough HUD is running on $live_state (process $live_pid), expected no live HUD before driving the real pointer"
+fi
+# When DW_HOME is not explicitly scoped (normal invocations), also refuse if any StatusHUD binary is running
+if [ -z "${DW_HOME:-}" ] && command -v pgrep >/dev/null 2>&1; then
+  status_hud_pid=$(pgrep -x StatusHUD 2>/dev/null | head -n 1 || true)
+  if [ -n "$status_hud_pid" ]; then
+    setup_failed "S0 live-hud: a StatusHUD process is running (process $status_hud_pid), expected no live HUD before driving the real pointer"
+  fi
+fi
+
+# N2: an explainer page draws its links only where WebKit lays out, and it does so only for the user
+# logged in at the screen
+if [ "$(stat -f %Su /dev/console 2>/dev/null)" != "$(id -un)" ]; then
+  not_checked "N2, WebKit lays out no page for this process (it does only for the user logged in at the screen): run it in a logged-in macOS session. Nothing was checked"
+fi
+
+# S1: the compiler
+command -v swiftc >/dev/null 2>&1 \
+  || setup_failed "S1 swiftc: not found, expected the Swift compiler; install the Xcode Command Line Tools: xcode-select --install"
+
+# The scratch state folder: the HUD under test never sees the real one
+if ! scratch=$(mktemp -d) || [ ! -d "$scratch" ]; then
+  setup_failed "S2 build: no scratch folder could be made, expected mktemp -d to give one"
+fi
+
+# S2: the HUD as dw builds it, with the pointer check's entry point in place of hud/main.swift
+sources=()
+for file in hud/*.swift; do
+  [ "$file" = hud/main.swift ] || sources+=("$file")
+done
+if ! swiftc -O -swift-version 5 "${sources[@]}" hud-tests/support/Report.swift hud-tests/preview-pointer/*.swift \
+  -o "$scratch/hud-preview-pointer-check" 2> "$scratch/build.log"; then
+  echo "  ✗ S2 build: swiftc failed, expected the HUD and the check to compile; the compiler's errors follow"
+  cat "$scratch/build.log"
+  echo "hud-preview-pointer-check: 1 of 1 failed in $(($(date +%s) - HUD_CHECK_STARTED)).0 s"
+  rm -rf "$scratch"
+  exit 1
+fi
+
+# The libraries that render a page: the user's verified copy when there is one, else dw fetches them
+mkdir -p "$scratch/explain/vendor"
+if [ -d "$HOME/.local/state/desktop-walkthrough/explain/vendor" ]; then
+  cp "$HOME/.local/state/desktop-walkthrough/explain/vendor/"* "$scratch/explain/vendor/" 2>/dev/null
+fi
+# dw's own functions, everything but its dispatch: the pages are what dw builds, not a copy of that
+# code. (A file, not "source <(…)", which bash 3.2 reads as empty)
+sed '/^case "\${1:-}" in$/,$d' scripts/dw > "$scratch/dwlib"
+
+# S5: build the fixture pages and copy explainer/code.html into the scratch state folder
+built=$(
+  # dw makes its state folders as it is loaded: for the check they are the scratch ones, never the
+  # real state and config of whoever runs it (read by dw's code sourced below)
+  # shellcheck disable=SC2034
+  DW_HOME="$scratch" DW_CONFIG="$scratch/config"
+  # shellcheck source=/dev/null
+  source "$scratch/dwlib"
+  explain_vendor > /dev/null 2>&1
+  missing=""
+  while IFS='|' read -r vendor_name _ vendor_sum; do
+    # No case here: bash 3.2 ends a command substitution at the first unpaired ")" of a case pattern
+    if [ "$vendor_name" = marked.js ] || [ "$vendor_name" = highlight.js ] || [ "$vendor_name" = highlight.css ]; then
+      [ "$(sha256_of "$EXPLAIN/vendor/$vendor_name")" = "$vendor_sum" ] || missing="$missing $vendor_name"
+    fi
+  done <<LIST
+$EXPLAIN_VENDOR
+LIST
+  mkdir -p "$EXPLAIN/pages"
+  printf '{"current":0,"pages":[]}\n' > "$EXPLAIN/index.json"
+  status=ok
+  explain_build 2 "縦に長いページ" "preview check" fixtures/code-preview/page-2.md 1 || status=failed
+  explain_build 1 "コードプレビューの確認" "preview check" fixtures/code-preview/page-1.md 1 || status=failed
+  cp explainer/code.html "$EXPLAIN/code.html" || status=failed
+  printf 'built=%s\nmissing=%s\n' "$status" "$missing"
+)
+if [ "$(printf '%s\n' "$built" | sed -n 's/^built=//p')" != ok ]; then
+  echo "  ✗ S5 fixture: dw's explain_build could not build the pages of fixtures/code-preview, expected two pages and explain/code.html in $scratch (jq installed?)"
+  echo "hud-preview-pointer-check: kept $scratch"
+  echo "hud-preview-pointer-check: 1 of 1 failed in $(($(date +%s) - HUD_CHECK_STARTED)).0 s"
+  exit 1
+fi
+missing=$(printf '%s\n' "$built" | sed -n 's/^missing=//p')
+if [ -n "$missing" ]; then
+  rm -rf "$scratch"
+  not_checked "N3, the libraries that render an explainer page are not as dw pins them and could not be fetched ($missing ): run it with a network connection, or after any walkthrough has shown a page. Nothing was checked"
+fi
+
+# Fixture code files referenced by fixtures/code-preview/page-1.md (same content as hud-preview-check)
+commit=0123456789abcdef0123456789abcdef01234567
+mkdir -p "$scratch/explain/code/files"
+chmod 700 "$scratch/explain/code" "$scratch/explain/code/files"
+awk 'BEGIN {
+  print "// src/board/Board.tsx: 581 rows for the code preview check"
+  for (n = 2; n <= 581; n++) {
+    if (n % 7 == 0) printf "  // row %d: a comment long enough to need a scroll to the right, so that a preview shows how a long row reads when it is cut at its edge\n", n
+    else if (n % 5 == 0) printf "const label%d = `card ${%d} of ${total}`\n", n, n
+    else printf "export const row%d = (card: Card): string => card.title.slice(0, %d)\n", n, n
+  }
+}' > "$scratch/explain/code/files/0001.txt"
+awk 'BEGIN { for (n = 1; n <= 40; n++) printf "export function card%d(title: string) { return <li>{title}</li> }\n", n }' \
+  > "$scratch/explain/code/files/0002.txt"
+board_bytes=$(wc -c < "$scratch/explain/code/files/0001.txt" | tr -d ' ')
+card_bytes=$(wc -c < "$scratch/explain/code/files/0002.txt" | tr -d ' ')
+cat > "$scratch/explain/code/index.json" <<JSON
+{
+  "v": 1,
+  "files": {
+    "acme/shop@$commit:src/board/Board.tsx": {"status": "ok", "file": "0001.txt", "lines": 581, "bytes": $board_bytes, "source": "clone"},
+    "acme/shop@$commit:src/board/Card.tsx": {"status": "ok", "file": "0002.txt", "lines": 40, "bytes": $card_bytes, "source": "gh"}
+  }
+}
+JSON
+chmod 600 "$scratch/explain/code/index.json" "$scratch/explain/code/files/"*
+
+# A marker for this run alone: the program refuses any folder that does not hold it, and uses it up
+HUD_PREVIEW_POINTER_CHECK_RUN="$HUD_CHECK_STARTED-$$-$RANDOM"
+export HUD_PREVIEW_POINTER_CHECK_RUN
+printf '%s\n' "$HUD_PREVIEW_POINTER_CHECK_RUN" > "$scratch/.hud-preview-pointer-check"
+# Quiet and off the global stop/toggle shortcuts; explain.floating keeps the explainer above the
+# inert backdrop (level normal+1) while Code previews stay at floating level on top
+cat > "$scratch/settings.json" <<'JSON'
+{
+  "ask.sound": 0,
+  "explain.codePreview": 1,
+  "explain.floating": 1,
+  "explain.visible": 1,
+  "explain.zoom": 1,
+  "feedback.effects": 0,
+  "feedback.sound": 0,
+  "hud.toggleKey": 0,
+  "keycast.show": 0,
+  "layout.applied": 1,
+  "mirror.visible": 0,
+  "stop.hotkey": 0
+}
+JSON
+
+echo "hud-preview-pointer-check: drives the real pointer over an inert backdrop for about a minute; keep hands off the Mac until it finishes"
+# This script becomes the program (exec): ending this process ends the scratch HUD, and the backdrop
+# child process watches this process's PID and also quits by itself after its timeout.
+exec env -u DW_CLAUDE_WINDOW -u DW_OWNER_PID HUD_PREVIEW_POINTER_LIVE_STATE="$live_state" \
+  "$scratch/hud-preview-pointer-check" "$scratch" ${flags[@]+"${flags[@]}"} 2> "$scratch/pointer.log"

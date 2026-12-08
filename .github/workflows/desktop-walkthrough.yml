@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: shellcheck
-        run: shellcheck -S warning scripts/dw scripts/agy-hook scripts/check scripts/typecheck-hooks scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check
+        run: shellcheck -S warning scripts/dw scripts/agy-hook scripts/check scripts/typecheck-hooks scripts/hud-golden scripts/handout-check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check scripts/hud-preview-pointer-check
 
   hud:
     name: HUD (Swift) and bash 3.2
@@ -74,6 +74,10 @@ jobs:
       - name: The preview check type-checks
         run: swiftc -typecheck $(ls hud/*.swift | grep -v '^hud/main\.swift$') hud-tests/support/*.swift hud-tests/preview/*.swift
 
+      # The opt-in real-pointer preview check's own sources build against the HUD too (never run in CI)
+      - name: The preview pointer check type-checks
+        run: swiftc -typecheck $(ls hud/*.swift | grep -v '^hud/main\.swift$') hud-tests/support/Report.swift hud-tests/preview-pointer/*.swift
+
       # The rules of the screen border, the acting label and the code preview, and the label drawn off
       # screen (the U and V tests)
       - name: The HUD's unit and render tests
@@ -84,7 +88,7 @@ jobs:
 
       # macOS ships bash 3.2: the scripts must parse there
       - name: The scripts parse under /bin/bash
-        run: for script in dw agy-hook dw-check check typecheck-hooks hud-golden handout-check hud-unit hud-acting-check hud-preview-check; do /bin/bash -n "scripts/$script" || exit 1; done
+        run: for script in dw agy-hook dw-check check typecheck-hooks hud-golden handout-check hud-unit hud-acting-check hud-preview-check hud-preview-pointer-check; do /bin/bash -n "scripts/$script" || exit 1; done
 
       # dw's plumbing, function by function (BSD stat and date: macOS). --strict exits 3 if any case
       # could not be set up, so a missing prerequisite fails CI instead of passing quietly

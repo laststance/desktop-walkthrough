@@ -4392,18 +4392,18 @@ fi
 
 echo "== The checks' arguments"
 # Written by the coverage audit of /gstack-ship.
-# Value: protects=a mistyped option stops scripts/check, dw-check, hud-unit, hud-acting-check and hud-preview-check with
-#   exit 2, named on standard error, before anything runs;
+# Value: protects=a mistyped option stops scripts/check, dw-check, hud-unit, hud-acting-check, hud-preview-check and
+#   hud-preview-pointer-check with exit 2, named on standard error, before anything runs;
 #   fails_when=an arm of a check's argument case is dropped or reordered, so a typo such as --screne runs the checks
 #   without what was asked for;
 #   why_new=no case runs these scripts with an option they do not take: CI and scripts/check pass none, --strict,
 #   --no-screen or --screen;
 #   seam=none;
-#   no_claim=-h and the exits of a run (1, 3); byte-for-byte copies of the five scripts stand in for them
-# Arrange: copies of the five scripts in a folder of their own. A check that ignored the option would find
+#   no_claim=-h and the exits of a run (1, 3); byte-for-byte copies of the six scripts stand in for them
+# Arrange: copies of the six scripts in a folder of their own. A check that ignored the option would find
 # nothing to run there, and scripts/check, which runs this file, could not run it again
 mkdir -p "$scratch/arguments/scripts"
-cp scripts/check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check "$scratch/arguments/scripts/"
+cp scripts/check scripts/dw-check scripts/hud-unit scripts/hud-acting-check scripts/hud-preview-check scripts/hud-preview-pointer-check "$scratch/arguments/scripts/"
 mistyped=--screne
 # Act
 "$scratch/arguments/scripts/check" "$mistyped" > "$scratch/arguments/check.out" 2> "$scratch/arguments/check.err"
@@ -4416,6 +4416,8 @@ unit_code=$?
 acting_code=$?
 "$scratch/arguments/scripts/hud-preview-check" --keep "$mistyped" > "$scratch/arguments/preview.out" 2> "$scratch/arguments/preview.err"
 preview_code=$?
+"$scratch/arguments/scripts/hud-preview-pointer-check" --keep "$mistyped" > "$scratch/arguments/preview-pointer.out" 2> "$scratch/arguments/preview-pointer.err"
+preview_pointer_code=$?
 # Assert: exit 2, nothing on standard output, and a first line on standard error that names the option
 if [ "$check_code" = 2 ] && [ ! -s "$scratch/arguments/check.out" ] \
   && [ "$(head -n 1 "$scratch/arguments/check.err")" = "check: unknown argument: --screne (it takes --screen, --strict and -h)" ] \
@@ -4426,10 +4428,12 @@ if [ "$check_code" = 2 ] && [ ! -s "$scratch/arguments/check.out" ] \
   && [ "$acting_code" = 2 ] && [ ! -s "$scratch/arguments/acting.out" ] \
   && [ "$(head -n 1 "$scratch/arguments/acting.err")" = "hud-acting-check: unknown argument: --screne (it takes --no-screen, --keep and -h)" ] \
   && [ "$preview_code" = 2 ] && [ ! -s "$scratch/arguments/preview.out" ] \
-  && [ "$(head -n 1 "$scratch/arguments/preview.err")" = "hud-preview-check: unknown argument: --screne (it takes --captures, --keep and -h)" ]; then
-  pass "a mistyped option stops scripts/check, dw-check, hud-unit, hud-acting-check and hud-preview-check with exit 2, named on standard error before anything runs"
+  && [ "$(head -n 1 "$scratch/arguments/preview.err")" = "hud-preview-check: unknown argument: --screne (it takes --captures, --keep and -h)" ] \
+  && [ "$preview_pointer_code" = 2 ] && [ ! -s "$scratch/arguments/preview-pointer.out" ] \
+  && [ "$(head -n 1 "$scratch/arguments/preview-pointer.err")" = "hud-preview-pointer-check: unknown argument: --screne (it takes --captures, --keep and -h)" ]; then
+  pass "a mistyped option stops scripts/check, dw-check, hud-unit, hud-acting-check, hud-preview-check and hud-preview-pointer-check with exit 2, named on standard error before anything runs"
 else
-  fail "a mistyped option: check exit $check_code, $(head -n 1 "$scratch/arguments/check.err"); dw-check exit $dw_check_code, $(head -n 1 "$scratch/arguments/dw-check.err"); hud-unit exit $unit_code, $(head -n 1 "$scratch/arguments/unit.err"); hud-acting-check exit $acting_code, $(head -n 1 "$scratch/arguments/acting.err"); hud-preview-check exit $preview_code, $(head -n 1 "$scratch/arguments/preview.err")"
+  fail "a mistyped option: check exit $check_code, $(head -n 1 "$scratch/arguments/check.err"); dw-check exit $dw_check_code, $(head -n 1 "$scratch/arguments/dw-check.err"); hud-unit exit $unit_code, $(head -n 1 "$scratch/arguments/unit.err"); hud-acting-check exit $acting_code, $(head -n 1 "$scratch/arguments/acting.err"); hud-preview-check exit $preview_code, $(head -n 1 "$scratch/arguments/preview.err"); hud-preview-pointer-check exit $preview_pointer_code, $(head -n 1 "$scratch/arguments/preview-pointer.err")"
 fi
 
 # Written by the coverage audit of /gstack-ship.
@@ -4480,6 +4484,10 @@ unit_help_code=$?
 acting_help_code=$?
 (cd "$scratch" && arguments/scripts/hud-preview-check --help) > "$scratch/arguments/preview-help.out" 2> "$scratch/arguments/preview-help.err"
 preview_help_code=$?
+(cd "$scratch" && arguments/scripts/hud-preview-pointer-check --help) > "$scratch/arguments/preview-pointer-help.out" 2> "$scratch/arguments/preview-pointer-help.err"
+preview_pointer_help_code=$?
+(cd "$scratch" && arguments/scripts/hud-preview-pointer-check -h) > "$scratch/arguments/preview-pointer-h.out" 2> "$scratch/arguments/preview-pointer-h.err"
+preview_pointer_h_code=$?
 # Assert: exit 0, nothing on standard error, the usage from its first line to the line about -h itself
 if [ "$check_help_code" = 0 ] && [ ! -s "$scratch/arguments/check-help.err" ] \
   && [ "$(head -n 1 "$scratch/arguments/check-help.out")" = "check — static checks for the desktop-walkthrough skill; run before saving or committing it." ] \
@@ -4496,10 +4504,15 @@ if [ "$check_help_code" = 0 ] && [ ! -s "$scratch/arguments/check-help.err" ] \
   && grep -q '^ *scripts/hud-acting-check -h | --help  *this text$' "$scratch/arguments/acting-help.out" \
   && [ "$preview_help_code" = 0 ] && [ ! -s "$scratch/arguments/preview-help.err" ] \
   && [ "$(head -n 1 "$scratch/arguments/preview-help.out")" = "hud-preview-check — the real HUD on a scratch state folder, with code links to rest on, read from inside its own process." ] \
-  && grep -q '^ *scripts/hud-preview-check -h | --help  *this text$' "$scratch/arguments/preview-help.out"; then
-  pass "-h and --help print the usage of scripts/check, dw-check, hud-unit, hud-acting-check and hud-preview-check on standard output and exit 0, called by a relative path from another folder"
+  && grep -q '^ *scripts/hud-preview-check -h | --help  *this text$' "$scratch/arguments/preview-help.out" \
+  && [ "$preview_pointer_help_code" = 0 ] && [ ! -s "$scratch/arguments/preview-pointer-help.err" ] \
+  && [ "$preview_pointer_h_code" = 0 ] && [ ! -s "$scratch/arguments/preview-pointer-h.err" ] \
+  && [ "$(head -n 1 "$scratch/arguments/preview-pointer-help.out")" = "hud-preview-pointer-check — the real HUD on a scratch state folder, driven by the real pointer (CGEvent) over an inert backdrop." ] \
+  && grep -q '^ *scripts/hud-preview-pointer-check -h | --help  *this text$' "$scratch/arguments/preview-pointer-help.out" \
+  && cmp -s "$scratch/arguments/preview-pointer-help.out" "$scratch/arguments/preview-pointer-h.out"; then
+  pass "-h and --help print the usage of scripts/check, dw-check, hud-unit, hud-acting-check, hud-preview-check and hud-preview-pointer-check on standard output and exit 0, called by a relative path from another folder"
 else
-  fail "-h: check exit $check_help_code, $(head -n 1 "$scratch/arguments/check-help.out") / $(head -n 1 "$scratch/arguments/check-help.err"); dw-check exit $dw_check_help_code, $(head -n 1 "$scratch/arguments/dw-check-help.out") / $(head -n 1 "$scratch/arguments/dw-check-help.err"); hud-unit exit $unit_help_code, $(head -n 1 "$scratch/arguments/unit-help.out") / $(head -n 1 "$scratch/arguments/unit-help.err"); hud-acting-check exit $acting_help_code, $(head -n 1 "$scratch/arguments/acting-help.out") / $(head -n 1 "$scratch/arguments/acting-help.err"); hud-preview-check exit $preview_help_code, $(head -n 1 "$scratch/arguments/preview-help.out") / $(head -n 1 "$scratch/arguments/preview-help.err")"
+  fail "-h: check exit $check_help_code, $(head -n 1 "$scratch/arguments/check-help.out") / $(head -n 1 "$scratch/arguments/check-help.err"); dw-check exit $dw_check_help_code, $(head -n 1 "$scratch/arguments/dw-check-help.out") / $(head -n 1 "$scratch/arguments/dw-check-help.err"); hud-unit exit $unit_help_code, $(head -n 1 "$scratch/arguments/unit-help.out") / $(head -n 1 "$scratch/arguments/unit-help.err"); hud-acting-check exit $acting_help_code, $(head -n 1 "$scratch/arguments/acting-help.out") / $(head -n 1 "$scratch/arguments/acting-help.err"); hud-preview-check exit $preview_help_code, $(head -n 1 "$scratch/arguments/preview-help.out") / $(head -n 1 "$scratch/arguments/preview-help.err"); hud-preview-pointer-check --help exit $preview_pointer_help_code / -h exit $preview_pointer_h_code, $(head -n 1 "$scratch/arguments/preview-pointer-help.out") / $(head -n 1 "$scratch/arguments/preview-pointer-help.err")"
 fi
 
 # Value: protects=issue 5: scripts/dw-check --strict exits 0 when every case ran, exits 3 when a case was not checked
@@ -5401,6 +5414,119 @@ if [ "$gate_entered" = yes ] && [ "$gate_rc" = 0 ] && [ "$t_gate_elapsed" -le 12
   pass "dw gate resumes promptly after typing flag is removed (${t_gate_elapsed} ms)"
 else
   fail "dw gate fast resume: entered=$gate_entered rc=$gate_rc elapsed=${t_gate_elapsed}ms err=$(cat "$ask_home/gate.err")"
+fi
+
+echo "== The real-pointer preview check's guards (hud-preview-pointer-check)"
+# Value: protects=scripts/hud-preview-pointer-check refuses immediately (S0, exit 1) while a live walkthrough
+#   HUD runs without building or moving the pointer, ignores a malformed hud.pid and reports S2 (or N2 away
+#   from the console) on a broken build, and its compiled binary enforces every S3 guard (missing marker, live
+#   scratch HUD, live walkthrough HUD, unsafe global shortcuts) without starting a backdrop, starting a HUD,
+#   moving the pointer or modifying any folder (unknown-arg and -h/--help parsing live in "The checks'
+#   arguments" above);
+#   fails_when=an S0 live-HUD refusal or S3 guard is dropped or reordered so the check could drive the real
+#   pointer while a walkthrough HUD is active or touch a real state folder;
+#   no_claim=real CGEvent pointer movement, inert backdrop rendering or window-server captures
+ptr_dir="$scratch/pointer-check"
+mkdir -p "$ptr_dir/scripts" "$ptr_dir/live-state" "$ptr_dir/stale-state"
+cp scripts/hud-preview-pointer-check "$ptr_dir/scripts/"
+
+# 1. S0 hard refusal while a live walkthrough HUD runs (tested with no swiftc on PATH to prove it stops before building)
+printf '%s\n' "$$" > "$ptr_dir/live-state/hud.pid"
+DW_HOME="$ptr_dir/live-state" PATH="/usr/bin:/bin" "$ptr_dir/scripts/hud-preview-pointer-check" > "$ptr_dir/live.out" 2> "$ptr_dir/live.err"
+ptr_live_code=$?
+if [ "$ptr_live_code" = 1 ] && [ ! -s "$ptr_dir/live.err" ] \
+  && [ "$(head -n 1 "$ptr_dir/live.out")" = "  ✗ S0 live-hud: a walkthrough HUD is running on $ptr_dir/live-state (process $$), expected no live HUD before driving the real pointer" ] \
+  && tail -n 1 "$ptr_dir/live.out" | grep -q '^hud-preview-pointer-check: 1 of 1 failed in [0-9][0-9]*\.0 s$'; then
+  pass "hud-preview-pointer-check refuses immediately (S0, exit 1) while a live walkthrough HUD runs, before building or moving the pointer"
+else
+  fail "hud-preview-pointer-check S0 live-hud: exit $ptr_live_code, head=$(head -n 1 "$ptr_dir/live.out") / tail=$(tail -n 1 "$ptr_dir/live.out") / err=$(cat "$ptr_dir/live.err")"
+fi
+
+# 2. Malformed hud.pid passes S0 and a broken build stops cleanly on S2 (or N2 away from console)
+if ! command -v swiftc >/dev/null 2>&1; then
+  unchecked "hud-preview-pointer-check broken build reports S2 and exits 1 (swiftc is not installed)"
+else
+  ptr_broken="$ptr_dir/broken"
+  mkdir -p "$ptr_broken/scripts" "$ptr_broken/hud" "$ptr_broken/hud-tests/support" "$ptr_broken/hud-tests/preview-pointer"
+  cp scripts/hud-preview-pointer-check "$ptr_broken/scripts/"
+  printf 'this is not Swift\n' > "$ptr_broken/hud/ActingRules.swift"
+  : > "$ptr_broken/hud-tests/support/Report.swift"
+  : > "$ptr_broken/hud-tests/preview-pointer/main.swift"
+  printf 'not-a-pid\n' > "$ptr_dir/stale-state/hud.pid"
+  DW_HOME="$ptr_dir/stale-state" "$ptr_broken/scripts/hud-preview-pointer-check" > "$ptr_broken/build.out" 2>&1
+  ptr_build_code=$?
+  ptr_build_ok=wrong
+  if [ "$(stat -f %Su /dev/console 2>/dev/null)" = "$(id -un)" ]; then
+    if [ "$ptr_build_code" = 1 ] \
+      && [ "$(head -n 1 "$ptr_broken/build.out")" = "  ✗ S2 build: swiftc failed, expected the HUD and the check to compile; the compiler's errors follow" ] \
+      && grep -q 'ActingRules\.swift:1:[0-9]*: error' "$ptr_broken/build.out" \
+      && tail -n 1 "$ptr_broken/build.out" | grep -q '^hud-preview-pointer-check: 1 of 1 failed in [0-9][0-9]*\.0 s$'; then
+      ptr_build_ok=right
+    fi
+  elif [ "$ptr_build_code" = 3 ] && tail -n 1 "$ptr_broken/build.out" | grep -q '^hud-preview-pointer-check: not checked: N2, '; then
+    ptr_build_ok=right
+  fi
+  if [ "$ptr_build_ok" = right ]; then
+    pass "hud-preview-pointer-check ignores malformed hud.pid and reports S2 (or N2 away from console) on a broken build"
+  else
+    fail "hud-preview-pointer-check broken build: exit $ptr_build_code, head=$(head -n 1 "$ptr_broken/build.out") / tail=$(tail -n 1 "$ptr_broken/build.out")"
+  fi
+fi
+
+# 3. Compiled program S3 guards: missing marker, live scratch HUD, live walkthrough HUD, unsafe global shortcuts
+if ! command -v swiftc >/dev/null 2>&1; then
+  unchecked "hud-preview-pointer-check program enforces S3 guards without touching the screen (swiftc is not installed)"
+else
+  ptr_refused="$ptr_dir/refused"
+  mkdir -p "$ptr_refused/no-marker" "$ptr_refused/live-scratch" "$ptr_refused/live-walkthrough" \
+    "$ptr_refused/walkthrough-state" "$ptr_refused/unsafe-settings" "$ptr_refused/empty-walkthrough"
+  ptr_sources=()
+  for file in hud/*.swift; do
+    [ "$file" = hud/main.swift ] || ptr_sources+=("$file")
+  done
+  if ! swiftc -swift-version 5 "${ptr_sources[@]}" hud-tests/support/Report.swift hud-tests/preview-pointer/*.swift \
+    -o "$ptr_refused/program" 2> "$ptr_refused/build.log"; then
+    fail "hud-preview-pointer-check program did not build: $(head -n 3 "$ptr_refused/build.log" | tr '\n' ' ')"
+  else
+    printf 'somebody else wrote this\n' > "$ptr_refused/no-marker/note.txt"
+
+    printf 'run-ptr\n' > "$ptr_refused/live-scratch/.hud-preview-pointer-check"
+    printf '{"hud.toggleKey": 0, "stop.hotkey": 0}\n' > "$ptr_refused/live-scratch/settings.json"
+    printf '%s\n' "$$" > "$ptr_refused/live-scratch/hud.pid"
+
+    printf 'run-ptr\n' > "$ptr_refused/live-walkthrough/.hud-preview-pointer-check"
+    printf '{"hud.toggleKey": 0, "stop.hotkey": 0}\n' > "$ptr_refused/live-walkthrough/settings.json"
+    printf '%s\n' "$$" > "$ptr_refused/walkthrough-state/hud.pid"
+
+    printf 'run-ptr\n' > "$ptr_refused/unsafe-settings/.hud-preview-pointer-check"
+    printf '{"hud.toggleKey": 0, "stop.hotkey": 1}\n' > "$ptr_refused/unsafe-settings/settings.json"
+
+    HUD_PREVIEW_POINTER_CHECK_RUN=run-ptr HUD_PREVIEW_POINTER_LIVE_STATE="$ptr_refused/empty-walkthrough" \
+      "$ptr_refused/program" "$ptr_refused/no-marker" > "$ptr_refused/no-marker.out" 2>&1
+    ptr_nm_code=$?
+    HUD_PREVIEW_POINTER_CHECK_RUN=run-ptr HUD_PREVIEW_POINTER_LIVE_STATE="$ptr_refused/empty-walkthrough" \
+      "$ptr_refused/program" "$ptr_refused/live-scratch" > "$ptr_refused/live-scratch.out" 2>&1
+    ptr_ls_code=$?
+    HUD_PREVIEW_POINTER_CHECK_RUN=run-ptr HUD_PREVIEW_POINTER_LIVE_STATE="$ptr_refused/walkthrough-state" \
+      "$ptr_refused/program" "$ptr_refused/live-walkthrough" > "$ptr_refused/live-walkthrough.out" 2>&1
+    ptr_lw_code=$?
+    HUD_PREVIEW_POINTER_CHECK_RUN=run-ptr HUD_PREVIEW_POINTER_LIVE_STATE="$ptr_refused/empty-walkthrough" \
+      "$ptr_refused/program" "$ptr_refused/unsafe-settings" > "$ptr_refused/unsafe-settings.out" 2>&1
+    ptr_us_code=$?
+
+    if [ "$ptr_nm_code" = 1 ] && grep -q "^  ✗ S3 .*: no marker of this run in $ptr_refused/no-marker, expected" "$ptr_refused/no-marker.out" \
+      && [ "$(ls -A "$ptr_refused/no-marker")" = note.txt ] \
+      && [ "$ptr_ls_code" = 1 ] && grep -q "^  ✗ S3 .*: a HUD is running on $ptr_refused/live-scratch (process $$), expected a folder no HUD uses" "$ptr_refused/live-scratch.out" \
+      && [ "$(ls -A "$ptr_refused/live-scratch" | tr '\n' ' ')" = ".hud-preview-pointer-check hud.pid settings.json " ] \
+      && [ "$ptr_lw_code" = 1 ] && grep -q "^  ✗ S3 .*: a walkthrough HUD is running on $ptr_refused/walkthrough-state (process $$), expected no live HUD before driving the real pointer" "$ptr_refused/live-walkthrough.out" \
+      && [ "$(ls -A "$ptr_refused/live-walkthrough" | tr '\n' ' ')" = ".hud-preview-pointer-check settings.json " ] \
+      && [ "$ptr_us_code" = 1 ] && grep -q "^  ✗ S3 .*: settings that register a system-wide shortcut" "$ptr_refused/unsafe-settings.out" \
+      && [ "$(ls -A "$ptr_refused/unsafe-settings" | tr '\n' ' ')" = ".hud-preview-pointer-check settings.json " ]; then
+      pass "hud-preview-pointer-check program refuses missing marker, live scratch HUD, live walkthrough HUD and unsafe shortcuts (S3) and leaves all folders untouched"
+    else
+      fail "hud-preview-pointer-check S3: no-marker=$ptr_nm_code ($(head -n 1 "$ptr_refused/no-marker.out")); live-scratch=$ptr_ls_code ($(head -n 1 "$ptr_refused/live-scratch.out")); live-walkthrough=$ptr_lw_code ($(head -n 1 "$ptr_refused/live-walkthrough.out")); unsafe=$ptr_us_code ($(head -n 1 "$ptr_refused/unsafe-settings.out"))"
+    fi
+  fi
 fi
 
 # == summary
