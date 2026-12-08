@@ -76,12 +76,22 @@ final class EdgeResizeHandle: HoverCursorView {
     required init?(coder: NSCoder) { fatalError("not used") }
     /// The first click must start the drag: the panel is never the key window.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// True when a point lies on the face of a view the handle yields to.
+    ///
+    /// @param point - A point in the superview's coordinates, where the yielded views' frames are too.
+    private func yields(at point: NSPoint) -> Bool {
+        guard let superview, let views = yieldsTo?() else { return false }
+        return views.contains { $0.convert($0.bounds, to: superview).contains(point) }
+    }
     /// Nothing over a view it yields to: the view under the handle takes the press.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let hit = super.hitTest(point) else { return nil }
-        // `point` is in the superview's coordinates, where the buttons' frames are too
-        if let superview, let views = yieldsTo?(), views.contains(where: { $0.convert($0.bounds, to: superview).contains(point) }) { return nil }
+        guard let hit = super.hitTest(point), !yields(at: point) else { return nil }
         return hit
+    }
+    /// The arrow over a view it yields to, where a press reaches that view; the resize cursor elsewhere.
+    override func cursor(at point: NSPoint) -> NSCursor {
+        guard let superview else { return resizeCursor }
+        return yields(at: convert(point, to: superview)) ? .arrow : resizeCursor
     }
     override func mouseDown(with event: NSEvent) {
         start = NSEvent.mouseLocation

@@ -797,6 +797,12 @@ class HoverCursorView: NSView {
     var hoverCursor: NSCursor { .arrow }
     private var cursorArea: NSTrackingArea?
 
+    /// The shape to show at a point of this view: {@link HoverCursorView.hoverCursor}, unless a subclass
+    /// leaves that point to a view under it. Asked by the tracking area's enter and move.
+    ///
+    /// @param point - A point in this view's own coordinates.
+    func cursor(at point: NSPoint) -> NSCursor { hoverCursor }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let cursorArea { removeTrackingArea(cursorArea) }
@@ -805,8 +811,8 @@ class HoverCursorView: NSView {
         cursorArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) { hoverCursor.set() }
-    override func mouseMoved(with event: NSEvent) { hoverCursor.set() }
+    override func mouseEntered(with event: NSEvent) { cursor(at: convert(event.locationInWindow, from: nil)).set() }
+    override func mouseMoved(with event: NSEvent) { cursor(at: convert(event.locationInWindow, from: nil)).set() }
     override func mouseExited(with event: NSEvent) {
         // During a drag the pointer may run ahead of the edge: the shape stays until the button is released
         if NSEvent.pressedMouseButtons & 1 == 0 { NSCursor.arrow.set() }

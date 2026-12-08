@@ -493,7 +493,8 @@ extension HUD {
     /// thin as the menu bar the buttons reach into them; a press 1 point inside a button's edge
     /// changed the bar's height instead of pressing the button. A press on a button's face reaches
     /// the button, at every height of the bar (issue 14). Called by {@link HUD.barTakesPointer} and
-    /// {@link HUD.updateClickThrough}; the handles' own hit test asks the same of the buttons' frames.
+    /// {@link HUD.updateClickThrough}; the handles' own hit test and the cursor their tracking asks for
+    /// ({@link EdgeResizeHandle.cursor}) follow the same rule: no resize over a shown button's face.
     ///
     /// @param point - A point in screen coordinates.
     /// @returns The top or the bottom handle within a few points of its edge, outside the frames of the

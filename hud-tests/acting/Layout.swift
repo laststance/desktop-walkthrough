@@ -1,4 +1,4 @@
-// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W54, read from
+// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W55, read from
 // the HUD's own objects and files. W41 to W43, W46 to W49, W51, W52 and the second half of W39 start this program once more
 // as a first launch of the HUD on scratch folders of their own (FirstLaunch.swift). The phase moves
 // the bar to the top of the screen, so it runs last.
@@ -74,13 +74,14 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, W50, W54, W53, then the first launches (W41 to W43, W51, W52, W46 to W49).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W55, W39, W50, W54, W53, then the first launches (W41 to W43, W51, W52, W46 to W49).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
         choosingTheLayout()
         mirrorResetUnderTheBar()
         pressesAtTheEdges()
+        cursorFollowsThePress()
         resetPutsTheBarInTheLayout()
         resetClearsTheOtherSurfaces()
         noteLeavesTheStrip()
@@ -378,6 +379,66 @@ extension ActingCheck {
         // The run's own state again: no stop, the Mirror hidden, the turn over
         if isStopOn() { Session.stop(false) }
         settings.set("mirror.visible", 0)
+        Session.busy(false)
+        reach { self.hud.lastActivity == .waiting }
+    }
+
+    private func cursorFollowsThePress() {
+        // Value: protects=issue 14: on a thin bar the pointer keeps the arrow over the face of 停止 and of the settings
+        //   button, where a press reaches the button, and shows the resize cursor over the same edge beside them: the
+        //   height handle's own tracking follows the rule of the press (HUD.barHeightHandle);
+        //   fails_when=the handle's tracking area sets its resize cursor wherever the pointer is in it, so the edges of
+        //   the buttons on a bar as thin as the menu bar show a cursor that says a press resizes the bar;
+        //   why_new=W38 asks the bar's polling rule (barHeightHandle) and the press; nothing asked the handle's own tracking;
+        //   seam=a mouse-moved and a mouse-entered event built for the bar's window and handed to the handle that lies at the
+        //   point, as its tracking area hands them; the cursor read back is the HUD's own NSCursor.current;
+        //   no_claim=the cursor the window server shows (the HUD's own current cursor is read), the real pointer, and a point
+        //   that no handle covers (on a bar of 38 pt the bottom handle ends 1 pt under the buttons' lower edge, so a point 1 pt
+        //   inside it lies on no handle: there the bar's polling decides, which W38 asks)
+        var w55 = Expectation()
+        // Arrange: the agent acts, so 停止 shows
+        Session.busy(true)
+        Session.act()
+        reach { self.hud.lastActivity == .performing && !self.hud.stopButton.isHidden }
+        /// What the handle that lies at a point asks for when the pointer comes there and moves there; nil when no handle lies there.
+        func cursors(at point: NSPoint) -> (handle: EdgeResizeHandle, entered: NSCursor, moved: NSCursor)? {
+            guard let handle = ([hud.barTopHandle, hud.barBottomHandle] as [EdgeResizeHandle]).first(where: { hud.screenRect(of: $0).contains(point) }),
+                  let event = NSEvent.mouseEvent(with: .mouseMoved, location: hud.panel.convertPoint(fromScreen: point), modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: hud.panel.windowNumber,
+                                                 context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else { return nil }
+            NSCursor.arrow.set()
+            handle.mouseEntered(with: event)
+            let entered = NSCursor.current
+            NSCursor.arrow.set()
+            handle.mouseMoved(with: event)
+            return (handle, entered, NSCursor.current)
+        }
+        for height in [CGFloat(24), CGFloat(38)] {
+            // Act: the bar's height, as its bottom handle sets it
+            let frame = hud.panel.frame
+            hud.resizeBarHeight(to: NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height))
+            hud.box.layoutSubtreeIfNeeded()
+            for (name, button) in [("停止", hud.stopButton as NSView), ("設定", hud.settingsButton as NSView)] {
+                for edge in ["top", "bottom"] {
+                    let face = hud.screenRect(of: button)
+                    let point = NSPoint(x: face.midX, y: edge == "top" ? face.maxY - 1 : face.minY + 1)
+                    // Assert: on the button's face the handle asks for no resize cursor
+                    guard let asked = cursors(at: point) else { continue }
+                    w55.isTrue(asked.entered !== asked.handle.hoverCursor && asked.moved !== asked.handle.hoverCursor,
+                               found: "the resize cursor 1 pt inside the \(edge) edge of \(name) on a bar of \(height) pt",
+                               expected: "the arrow there, where a press reaches the button")
+                    // Assert: beside the buttons, on the same edge, it does
+                    let status = hud.screenRect(of: hud.label)
+                    if let beside = cursors(at: NSPoint(x: status.midX, y: point.y)) {
+                        w55.isTrue(beside.entered === beside.handle.hoverCursor && beside.moved === beside.handle.hoverCursor,
+                                   found: "no resize cursor over the status line at the height of the \(edge) edge of \(name) on a bar of \(height) pt",
+                                   expected: "the resize cursor beside the buttons")
+                    }
+                }
+            }
+        }
+        NSCursor.arrow.set()
+        report.record("W55", "on a bar of 24 or 38 pt the height handles keep the arrow over the edges of 停止 and the settings button, and show the resize cursor beside them", w55)
         Session.busy(false)
         reach { self.hud.lastActivity == .waiting }
     }
