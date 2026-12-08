@@ -195,7 +195,9 @@ extension HUD {
 
     func buildMirror() {
         guard let screen = NSScreen.main else { return }
+        suppressMirrorMoveSave = true
         mirror.setFrame(savedMirrorFrame(on: screen) ?? defaultMirrorFrame(on: screen), display: false)
+        suppressMirrorMoveSave = false
         mirror.delegate = self
         mirror.level = .floating
         mirror.collectionBehavior = stageCollectionBehavior
@@ -268,6 +270,7 @@ extension HUD {
         mirrorPage.canFocusPendingInput = { [weak self] in self?.canFocusMirror() ?? false }
 
         mirrorGrip.toolTip = "ドラッグでミラーを移動"
+        mirrorGrip.onDragEnd = { [weak self] in self?.handleMirrorDragged() }
         // Invisible 6pt borders on every side and 14pt corners: drag any of them to resize
         for h in mirrorHandles { h.onResize = { [weak self] r in self?.resizeMirror(to: r) } }
         // The header labels sit inside the grip so a drag that starts on them moves the mirror too
@@ -336,22 +339,48 @@ extension HUD {
         let f = screen.frame
         let top = min(f.maxY - 33, usableFrame(of: screen).maxY)
         let w = f.width / 2, h = (top - f.minY) / 2
-        return LayoutRule.cleared(NSRect(x: f.maxX - w, y: top - h, width: w, height: h), of: panel.frame, minHeight: 220)
+        return LayoutRule.cleared(NSRect(x: f.maxX - w, y: top - h, width: w, height: h),
+                                  of: panel.frame, minHeight: 220, inLayout: isInDefaultLayout)
     }
 
-    /// The frame saved by the last drag, if it still fits on a connected screen.
+    /// The frame saved by the last drag, if it still fits on a connected screen, cleared of a Default
+    /// Layout bar so a restored mirror never starts with its header behind the bar.
     func savedMirrorFrame(on screen: NSScreen) -> NSRect? {
         guard let s = try? String(contentsOfFile: mirrorFramePath, encoding: .utf8) else { return nil }
         let v = s.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         guard v.count == 4 else { return nil }
         let r = NSRect(x: v[0], y: v[1], width: v[2], height: v[3])
         // A display that is no longer attached would leave the mirror unreachable
-        return NSScreen.screens.contains { $0.frame.intersects(r) } ? r : nil
+        guard NSScreen.screens.contains(where: { $0.frame.intersects(r) }) else { return nil }
+        return isInDefaultLayout ? LayoutRule.cleared(r, of: panel.frame, minHeight: 220, inLayout: true) : r
     }
 
-    func saveMirrorFrame() {
+    /// Save the mirror's frame to `mirror-frame`.
+    ///
+    /// @returns True when the write succeeded.
+    @discardableResult
+    func saveMirrorFrame() -> Bool {
         let r = mirror.frame
-        try? "\(r.minX),\(r.minY),\(r.width),\(r.height)".write(toFile: mirrorFramePath, atomically: true, encoding: .utf8)
+        do {
+            try "\(r.minX),\(r.minY),\(r.width),\(r.height)".write(toFile: mirrorFramePath, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Hold a dragged mirror under a Default Layout bar at drag release, then save its frame.
+    func handleMirrorDragged() {
+        if let screen = mirror.screen ?? NSScreen.main {
+            let held = LayoutRule.heldUnderBar(mirror.frame, bar: panel.frame, usable: usableFrame(of: screen),
+                                               inLayout: isInDefaultLayout, minHeight: 220)
+            if held != mirror.frame {
+                suppressMirrorMoveSave = true
+                mirror.setFrame(held, display: true)
+                suppressMirrorMoveSave = false
+            }
+        }
+        saveMirrorFrame()
     }
 
     /// Edge or corner drag: apply the dragged frame, keeping the side opposite the drag in place,
@@ -362,14 +391,26 @@ extension HUD {
         if r.width < 360 { if r.minX != old.minX { r.origin.x = old.maxX - 360 }; r.size.width = 360 }
         if r.height < 220 { if r.minY != old.minY { r.origin.y = old.maxY - 220 }; r.size.height = 220 }
         if let f = (mirror.screen ?? NSScreen.main).map({ usableFrame(of: $0) }) { r = r.intersection(f).isNull ? old : r.intersection(f) }
+        suppressMirrorMoveSave = true
         mirror.setFrame(r, display: true)
+        suppressMirrorMoveSave = false
         saveMirrorFrame()
     }
 
     @objc func resetMirrorFrame() {
         guard let screen = NSScreen.main else { return }
         try? FileManager.default.removeItem(atPath: mirrorFramePath)
+        suppressMirrorMoveSave = true
         mirror.setFrame(defaultMirrorFrame(on: screen), display: true)
+        suppressMirrorMoveSave = false
+    }
+
+    /// Re-apply the default mirror frame after a display or Dock change when no custom frame is saved.
+    func reapplyDefaultMirrorFrame() {
+        guard let screen = mirror.screen ?? NSScreen.main else { return }
+        suppressMirrorMoveSave = true
+        mirror.setFrame(defaultMirrorFrame(on: screen), display: true)
+        suppressMirrorMoveSave = false
     }
 
     /// Tint and outline of the mirror: as see-through as the user chose (opaque while "Reduce

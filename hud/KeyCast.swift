@@ -44,7 +44,7 @@ final class KeyCast {
     static let gap: CGFloat = 10
     static let padding = NSSize(width: 16, height: 6)
 
-    private let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     private let root = NSView()
     /// Lines on screen, the oldest first (drawn at the top).
     private var lines: [Line] = []

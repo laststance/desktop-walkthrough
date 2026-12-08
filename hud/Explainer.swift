@@ -541,8 +541,12 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// before {@link Explainer.attach}. The whole screen until then.
     var usableFrame: (NSScreen) -> NSRect = { $0.frame }
     /// The Status bar's frame on screen, handed over by the HUD before {@link Explainer.attach}: the
-    /// default frame keeps clear of it ({@link LayoutRule.cleared}).
+    /// default frame and restored saved frames keep clear of it ({@link LayoutRule.cleared}).
     var barFrame: () -> NSRect = { .zero }
+    /// True while the Status bar is in Default Layout, handed over by the HUD before {@link Explainer.attach}.
+    var barInLayout: () -> Bool = { false }
+    /// Suppresses `windowDidMove` persistence while the HUD or reset repositions the panel.
+    var suppressMoveSave = false
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -555,7 +559,9 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// Build the panel. Called once by the HUD at launch.
     func attach() {
         guard let screen = NSScreen.main else { return }
+        suppressMoveSave = true
         panel.setFrame(savedFrame() ?? defaultFrame(on: screen), display: false)
+        suppressMoveSave = false
         panel.delegate = self
         applyLevel()
         panel.collectionBehavior = stageCollectionBehavior
@@ -593,6 +599,7 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         zoomLabel.textColor = .secondaryLabelColor
         zoomLabel.alignment = .center
         grip.toolTip = "ドラッグで解説パネルを移動"
+        grip.onDragEnd = { [weak self] in self?.handleDragged() }
         // Invisible borders on every side and corner: drag any of them to resize
         for h in handles { h.onResize = { [weak self] r in self?.resize(to: r) } }
 
@@ -856,55 +863,99 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
 
     /// Right-hand 42% of the screen, full height: beside the app being demonstrated. Under the Status
     /// bar where the bar lies over its top: in Default Layout ({@link HUD.usableFrame}), or left
-    /// there by a drag ({@link LayoutRule.cleared}).
+    /// over its header by a drag ({@link LayoutRule.cleared}).
     private func defaultFrame(on screen: NSScreen) -> NSRect {
         let v = usableFrame(screen)
         let w = min(max(560, v.width * 0.42), v.width)
-        return LayoutRule.cleared(NSRect(x: v.maxX - w, y: v.minY, width: w, height: v.height), of: barFrame(), minHeight: 240)
+        return LayoutRule.cleared(NSRect(x: v.maxX - w, y: v.minY, width: w, height: v.height),
+                                  of: barFrame(), minHeight: 240, inLayout: barInLayout())
     }
 
-    /// The frame saved by the last drag, if it still fits on a connected screen.
+    /// The frame saved by the last drag, if it still fits on a connected screen, cleared of a Default
+    /// Layout bar so a restored panel never starts with its header behind the bar.
     private func savedFrame() -> NSRect? {
         guard let s = try? String(contentsOfFile: explainFramePath, encoding: .utf8) else { return nil }
         let v = s.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         guard v.count == 4 else { return nil }
         let r = NSRect(x: v[0], y: v[1], width: v[2], height: v[3])
-        return NSScreen.screens.contains { $0.frame.intersects(r) } ? r : nil
+        guard NSScreen.screens.contains(where: { $0.frame.intersects(r) }) else { return nil }
+        return barInLayout() ? LayoutRule.cleared(r, of: barFrame(), minHeight: 240, inLayout: true) : r
     }
 
     /// Keep the panel's frame like a drag: in `explain-frame`, which the next launch reads. Called after
-    /// every move and resize, and by the HUD once a layout has moved the panel.
-    func saveFrame() {
+    /// every move and resize, and by the HUD once a layout has moved a saved panel.
+    ///
+    /// @returns True when the write succeeded.
+    @discardableResult
+    func saveFrame() -> Bool {
         let r = panel.frame
-        try? "\(r.minX),\(r.minY),\(r.width),\(r.height)".write(toFile: explainFramePath, atomically: true, encoding: .utf8)
+        do {
+            try "\(r.minX),\(r.minY),\(r.width),\(r.height)".write(toFile: explainFramePath, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Edge or corner drag: apply the dragged frame with a usable minimum size, inside the HUD's usable
     /// frame of the screen ({@link HUD.usableFrame}).
-    private func resize(to proposed: NSRect) {
+    func resize(to proposed: NSRect) {
         var r = proposed
         let old = panel.frame
         if r.width < 380 { if r.minX != old.minX { r.origin.x = old.maxX - 380 }; r.size.width = 380 }
         if r.height < 240 { if r.minY != old.minY { r.origin.y = old.maxY - 240 }; r.size.height = 240 }
         if let f = (panel.screen ?? NSScreen.main).map(usableFrame) { r = r.intersection(f).isNull ? old : r.intersection(f) }
+        suppressMoveSave = true
         panel.setFrame(r, display: true)
+        suppressMoveSave = false
         saveFrame()
     }
 
-    /// Settings → explainer → reset: back to the default place and size.
+    /// Settings → explainer → reset: back to the default place and size, without recreating `explain-frame`.
     func resetFrame() {
         guard let screen = NSScreen.main else { return }
         try? FileManager.default.removeItem(atPath: explainFramePath)
+        suppressMoveSave = true
         panel.setFrame(defaultFrame(on: screen), display: true)
+        suppressMoveSave = false
+    }
+
+    /// Re-apply the default frame after a display or Dock change when no custom frame is saved.
+    func reapplyDefaultFrame() {
+        guard let screen = panel.screen ?? NSScreen.main else { return }
+        suppressMoveSave = true
+        panel.setFrame(defaultFrame(on: screen), display: true)
+        suppressMoveSave = false
     }
 
     /// Put the panel at a frame chosen by `dw stage` and remember it like a drag.
     func place(_ frame: NSRect) {
+        suppressMoveSave = true
         panel.setFrame(frame, display: true)
+        suppressMoveSave = false
         saveFrame()
     }
 
-    func windowDidMove(_ notification: Notification) { saveFrame() }
+    /// Hold a dragged panel under a Default Layout bar at drag release, then save its frame.
+    func handleDragged() {
+        if let screen = panel.screen ?? NSScreen.main {
+            let held = LayoutRule.heldUnderBar(panel.frame, bar: barFrame(), usable: usableFrame(screen),
+                                               inLayout: barInLayout(), minHeight: 240)
+            if held != panel.frame {
+                suppressMoveSave = true
+                panel.setFrame(held, display: true)
+                suppressMoveSave = false
+            }
+        }
+        saveFrame()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard !suppressMoveSave else { return }
+        // Wait for drag release before clamping under the bar so we never fight the user's drag
+        if NSEvent.pressedMouseButtons & 1 == 1 { return }
+        handleDragged()
+    }
 
     // MARK: web view
 

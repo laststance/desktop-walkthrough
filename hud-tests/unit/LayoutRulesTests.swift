@@ -522,3 +522,166 @@ func layoutRecordTests(_ report: TestReport) {
         expect.equal(now != written, true, "the file is written again (the new record differs from the last one)")
     }
 }
+
+/// U215 to U222: edges of Default Layout (issue 22).
+func layoutEdgeTests(_ report: TestReport) {
+    // Value: protects=issue 22: a shown menu bar measured at 22 pt is not inflated by a 24 pt status bar
+    //   thickness, so Default Layout leaves no 2 pt gap between the menu bar and the Status bar;
+    //   fails_when=menuBarHeight takes max(gap, safeTop, statusThickness) even when gap > 0;
+    //   why_new=U107 to U110 only tested gaps >= statusThickness or hidden menu bars (gap == 0);
+    //   seam=none, pure functions
+    report.test("U215", "a menu bar shown 22 pt high with a 24 pt status bar thickness counts as 22 pt, leaving no gap between the bars") { expect in
+        // Arrange: a 1440 x 900 display with a shown 22 pt menu bar, no notch, 24 pt status bar thickness
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 878)
+        // Act
+        let height = LayoutRule.menuBarHeight(frame: screen, visible: visible, safeTop: 0, statusThickness: 24)
+        let bar = LayoutRule.defaultBarFrame(frame: screen, visible: visible, safeTop: 0, statusThickness: 24)
+        // Assert
+        expect.equal(height, 22, "measured menu bar strip")
+        expect.equal(bar, CGRect(x: 0, y: 854, width: 1440, height: 24), "bar sits flush under 22 pt menu bar with 24 pt floor")
+    }
+
+    // Value: protects=issue 22 coverage audit: a surface beside a bar narrower than the screen does not
+    //   intersect the bar and stays untouched in both floating and layout modes;
+    //   fails_when=cleared compares vertical coordinates alone without horizontal intersection;
+    //   why_new=U114 to U118 only used bars that overlapped the surface horizontally;
+    //   seam=none, a pure function
+    report.test("U216", "a surface beside a Status bar narrower than the screen is left unchanged") { expect in
+        // Arrange: a 900 pt wide bar on the left, and an Explainer starting at x=1002
+        let narrowBar = CGRect(x: 0, y: 1069, width: 900, height: 24)
+        let explainer = CGRect(x: 1002, y: 0, width: 726, height: 1093)
+        // Act
+        let floatingCleared = LayoutRule.cleared(explainer, of: narrowBar, minHeight: 240, inLayout: false)
+        let layoutCleared = LayoutRule.cleared(explainer, of: narrowBar, minHeight: 240, inLayout: true)
+        // Assert
+        expect.equal(floatingCleared, explainer, "floating narrow bar beside Explainer")
+        expect.equal(layoutCleared, explainer, "layout narrow bar beside Explainer")
+    }
+
+    // Value: protects=issue 22: a Mirror spanning two displays (extending higher on a taller display beside
+    //   the main one) is still cleared by the layout bar even though the bar crosses the Mirror's lower half;
+    //   fails_when=LayoutRule.cleared keeps a lower-half guard for layout bars, leaving them overlapping;
+    //   why_new=U118 only tested a floating bar across the lower half;
+    //   seam=none, a pure function
+    report.test("U217", "a Mirror spanning a taller display beside the main one is cleared by the layout bar even where the bar crosses its lower half") { expect in
+        // Arrange: Mirror spans x=1200..2200, y=800..1800 (midY=1300); layout bar on main display at y=1069..1093 (midY=1081 < 1300)
+        let spanningMirror = CGRect(x: 1200, y: 800, width: 1000, height: 1000)
+        // Act
+        let cleared = LayoutRule.cleared(spanningMirror, of: layoutBar, minHeight: 220, inLayout: true)
+        // Assert
+        expect.equal(cleared, CGRect(x: 1200, y: 800, width: 1000, height: 269), "Mirror lowered to bar.minY (1069)")
+        expect.equal(cleared.intersects(layoutBar), false, "no overlap remains with the layout bar")
+    }
+
+    // Value: protects=issue 22: a floating bar trims a surface only when it overlaps the surface's header
+    //   strip, not anywhere across the surface's upper half;
+    //   fails_when=cleared trims a surface for any floating bar with bar.midY >= surface.midY;
+    //   why_new=U118 only checked a bar in the lower half;
+    //   seam=none, a pure function
+    report.test("U218", "a floating Status bar across a surface's upper half below its header leaves the surface unchanged, and clears it only over the header") { expect in
+        // Arrange: Explainer 0..1093 (midY=546.5, header 1057..1093), floating bar in upper half below header vs over header
+        let explainer = CGRect(x: 1002, y: 0, width: 726, height: 1093)
+        let upperBodyBar = CGRect(x: 800, y: 700, width: 900, height: 60)
+        let headerBar = CGRect(x: 800, y: 1040, width: 900, height: 60)
+        // Act
+        let overBody = LayoutRule.cleared(explainer, of: upperBodyBar, minHeight: 240, inLayout: false)
+        let overHeader = LayoutRule.cleared(explainer, of: headerBar, minHeight: 240, inLayout: false)
+        // Assert
+        expect.equal(overBody, explainer, "floating bar below header leaves Explainer untouched")
+        expect.equal(overHeader, CGRect(x: 1002, y: 0, width: 726, height: 1040), "floating bar over header clears header")
+    }
+
+    // Value: protects=issue 22: dragging a Mirror, Explainer or Note upward over a Default Layout bar
+    //   holds it under the bar at release, keeping its height when it fits and trimming only when taller;
+    //   fails_when=heldUnderBar shrinks a short window unnecessarily, leaves it overlapping, or moves it when out of layout;
+    //   why_new=nothing held dragged surfaces under the bar before;
+    //   seam=none, a pure function
+    report.test("U219", "a dragged surface released over a Default Layout bar is held under the bar, keeping its height when it fits") { expect in
+        // Arrange: usable area under layoutBar (0, 1069, 1728, 24) with a 70 pt Dock
+        let usable = CGRect(x: 0, y: 70, width: 1728, height: 999)
+        let shortMirror = CGRect(x: 864, y: 700, width: 864, height: 400)
+        let tallExplainer = CGRect(x: 1002, y: 0, width: 726, height: 1093)
+        // Act
+        let heldMirror = LayoutRule.heldUnderBar(shortMirror, bar: layoutBar, usable: usable, inLayout: true, minHeight: 220)
+        let heldExplainer = LayoutRule.heldUnderBar(tallExplainer, bar: layoutBar, usable: usable, inLayout: true, minHeight: 240)
+        let outOfLayout = LayoutRule.heldUnderBar(shortMirror, bar: layoutBar, usable: usable, inLayout: false, minHeight: 220)
+        // Assert
+        expect.equal(heldMirror, CGRect(x: 864, y: 669, width: 864, height: 400), "short Mirror shifted down keeping 400 pt height")
+        expect.equal(heldExplainer, CGRect(x: 1002, y: 70, width: 726, height: 999), "tall Explainer trimmed to fit usable area under bar")
+        expect.equal(outOfLayout, shortMirror, "floating bar does not move dragged surface")
+    }
+
+    // Value: protects=issue 22: a hand-edited layout.name far outside Int's range (1e20) in settings.json
+    //   never traps on Int conversion and falls back to Default Layout;
+    //   fails_when=writeLayoutFile casts Double directly with Int(value);
+    //   why_new=nothing guarded the Double range before Int conversion;
+    //   seam=none, a pure function
+    report.test("U220", "a hand-edited layout.name outside Int's range (1e20, -1e20, NaN, infinity) resolves to Default Layout without trapping") { expect in
+        // Arrange
+        let inputs: [Double] = [0, 1e20, -1e20, .nan, .infinity, -.infinity, -1, 99]
+        // Act
+        let names = inputs.map { LayoutRule.name(for: $0) }
+        // Assert
+        expect.equal(names, Array(repeating: "Default Layout", count: inputs.count), "every out-of-range or valid value resolves safely")
+    }
+
+    // Value: protects=issue 22: a bar saved in Default Layout on a wider display (2560 x 1117) recomputes
+    //   Default Layout on a narrower display of the same height (1728 x 1117) so 停止 stays on screen;
+    //   a bar whose saved files no longer match hud-layout (dragged, or restored place-alone) keeps its saved frame;
+    //   fails_when=placeStatusBar restores the 2560 pt width on the 1728 pt display, or overrides a dragged bar;
+    //   why_new=nothing recorded that a saved bar belonged to Default Layout;
+    //   seam=none, a pure function
+    report.test("U221", "a bar saved in Default Layout on a wider display recomputes Default Layout for a narrower display; dragged and place-alone bars keep theirs") { expect in
+        // Arrange: narrower 1728 x 1117 display, previously saved in Default Layout on 2560 x 1117
+        let wideLayout = CGRect(x: 0, y: 1069, width: 2560, height: 24)
+        let narrowScreen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        // Act
+        let recomputed = LayoutRule.resolveLaunch(screen: narrowScreen, layout: layoutBar, screens: [narrowScreen],
+                                                  place: CGPoint(x: 0, y: 1069), width: 2560, height: 24,
+                                                  recordedLayoutFrame: wideLayout)
+        let dragged = LayoutRule.resolveLaunch(screen: narrowScreen, layout: layoutBar, screens: [narrowScreen],
+                                               place: CGPoint(x: 20, y: 120), width: 1728, height: 24,
+                                               recordedLayoutFrame: layoutBar)
+        let placeAlone = LayoutRule.resolveLaunch(screen: narrowScreen, layout: layoutBar, screens: [narrowScreen],
+                                                  place: CGPoint(x: 244, y: 22), width: nil, height: nil,
+                                                  recordedLayoutFrame: layoutBar)
+        let offScreen = LayoutRule.resolveLaunch(screen: narrowScreen, layout: layoutBar, screens: [narrowScreen],
+                                                 place: CGPoint(x: 0, y: 1392), width: 2560, height: 24,
+                                                 recordedLayoutFrame: nil)
+        // Assert
+        expect.equal(recomputed, .inLayout(layoutBar), "Default Layout saved on wider display recomputes for narrower display")
+        expect.equal(dragged, .saved(CGRect(x: 20, y: 120, width: 1728, height: 24)), "dragged bar no longer matches hud-layout")
+        expect.equal(placeAlone, .saved(CGRect(x: 244, y: 22, width: 1240, height: 60)), "place-alone restore keeps pre-layout frame")
+        expect.equal(offScreen, .offScreenFallback(layoutBar), "off-screen custom bar falls back without touching files")
+    }
+
+    // Value: protects=issue 22: a Prompt card saved partly above the top edge stays parked (not pulled under
+    //   usable top before parked is decided) and reveals under the bar (not against screen.maxY behind the bar),
+    //   while an unparked card that grows on a taller question stays unparked under the bar (W53);
+    //   fails_when=askFrame clamps to visible.maxY before checking parked, or reveals at screen.maxY - h;
+    //   why_new=nothing tested top-parked cards under Default Layout;
+    //   seam=none, a pure function
+    report.test("U222", "a Prompt card saved partly above the top edge stays parked and reveals under the bar, while a card grown from unparked stays unparked under the bar") { expect in
+        // Arrange: 1728 x 1117 screen with Default Layout bar ending at y=1069
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let visible = CGRect(x: 0, y: 0, width: 1728, height: 1069)
+        // Act: 100 pt card saved partly above top edge (origin.y=1050 < visible.maxY=1069, maxY=1150 > screen.maxY=1117)
+        let topParked = LayoutRule.askPlacement(origin: CGPoint(x: 200, y: 1050), size: CGSize(width: 420, height: 100),
+                                                screen: screen, visible: visible)
+        // Act: 58 pt card completely on screen inside the bar strip (origin.y=1030, maxY=1088 <= 1117)
+        let inBarStrip = LayoutRule.askPlacement(origin: CGPoint(x: 200, y: 1030), size: CGSize(width: 420, height: 58),
+                                                 screen: screen, visible: visible)
+        // Act: W53 card placed under bar at y=1011 (58 pt) that grows to 150 pt (1011+150=1161 > 1117)
+        let grown = LayoutRule.askPlacement(origin: CGPoint(x: 200, y: 1011), size: CGSize(width: 420, height: 150),
+                                            screen: screen, visible: visible, grewFromUnparked: true)
+        // Assert
+        expect.equal(topParked.parked, true, "card saved partly above top edge stays parked")
+        expect.equal(topParked.resting, CGRect(x: 200, y: 1050, width: 420, height: 100), "top-parked card keeps parked resting frame")
+        expect.equal(topParked.revealed, CGRect(x: 200, y: 969, width: 420, height: 100), "top-parked card reveals under the bar (maxY=1069)")
+        expect.equal(inBarStrip.parked, false, "card completely on screen is not parked")
+        expect.equal(inBarStrip.resting, CGRect(x: 200, y: 1011, width: 420, height: 58), "card inside bar strip is pulled under bar")
+        expect.equal(grown.parked, false, "unparked card grown taller stays unparked")
+        expect.equal(grown.resting, CGRect(x: 200, y: 919, width: 420, height: 150), "grown card keeps upper edge at bar's lower edge")
+    }
+}

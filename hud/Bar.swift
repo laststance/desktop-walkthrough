@@ -168,6 +168,7 @@ extension HUD {
         gripLabel.translatesAutoresizingMaskIntoConstraints = false
         grip.addSubview(gripLabel)
         grip.toolTip = "ドラッグでバーを移動"
+        grip.onDragEnd = { [weak self] in self?.handleBarMoved() }
         resizeHandle.toolTip = "ドラッグでバーの幅を変更"
         // A hairline keeps the stop button visually apart from the everyday controls
         divider.wantsLayer = true
@@ -372,16 +373,66 @@ extension HUD {
         statusIconGap?.constant = symbol == nil ? 0 : 5
     }
 
+    /// Set the bar's frame without triggering `windowDidMove` persistence.
+    func setBarFrameSilently(_ frame: NSRect) {
+        let previous = suppressBarMoveSave
+        suppressBarMoveSave = true
+        panel.setFrame(frame, display: true)
+        suppressBarMoveSave = previous
+    }
+
+    /// Read the bar frame recorded in `hud-layout` when Default Layout last placed the bar, or nil.
+    func savedBarLayoutFrame() -> CGRect? {
+        guard let text = try? String(contentsOfFile: barLayoutPath, encoding: .utf8) else { return nil }
+        let parts = text.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard parts.count == 4 else { return nil }
+        return CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+    }
+
+    /// Record `hud-layout` when the bar is in Default Layout, or remove it when the bar left it.
+    func syncBarLayoutMarker() {
+        if isInDefaultLayout {
+            let f = panel.frame
+            try? "\(f.minX),\(f.minY),\(f.width),\(f.height)".write(toFile: barLayoutPath, atomically: true, encoding: .utf8)
+        } else {
+            try? FileManager.default.removeItem(atPath: barLayoutPath)
+        }
+    }
+
+    /// Finish a user move of the Status bar: persist its new place (all three files if it was shown in
+    /// Default Layout for an off-screen saved frame), update `hud-layout`, and clear overlapping surfaces
+    /// if the user dragged the bar back into Default Layout.
+    func handleBarMoved() {
+        let wasInLayout = barInDefaultLayout
+        let nowInLayout = isInDefaultLayout
+        barInDefaultLayout = nowInLayout
+        // The first drag of a bar shown in Default Layout for a frame off every screen keeps all three files:
+        // hud-position alone would go with the width and height of the display that is gone
+        if barShownForSavedFrameOffScreen {
+            saveBarFrame()
+        } else {
+            let o = panel.frame.origin
+            try? "\(o.x),\(o.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
+            syncBarLayoutMarker()
+        }
+        if !wasInLayout && nowInLayout {
+            clearSurfaces(of: panel.frame, movingBar: false, animated: false) { _ in }
+        }
+        writeLayoutFile()
+    }
+
     /// Put the bar where its saved files say (`hud-position`, `hud-width`, `hud-height`, as a drag or
-    /// a resize left them): a saved place as a version before layouts placed it, no saved place in
-    /// Default Layout ({@link LayoutRule.launchFrame}), and a saved frame that is not on a connected
-    /// screen in Default Layout too ({@link LayoutRule.isOnScreen}), its files left as they are.
+    /// a resize left them): a bar previously saved in Default Layout (`hud-layout`) recomputes Default
+    /// Layout for the screen it starts on so a narrower display never clips 停止 past the right edge;
+    /// a saved place alone restores as a version before layouts placed it; no saved place starts in
+    /// Default Layout ({@link LayoutRule.resolveLaunch}); and a saved frame off every connected screen
+    /// shows in Default Layout while leaving its files untouched.
     ///
     /// Called once at launch by {@link HUD.buildStatusBar}, and by {@link HUD.resetBarFrame} after
     /// it removed the files: a bar with no saved frame starts in Default Layout.
     func placeStatusBar() {
         // The screen the bar is on; at launch, before it has a frame, the main screen
-        guard !positioned, let screen = (panel.frame.isEmpty ? nil : panel.screen) ?? NSScreen.main else { return }
+        guard !positioned, let fallback = (panel.frame.isEmpty ? nil : panel.screen) ?? NSScreen.main else { return }
         positioned = true
         /// A number a saved file holds, nil when the file is missing or holds none.
         func number(_ path: String) -> Double? {
@@ -390,70 +441,109 @@ extension HUD {
         let parts = ((try? String(contentsOfFile: positionPath, encoding: .utf8)) ?? "").split(separator: ",")
             .compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let place = parts.count == 2 ? CGPoint(x: parts[0], y: parts[1]) : nil
-        let saved = LayoutRule.launchFrame(screen: screen.frame, layout: defaultBarFrame(on: screen), place: place,
-                                           width: number(widthPath), height: number(heightPath))
-        // A frame saved on a display that is gone, or taller than those connected now, would leave the bar and
-        // its stop button above or beside the screen: such a bar is shown in Default Layout instead
-        let onScreen = LayoutRule.isOnScreen(saved, screens: NSScreen.screens.map(\.frame))
-        if onScreen {
-            panel.setFrame(saved, display: true)
+        let width = number(widthPath)
+        let height = number(heightPath)
+        // Prefer the connected screen that actually holds the saved bar (e.g. Default Layout on a second display)
+        let screen: NSScreen
+        if place != nil {
+            let tentative = LayoutRule.launchFrame(screen: fallback.frame, layout: defaultBarFrame(on: fallback),
+                                                   place: place, width: width, height: height)
+            screen = NSScreen.screens.first { LayoutRule.isOnScreen(tentative, screens: [$0.frame]) } ?? fallback
         } else {
-            // Not the user's move: with no delegate to hear it, windowDidMove does not write hud-position
-            let delegate = panel.delegate
-            panel.delegate = nil
-            panel.setFrame(defaultBarFrame(on: screen), display: true)
-            panel.delegate = delegate
+            screen = fallback
+        }
+        let placement = LayoutRule.resolveLaunch(screen: screen.frame, layout: defaultBarFrame(on: screen),
+                                                 screens: NSScreen.screens.map(\.frame),
+                                                 place: place, width: width, height: height,
+                                                 recordedLayoutFrame: savedBarLayoutFrame())
+        switch placement {
+        case .saved(let frame):
+            setBarFrameSilently(frame)
+            barInDefaultLayout = isInDefaultLayout
+        case .inLayout(let frame):
+            setBarFrameSilently(frame)
+            barInDefaultLayout = isInDefaultLayout
+            // Keep all three files (and `hud-layout` when in Default Layout) unless copies are still owed
+            if !framesOwed { saveBarFrame() }
+        case .offScreenFallback(let frame):
+            // Not the user's move: keep the saved files untouched for when that display is back
+            setBarFrameSilently(frame)
             barShownForSavedFrameOffScreen = true
+            barInDefaultLayout = true
         }
         layoutBarForHeight()
-        // A bar the HUD placed by itself (no saved place: a new state folder, or the reset) is kept as a chosen
-        // layout is, in all three files: a place alone is then only ever an earlier version's, which launchFrame
-        // keeps as that version placed it. A move that keeps the bar's size writes hud-position alone (windowDidMove).
-        // A bar shown in Default Layout because its saved frame is off every screen writes nothing: its files keep the
-        // frame for when that display is back, and a launch whose copies into layout-before/ failed overwrites none
-        if place == nil && !framesOwed { saveBarFrame() }
     }
 
-    /// Keep the bar's frame in its three files: `hud-position`, `hud-width` and `hud-height`.
+    /// Keep the bar's frame in its three files: `hud-position`, `hud-width` and `hud-height`, plus
+    /// `hud-layout` while in Default Layout so a later launch on a differently sized display recomputes
+    /// Default Layout cleanly.
     ///
-    /// Why it exists: a place saved without a width and a height is read at launch as an earlier
-    /// version's ({@link LayoutRule.launchFrame}), so a frame this version chose by itself is kept
-    /// whole. Called by {@link HUD.placeStatusBar} for a bar with no saved place, and once a chosen
-    /// layout has moved the bar ({@link HUD.applyLayout}).
-    func saveBarFrame() {
-        barShownForSavedFrameOffScreen = false
+    /// @returns True when every required file write succeeded.
+    @discardableResult
+    func saveBarFrame() -> Bool {
         let frame = panel.frame
-        try? "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
-        try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
-        try? "\(frame.height)".write(toFile: heightPath, atomically: true, encoding: .utf8)
+        do {
+            try "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
+            try "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
+            try "\(frame.height)".write(toFile: heightPath, atomically: true, encoding: .utf8)
+            if isInDefaultLayout {
+                try "\(frame.minX),\(frame.minY),\(frame.width),\(frame.height)".write(toFile: barLayoutPath, atomically: true, encoding: .utf8)
+            } else {
+                try? FileManager.default.removeItem(atPath: barLayoutPath)
+            }
+            barShownForSavedFrameOffScreen = false
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Change the bar's height from its top or bottom edge (the opposite edge stays put) and remember it.
     func resizeBarHeight(to proposed: NSRect) {
+        let wasInLayout = barInDefaultLayout
         var frame = panel.frame
         let height = min(max(22, proposed.height), 400)
         // Dragging the bottom edge moves the origin; dragging the top edge leaves it
         if proposed.minY != frame.minY { frame.origin.y = frame.maxY - height }
         frame.size.height = height
-        panel.setFrame(frame, display: true)
+        setBarFrameSilently(frame)
         layoutBarForHeight()
+        let nowInLayout = isInDefaultLayout
+        barInDefaultLayout = nowInLayout
         // A bar shown in Default Layout for a frame off every screen keeps its whole frame: a height alone would go
         // with the width of the display that is gone
-        if barShownForSavedFrameOffScreen { saveBarFrame(); return }
-        try? "\(height)".write(toFile: heightPath, atomically: true, encoding: .utf8)
-        try? "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
+        if barShownForSavedFrameOffScreen {
+            saveBarFrame()
+        } else {
+            try? "\(height)".write(toFile: heightPath, atomically: true, encoding: .utf8)
+            try? "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
+            syncBarLayoutMarker()
+        }
+        if !wasInLayout && nowInLayout {
+            clearSurfaces(of: panel.frame, movingBar: false, animated: false) { _ in }
+        }
     }
 
     /// Change the bar's width from the right-edge handle and remember it.
     func resizeBar(to width: CGFloat) {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = panel.screen ?? NSScreen.main else { return }
+        let wasInLayout = barInDefaultLayout
         var frame = panel.frame
         frame.size.width = min(max(480, width), screen.frame.maxX - frame.minX)
-        panel.setFrame(frame, display: true)
+        setBarFrameSilently(frame)
         layoutBarForHeight()
+        let nowInLayout = isInDefaultLayout
+        barInDefaultLayout = nowInLayout
         // A width alone would go with the place and the height of a display that is gone
-        if barShownForSavedFrameOffScreen { saveBarFrame(); return }
-        try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
+        if barShownForSavedFrameOffScreen {
+            saveBarFrame()
+        } else {
+            try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
+            syncBarLayoutMarker()
+        }
+        if !wasInLayout && nowInLayout {
+            clearSurfaces(of: panel.frame, movingBar: false, animated: false) { _ in }
+        }
     }
 
     /// Settings → ステータスバー → 位置と幅 → リセット: back to Default Layout, under the menu bar of the
@@ -463,11 +553,12 @@ extension HUD {
         try? FileManager.default.removeItem(atPath: positionPath)
         try? FileManager.default.removeItem(atPath: widthPath)
         try? FileManager.default.removeItem(atPath: heightPath)
+        try? FileManager.default.removeItem(atPath: barLayoutPath)
         positioned = false
         placeStatusBar()
         // The other surfaces leave the bar's strip as when the layout is chosen; the settings card, whose row
         // this is, stays open, and nothing moves in steps
-        clearSurfaces(of: panel.frame, movingBar: false, animated: false) {}
+        clearSurfaces(of: panel.frame, movingBar: false, animated: false) { _ in }
     }
 
     func screenRect(of view: NSView) -> NSRect { panel.convertToScreen(view.convert(view.bounds, to: nil)) }

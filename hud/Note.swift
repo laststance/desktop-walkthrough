@@ -54,6 +54,16 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// The area of a screen the popup may take: {@link HUD.usableFrame}, handed over by the HUD at
     /// launch. The whole screen until then.
     var usableFrame: (NSScreen) -> NSRect = { $0.frame }
+    /// The Status bar's frame and whether it is in Default Layout, handed over by the HUD at launch.
+    var barFrame: () -> NSRect = { .zero }
+    var barInLayout: () -> Bool = { false }
+    /// Suppresses `windowDidMove` drag handling while `place()` or `load()` sets the panel's frame.
+    private var isPlacing = false
+    /// True once the user dragged the popup away from where the HUD placed it.
+    private var isDragged: Bool {
+        guard let placed = placedOrigin else { return false }
+        return abs(panel.frame.minX - placed.x) > 1 || abs(panel.frame.minY - placed.y) > 1
+    }
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -94,6 +104,7 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         grip.toolTip = "ドラッグでメモを移動"
+        grip.onDragEnd = { [weak self] in self?.handleDragged() }
         doneBadge.font = .systemFont(ofSize: 11, weight: .semibold)
         doneBadge.textColor = NSColor(calibratedRed: 0.16, green: 0.11, blue: 0, alpha: 1)
         doneBadge.alignment = .center
@@ -187,19 +198,27 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         doneBadgeWidth?.constant = 0
         webView.pageZoom = CGFloat(settings.value("explain.zoom"))
         // The page is laid out at the popup's width before it is shown, so the height it reports is the real one
+        isPlacing = true
         panel.setFrame(NSRect(origin: panel.frame.origin, size: NSSize(width: width, height: 240)), display: false)
+        isPlacing = false
         webView.loadFileURL(URL(fileURLWithPath: notePagePath), allowingReadAccessTo: URL(fileURLWithPath: explainDir, isDirectory: true))
     }
 
     /// Size the popup to its text and put it beside the anchor, on the first side with room.
     private func place() {
-        guard let screen = NSScreen.main else { return }
+        // A dragged Note keeps to its own display; an anchored Note picks its anchor's display
+        let screen: NSScreen? = isDragged
+            ? (panel.screen ?? NSScreen.main)
+            : (anchor.flatMap { a in NSScreen.screens.first { $0.frame.intersects(a) } } ?? NSScreen.main)
+        guard let screen else { return }
         let visible = usableFrame(screen)
         let size = NSSize(width: width, height: min(Self.headerHeight + contentHeight + 4, max(180, visible.height * 0.62)))
         var frame: NSRect
-        if let placed = placedOrigin, abs(panel.frame.minX - placed.x) > 1 || abs(panel.frame.minY - placed.y) > 1 {
-            // The user dragged it: keep its top-left corner where they put it, under the usable frame's top
+        if isDragged {
+            // The user dragged it: keep its top-left corner where they put it, under its own display's usable top
             frame = NSRect(x: panel.frame.minX, y: min(panel.frame.maxY, visible.maxY) - size.height, width: size.width, height: size.height)
+            frame = LayoutRule.heldUnderBar(frame, bar: barFrame(), usable: visible,
+                                            inLayout: barInLayout(), minHeight: Double(size.height))
         } else if let anchor {
             // Beside the code first (nothing is covered), else under it, else over it
             frame = popupFrame(size: size, anchor: anchor, visible: visible, sides: [.right, .below, .above, .left], gap: 10)
@@ -208,18 +227,38 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
             frame = NSRect(x: visible.maxX - size.width - 24, y: visible.minY + 24, width: size.width, height: size.height)
             placedOrigin = frame.origin
         }
+        isPlacing = true
         panel.setFrame(frame, display: true)
+        isPlacing = false
     }
 
-    /// Place a shown popup again in the usable frame as it is now.
+    /// Hold a dragged Note under a Default Layout bar at drag release on its own display.
+    func handleDragged() {
+        guard panel.isVisible, let screen = panel.screen ?? NSScreen.main else { return }
+        let held = LayoutRule.heldUnderBar(panel.frame, bar: barFrame(), usable: usableFrame(screen),
+                                           inLayout: barInLayout(), minHeight: Double(panel.frame.height))
+        if held != panel.frame {
+            isPlacing = true
+            panel.setFrame(held, display: true)
+            isPlacing = false
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard !isPlacing else { return }
+        if NSEvent.pressedMouseButtons & 1 == 1 { return }
+        handleDragged()
+    }
+
+    /// Place a shown popup again in the usable frame of its own display as it is now.
     ///
     /// Why it exists: the popup is placed when its text changes; when Default Layout is chosen or the bar
     /// is reset into it, an open Note could keep its header and close button under the bar's strip.
     /// Called by {@link HUD.clearSurfaces} once the other surfaces have moved.
     func placeAgain() {
-        guard panel.isVisible, contentHeight > 0, let screen = NSScreen.main else { return }
-        // A Note already inside the usable frame has nothing under the bar: it keeps its place and its height
-        if usableFrame(screen).contains(panel.frame) { return }
+        guard panel.isVisible, contentHeight > 0, let screen = panel.screen ?? NSScreen.main else { return }
+        // A Note already inside its own display's usable frame (and clear of a layout bar) keeps its place and height
+        if usableFrame(screen).contains(panel.frame), !(barInLayout() && panel.frame.intersects(barFrame())) { return }
         place()
     }
 
