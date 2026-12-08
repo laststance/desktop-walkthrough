@@ -667,3 +667,196 @@ func stopControlRuleTests(_ report: TestReport) {
         expect.equal(ignoreClear, nil, "stop plan for .ignore performs no Mirror action")
     }
 }
+
+/// U232 to U239: follow-ups for settings clamping, hidden-HUD silence/clock reset, turn-boundary hold
+/// drop, compact ownership mark, multi-display notches, and notch-safe trailing control layout.
+func actingFollowupTests(_ report: TestReport) {
+    // Value: protects=hand-edited settings.json values (including 9.2e18, NaN, Infinity) are clamped to slider
+    //   bounds on load and formatted without ever trapping Int(_:);
+    //   fails_when=clampSlider lets out-of-range numbers through or safeInt/formatters trap on 9.2e18;
+    //   no_claim=SettingsStore disk I/O (covered by W27)
+    report.test("U232", "SettingsValueRule clamps out-of-range slider values and never traps on 9.2e18, Infinity or NaN") { expect in
+        // Arrange: 9.2e18 overflows Int after *100 in formatPercent; 1e19 / -1e19 exceed Int.max / Int.min directly
+        let huge = 9.2e18
+        let pastIntMax = 1e19
+        let pastIntMin = -1e19
+        // Act
+        let clampedHuge = SettingsValueRule.clampSlider(huge, min: 0.5, max: 8, defaultValue: 2)
+        let clampedLow = SettingsValueRule.clampSlider(0.1, min: 0.5, max: 8, defaultValue: 2)
+        let clampedNaN = SettingsValueRule.clampSlider(.nan, min: 0.5, max: 8, defaultValue: 2)
+        let clampedInf = SettingsValueRule.clampSlider(.infinity, min: 0.5, max: 8, defaultValue: 2)
+        let clampedNormal = SettingsValueRule.clampSlider(3.5, min: 0.5, max: 8, defaultValue: 2)
+        let intPastMax = SettingsValueRule.safeInt(pastIntMax)
+        let intPastMin = SettingsValueRule.safeInt(pastIntMin)
+        let intNaN = SettingsValueRule.safeInt(.nan)
+        let intNormal = SettingsValueRule.safeInt(42.0)
+        let pctHuge = SettingsValueRule.formatPercent(huge)
+        let pctNormal = SettingsValueRule.formatPercent(0.95)
+        let pctNaN = SettingsValueRule.formatPercent(.nan)
+        let sliderHuge = SettingsValueRule.formatSliderValue(pastIntMax, unit: "pt")
+        let sliderHalf = SettingsValueRule.formatSliderValue(1.5, unit: "pt")
+        let sliderWhole = SettingsValueRule.formatSliderValue(2.0, unit: "pt")
+        let jsonHuge = SettingsValueRule.formatJSONNumber(pastIntMax)
+        let jsonNaN = SettingsValueRule.formatJSONNumber(.nan)
+        let jsonHalf = SettingsValueRule.formatJSONNumber(1.5)
+        let jsonWhole = SettingsValueRule.formatJSONNumber(8.0)
+        // Assert
+        expect.near(clampedHuge, 8, within: 1e-9, "9.2e18 clamped to border max 8")
+        expect.near(clampedLow, 0.5, within: 1e-9, "0.1 clamped to border min 0.5")
+        expect.near(clampedNaN, 2, within: 1e-9, "NaN falls back to default 2")
+        expect.near(clampedInf, 2, within: 1e-9, "Infinity falls back to default 2")
+        expect.near(clampedNormal, 3.5, within: 1e-9, "in-range 3.5 preserved")
+        expect.isTrue(intPastMax == nil && intPastMin == nil && intNaN == nil,
+                      found: "safeInt pastMax=\(String(describing: intPastMax)), pastMin=\(String(describing: intPastMin)), nan=\(String(describing: intNaN))",
+                      expected: "all nil without trapping")
+        expect.equal(intNormal ?? -1, 42, "safeInt on 42.0")
+        expect.isTrue(pctHuge.hasSuffix("%"), found: "formatPercent(9.2e18)=\(pctHuge)", expected: "formatted string ending in %")
+        expect.equal(pctNormal, "95%", "formatPercent(0.95)")
+        expect.equal(pctNaN, "0%", "formatPercent(NaN)")
+        expect.isTrue(sliderHuge.hasSuffix(" pt"), found: "formatSliderValue(1e19)=\(sliderHuge)", expected: "formatted string ending in pt")
+        expect.equal(sliderHalf, "1.5 pt", "formatSliderValue(1.5, pt)")
+        expect.equal(sliderWhole, "2 pt", "formatSliderValue(2.0, pt)")
+        expect.isTrue(jsonHuge != nil && !(jsonHuge ?? "").isEmpty, found: "formatJSONNumber(1e19)=\(String(describing: jsonHuge))", expected: "non-empty number string")
+        expect.isTrue(jsonNaN == nil, found: "formatJSONNumber(NaN)=\(String(describing: jsonNaN))", expected: "nil")
+        expect.equal(jsonHalf ?? "", "1.5", "formatJSONNumber(1.5)")
+        expect.equal(jsonWhole ?? "", "8", "formatJSONNumber(8.0)")
+    }
+
+    // Value: protects=hiding the HUD suppresses VoiceOver handoff announcements, give-back queuing, and
+    //   hides the acting/preparing plates so re-showing restarts their animation clock;
+    //   fails_when=hudHidden is ignored by spokenLine, isGiveBack, showsLabel or showsPreparingLabel;
+    //   no_claim=real VoiceOver output
+    report.test("U233", "while the HUD is hidden, VoiceOver stays silent and both plates report hidden so re-show restarts the clock") { expect in
+        // Arrange & Act
+        let spokenTake = ActingRule.spokenLine(before: false, after: true, modeLine: nil, hudHidden: true)
+        let spokenGiveBack = ActingRule.spokenLine(before: true, after: false, modeLine: nil, hudHidden: true)
+        let spokenMode = ActingRule.spokenLine(before: false, after: false, modeLine: "入力中", hudHidden: true)
+        let giveBackHidden = ActingRule.isGiveBack(before: true, after: false, modeLine: nil, hudHidden: true)
+        let giveBackVisible = ActingRule.isGiveBack(before: true, after: false, modeLine: nil, hudHidden: false)
+        let giveBackWithMode = ActingRule.isGiveBack(before: true, after: false, modeLine: "停止", hudHidden: false)
+        let labelHidden = ActingRule.showsLabel(performing: true, typing: false, fits: true, underNotch: false, hudHidden: true)
+        let prepHidden = ActingRule.showsPreparingLabel(preparing: true, fits: true, underNotch: false, hudHidden: true)
+        // Assert
+        expect.isTrue(spokenTake == nil && spokenGiveBack == nil && spokenMode == nil,
+                      found: "spoken while hidden: \(String(describing: [spokenTake, spokenGiveBack, spokenMode]))",
+                      expected: "all nil")
+        expect.equal([giveBackHidden, giveBackVisible, giveBackWithMode], [false, true, false],
+                     "isGiveBack: hidden, visible standalone, visible with modeLine")
+        expect.equal([labelHidden, prepHidden], [false, false], "acting and preparing plates hidden when HUD is hidden")
+    }
+
+    // Value: protects=a queued turn starting within one refresh drops the previous turn's 6 s acting hold
+    //   even when no refresh observed .waiting in between;
+    //   fails_when=turnChanged carries lastPerformingAt or a previous-turn actedAt into the new turn;
+    //   no_claim=state.json parsing (HUD/Mirror)
+    report.test("U234", "a new turn starting within one refresh drops the previous turn's six-second acting hold") { expect in
+        // Arrange: previous turn acted at t=0, new turn started at t=1.0, refresh runs at t=1.2
+        let oldActed = Date(timeIntervalSinceReferenceDate: 1000)
+        let newTurnAt = oldActed.addingTimeInterval(1.0)
+        let now = oldActed.addingTimeInterval(1.2)
+        // Act: new turn is .other or .thinking with old actedAt -> must NOT hold performing;
+        //      new turn with a fresh action at t=1.1 -> keeps performing
+        let newOther = ActivityRule.step(raw: .other, lastPerformingAt: oldActed, actedAt: oldActed, lastEndedAt: nil,
+                                         now: now, bridge: true, turnChanged: true, turnStartedAt: newTurnAt)
+        let newThinking = ActivityRule.step(raw: .thinking, lastPerformingAt: oldActed, actedAt: oldActed, lastEndedAt: nil,
+                                            now: now, bridge: true, turnChanged: true, turnStartedAt: newTurnAt)
+        let freshActed = ActivityRule.step(raw: .thinking, lastPerformingAt: oldActed, actedAt: newTurnAt.addingTimeInterval(0.1),
+                                           lastEndedAt: nil, now: now, bridge: true, turnChanged: true, turnStartedAt: newTurnAt)
+        // Assert
+        expect.equal(newOther.shown, .other, "new turn .other drops previous turn's hold")
+        expect.equal(newOther.lastPerformingAt, nil, "new turn clears prior lastPerformingAt")
+        expect.equal(newThinking.shown, .thinking, "new turn .thinking drops previous turn's hold")
+        expect.equal(freshActed.shown, .performing, "new turn with action at >= turnStartedAt shows performing")
+    }
+
+    // Value: protects=the compact ownership mark shows beside the stop button iff the agent has the Mac,
+    //   the full plate is hidden, the mark itself is clear of the notch, and the HUD is visible;
+    //   fails_when=the compact mark shows alongside the full plate, while typing, under the notch, or while hidden;
+    //   no_claim=actual pixel drawing (U240 checks that)
+    report.test("U235", "the compact ownership mark shows only while acting when the full plate cannot show") { expect in
+        // Arrange & Act
+        let narrowActing = ActingRule.showsCompactMark(performing: true, typing: false, labelShown: false, markUnderNotch: false, hudHidden: false)
+        let withFullPlate = ActingRule.showsCompactMark(performing: true, typing: false, labelShown: true, markUnderNotch: false, hudHidden: false)
+        let whileTyping = ActingRule.showsCompactMark(performing: true, typing: true, labelShown: false, markUnderNotch: false, hudHidden: false)
+        let underNotch = ActingRule.showsCompactMark(performing: true, typing: false, labelShown: false, markUnderNotch: true, hudHidden: false)
+        let whileHidden = ActingRule.showsCompactMark(performing: true, typing: false, labelShown: false, markUnderNotch: false, hudHidden: true)
+        let atRest = ActingRule.showsCompactMark(performing: false, typing: false, labelShown: false, markUnderNotch: false, hudHidden: false)
+        // Assert
+        expect.equal([narrowActing, withFullPlate, whileTyping, underNotch, whileHidden, atRest],
+                     [true, false, false, false, false, false],
+                     "compact mark: narrow acting, full plate shown, typing, under notch, hidden, at rest")
+    }
+
+    // Value: protects=a bar straddling two displays detects the notch on a secondary display too;
+    //   fails_when=only one display's notch is checked;
+    //   no_claim=NSScreen.screens enumeration on multi-display hardware
+    report.test("U236", "ActingRule.underAnyNotch detects a notch on a second display when a bar spans two screens") { expect in
+        // Arrange: left display notch at x=771..956, right display notch at x=2500..2685
+        let notches = [
+            CGRect(x: 771.5, y: 1085, width: 185, height: 32),
+            CGRect(x: 2500, y: 1085, width: 185, height: 32),
+        ]
+        // Act
+        let hitsSecond = ActingRule.underAnyNotch(rect: CGRect(x: 2450, y: 1081, width: 145, height: 36), notches: notches)
+        let clearsBoth = ActingRule.underAnyNotch(rect: CGRect(x: 1500, y: 1081, width: 145, height: 36), notches: notches)
+        // Assert
+        expect.equal([hitsSecond, clearsBoth], [true, false], "hits second display notch, clears both notches")
+    }
+
+    // Value: protects=Devin Review's 1000 pt bar at x=270..1270 switches to the compact slot so Explainer, Mirror
+    //   and Settings move clear of the notch instead of hiding behind the camera housing;
+    //   fails_when=TrailingSlot.plan keeps the 241 pt full slot and puts the three icon buttons at x=860..986 under the notch;
+    //   no_claim=live AppKit constraint layout on a notched MacBook
+    report.test("U237", "TrailingSlot.plan switches a 1000 pt bar centred over the notch to the compact slot so icon buttons clear the notch") { expect in
+        // Arrange: notch [771.5, 956.5] (widened [761.5, 966.5]); 1000 pt bar [270, 1270] at notch height
+        let bar = CGRect(x: 270, y: 1081, width: 1000, height: 36)
+        let notches = [CGRect(x: 771.5, y: 1085, width: 185, height: 32)]
+        // Act
+        let plan = TrailingSlot.plan(barFrame: bar, plateWidth: 145, hasAskButton: false, notches: notches)
+        // Assert: compact slot moves icon buttons from [860, 986] to [969, 1095], clear of 966.5
+        expect.equal(plan, TrailingSlot.NotchControlPlan(useFullSlot: false, slotTrailingInset: 0, controlsExtraGap: 0),
+                     "compact slot clears icon buttons from the notch with no extra offsets")
+    }
+
+    // Value: protects=when the stop button or compact icon buttons still intersect the notch, TrailingSlot.plan
+    //   shifts them left of the notch with exact slotTrailingInset or controlsExtraGap;
+    //   fails_when=stop or icon buttons remain behind the camera housing;
+    //   no_claim=live AppKit constraint layout
+    report.test("U238", "TrailingSlot.plan shifts the stop button or compact icon buttons left when they intersect a notch") { expect in
+        // Arrange
+        let notches = [CGRect(x: 771.5, y: 1085, width: 185, height: 32)]
+        let stopUnderNotchBar = CGRect(x: 0, y: 1081, width: 900, height: 36)
+        let iconsUnderNotchBar = CGRect(x: 200, y: 1081, width: 920, height: 36)
+        // Act
+        let stopPlan = TrailingSlot.plan(barFrame: stopUnderNotchBar, plateWidth: 145, hasAskButton: false, notches: notches)
+        let iconsPlan = TrailingSlot.plan(barFrame: iconsUnderNotchBar, plateWidth: 145, hasAskButton: false, notches: notches)
+        // Assert: stop [794, 882] needs inset 882 - 761.5 = 120.5; icons [819, 945] need gap 945 - 761.5 = 183.5
+        expect.equal(stopPlan.useFullSlot, false, "stop-under-notch uses compact slot")
+        expect.near(stopPlan.slotTrailingInset, 120.5, within: 1e-9, "trailing inset moving stop button left of notch")
+        expect.near(stopPlan.controlsExtraGap, 0, within: 1e-9, "no extra divider gap needed when slot shifted")
+        expect.equal(iconsPlan.useFullSlot, false, "icons-under-notch uses compact slot")
+        expect.near(iconsPlan.slotTrailingInset, 0, within: 1e-9, "stop button already clears notch")
+        expect.near(iconsPlan.controlsExtraGap, 183.5, within: 1e-9, "extra divider gap moving icon buttons left of notch")
+    }
+
+    // Value: protects=when the full slot leaves both status spans beside the notch <= 24 pt while the compact slot
+    //   opens a readable span, TrailingSlot.plan switches to compact; a bar clear of the notch stays unchanged;
+    //   fails_when=status text vanishes completely under the notch or a bar below the notch shrinks unnecessarily;
+    //   no_claim=AppKit text drawing
+    report.test("U239", "TrailingSlot.plan yields the full slot to open a readable status span beside a notch, and leaves clear bars unchanged") { expect in
+        // Arrange: notch [771.5, 956.5] (widened [761.5, 966.5])
+        // Bar [715, 1450] with ask button: statusMinX=753 (leftSpan=8.5 <= 24), full statusMaxX=984 (rightSpan=17.5 <= 24),
+        // compact statusMaxX=1093 (rightSpan=126.5 > 24), while fullIcons [996, 1166] itself clears the notch
+        let notches = [CGRect(x: 771.5, y: 1085, width: 185, height: 32)]
+        let swallowedStatusBar = CGRect(x: 715, y: 1081, width: 735, height: 36)
+        let belowNotchBar = CGRect(x: 270, y: 1000, width: 1000, height: 36)
+        // Act
+        let swallowedPlan = TrailingSlot.plan(barFrame: swallowedStatusBar, plateWidth: 145, hasAskButton: true, notches: notches)
+        let clearPlan = TrailingSlot.plan(barFrame: belowNotchBar, plateWidth: 145, hasAskButton: false, notches: notches)
+        // Assert
+        expect.equal(swallowedPlan, TrailingSlot.NotchControlPlan(useFullSlot: false, slotTrailingInset: 0, controlsExtraGap: 0),
+                     "yields full slot so status line gets a 126.5 pt readable span")
+        expect.equal(clearPlan, TrailingSlot.NotchControlPlan(useFullSlot: true, slotTrailingInset: 0, controlsExtraGap: 0),
+                     "bar below the notch keeps full slot with zero offsets")
+    }
+}

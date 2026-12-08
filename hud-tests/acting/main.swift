@@ -48,10 +48,16 @@ func scratchFolderFault() -> (found: String, expected: String)? {
     return nil
 }
 
+/// Set to true right before a planned exit (S3 refusal or endRun); if AppKit terminates the scratch
+/// HUD unexpectedly mid-run (`NSApp.terminate`), the `atexit` guard prints a failure and exits 1.
+private var actingCheckFinishedCleanly = false
+private var actingCheckKeptFolderPtr: UnsafePointer<CChar>?
+
 /// Print the last line, keep or remove the scratch folder, and end the process.
 ///
 /// @param reason - Why assertions were not made (N0, N1), when some were not.
 func endRun(notChecked reason: String? = nil) -> Never {
+    actingCheckFinishedCleanly = true
     // A failed or unfinished run keeps its evidence (captures, acting.log, build.log) and says where,
     // before the last line: the last line is always the one with the counts or the reason
     if report.failed == 0, reason == nil, !flags.contains("--keep") {
@@ -64,6 +70,7 @@ func endRun(notChecked reason: String? = nil) -> Never {
 
 // S3, before anything is created or written
 if let fault = scratchFolderFault() {
+    actingCheckFinishedCleanly = true
     var s3 = Expectation()
     s3.isTrue(false, found: fault.found, expected: fault.expected)
     report.record("S3", "the HUD under test runs on the scratch folder made for this run, off the keyboard", s3)
@@ -71,6 +78,18 @@ if let fault = scratchFolderFault() {
     exit(report.finish())
 }
 report.record("S3", "the HUD under test runs on the scratch folder made for this run, off the keyboard", Expectation())
+if let dup = strdup("hud-acting-check: ended before finishing (quit through AppKit?); kept \(scratchFolder)\n") {
+    actingCheckKeptFolderPtr = UnsafePointer(dup)
+    atexit {
+        guard !actingCheckFinishedCleanly else { return }
+        if let ptr = actingCheckKeptFolderPtr {
+            let flags = fcntl(STDOUT_FILENO, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) }
+            _ = write(STDOUT_FILENO, ptr, strlen(ptr))
+        }
+        _exit(1)
+    }
+}
 installEndings(folder: scratchFolder, limit: flags.contains("--first-launch") ? 30 : 180)
 
 // N0: no screen to draw on (no window server session, as over ssh)

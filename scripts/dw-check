@@ -19,7 +19,6 @@
 #       2 an unknown argument
 #       3 with --strict, at least one case was not checked and no case failed
 set -u
-
 # The header comment above is the usage text. It is read before the folder changes below: the script
 # may have been called by a path that is relative to the caller's folder
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
@@ -62,6 +61,7 @@ finish_dw_check() {
 
 # == setup
 cd "$(dirname "$0")/.." || exit 1
+export DW_SKILL_DIR="$PWD"
 
 # Every path below is made under it: without one the run stops before anything is written
 if ! scratch=$(mktemp -d) || [ ! -d "$scratch" ]; then
@@ -319,22 +319,33 @@ front_gate=$(sed -n '/^gate() {$/,/^}$/p' "$scratch/dwlib")
 # dw's own. Every call is one line of $scratch/front-calls: "act ..." when it takes the focus (focus-window,
 # a Dock click, launch), "pause" for each wait of dw front's own. A case sets these, named DW_CHECK_FRONT_...:
 #   ACTS      the target is in front once that many calls took the focus
-#   SLOW      and only after a pause that follows them
+#   SLOW      and only after that many pauses follow them (0 unless set)
 #   NO_ICON   TextEdit has no icon in the Dock (it has one otherwise, @e7; an element without a name is @e1)
 #   NO_CLICK  a click on an icon fails
 #   UNLISTED  the window is in no list; another one of TextEdit's is
-#   AT, USER  what the user does while call number AT runs (0: before the first one): stops, or types in the
-#             HUD. types-briefly: done by the time the gate looks again. types-anew, types-stops-late: the
-#             same, and in the pause the gate makes then they begin again, or press stop. types-and-quits: the
-#             HUD is gone, its typing flag is not
+#   AT, USER  what the user does while call number AT runs (0: before the first one): stops, types,
+#             stops-and-types, stops-dead-hud, sends-message, types-briefly, types-anew, types-stops-late,
+#             types-then-stops, types-then-hud-dies, types-timeout, or types-and-quits
 # Then "$@"
 front_with_stand_ins() {
   eval "$front_gate"
-  hud_alive() { [ "${DW_CHECK_FRONT_USER:-}" != types-and-quits ]; }
+  local front_sleeps=0
+  hud_alive() {
+    [ "${DW_CHECK_FRONT_USER:-}" != types-and-quits ] \
+      && [ "${DW_CHECK_FRONT_USER:-}" != stops-dead-hud ] \
+      && [ ! -e "$scratch/front-hud-dead" ]
+  }
   sleep() {
+    front_sleeps=$((front_sleeps + 1))
+    if [ "$front_sleeps" -gt 200 ]; then
+      echo "dw-check: sleep loop cut off" >&2
+      exit 99
+    fi
     case "$1:${DW_CHECK_FRONT_USER:-}" in
       # The gate waits 0.2 s at a time, and half a second once the user is done typing
       0.2:types-briefly|0.2:types-anew|0.2:types-stops-late) rm -f "$DW_HOME/typing" ;;
+      0.2:types-then-stops) echo on > "$BRIDGE/stop" ;;
+      0.2:types-then-hud-dies) : > "$scratch/front-hud-dead" ;;
       0.5:types-anew) : > "$DW_HOME/typing" ;;
       0.5:types-stops-late) echo on > "$BRIDGE/stop" ;;
       0.2:*|0.5:*) ;;
@@ -347,7 +358,13 @@ front_with_stand_ins() {
     local call seen=0
     while IFS= read -r call; do seen=$((seen + 1)); done < "$scratch/front-calls"
     [ "$seen" = "${DW_CHECK_FRONT_AT:-}" ] || return 0
-    if [ "$DW_CHECK_FRONT_USER" = stops ]; then echo on > "$BRIDGE/stop"; else : > "$DW_HOME/typing"; fi
+    case "${DW_CHECK_FRONT_USER:-}" in
+      stops|stops-dead-hud) echo on > "$BRIDGE/stop" ;;
+      stops-and-types) echo on > "$BRIDGE/stop"; : > "$DW_HOME/typing" ;;
+      sends-message) printf '{"text":"ちょっと待って"}\n' >> "$BRIDGE/inbox.jsonl" ;;
+      "") ;;
+      *) : > "$DW_HOME/typing" ;;
+    esac
   }
   front_call() {
     printf '%s\n' "$1" >> "$scratch/front-calls"
@@ -359,7 +376,11 @@ front_with_stand_ins() {
       click) front_call "act $*"; echo '{"ok":true}'; [ -z "${DW_CHECK_FRONT_NO_CLICK:-}" ] ;;
       snapshot)
         front_call snapshot
-        [ -n "${DW_CHECK_FRONT_NO_ICON:-}" ] || echo '{"data":[{"name":"","ref_id":"@e1"},{"name":"TextEdit","ref_id":"@e7"}]}' ;;
+        if [[ "$*" == *"--surface dock"* ]]; then
+          [ -n "${DW_CHECK_FRONT_NO_ICON:-}" ] || echo '{"data":[{"name":"","ref_id":"@e1"},{"name":"TextEdit","ref_id":"@e7"}]}'
+        else
+          front_call "bad-snapshot $*"
+        fi ;;
       list-windows)
         front_call list-windows
         if [ -n "${DW_CHECK_FRONT_UNLISTED:-}" ]; then
@@ -367,22 +388,34 @@ front_with_stand_ins() {
         else
           echo '{"data":[{"id":"w-7","app_name":"Terminal","bounds":{"height":500}},{"id":"w-42","app_name":"TextEdit","bounds":{"height":500}}]}'
         fi ;;
+      *) front_call "unknown $*" ;;
     esac
   }
   front_reached() {
-    local call acts=0 paused=0
+    local call acts=0 pauses=0 need_pauses="${DW_CHECK_FRONT_SLOW:-0}"
     while IFS= read -r call; do
       case "$call" in
-        "act "*) acts=$((acts + 1)); paused=0 ;;
-        pause) paused=1 ;;
+        "act "*) acts=$((acts + 1)); pauses=0 ;;
+        pause) pauses=$((pauses + 1)) ;;
       esac
     done < "$scratch/front-calls"
-    [ "$acts" -ge "$DW_CHECK_FRONT_ACTS" ] && { [ -z "${DW_CHECK_FRONT_SLOW:-}" ] || [ "$paused" = 1 ]; }
+    [ "$acts" -ge "$DW_CHECK_FRONT_ACTS" ] && [ "$pauses" -ge "$need_pauses" ]
   }
-  is_focused() { front_call is_focused; front_reached; }
-  # Another window is in front until the target is
-  focused_brief() { if front_reached; then echo "w-42 TextEdit"; else echo "w-7 Terminal"; fi; }
-  rm -f "$DW_HOME/typing" "$BRIDGE/stop"
+  is_focused() {
+    case "$1" in
+      w-42|TextEdit) ;;
+      *) front_call "bad-is_focused $1"; return 1 ;;
+    esac
+    front_call is_focused
+    front_reached
+  }
+  # Another window is in front until the target is; recorded so typing/stop during focused_brief is tested too
+  focused_brief() {
+    front_call focused_brief
+    if front_reached; then echo "w-42 TextEdit"; else echo "w-7 Terminal"; fi
+  }
+  mkdir -p "$BRIDGE"
+  rm -f "$DW_HOME/typing" "$BRIDGE/stop" "$BRIDGE/inbox.jsonl" "$DW_HOME/activity-action" "$scratch/front-hud-dead"
   : > "$scratch/front-calls"
   front_user
   # The gate gives up after two of its seconds, which do not pass here
@@ -462,11 +495,11 @@ check_front() {
 # Arrange: the window is on another desktop and its app is named (no list names the window, so only the name
 # given tells it). It comes to the front at the second retry
 DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_UNLISTED=1 check_front "a window on another desktop" \
-  "act focus-window --window-id w-42;act click @e7;act focus-window --window-id w-42;act focus-window --window-id w-42;" \
+  "act focus-window --window-id w-42;act click @e7 --timeout-ms 1000;act focus-window --window-id w-42;act focus-window --window-id w-42;" \
   w-42 TextEdit
 # Arrange: such a window without its app's name, which dw front looks up. It comes at the first retry
 DW_CHECK_FRONT_ACTS=3 check_front "a window on another desktop, whose app it looks up," \
-  "act focus-window --window-id w-42;act click @e7;act focus-window --window-id w-42;" \
+  "act focus-window --window-id w-42;act click @e7 --timeout-ms 1000;act focus-window --window-id w-42;" \
   w-42
 # Arrange: a window on this desktop, which the first try brings to the front
 # Value (coverage audit of /gstack-ship): protects=a window that the first try brings to the front gets no Dock
@@ -490,11 +523,11 @@ DW_CHECK_FRONT_ACTS=2 DW_CHECK_FRONT_UNLISTED=1 check_front "a window whose app 
 # why_new=every window case clicked an icon; seam=none; no_claim=that a retry can reach a window on another
 # desktop without the click (the stand-in counts the tries)
 DW_CHECK_FRONT_ACTS=3 DW_CHECK_FRONT_NO_CLICK=1 check_front "a window whose app's Dock icon cannot be clicked" \
-  "act focus-window --window-id w-42;act click @e7;act focus-window --window-id w-42;" \
+  "act focus-window --window-id w-42;act click @e7 --timeout-ms 1000;act focus-window --window-id w-42;" \
   w-42 TextEdit
 # Arrange: an app that is not in front, with an icon in the Dock. It takes a moment to come
 DW_CHECK_FRONT_ACTS=1 DW_CHECK_FRONT_SLOW=1 check_front "an app in the Dock" \
-  "act click @e7;" \
+  "act click @e7 --timeout-ms 1000;" \
   TextEdit
 # Arrange: an app that is in front already
 # Value (coverage audit of /gstack-ship): protects=dw front on the app in front takes the focus from nobody;
@@ -504,16 +537,16 @@ DW_CHECK_FRONT_ACTS=0 check_front "an app already in front" \
   "" \
   TextEdit
 # Arrange: an app that is not in front, without an icon in the Dock. It takes a moment to come
-DW_CHECK_FRONT_ACTS=1 DW_CHECK_FRONT_SLOW=1 DW_CHECK_FRONT_NO_ICON=1 check_front "an app it has to launch" \
-  "act launch TextEdit --activate;" \
+DW_CHECK_FRONT_ACTS=2 DW_CHECK_FRONT_SLOW=1 DW_CHECK_FRONT_NO_ICON=1 check_front "an app it has to launch" \
+  "act launch TextEdit;act launch TextEdit --activate --timeout 1000;" \
   TextEdit
 # Arrange: an app that is not in front, whose Dock icon cannot be clicked (agent-desktop refuses it, say)
 # Value (coverage audit of /gstack-ship): protects=an app whose Dock icon cannot be clicked is launched, giving way
 # again before that; fails_when=dock_click loses the click's exit status (a line after it), or a failed click leads
 # to the launch without giving way; why_new=every click of these cases succeeded; seam=none; no_claim=when and why
 # agent-desktop refuses a click (the stand-in fails it)
-DW_CHECK_FRONT_ACTS=2 DW_CHECK_FRONT_SLOW=1 DW_CHECK_FRONT_NO_CLICK=1 check_front "an app whose Dock icon cannot be clicked" \
-  "act click @e7;act launch TextEdit --activate;" \
+DW_CHECK_FRONT_ACTS=3 DW_CHECK_FRONT_SLOW=1 DW_CHECK_FRONT_NO_CLICK=1 check_front "an app whose Dock icon cannot be clicked" \
+  "act click @e7 --timeout-ms 1000;act launch TextEdit;act launch TextEdit --activate --timeout 1000;" \
   TextEdit
 
 # Arrange: an app, then a window, that never comes to the front
@@ -532,10 +565,11 @@ for target in TextEdit w-42; do
   fi
 done
 
-# Arrange: that window again, and the user begins to type in the last pause dw front makes for it
+# Arrange: a window that never comes, and the user begins to type in its last pause (independent of prior runs)
 # Value (review of /gstack-ship): protects=dw front gives way before its last try as before its first one;
 # fails_when=it gives way in the first retries only; why_new=every window above is in front by the second retry;
 # seam=none; no_claim=how many tries it makes
+DW_CHECK_FRONT_ACTS=99 in_dw front_with_stand_ins cmd_front w-42
 front_acts
 every_act=$acts_made
 last_pause=$(grep -n '^pause$' "$scratch/front-calls" | tail -n 1 | cut -d: -f1)
@@ -543,16 +577,27 @@ last_pause=$(grep -n '^pause$' "$scratch/front-calls" | tail -n 1 | cut -d: -f1)
 DW_CHECK_FRONT_ACTS=99 DW_CHECK_FRONT_AT=$last_pause DW_CHECK_FRONT_USER=types in_dw front_with_stand_ins cmd_front w-42
 front_acts
 # Assert: everything but its last try
-if [ "$code" = 75 ] && [ "${acts_made}act focus-window --window-id w-42;" = "$every_act" ]; then
+if [ "$code" = 75 ] && [ -n "$acts_made" ] && [ "${acts_made}act focus-window --window-id w-42;" = "$every_act" ]; then
   pass "dw front gives way before its last try too"
 else
   fail "dw front, the user typing in its last pause (exit $code): $(tr '\n' ';' < "$scratch/front-calls") / $out"
 fi
 
-# Arrange: an app that never comes to the front, and the user types briefly in the first pause dw front makes for it
-# Value (review of /gstack-ship): protects=dw front stops waiting for an app as soon as the user types; fails_when=it
-# looks on (ten times) and gives way at the end only, or lets the gate wait and looks on; why_new=every app above is
-# in front after its first pause; seam=none; no_claim=how long it waits for an app when nobody types
+# Arrange: an app that comes to the front on its second pause (no extra focus act)
+DW_CHECK_FRONT_ACTS=1 DW_CHECK_FRONT_SLOW=2 in_dw front_with_stand_ins cmd_front TextEdit
+front_acts
+if [ "$code" = 0 ] && [ "$out" = "front: w-42 TextEdit" ] \
+  && [ "$acts_made" = "act click @e7 --timeout-ms 1000;" ] \
+  && [ "$(grep -c '^pause$' "$scratch/front-calls")" = 2 ]; then
+  pass "dw front waits a second pause for an app without taking focus again"
+else
+  fail "dw front slow=2 (exit $code): $(tr '\n' ';' < "$scratch/front-calls") / $out"
+fi
+
+# Arrange: an app that never comes to the front, and the user types briefly or presses stop in its first pause
+# Value (review of /gstack-ship): protects=dw front stops waiting for an app as soon as the user types or stops;
+# fails_when=it looks on (ten times) and gives way at the end only, or lets the gate wait and looks on;
+# why_new=every app above is in front after its first pause; seam=none; no_claim=how long it waits when nobody types
 DW_CHECK_FRONT_ACTS=99 in_dw front_with_stand_ins cmd_front TextEdit
 first_pause=$(grep -n '^pause$' "$scratch/front-calls" | head -n 1 | cut -d: -f1)
 # Act
@@ -562,6 +607,12 @@ if [ "$code" = 75 ] && [ "$(grep -c '^pause$' "$scratch/front-calls")" = 1 ]; th
   pass "dw front stops waiting for an app when the user begins to type"
 else
   fail "dw front, the user typing while it waits for an app (exit $code): $(tr '\n' ';' < "$scratch/front-calls") / $out"
+fi
+DW_CHECK_FRONT_ACTS=99 DW_CHECK_FRONT_AT=$first_pause DW_CHECK_FRONT_USER=stops in_dw front_with_stand_ins cmd_front TextEdit
+if [ "$code" = 130 ] && [ "$(grep -c '^pause$' "$scratch/front-calls")" = 1 ]; then
+  pass "dw front stops waiting for an app when the user presses stop (exit 130)"
+else
+  fail "dw front, stop while waiting for an app (exit $code): $(tr '\n' ';' < "$scratch/front-calls") / $out"
 fi
 
 # Arrange: an app, then a window, that never comes, and the user begins to type, or presses stop, in the last look
@@ -591,20 +642,67 @@ done
 # Act
 DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=1 DW_CHECK_FRONT_USER=types in_dw front_with_stand_ins cmd_front w-42 TextEdit
 # Assert
-if [ "$code" = 75 ] && [ "$out" = "✍️ the user has begun to type a message in the HUD, so this ends here: do nothing else; run 'dw gate' to wait for them, and read the message before you go on" ]; then
+if [ "$code" = 75 ] && [ "$out" = "✍️ the user has begun to type a message in the HUD, so this ends here: do nothing else; run 'dw gate' to wait for them, read their message (if they sent one), then run this command again" ]; then
   pass "dw front says why it ends when the user begins to type, and what to do next (exit 75)"
 else
   fail "dw front's words to the agent when the user begins to type (exit $code): $out"
+fi
+
+# Arrange: stop + typing together, and stop with a dead HUD, both end as stop (exit 130)
+DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=1 DW_CHECK_FRONT_USER=stops-and-types in_dw front_with_stand_ins cmd_front w-42 TextEdit
+if [ "$code" = 130 ] && [ "$out" = "⏹ stopped by the user: do not continue, wait for their message" ]; then
+  pass "dw front prioritizes stop over typing when both are active (exit 130)"
+else
+  fail "dw front stop+typing (exit $code): $out"
+fi
+DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=1 DW_CHECK_FRONT_USER=stops-dead-hud in_dw front_with_stand_ins cmd_front w-42 TextEdit
+if [ "$code" = 130 ] && [ "$out" = "⏹ stopped by the user: do not continue, wait for their message" ]; then
+  pass "dw front still honors stop when the HUD is gone (exit 130)"
+else
+  fail "dw front stop with dead HUD (exit $code): $out"
+fi
+
+# Arrange: a message appended to bridge/inbox.jsonl between two looks of dw front ends it with 75
+DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=1 DW_CHECK_FRONT_USER=sends-message in_dw front_with_stand_ins cmd_front w-42 TextEdit
+front_acts
+if [ "$code" = 75 ] && [ "$acts_made" = "act focus-window --window-id w-42;" ] \
+  && grep -q 'user sent a message in the HUD' <<< "$out"; then
+  pass "dw front ends with 75 when the user sends a message between two looks"
+else
+  fail "dw front inbox message between looks (exit $code): $acts_made / $out"
 fi
 
 # Arrange: the user types when dw front starts, and is done when the gate looks again
 # Act
 DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=0 DW_CHECK_FRONT_USER=types-briefly in_dw front_with_stand_ins cmd_front w-42 TextEdit
 # Assert
-if [ "$code" = 0 ] && [ "$out" = $'✍️ the user is typing a message in the HUD: waiting\n▶ resumed\nfront: w-42 TextEdit' ]; then
-  pass "dw front waits for a user who types when it starts, then goes on"
+if [ "$code" = 0 ] && [ -e "$DW_HOME/activity-action" ] \
+  && [ "$out" = $'✍️ the user is typing a message in the HUD: waiting\n▶ resumed\nfront: w-42 TextEdit' ]; then
+  pass "dw front waits for a user who types when it starts, marks activity-action, then goes on"
 else
   fail "dw front started while the user types (exit $code): $(tr '\n' ';' < "$scratch/front-calls") / $out"
+fi
+
+# Arrange: gate start cases: stop mid-wait (130, no stamp), HUD dies mid-wait (0), typing timeout (75, no stamp)
+DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=0 DW_CHECK_FRONT_USER=types-then-stops in_dw front_with_stand_ins cmd_front w-42 TextEdit
+if [ "$code" = 130 ] && [ ! -e "$DW_HOME/activity-action" ] \
+  && grep -q '⏹ stopped by the user' <<< "$out"; then
+  pass "gate stops with 130 and leaves no activity-action stamp when stop is pressed mid-typing-wait"
+else
+  fail "gate stop mid-wait (exit $code, stamp=$(ls "$DW_HOME/activity-action" 2>/dev/null)): $out"
+fi
+DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=0 DW_CHECK_FRONT_USER=types-then-hud-dies in_dw front_with_stand_ins cmd_front w-42 TextEdit
+if [ "$code" = 0 ] && [ -e "$DW_HOME/activity-action" ]; then
+  pass "gate resumes and succeeds when the HUD exits mid-typing-wait"
+else
+  fail "gate HUD dies mid-wait (exit $code): $out"
+fi
+DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=0 DW_CHECK_FRONT_USER=types-timeout in_dw front_with_stand_ins cmd_front w-42 TextEdit
+if [ "$code" = 75 ] && [ ! -e "$DW_HOME/activity-action" ] \
+  && grep -q 'still typing after 2s' <<< "$out"; then
+  pass "gate exits 75 with its limit line and no activity-action stamp when typing outlasts DW_GATE_WAIT"
+else
+  fail "gate typing timeout (exit $code): $out"
 fi
 
 # Arrange: the same, and in the half second the gate leaves them then they begin again, or press stop
@@ -616,7 +714,7 @@ for moment in "types-anew 75" "types-stops-late 130"; do
   DW_CHECK_FRONT_ACTS=4 DW_CHECK_FRONT_AT=0 DW_CHECK_FRONT_USER="${moment% *}" in_dw front_with_stand_ins cmd_front w-42 TextEdit
   front_acts
   # Assert
-  if [ "$code" = "${moment#* }" ] && [ -z "$acts_made" ]; then
+  if [ "$code" = "${moment#* }" ] && [ -z "$acts_made" ] && [ ! -e "$DW_HOME/activity-action" ]; then
     pass "dw front sees what the user does right after the gate let it through (${moment% *}: exit ${moment#* })"
   else
     fail "dw front, ${moment% *} in the pause after the user was done (exit $code): $(tr '\n' ';' < "$scratch/front-calls") / $out"
@@ -635,7 +733,160 @@ if [ "$code" = 0 ] && [ "$out" = "front: w-42 TextEdit" ]; then
 else
   fail "dw front with the typing flag of a HUD that is gone (exit $code): $(tr '\n' ';' < "$scratch/front-calls") / $out"
 fi
-rm -f "$scratch/front-calls" "$DW_HOME/activity-action" "$DW_HOME/typing" "$DW_HOME/bridge/stop"
+rm -f "$scratch/front-calls" "$scratch/front-hud-dead" "$DW_HOME/activity-action" "$DW_HOME/typing" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.jsonl"
+
+# Acting commands beyond dw front honor gate and yield_to_user before every side effect
+mkdir -p "$DW_HOME/bridge" "$DW_HOME/term/main"
+
+# focus-chat: honors gate on stop (exit 130)
+echo on > "$DW_HOME/bridge/stop"
+in_dw bash -c 'source "$1"; hud_alive() { return 0; }; cmd_focus_chat' _ "$scratch/dwlib"
+if [ "$code" = 130 ]; then
+  pass "dw focus-chat honors gate when stop is on (exit 130)"
+else
+  fail "dw focus-chat stop gate (exit $code): $out"
+fi
+
+# term close: honors gate standalone (130), bypasses when DW_CLEAR_CLOSING=1
+printf '42\n' > "$DW_HOME/term/main/window"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  term_exists() { return 0; }
+  term_busy() { return 1; }
+  osascript() { echo "closed" > "'"$scratch"'/term-closed"; }
+  cmd_term_close
+' _ "$scratch/dwlib"
+term_close_standalone=$code
+DW_CLEAR_CLOSING=1 in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  term_exists() { return 0; }
+  term_busy() { return 1; }
+  osascript() { echo "closed" > "'"$scratch"'/term-closed"; }
+  cmd_term_close
+' _ "$scratch/dwlib"
+if [ "$term_close_standalone" = 130 ] && [ "$code" = 0 ] && [ -f "$scratch/term-closed" ]; then
+  pass "dw term close honors stop standalone (130) while dw clear still closes idle terminals"
+else
+  fail "dw term close stop handling: standalone=$term_close_standalone clear=$code"
+fi
+rm -f "$DW_HOME/bridge/stop" "$scratch/term-closed"
+
+# press: yields after require_focus without writing keycast or calling ad press; gate post-0.5s pause yields too
+rm -f "$DW_HOME/keycast" "$DW_HOME/typing" "$scratch/press-sent"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  is_focused() { : > "$DW_HOME/typing"; return 0; }
+  ad() { echo "$*" > "'"$scratch"'/press-sent"; }
+  cmd_press cmd+k --in TextEdit
+' _ "$scratch/dwlib"
+if [ "$code" = 75 ] && [ ! -e "$DW_HOME/keycast" ] && [ ! -e "$scratch/press-sent" ]; then
+  pass "dw press yields after require_focus without writing keycast or sending the key (exit 75)"
+else
+  fail "dw press yield after require_focus (exit $code): $out"
+fi
+: > "$DW_HOME/typing"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  sleep() { case "$1" in 0.2) rm -f "$DW_HOME/typing" ;; 0.5) : > "$DW_HOME/typing" ;; esac; }
+  is_focused() { echo "focused" > "'"$scratch"'/press-sent"; return 0; }
+  cmd_press cmd+k --in TextEdit
+' _ "$scratch/dwlib"
+if [ "$code" = 75 ] && [ ! -e "$DW_HOME/keycast" ] && [ ! -e "$scratch/press-sent" ]; then
+  pass "gate yields after its 0.5 s pause when typing resumes before dw press acts (exit 75)"
+else
+  fail "gate post-0.5s yield on dw press (exit $code): $out"
+fi
+
+# click-xy: yields during the 0.45 s mirror-suspend pause, removes mirror-suspend, does not click
+rm -f "$DW_HOME/typing" "$DW_HOME/mirror-suspend" "$scratch/clicked"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  is_focused() { return 0; }
+  sleep() { [ "$1" = 0.45 ] && : > "$DW_HOME/typing"; }
+  ad() { echo "$*" > "'"$scratch"'/clicked"; }
+  cmd_click_xy 100,200 --in TextEdit
+' _ "$scratch/dwlib"
+if [ "$code" = 75 ] && [ ! -e "$DW_HOME/mirror-suspend" ] && [ ! -e "$scratch/clicked" ]; then
+  pass "dw click-xy yields during its suspend pause, removes mirror-suspend, and does not click (exit 75)"
+else
+  fail "dw click-xy yield (exit $code, suspend=$(ls "$DW_HOME/mirror-suspend" 2>/dev/null)): $out"
+fi
+
+# layout & stage: yield after slow looks / resize without touching windows or writing place.json
+rm -f "$DW_HOME/typing" "$DW_HOME/place.json" "$scratch/moved"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  ad() {
+    case "$1" in
+      list-displays) : > "$DW_HOME/typing"; echo "{\"data\":[{\"is_primary\":true,\"bounds\":{\"width\":1440,\"height\":900}}]}" ;;
+      *) echo "$*" > "'"$scratch"'/moved" ;;
+    esac
+  }
+  cmd_layout w-1 w-2
+' _ "$scratch/dwlib"
+if [ "$code" = 75 ] && [ ! -e "$scratch/moved" ]; then
+  pass "dw layout yields after list-displays without moving any window (exit 75)"
+else
+  fail "dw layout yield (exit $code): $out"
+fi
+rm -f "$DW_HOME/typing" "$DW_HOME/place.json"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  defaults() { echo 1; }
+  ad() {
+    case "$1" in
+      list-displays) echo "{\"data\":[{\"is_primary\":true,\"bounds\":{\"width\":1440,\"height\":900}}]}" ;;
+      resize-window) : > "$DW_HOME/typing"; echo "{\"ok\":true}" ;;
+      *) echo "{\"ok\":true}" ;;
+    esac
+  }
+  cmd_stage w-1
+' _ "$scratch/dwlib"
+if [ "$code" = 75 ] && [ ! -e "$DW_HOME/place.json" ]; then
+  pass "dw stage yields before writing place.json when the user begins typing (exit 75)"
+else
+  fail "dw stage yield (exit $code): $out"
+fi
+
+# term open & term run: yield before osascript/term_send without leaving a journal line
+rm -f "$DW_HOME/typing" "$scratch/term-sent"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  sleep() { :; }
+  osascript() { : > "$DW_HOME/typing"; echo "tab 1 of window id 99"; }
+  term_send() { echo "$*" > "'"$scratch"'/term-sent"; }
+  cmd_term_open /tmp
+' _ "$scratch/dwlib"
+if [ "$code" = 75 ] && [ ! -e "$scratch/term-sent" ]; then
+  pass "dw term open yields after opening before sending its shell hook (exit 75)"
+else
+  fail "dw term open yield (exit $code): $out"
+fi
+rm -f "$DW_HOME/typing" "$scratch/term-sent"
+term_rec=$(two_page_record term-yield)
+printf '%s' "$term_rec" > "$DW_HOME/record_dir"
+in_dw bash -c '
+  source "$1"
+  hud_alive() { return 0; }
+  term_require() { return 0; }
+  term_busy() { : > "$DW_HOME/typing"; return 1; }
+  term_send() { echo "$*" > "'"$scratch"'/term-sent"; }
+  cmd_term_run "echo hi"
+' _ "$scratch/dwlib"
+if [ "$code" = 75 ] && [ ! -e "$scratch/term-sent" ] && ! grep -q 'echo hi' "$term_rec/journal.md"; then
+  pass "dw term run yields before sending the command and leaves no journal entry (exit 75)"
+else
+  fail "dw term run yield (exit $code): $out"
+fi
+rm -rf "$DW_HOME/typing" "$DW_HOME/keycast" "$DW_HOME/record_dir" "$DW_HOME/term" "$DW_HOME/place.json" "$scratch/press-sent" "$scratch/clicked" "$scratch/moved" "$scratch/term-sent"
 
 echo "== records"
 dir="$RECORDS/hundred"
@@ -2067,6 +2318,15 @@ if grep -q "$(printf '^warning\t1\t青い枠$')" "$scratch/border-worded.problem
   pass "a page that calls the screen border 青い枠 outside a hud-only block gets the HUD-wording warning"
 else
   fail "the screen border's word 青い枠: $(cat "$scratch/border-worded.problems")"
+fi
+
+printf '右上の Claude using Mac が点いたら操作中です\n' > "$scratch/acting-worded.md"
+: > "$scratch/acting-worded.problems"
+in_dw explain_filter handout "$scratch/acting-worded.md" "$scratch/acting-worded.problems"
+if grep -q "$(printf '^warning\t1\tClaude using Mac$')" "$scratch/acting-worded.problems"; then
+  pass "a page that names Claude using Mac outside a hud-only block gets the HUD-wording warning"
+else
+  fail "acting label wording Claude using Mac: $(cat "$scratch/acting-worded.problems")"
 fi
 
 dir="$RECORDS/hud-title"
@@ -5177,6 +5437,21 @@ else
   fail "group fixture diagnostics: stat_broke='$stat_broke' / chgrp_broke='$chgrp_broke'"
 fi
 
+cp scripts/hud-golden "$scratch/arguments/scripts/"
+(cd "$scratch" && arguments/scripts/hud-golden -h) > "$scratch/arguments/golden-help.out" 2> "$scratch/arguments/golden-help.err"
+golden_help_code=$?
+(cd "$scratch" && arguments/scripts/hud-golden --bogus) > "$scratch/arguments/golden-bad.out" 2> "$scratch/arguments/golden-bad.err"
+golden_bad_code=$?
+if [ "$golden_help_code" = 0 ] && [ ! -s "$scratch/arguments/golden-help.err" ] \
+  && [ "$(head -n 1 "$scratch/arguments/golden-help.out")" = "hud-golden — the HUD Explainer's regression baseline (eng review D5)." ] \
+  && [ "$golden_bad_code" = 2 ] && [ ! -s "$scratch/arguments/golden-bad.out" ] \
+  && [ "$(head -n 1 "$scratch/arguments/golden-bad.err")" = "hud-golden: unknown argument: --bogus (it takes capture and -h)" ] \
+  && grep -q '^Usage: scripts/hud-golden capture' "$scratch/arguments/golden-bad.err"; then
+  pass "scripts/hud-golden prints its usage on -h (exit 0) and on an unknown argument (exit 2) when called by a relative path from another folder"
+else
+  fail "hud-golden relative usage: help=$golden_help_code ($(head -n 1 "$scratch/arguments/golden-help.out")) bad=$golden_bad_code ($(head -n 1 "$scratch/arguments/golden-bad.err"))"
+fi
+
 echo "== A check whose build fails"
 # Written by the coverage audit of /gstack-ship.
 # Value: protects=a hud-unit, hud-acting-check or hud-preview-check build that fails says so first in its S2 line,
@@ -5294,7 +5569,7 @@ if ! command -v swiftc >/dev/null 2>&1; then
 else
   # Arrange: the program as the script builds it (unoptimised: the guards run before any HUD exists)
   refused="$scratch/refused"
-  mkdir -p "$refused/no-marker" "$refused/live"
+  mkdir -p "$refused/no-marker" "$refused/other-run" "$refused/live" "$refused/orig"
   program_sources=()
   for file in hud/*.swift; do
     [ "$file" = hud/main.swift ] || program_sources+=("$file")
@@ -5302,25 +5577,46 @@ else
   if ! swiftc -swift-version 5 "${program_sources[@]}" hud-tests/support/*.swift hud-tests/acting/*.swift -o "$refused/program" 2> "$refused/build.log"; then
     fail "the acting check's program did not build: $(head -n 3 "$refused/build.log" | tr '\n' ' ')"
   else
-    # One folder holds somebody's file and no marker; the other holds this run's marker, quiet settings and
-    # the pid of a live process (this script's own)
+    # Three folders: no marker, another run's marker, and this run's marker + full quiet settings + live pid
+    quiet_settings='{"ask.sound": 0, "explain.visible": 0, "feedback.sound": 0, "hud.toggleKey": 0, "keycast.show": 0, "mirror.visible": 0, "stop.hotkey": 0}'
     printf 'somebody else wrote this\n' > "$refused/no-marker/note.txt"
+    cp "$refused/no-marker/note.txt" "$refused/orig/note.txt"
+    printf 'other-run-marker\n' > "$refused/other-run/.hud-acting-check"
+    printf 'keep this intact\n' > "$refused/other-run/note.txt"
+    cp "$refused/other-run/.hud-acting-check" "$refused/orig/other-marker"
+    cp "$refused/other-run/note.txt" "$refused/orig/other-note.txt"
     printf 'run-of-this-case\n' > "$refused/live/.hud-acting-check"
-    printf '{"hud.toggleKey": 0, "stop.hotkey": 0}\n' > "$refused/live/settings.json"
+    printf '%s\n' "$quiet_settings" > "$refused/live/settings.json"
     printf '%s\n' "$$" > "$refused/live/hud.pid"
-    # Act
-    HUD_ACTING_CHECK_RUN=run-of-this-case "$refused/program" "$refused/no-marker" > "$refused/no-marker.out" 2>&1
+    cp "$refused/live/.hud-acting-check" "$refused/orig/live-marker"
+    cp "$refused/live/settings.json" "$refused/orig/live-settings.json"
+    cp "$refused/live/hud.pid" "$refused/orig/live-pid"
+    # Act: pass --no-screen so even a loosened guard never touches the host display
+    HUD_ACTING_CHECK_RUN=run-of-this-case "$refused/program" "$refused/no-marker" --no-screen > "$refused/no-marker.out" 2>&1
     no_marker_code=$?
-    HUD_ACTING_CHECK_RUN=run-of-this-case "$refused/program" "$refused/live" > "$refused/live.out" 2>&1
+    HUD_ACTING_CHECK_RUN=run-of-this-case "$refused/program" "$refused/other-run" --no-screen > "$refused/other-run.out" 2>&1
+    other_run_code=$?
+    HUD_ACTING_CHECK_RUN=run-of-this-case "$refused/program" "$refused/live" --no-screen > "$refused/live.out" 2>&1
     live_code=$?
-    # Assert: S3 fails and names the reason, exit 1, and neither folder lost or gained a file
-    if [ "$no_marker_code" = 1 ] && grep -q "^  ✗ S3 .*: no marker of this run in $refused/no-marker, expected" "$refused/no-marker.out" \
+    # Assert: S3 fails with exact path (grep -F), exit 1, and every folder keeps identical file names and contents
+    if [ "$no_marker_code" = 1 ] && grep -q '^  ✗ S3 ' "$refused/no-marker.out" \
+      && grep -Fq "no marker of this run in $refused/no-marker, expected" "$refused/no-marker.out" \
       && [ "$(ls -A "$refused/no-marker")" = note.txt ] \
-      && [ "$live_code" = 1 ] && grep -q "^  ✗ S3 .*: a HUD is running on $refused/live (process $$), expected a folder no HUD uses" "$refused/live.out" \
-      && [ "$(ls -A "$refused/live" | tr '\n' ' ')" = ".hud-acting-check hud.pid settings.json " ]; then
-      pass "the acting check's program refuses a folder without this run's marker and a folder a live HUD uses, and leaves both as they were"
+      && cmp -s "$refused/no-marker/note.txt" "$refused/orig/note.txt" \
+      && [ "$other_run_code" = 1 ] && grep -q '^  ✗ S3 ' "$refused/other-run.out" \
+      && grep -Fq "no marker of this run in $refused/other-run, expected" "$refused/other-run.out" \
+      && [ "$(ls -A "$refused/other-run" | tr '\n' ' ')" = ".hud-acting-check note.txt " ] \
+      && cmp -s "$refused/other-run/.hud-acting-check" "$refused/orig/other-marker" \
+      && cmp -s "$refused/other-run/note.txt" "$refused/orig/other-note.txt" \
+      && [ "$live_code" = 1 ] && grep -q '^  ✗ S3 ' "$refused/live.out" \
+      && grep -Fq "a HUD is running on $refused/live (process $$), expected a folder no HUD uses" "$refused/live.out" \
+      && [ "$(ls -A "$refused/live" | tr '\n' ' ')" = ".hud-acting-check hud.pid settings.json " ] \
+      && cmp -s "$refused/live/.hud-acting-check" "$refused/orig/live-marker" \
+      && cmp -s "$refused/live/settings.json" "$refused/orig/live-settings.json" \
+      && cmp -s "$refused/live/hud.pid" "$refused/orig/live-pid"; then
+      pass "the acting check's program refuses folders without this run's marker (absent or another run's) and a live HUD folder, preserving names and contents"
     else
-      fail "S3 on a folder that is not its own: no marker exit $no_marker_code, $(head -n 1 "$refused/no-marker.out"); live HUD exit $live_code, $(head -n 1 "$refused/live.out")"
+      fail "S3 on a folder that is not its own: no marker exit $no_marker_code, $(head -n 1 "$refused/no-marker.out"); other run exit $other_run_code, $(head -n 1 "$refused/other-run.out"); live HUD exit $live_code, $(head -n 1 "$refused/live.out")"
     fi
   fi
 fi
@@ -5368,6 +5664,35 @@ else
       fail "S3 of the preview check on a folder that is not its own: no marker exit $no_marker_code, $(head -n 1 "$refused/no-marker.out"); live HUD exit $live_code, $(head -n 1 "$refused/live.out")"
     fi
   fi
+fi
+
+echo "== scripts/check --screen exit 3 handling"
+# Value: protects=scripts/check --screen exits 3 and prints "- not checked:" when hud-acting-check or
+#   hud-preview-check exits 3, and still exits 1 when either fails;
+#   fails_when=exit 3 is swallowed as pass (0) or treated as failure (1) instead of "not checked";
+#   no_claim=real screen checks (stubbed with tiny stand-ins; run() is stubbed to avoid recursive suite runs)
+check3="$scratch/check-exit3"
+mkdir -p "$check3/scripts"
+# Copy scripts/check with only run() stubbed so all static steps are skipped while --screen runs verbatim
+awk '/^run\(\) \{$/ { print "run() { :; }"; skip = 1; next } skip && /^\}$/ { skip = 0; next } !skip { print }' scripts/check > "$check3/scripts/check"
+chmod +x "$check3/scripts/check"
+printf '#!/bin/bash\nexit 3\n' > "$check3/scripts/hud-acting-check"
+printf '#!/bin/bash\nexit 0\n' > "$check3/scripts/hud-preview-check"
+chmod +x "$check3/scripts/hud-acting-check" "$check3/scripts/hud-preview-check"
+"$check3/scripts/check" --screen > "$check3/one.out" 2>&1
+check3_one=$?
+printf '#!/bin/bash\nexit 3\n' > "$check3/scripts/hud-preview-check"
+"$check3/scripts/check" --screen > "$check3/both.out" 2>&1
+check3_both=$?
+printf '#!/bin/bash\nexit 1\n' > "$check3/scripts/hud-preview-check"
+"$check3/scripts/check" --screen > "$check3/fail.out" 2>&1
+check3_fail=$?
+if [ "$check3_one" = 3 ] && grep -Fq -- '- not checked: scripts/hud-acting-check' "$check3/one.out" \
+  && [ "$check3_both" = 3 ] && grep -Fq -- '- not checked: scripts/hud-acting-check (its last line says why) and scripts/hud-preview-check' "$check3/both.out" \
+  && [ "$check3_fail" = 1 ] && grep -Fq '✗ failed:' "$check3/fail.out"; then
+  pass "scripts/check --screen exits 3 with '- not checked:' when a screen check returns 3, and exits 1 on failure"
+else
+  fail "scripts/check --screen exit 3: one=$check3_one both=$check3_both fail=$check3_fail ($(tail -n 1 "$check3/one.out"))"
 fi
 
 echo "== Antigravity dual-harness support"

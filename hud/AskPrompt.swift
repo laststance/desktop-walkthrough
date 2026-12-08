@@ -148,8 +148,11 @@ extension HUD {
             rebuildAskExtras((obj["buttons"] as? [String]) ?? [])
             askSize = layoutAsk()
             if settings.isOn("ask.sound") { NSSound(named: "Glass")?.play() }
+            // Drop any held give-back line so the question announcement (which already signals waiting)
+            // never cuts the give-back short for VoiceOver
+            pendingGiveBack = nil
             // A question is one of the few changes worth saying aloud
-            announce("確認：" + text)
+            if !hudHidden { announce("確認：" + text) }
         }
         guard !askID.isEmpty else { return }
         // Never move the prompt while a mouse button is down: that would fight the user's drag

@@ -282,8 +282,8 @@ final class ActingCheck {
         let onTheLine = Int(borderImage(0)?.pixel(64 * scale, lastRowOfWidest).alpha ?? 0)
         let justInside = Int(borderImage(0)?.pixel(64 * scale, lastRowOfWidest + 1).alpha ?? 255)
         let middle = Int(borderImage(0)?.pixel(64 * scale, 64 * scale).alpha ?? 255)
-        // Assert
-        w27.equal(storedWidth, 64, "border.width as settings.json holds it")
+        // Assert: settings.json held 64, clamped to 8 on load by SettingsStore.init
+        w27.equal(storedWidth, 8, "border.width clamped on load from hand-edited 64")
         w27.equal(onTheLine, 255, "opacity of pixel row \(lastRowOfWidest), the last of an 8 pt line")
         w27.isTrue(justInside < 255, found: "opacity of pixel row \(lastRowOfWidest + 1), just inside an 8 pt line: \(justInside)",
                    expected: "below 255 (the glow, or nothing)")
@@ -333,7 +333,7 @@ final class ActingCheck {
         ]
         for moment in moments {
             clock.now = appeared + moment.at
-            let dots = reduceMotion ? 3 : moment.dots, centre = reduceMotion ? nil : moment.centre
+            let dots = reduceMotion ? 3 : moment.dots, centre = (reduceMotion || increaseContrast) ? nil : moment.centre
             reach(within: 1) { self.labelDrew(dots: dots, centre: centre) }
             let drawn = hud.actingLabel.drawn
             if [0.2, 0.4, 0.8, 1.2, 1.6, 2.0].contains(moment.at) {
@@ -397,7 +397,7 @@ final class ActingCheck {
         reach(within: 1) { self.hud.actingLabel.animates == !self.reduceMotion }
         clock.now += 0.4
         let dots = reduceMotion ? 3 : ActingTiming.dotCount(elapsed: clock.now - hud.actingLabel.shownAt)
-        let centre = reduceMotion ? nil : ActingTiming.bandCentre(elapsed: clock.now - hud.actingLabel.shownAt)
+        let centre = (reduceMotion || increaseContrast) ? nil : ActingTiming.bandCentre(elapsed: clock.now - hud.actingLabel.shownAt)
         reach(within: 1) { self.labelDrew(dots: dots, centre: centre) }
         // Assert
         w8.equal(hud.actingLabel.animates, !reduceMotion, "label animates with the setting on (Reduce motion is \(reduceMotion ? "on" : "off"))")
@@ -854,7 +854,10 @@ final class ActingCheck {
         w9.equal(bordersOnScreen, 0, "border windows on screen after the fade")
         report.record("W9", "the agent gives the Mac back: the border fades out in equal steps and leaves the screen, the badge takes the plate's place", w9)
 
-        // W11, second half. Assert
+        // W11, second half. Standalone give-back is held briefly (ActingRule.giveBackDelay) so an
+        // incoming question replaces it instead of cutting it off: advance the check's clock past the hold
+        clock.now += ActingRule.giveBackDelay
+        reach(within: 1) { self.spoken.count > spokenBefore }
         handoffSpoken.equal(Array(spoken[spokenBefore...]), [ActingRule.givesBackLine], "lines spoken when the agent gave the Mac back")
         report.record("W11", "VoiceOver hears who has the Mac: each takeover (at the start, after typing, after a cleared stop), the give-back, and a mode's own line when it takes the Mac away", handoffSpoken)
 

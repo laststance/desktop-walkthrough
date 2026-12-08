@@ -393,3 +393,43 @@ func actingLabelRenderTests(_ report: TestReport) {
                       expected: "every inked row >= 1 pt inside top and bottom edges")
     }
 }
+
+/// U240: Increase contrast skips invisible shimmer redraws, and CompactOwnershipMark draws the dark pill with blue dot.
+func actingLabelFollowupRenderTests(_ report: TestReport) {
+    // Value: protects=under Increase contrast, advance() redraws only on dot steps (not every 30 ms shimmer tick)
+    //   and CompactOwnershipMark draws the #409CFF dot inside the dark capsule;
+    //   fails_when=Increase contrast keeps invalidating on invisible band steps or CompactOwnershipMark draws blank;
+    //   no_claim=real macOS DisplayOptions.increaseContrast notification
+    report.test("U240", "under Increase contrast ActingLabel stops redrawing between dot steps, and CompactOwnershipMark draws its blue dot") { expect in
+        // Arrange
+        let contrast = makeLabel(animates: true, increaseContrast: true)
+        _ = draw(contrast, at: 0.1)
+        let plain = makeLabel(animates: true, increaseContrast: false)
+        _ = draw(plain, at: 0.1)
+        // Act: advance within same dot step (0.1 -> 0.2 s, both 0 dots), then across dot step (0.4 s, 1 dot)
+        contrast.clock.value = 0.2
+        let contrastRedrawWithinStep = contrast.label.advance()
+        let centreUnderContrast = contrast.label.bandCentre
+        plain.clock.value = 0.2
+        let plainRedrawWithinStep = plain.label.advance()
+        contrast.clock.value = 0.4
+        let contrastRedrawAtNextDot = contrast.label.advance()
+
+        let mark = CompactOwnershipMark(agentLabel: "Claude")
+        mark.frame = NSRect(x: 0, y: 0, width: CompactOwnershipMark.width, height: controlHeight)
+        let markGrid = PixelGrid.drawing(of: mark, scale: scale)
+        // Assert
+        expect.isTrue(centreUnderContrast == nil, found: "bandCentre=\(String(describing: centreUnderContrast))", expected: "nil under Increase contrast")
+        expect.equal(contrastRedrawWithinStep, false, "no redraw at 0.2 s under Increase contrast when dotCount is still 0")
+        expect.equal(plainRedrawWithinStep, true, "plain label still redraws at 0.2 s as shimmer band moves")
+        expect.equal(contrastRedrawAtNextDot, true, "redraws at 0.4 s under Increase contrast when dotCount advances to 1")
+        guard let markGrid else { return expect.isTrue(false, found: "no drawing", expected: "a bitmap of CompactOwnershipMark") }
+        let centrePixel = markGrid.pixel(markGrid.width / 2, markGrid.height / 2)
+        expect.equal([centrePixel.red, centrePixel.green, centrePixel.blue, centrePixel.alpha],
+                     [64, 156, 255, 255], "centre pixel of CompactOwnershipMark is border blue #409CFF")
+        let platePixel = markGrid.pixel(markGrid.width / 2, 4 * scale)
+        expect.equal([platePixel.red, platePixel.green, platePixel.blue, platePixel.alpha],
+                     [25, 31, 47, 255], "pill background around the dot matches the acting plate")
+        expect.equal(mark.accessibilityLabel() ?? "", "状態：Claude が Mac を操作中", "compact mark VoiceOver label")
+    }
+}

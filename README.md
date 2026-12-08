@@ -78,6 +78,43 @@ cd ~/.local/state/desktop-walkthrough && test -e layout-before/.kept && sh -c 'f
 
 A surface whose frame you did not have before then starts at its own first place. The bar starts where you had dragged it; a bar you never moved starts at the top, under the menu bar: in Default Layout, or at the size you had given it. The layout is not applied again by itself: choose it in the settings when you want it. (`scripts/hud-acting-check` runs this line as it is written here.)
 
+## Acting cues & HUD settings
+
+While the agent operates the Mac, a glowing blue screen border and the `<Agent> using Mac` plate (`Claude` or `Antigravity`) show beside the stop button. The full plate is left out when the bar is narrower than ~734 pt (keeping at least 200 pt for the status line), when the plate would sit under a display notch, or while you are typing in the Mirror; while acting without the full plate (and not typing), a compact blue mark sits beside the stop button so ownership stays visible even when the border is off. VoiceOver announces two handoff lines as control changes hands: `<Agent> が Mac を操作します` when the agent takes the Mac, and `<Agent> の操作が終わりました` when it gives the Mac back.
+
+All HUD options are stored in `~/.local/state/desktop-walkthrough/settings.json` (slider values edited by hand outside their range are clamped on load):
+
+| Setting | Default / Range | What it controls |
+| --- | --- | --- |
+| `layout.name` | `Default Layout` | Apply a saved layout preset (`Layout を適用`) |
+| `explain.visible` | on | Show or hide the Explainer panel |
+| `explain.floating` | off | Keep the Explainer panel above other windows |
+| `explain.zoom` | `100%` (`60%`–`250%`, step `10%`) | Explainer text size |
+| `explain.codePreview` | on | Show code previews on code-link hover |
+| `explain.reset` | action | Reset Explainer position and size |
+| `reading.marks` | on | Show reading checkmarks and current-block outline |
+| `reading.dim` | on | Dim unread blocks ahead |
+| `feedback.effects` | on | Show page-clear banners and achievements |
+| `feedback.sound` | on | Play reading feedback sounds |
+| `feedback.volume` | `70%` (`0%`–`100%`, step `5%`) | Reading feedback sound volume |
+| `mirror.visible` | on | Show or hide the Mirror panel |
+| `mirror.fold` | on | Fold long command rows in the Mirror |
+| `mirror.zoom` | `100%` (`60%`–`250%`, step `10%`) | Mirror text size |
+| `mirror.opacity` | `95%` (`30%`–`100%`, step `5%`) | Mirror background opacity |
+| `mirror.reset` | action | Reset Mirror position and size |
+| `bar.flash` | on | Flash the bar when status changes |
+| `bar.opacity` | `42%` (`20%`–`100%`, step `5%`) | Status bar background opacity |
+| `bar.shimmer` | on | Animate the acting/preparing label's light band and dots (disabled and stopped while macOS Reduce Motion is on) |
+| `border.performing` | on | Show the glowing blue border around every display while acting |
+| `border.width` | `2 pt` (`0.5`–`8 pt`, step `0.5 pt`) | Border line thickness (clamped on load and capped at `8 pt` when drawn so the stretched screen middle stays clear) |
+| `bar.reset` | action | Reset Status bar position and width to Default Layout |
+| `ask.sound` | on | Play a sound when a prompt card appears |
+| `ask.reset` | action | Reset Prompt card position |
+| `stop.hotkey` | on | Global stop shortcut (`⌃⌥⌘.`) |
+| `keycast.show` | on | Show sent keystrokes at the bottom-left corner |
+| `hud.toggleKey` | Right `⌘+⌥` | Shortcut to hide and restore all HUD surfaces |
+| `hud.quit` | action | Quit the HUD |
+
 ## Requirements
 
 - [agent-desktop](https://github.com/vercel-labs/agent-desktop) with Accessibility permission, `jq`, and Xcode Command Line Tools (`swiftc`, and `python3` for the sound effects: without it the HUD is silent). `scripts/dw doctor` checks them.

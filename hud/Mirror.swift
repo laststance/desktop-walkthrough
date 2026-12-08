@@ -46,11 +46,17 @@ private func currentOtherApp() -> NSRunningApplication? {
 final class MessageField: NSTextField {
     var previousApp: NSRunningApplication?
     var onCancel: (() -> Void)?
+    /// Called immediately when the field gains or releases keyboard focus so the HUD writes or clears
+    /// `typing` without waiting up to 0.2 s for the polling timer.
+    var onFocusChange: ((Bool) -> Void)?
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        // Refresh from lastOtherApp so returning to the box after switching apps never restores a stale app
-        if accepted { previousApp = currentOtherApp() }
+        if accepted {
+            // Refresh from lastOtherApp so returning to the box after switching apps never restores a stale app
+            previousApp = currentOtherApp()
+            onFocusChange?(true)
+        }
         return accepted
     }
 
@@ -59,6 +65,7 @@ final class MessageField: NSTextField {
     /// Give focus back to the app the person was using before they clicked the box.
     func returnFocus() {
         window?.makeFirstResponder(nil)
+        onFocusChange?(false)
         if let app = previousApp, !app.isTerminated {
             // Cooperative activation (macOS 14+): yield to the app first, then ask it to come forward
             NSApp.yieldActivation(to: app)
@@ -182,13 +189,28 @@ extension HUD {
             busyLabel.stringValue = "（Mod未接続）"
             modBusy = nil
             modTurnId = nil
+            modTurnStartedAt = nil
             modReportsTools = false
             return
         }
         let busy = obj["busy"] as? Bool ?? false
         modBusy = busy
-        modTurnId = StopControlRule.turnId(from: obj)
         modReportsTools = (obj["tools"] as? Bool) == true
+        let turnId = StopControlRule.turnId(from: obj)
+        if turnId != modTurnId {
+            modTurnId = turnId
+            if turnId != nil {
+                if let ms = obj["at"] as? Double, ms > 0 {
+                    modTurnStartedAt = Date(timeIntervalSince1970: ms / 1000.0)
+                } else if let ms = obj["at"] as? Int, ms > 0 {
+                    modTurnStartedAt = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+                } else {
+                    modTurnStartedAt = mtime(statePath) ?? Date()
+                }
+            } else {
+                modTurnStartedAt = nil
+            }
+        }
         busyLabel.stringValue = busy ? "● 作業中" : "○ 待機中（メッセージ待ち）"
         busyLabel.textColor = busy ? NSColor.systemGreen : NSColor.systemYellow
     }
@@ -243,6 +265,7 @@ extension HUD {
         input.target = self
         input.action = #selector(sendMessage)
         input.onCancel = { [weak self] in self?.input.returnFocus() }
+        input.onFocusChange = { [weak self] focused in self?.updateTypingFlag(forceEditing: focused) }
         sendButton.bezelStyle = .rounded
         sendButton.target = self
         sendButton.action = #selector(sendMessage)
@@ -256,18 +279,28 @@ extension HUD {
         // Hidden until the page and a Transcript are there (see updateMirrorPage)
         mirrorPage.attach()
         mirrorPage.webView.isHidden = true
-        mirrorPage.onSubmit = { [weak self] text in self?.submitPrompt(text) }
+        mirrorPage.onSubmit = { [weak self] text in
+            self?.submitPrompt(text)
+            // Release keyboard focus on submit, matching sendMessage(), so the focused Input box
+            // does not leave `typing` raised and hold back the agent's next command
+            self?.returnMirrorFocus()
+        }
         mirrorPage.onInterrupt = { [weak self] in
             // Esc in the terminal stops the running turn (or re-sends an unacknowledged stop): never clears a stop
             self?.requestStop()
         }
         mirrorPage.onRelease = { [weak self] in self?.returnMirrorFocus() }
         mirrorPage.onFocus = { [weak self] focused in
+            guard let self else { return }
             // Refresh from lastOtherApp on every focus gain so switching apps without Esc/Enter never restores a stale app
-            guard let self, focused else { return }
-            self.mirrorPreviousApp = currentOtherApp()
+            if focused {
+                self.mirrorPreviousApp = currentOtherApp()
+            }
+            // Raise or clear `typing` immediately when the page's Input box gains or loses focus
+            self.updateTypingFlag(forceEditing: focused)
         }
         mirrorPage.canFocusPendingInput = { [weak self] in self?.canFocusMirror() ?? false }
+        mirrorPage.onDraft = { [weak self] _ in self?.updateTypingFlag() }
 
         mirrorGrip.toolTip = "ドラッグでミラーを移動"
         mirrorGrip.onDragEnd = { [weak self] in self?.handleMirrorDragged() }
@@ -521,7 +554,9 @@ extension HUD {
 
     /// Give the keyboard back to the app the user came from before the page's Input box took it.
     func returnMirrorFocus() {
+        mirrorPage.clearFocus()
         mirror.makeFirstResponder(nil)
+        updateTypingFlag()
         if let app = mirrorPreviousApp, !app.isTerminated {
             // Cooperative activation (macOS 14+): yield to the app first, then ask it to come forward
             NSApp.yieldActivation(to: app)
@@ -591,13 +626,16 @@ extension HUD {
     }
 
     /// While the message box is being edited (focused, or holding a draft), keep the agent's GUI steps waiting.
-    func updateTypingFlag() {
+    ///
+    /// @param forceEditing - True when called straight from focus-gained callbacks (`MessageField.becomeFirstResponder`,
+    ///   `mirrorPage.onFocus(true)`) before AppKit's key-window state finishes updating, closing the 0.2 s timer lag.
+    func updateTypingFlag(forceEditing: Bool = false) {
         let editing = mirror.isKeyWindow && mirror.firstResponder is NSTextView && (mirror.firstResponder as? NSTextView)?.delegate === input
         // The page's Input box counts the same way: focused in the key Mirror, or holding a draft
         // A draft in a Mirror that is not on screen is not being typed: it holds nothing back
         let paging = mirror.isVisible && !mirrorPage.webView.isHidden && ((mirror.isKeyWindow && mirrorPage.isFocused) || mirrorPage.hasDraft)
         // Not while the HUD is hidden: the user cannot see that a draft keeps the agent waiting
-        let typing = (editing || !input.stringValue.isEmpty || paging) && !hudHidden
+        let typing = (forceEditing || editing || !input.stringValue.isEmpty || paging) && !hudHidden
         if typing && !exists(typingPath) {
             FileManager.default.createFile(atPath: typingPath, contents: Data())
         } else if !typing && exists(typingPath) {

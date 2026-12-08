@@ -33,7 +33,11 @@ extension HUD {
     func updatePerformingBorder() {
         let wanted = ActingRule.showsBorder(performing: lastActivity == .performing, typing: lastMode == "typing",
                                             hudHidden: hudHidden, settingOn: settings.isOn("border.performing"))
-        borderTarget = wanted ? 1 : 0
+        let nextTarget = wanted ? 1.0 : 0.0
+        // Anchor the fade clock when a fade begins or reverses so a main-thread stall before the
+        // change is never charged to the new fade's first tick
+        if nextTarget != borderTarget { borderFadeTick = actingClock() }
+        borderTarget = nextTarget
         // Hidden or shown with the HUD's shortcut, or "Reduce motion": the border goes and comes at once
         let hiddenChanged = hudHidden != borderHudHidden
         borderHudHidden = hudHidden
