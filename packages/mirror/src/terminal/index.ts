@@ -6,5 +6,5 @@
 export { Columns, useColumns } from './columns'
 export { Dim, GLYPH, Gutter, RowLayout, type DimTone, type RowLayoutProps } from './RowLayout'
 export { THEME_COLOR_NAMES, themeColor, type ThemeColorName } from './theme'
-export { isAtBottom, useStickToBottom } from './useStickToBottom'
+export { isAtBottom, scrollToBottom, useStickToBottom } from './useStickToBottom'
 export { cellWidth, displayWidth, hardWrapLines, wrapLines } from './width'
