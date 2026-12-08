@@ -280,9 +280,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var lastText = ""
     var lastMode = ""
     var positioned = false
-    /// The bar's frame, its screen's frame and whether that screen is the primary display, as the last
-    /// `layout.json` said them: a difference means the file is written again ({@link HUD.writeLayoutFile}).
-    var layoutWritten: (bar: NSRect, screen: NSRect, primary: Bool)?
+    /// What the last `layout.json` said, with whether the bar was in the layout then: a difference
+    /// means the file is written again ({@link HUD.writeLayoutFile}).
+    var layoutWritten: LayoutRecord?
     /// When the status line began to say that Default Layout was applied at this first launch, on the
     /// HUD's clock, and the time `status.txt` was last written then: a narration written after it
     /// takes the line back sooner ({@link HUD.layoutNoticeLine}).
@@ -986,8 +986,10 @@ extension HUD {
         return "Default Layout を適用しました（設定 → Layout）"
     }
 
-    /// Write `layout.json` ({@link layoutPath}) when the bar's frame, its screen or which display is the
-    /// primary one changed since it was last written, and show the change in the `Layout` row.
+    /// Write `layout.json` ({@link layoutPath}) when what it says changed since it was last written (the
+    /// bar's frame, its screen, which display is the primary one, or whether the bar is in Default
+    /// Layout, which a change of the layout's own frame decides too), and show the change in the
+    /// `Layout` row.
     ///
     /// Why it exists: `dw stage` and `dw layout` start the app windows under the bar while it is in
     /// Default Layout, and only the HUD knows where the bar is. Called by the HUD's init after the
@@ -998,17 +1000,22 @@ extension HUD {
         let bar = panel.frame, frame = screen.frame
         // The primary display is the first screen, the one with the menu bar at the origin
         let primary = NSScreen.screens.first == screen
-        if let written = layoutWritten, written.bar == bar, written.screen == frame, written.primary == primary { return }
-        layoutWritten = (bar, frame, primary)
+        let index = Int(settings.value("layout.name"))
+        let record = LayoutRule.record(name: LayoutRule.names.indices.contains(index) ? LayoutRule.names[index] : LayoutRule.names[0],
+                                       pid: Int(ProcessInfo.processInfo.processIdentifier), screen: frame, bar: bar, primary: primary,
+                                       layout: defaultBarFrame(on: screen))
+        // Nothing it says changed: the file and the row are right
+        if record == layoutWritten { return }
+        layoutWritten = record
         var object: [String: Any] = [
-            "name": LayoutRule.names.indices.contains(Int(settings.value("layout.name"))) ? LayoutRule.names[Int(settings.value("layout.name"))] : LayoutRule.names[0],
-            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "name": record.name,
+            "pid": record.pid,
             "screen": [frame.minX, frame.minY, frame.width, frame.height].map { Double($0) },
             "bar": [bar.minX, bar.minY, bar.width, bar.height].map { Double($0) },
             "primary": primary,
         ]
         // `top` only while the bar is in the layout: dw then starts the app windows under it
-        if LayoutRule.isIn(bar, layout: defaultBarFrame(on: screen)) { object["top"] = LayoutRule.top(screen: frame, bar: bar) }
+        if let top = record.top { object["top"] = top }
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: layoutPath), options: .atomic)
         }

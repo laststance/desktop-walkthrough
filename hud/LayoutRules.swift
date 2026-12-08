@@ -198,6 +198,38 @@ enum LayoutRule {
     static func moveDuration(reduceMotion: Bool) -> Double { reduceMotion ? 0 : moveSeconds }
 }
 
+/// What `layout.json` says about the Status bar, as plain values: the HUD writes the file again
+/// whenever the record differs from the one it wrote last.
+///
+/// Why it exists: whether the bar is in Default Layout depends on the layout's frame as well as on the
+/// bar's (the menu bar's strip changes when it hides itself, or with the display's settings), so a bar
+/// that did not move can leave the layout. The record holds that answer (`top`), and its comparison
+/// sees it. Made by {@link LayoutRule.record}; compared and written by `HUD.writeLayoutFile`.
+struct LayoutRecord: Equatable {
+    let name: String
+    let pid: Int
+    let screen: CGRect
+    let bar: CGRect
+    let primary: Bool
+    /// The bar's lower edge under the screen's top, rounded up; nil while the bar is out of the layout.
+    let top: Int?
+}
+
+extension LayoutRule {
+    /// What `layout.json` says, from the bar, its screen and Default Layout's frame there.
+    ///
+    /// @param name - The layout's name (`Default Layout`).
+    /// @param pid - The HUD's process.
+    /// @param screen - The frame of the screen the bar is on.
+    /// @param bar - The bar's frame.
+    /// @param primary - True when that screen is the primary display.
+    /// @param layout - Default Layout's frame for the bar on that screen.
+    /// @returns The record, with `top` only while the bar is in the layout ({@link LayoutRule.isIn}).
+    static func record(name: String, pid: Int, screen: CGRect, bar: CGRect, primary: Bool, layout: CGRect) -> LayoutRecord {
+        LayoutRecord(name: name, pid: pid, screen: screen, bar: bar, primary: primary, top: isIn(bar, layout: layout) ? top(screen: screen, bar: bar) : nil)
+    }
+}
+
 /// Height of the Status bar's controls (its buttons, the state badge and the acting label's plate)
 /// on a bar of a given height, in points.
 ///

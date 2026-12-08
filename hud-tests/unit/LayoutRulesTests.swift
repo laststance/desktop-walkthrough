@@ -2,8 +2,8 @@
 // the Status bar's frame in Default Layout (U111 to U113), a surface moved out from under the bar's
 // strip (U114 to U118), the area left to the other surfaces (U119 and U120), the height of the bar's
 // controls (U121 to U124), when the bar is in the layout and the `top` dw reads (U125, U126 and U134),
-// how long the surfaces take to move (U127), and where the bar starts at launch from its saved files
-// (U128 to U133 and U135).
+// how long the surfaces take to move (U127), where the bar starts at launch from its saved files
+// (U128 to U133 and U135), and when layout.json is written again (U136).
 // Each test is named by what the user sees and compares with hard-coded values.
 import Foundation
 
@@ -454,5 +454,28 @@ func launchFrameTests(_ report: TestReport) {
                                            place: nil, width: nil, height: 44)
         // Assert
         expect.equal(frame, CGRect(x: 0, y: 1049, width: 1728, height: 44), "the bar's frame")
+    }
+}
+
+/// U136: when `layout.json` is written again.
+func layoutRecordTests(_ report: TestReport) {
+    // Value: protects=issue 14: a bar that did not move but is no longer in Default Layout, because the layout's frame
+    //   changed under it (the menu bar hid itself, the display's settings changed), gets a layout.json without top, and
+    //   the Layout row is synced with it: what the HUD keeps of the last write holds whether the bar was in the layout;
+    //   fails_when=the writer compares the bar, its screen and primary alone, so it writes nothing: the row still reads
+    //   Default Layout and dw stage trusts a stale top;
+    //   why_new=the decision to write again lay inside HUD.writeLayoutFile, out of the unit build;
+    //   seam=none, a pure function and the record's own comparison, which the writer uses;
+    //   no_claim=what makes the layout's frame change on a real Mac (the HUD asks NSScreen and NSStatusBar every refresh)
+    report.test("U136", "a bar that stays while Default Layout's frame moves away from it gets a layout.json without top, written again") { expect in
+        // Arrange: the bar in the layout under a 24 pt menu bar; then the menu bar hides itself and the layout's frame moves up
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let written = LayoutRule.record(name: "Default Layout", pid: 42, screen: screen, bar: layoutBar, primary: true, layout: layoutBar)
+        // Act
+        let now = LayoutRule.record(name: "Default Layout", pid: 42, screen: screen, bar: layoutBar, primary: true,
+                                    layout: CGRect(x: 0, y: 1093, width: 1728, height: 24))
+        // Assert
+        expect.equal([written.top, now.top], [48, nil], "top before and after the layout's frame moved")
+        expect.equal(now != written, true, "the file is written again (the new record differs from the last one)")
     }
 }
