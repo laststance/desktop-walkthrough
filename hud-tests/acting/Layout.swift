@@ -143,6 +143,18 @@ extension ActingCheck {
 
     private func choosingTheLayout() {
         var w34 = Expectation(), w35 = Expectation(), w36 = Expectation(), w37 = Expectation()
+        // W34. Value: protects=issue 14: the settings card's first section is Layout, with one row, Layout を適用, whose
+        //   pull-down (the size and style of the リセット button, named Layout for assistive tools, its title as their
+        //   value) reads 選択… with the bar out of the layout and Default Layout with a checkmark at its one item with
+        //   the bar in it, and follows the bar: 選択… once it is dragged 100 pt down, Default Layout when it is chosen again;
+        //   fails_when=the section is not first or has another row, the row shows the stored value instead of where the
+        //   bar is, the checkmark stays after a drag, or the menu lists anything but Default Layout;
+        //   why_new=the card had no Layout section and no kind of row that names an option;
+        //   seam=the HUD's own toggleSettings opens the card; the option is chosen with the menu's
+        //   performActionForItem, which is what a click on the item calls; the drag is the window's origin set, which
+        //   reaches the same delegate calls as a drag by the grip;
+        //   no_claim=the menu drawn and clicked with the real pointer (in the VM nothing is pressed on screen), and what
+        //   VoiceOver reads aloud (the check reads the accessibility label and value only)
         // W34. Arrange: the bar at the fixture's place, low on the screen. Act: the settings button opens the card
         let before = hud.panel.frame
         hud.toggleSettings()
@@ -165,6 +177,26 @@ extension ActingCheck {
                    expected: "選択… on the button, Default Layout alone in the menu, no checkmark, with the bar elsewhere")
         w34.equal(layoutRow?.choice?.accessibilityValue() as? String, "選択…", "the pull-down's value for assistive tools")
 
+        // W35. Value: protects=issue 14: choosing Default Layout puts the Status bar directly under the menu bar of the
+        //   screen it is on, across that screen and as high as the menu bar (24 to 44 pt), its controls laid out for that
+        //   height;
+        //   fails_when=the bar keeps its own frame, is narrower than the screen, sits over or away from the menu bar, or
+        //   keeps controls of another height;
+        //   why_new=nothing put the bar by the menu bar before;
+        //   seam=the frame is worked out by the check from the screen's own numbers with LayoutRule.defaultBarFrame, and
+        //   compared once more with what the rule cannot fake: the top edge on the visible frame's top (the menu bar's
+        //   lower edge) and the height against the menu bar's;
+        //   no_claim=a display with a notch and its 38 pt menu bar (the VM's menu bar is smaller, and has no notch:
+        //   U107, U109 and U111 hold the rule there), a menu bar that hides itself, a screen other than the main one
+        // W36. Value: protects=issue 14: the choice closes the settings card, and the bar moves to its new place in steps
+        //   (it is seen between the old and the new place within 0.3 s), or at once with Reduce motion;
+        //   fails_when=the card stays open on a bar that moved away, the bar jumps with Reduce motion off, or moves in
+        //   steps with it on;
+        //   why_new=nothing moved the surfaces on its own before;
+        //   seam=the bar's frame read every 10 ms on the real clock while AppKit animates the window; the form that this
+        //   Mac's Reduce motion selects is asserted (U127 holds both durations);
+        //   no_claim=the other form of Reduce motion than the VM's (off), the ease-out's curve, and the frames the window
+        //   server draws (the window's own frame is read)
         // W35 and W36. Act: Default Layout is chosen; where the bar is is read every 10 ms for 0.3 s
         let target = layoutFrame
         let chose = chooseLayout("Default Layout")
@@ -202,6 +234,15 @@ extension ActingCheck {
         }
         report.record("W36", "choosing a layout closes the settings card and moves the bar through places between the old and the new one in 0.25 s (at once with Reduce motion)", w36)
 
+        // W37. Value: protects=issue 14: layout.json says where the bar is for dw: name, this HUD's pid, the screen's and
+        //   the bar's four numbers, primary, and top (the bar's lower edge under the screen's top, rounded up) only while
+        //   the bar is in Default Layout: dragged 100 pt down, the file says so and has no top;
+        //   fails_when=the file is not written, names another process, keeps a stale bar, or keeps top after the drag (dw
+        //   stage would start the app under a bar that is no longer there);
+        //   why_new=nothing told dw where the bar was;
+        //   seam=the file as the HUD writes it on its refresh; the drag is the window's origin set;
+        //   no_claim=a drag by the real pointer, a bar on a display that is not the primary one (the VM has one display,
+        //   so primary is always true here), and what dw does with the file (scripts/dw-check)
         // W37. Act: the file the HUD keeps for dw, once the bar is in the layout
         reach { (self.layoutFile?["top"] as? Int) != nil }
         let file = layoutFile ?? [:]
