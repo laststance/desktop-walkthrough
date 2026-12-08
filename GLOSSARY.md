@@ -41,6 +41,10 @@ _Avoid_: popup, tooltip
 The code a link on an Explainer page points at, in a panel of its own beside the Explainer: shown while the pointer rests on the link, kept once pinned. A button in its header copies that code.
 _Avoid_: popup, tooltip, peek, hover card
 
+**Values**:
+Concrete variable values shown inline at the end of code rows in an Explainer code block, a Code preview, or a Handout (authored in a ` ```values ` fence with `source: run | test | example`), stripped from copy and text selection.
+_Avoid_: inline comments, fake values, sample data
+
 **Prompt card**:
 The card that asks the user a question and offers its answers.
 _Avoid_: dialog, prompt (alone: that word is the user's message, below)
