@@ -283,6 +283,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// True while the bar is shown in Default Layout because its saved frame is off every screen
     /// (`placeStatusBar`) and nothing has saved it since: its files still hold that frame.
     var barShownForSavedFrameOffScreen = false
+    /// True at a launch whose copies into `layout-before/` failed: placing the bar then writes none of its
+    /// files, so the copies the next launch makes are the frames an earlier version saved.
+    var framesOwed = false
     /// What the last `layout.json` said, with whether the bar was in the layout then: a difference
     /// means the file is written again ({@link HUD.writeLayoutFile}).
     var layoutWritten: LayoutRecord?
@@ -403,6 +406,8 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         // Before anything is placed (placing the bar may write its files): the first launch of a HUD with
         // layouts keeps the frames an earlier version saved, as that version left them
         let framesKept = settings.value("layout.applied") < 0.5 && keepFramesBeforeLayout()
+        // While the copies are owed (they failed), the launch writes no frame: the next try copies the earlier ones
+        framesOwed = settings.value("layout.applied") < 0.5 && !framesKept
         buildStatusBar()
         buildMirror()
         buildAskPanel()
@@ -695,7 +700,10 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         if let v = numbers("bar", 3) {
             panel.setFrame(NSRect(x: v[0], y: v[1], width: max(480, v[2]), height: panel.frame.height), display: true)
             layoutBarForHeight()
-            try? "\(panel.frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
+            // A width alone would go with the place and the height of a display that is gone
+            if barShownForSavedFrameOffScreen { saveBarFrame() } else {
+                try? "\(panel.frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
+            }
         }
         if let v = numbers("explain", 4) { explainer.place(NSRect(x: v[0], y: v[1], width: v[2], height: v[3])) }
         if let v = numbers("mirror", 4) {
@@ -1012,7 +1020,6 @@ extension HUD {
                                        layout: defaultBarFrame(on: screen))
         // Nothing it says changed: the file and the row are right
         if record == layoutWritten { return }
-        layoutWritten = record
         var object: [String: Any] = [
             "name": record.name,
             "pid": record.pid,
@@ -1022,8 +1029,10 @@ extension HUD {
         ]
         // `top` only while the bar is in the layout: dw then starts the app windows under it
         if let top = record.top { object["top"] = top }
-        if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
-            try? data.write(to: URL(fileURLWithPath: layoutPath), options: .atomic)
+        // Remembered only once the file holds it: a write that failed is tried again at the next refresh
+        if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+           (try? data.write(to: URL(fileURLWithPath: layoutPath), options: .atomic)) != nil {
+            layoutWritten = record
         }
         // The row names the layout the bar is in, or 選択…
         settingsCard.syncRows()

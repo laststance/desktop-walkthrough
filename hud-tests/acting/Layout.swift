@@ -414,6 +414,8 @@ extension ActingCheck {
             return (handle, entered, NSCursor.current)
         }
         for height in [CGFloat(24), CGFloat(38)] {
+            // The points a handle answered for: on a bar of 24 pt each one lies on a handle
+            var onFaces = 0, beside = 0
             // Act: the bar's height, as its bottom handle sets it
             let frame = hud.panel.frame
             hud.resizeBarHeight(to: NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height))
@@ -424,17 +426,24 @@ extension ActingCheck {
                     let point = NSPoint(x: face.midX, y: edge == "top" ? face.maxY - 1 : face.minY + 1)
                     // Assert: on the button's face the handle asks for no resize cursor
                     guard let asked = cursors(at: point) else { continue }
+                    onFaces += 1
                     w55.isTrue(asked.entered !== asked.handle.hoverCursor && asked.moved !== asked.handle.hoverCursor,
                                found: "the resize cursor 1 pt inside the \(edge) edge of \(name) on a bar of \(height) pt",
                                expected: "the arrow there, where a press reaches the button")
                     // Assert: beside the buttons, on the same edge, it does
                     let status = hud.screenRect(of: hud.label)
-                    if let beside = cursors(at: NSPoint(x: status.midX, y: point.y)) {
-                        w55.isTrue(beside.entered === beside.handle.hoverCursor && beside.moved === beside.handle.hoverCursor,
+                    if let asked = cursors(at: NSPoint(x: status.midX, y: point.y)) {
+                        beside += 1
+                        w55.isTrue(asked.entered === asked.handle.hoverCursor && asked.moved === asked.handle.hoverCursor,
                                    found: "no resize cursor over the status line at the height of the \(edge) edge of \(name) on a bar of \(height) pt",
                                    expected: "the resize cursor beside the buttons")
                     }
                 }
+            }
+            // Assert: on a bar of 24 pt no point went unasked, or the case would check nothing and still pass
+            if height == 24 {
+                w55.equal(onFaces, 4, "the points on the edges of 停止 and the settings button a handle answered for, on a bar of 24 pt")
+                w55.equal(beside, 4, "the points beside them a handle answered for, on a bar of 24 pt")
             }
         }
         NSCursor.arrow.set()

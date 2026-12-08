@@ -1212,8 +1212,8 @@ layout_top() {
   top=$(jq -r --arg pid "$pid" \
     'if (.pid | tostring) == $pid and .primary == true and (.top | type) == "number" and .top >= 0 and .top == (.top | floor)
      then .top else empty end' "$DW_HOME/layout.json" 2>/dev/null)
-  # No HUD's pid to compare with is no match either
-  if [ -n "$pid" ] && [ -n "$top" ]; then echo "$top"; return 0; fi
+  # No HUD's pid to compare with is no match either, and neither is the pid of a HUD that has ended (its files stay)
+  if [ -n "$pid" ] && [ -n "$top" ] && kill -0 "$pid" 2>/dev/null; then echo "$top"; return 0; fi
   echo 33
   return 1
 }

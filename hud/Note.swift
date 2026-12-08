@@ -217,7 +217,9 @@ final class NotePopup: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     /// is reset into it, an open Note could keep its header and close button under the bar's strip.
     /// Called by {@link HUD.clearSurfaces} once the other surfaces have moved.
     func placeAgain() {
-        guard panel.isVisible, contentHeight > 0 else { return }
+        guard panel.isVisible, contentHeight > 0, let screen = NSScreen.main else { return }
+        // A Note already inside the usable frame has nothing under the bar: it keeps its place and its height
+        if usableFrame(screen).contains(panel.frame) { return }
         place()
     }
 

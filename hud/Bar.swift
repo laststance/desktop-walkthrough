@@ -412,7 +412,7 @@ extension HUD {
         // keeps as that version placed it. A move that keeps the bar's size writes hud-position alone (windowDidMove).
         // A bar shown in Default Layout because its saved frame is off every screen writes nothing: its files keep the
         // frame for when that display is back, and a launch whose copies into layout-before/ failed overwrites none
-        if place == nil { saveBarFrame() }
+        if place == nil && !framesOwed { saveBarFrame() }
     }
 
     /// Keep the bar's frame in its three files: `hud-position`, `hud-width` and `hud-height`.
@@ -438,6 +438,9 @@ extension HUD {
         frame.size.height = height
         panel.setFrame(frame, display: true)
         layoutBarForHeight()
+        // A bar shown in Default Layout for a frame off every screen keeps its whole frame: a height alone would go
+        // with the width of the display that is gone
+        if barShownForSavedFrameOffScreen { saveBarFrame(); return }
         try? "\(height)".write(toFile: heightPath, atomically: true, encoding: .utf8)
         try? "\(frame.origin.x),\(frame.origin.y)".write(toFile: positionPath, atomically: true, encoding: .utf8)
     }
@@ -449,6 +452,8 @@ extension HUD {
         frame.size.width = min(max(480, width), screen.frame.maxX - frame.minX)
         panel.setFrame(frame, display: true)
         layoutBarForHeight()
+        // A width alone would go with the place and the height of a display that is gone
+        if barShownForSavedFrameOffScreen { saveBarFrame(); return }
         try? "\(frame.width)".write(toFile: widthPath, atomically: true, encoding: .utf8)
     }
 

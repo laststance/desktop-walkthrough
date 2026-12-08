@@ -3761,7 +3761,7 @@ fi
 echo "== dw stage and dw layout under the Status bar in Default Layout"
 # dw stage and dw layout with the screen's calls replaced: a primary display of 1728 × 1117 pt, a Dock that
 # hides itself, and each move and resize of a window written to $scratch/stage-moves, one line each. The
-# HUD's pid is this script's own ($$), written to hud.pid. Then "$@"
+# HUD's pid is this script's own ($$) unless stage_hud_pid names another, written to hud.pid. Then "$@"
 stage_with_stand_ins() {
   ad() {
     case "$1" in
@@ -3771,7 +3771,7 @@ stage_with_stand_ins() {
   }
   # The Dock hides itself: no room is kept for it
   defaults() { if [ "${3:-}" = autohide ]; then echo 1; fi; }
-  printf '%s\n' "$$" > "$DW_HOME/hud.pid"
+  printf '%s\n' "${stage_hud_pid:-$$}" > "$DW_HOME/hud.pid"
   : > "$scratch/stage-moves"
   rm -f "$DW_HOME/place.json"
   "$@"
@@ -3840,7 +3840,7 @@ fi
 #   fails_when=dw stage takes the `top` of any layout.json;
 #   why_new=dw stage placed windows from a fixed 33 pt;
 #   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
-#   no_claim=a pid in hud.pid that names a process that has ended (the file is from that HUD all the same)
+#   no_claim=a pid in hud.pid that names a process that has ended (the case after this one)
 layout_file 76 $(($$ + 1)) true
 # Act
 in_dw stage_with_stand_ins cmd_stage w-42
@@ -3850,6 +3850,29 @@ if [ "$result" = "$stage_as_before" ]; then
   pass "dw stage takes no top from a layout.json of another HUD's process"
 else
   fail "dw stage with another pid: $result"
+fi
+
+# Value: protects=issue 14: the layout.json of a HUD that has ended (killed: its hud.pid and its layout.json stay and
+#   still agree) is no layout: dw stage places the windows as before and asks for the bar under the app;
+#   fails_when=layout_top compares the two files alone, so dw stage leaves room for a bar that is not there and
+#   says it is under the menu bar;
+#   why_new=layout_top asked nothing of the process;
+#   seam=stage_with_stand_ins with the pid of a process this check started and waited for; in_dw's no-op gate;
+#   no_claim=a pid that another process took since (kill -0 then answers for that one)
+sleep 0 &
+ended=$!
+wait "$ended"
+layout_file 76 "$ended" true
+stage_hud_pid=$ended
+# Act
+in_dw stage_with_stand_ins cmd_stage w-42
+unset stage_hud_pid
+# Assert
+result=$(stage_result)
+if [ "$result" = "$stage_as_before" ]; then
+  pass "dw stage takes no top from the layout.json of a HUD that has ended"
+else
+  fail "dw stage with the pid of an ended HUD: $result"
 fi
 
 # Value: protects=issue 14: a Status bar in Default Layout on another display than the primary one,

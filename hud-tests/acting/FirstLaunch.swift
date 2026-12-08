@@ -37,7 +37,11 @@ func runFirstLaunch(folder: String) -> Never {
     var spoken: [String] = []
     hud.speak = { spoken.append($0) }
     Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { _ in
-        reach(within: 10) { hud.panel.isVisible && hud.box.frame.width > 0 }
+        // A bar that is never shown makes no report: the case then fails on the missing report, not on frames alone
+        guard reach(within: 10, { hud.panel.isVisible && hud.box.frame.width > 0 }) else {
+            FileHandle.standardError.write(Data("first launch: the bar was not shown within 10 s (frame \(hud.panel.frame), visible \(hud.panel.isVisible))\n".utf8))
+            exit(1)
+        }
         // The first refreshes: the status line, and what the launch said
         spin(0.6)
         // A setting's action the check asked for after the launch (`first-launch-then`), as the card's button calls it
@@ -367,7 +371,7 @@ extension ActingCheck {
         //   at the old place), the README's commands no longer remove the six frame files, or the launch applies the
         //   layout again;
         //   why_new=nothing ran the README's commands;
-        //   seam=the three lines of the README's sh block, run by /bin/sh in the folder with HOME pointing to a scratch
+        //   seam=the line of the README's sh block, run by /bin/sh in the folder with HOME pointing to a scratch
         //   home whose ~/.local/state/desktop-walkthrough is that folder; first launches of this program;
         //   no_claim=quitting the HUD (the first launch's process has ended when the lines run), the owner's shell (zsh and
         //   fish refuse a pattern that matches nothing, which an empty layout-before/ gives), and the real state folder
