@@ -328,10 +328,13 @@ extension ActingCheck {
             }
         }
 
-        // The frame a version before layouts gave a bar with a saved place and nothing else: 1240 pt wide at most, 60 high
+        // The frame a version before layouts gave a bar with a saved place and nothing else: 1240 pt wide at most, 60 high.
+        // The place is the centred one that version gave the bar, so the bar fits on a display of any width
         let screen = NSScreen.main?.frame ?? .zero
-        let place = "\(Int(screen.minX) + 244),\(Int(screen.minY) + 22)"
-        let before = NSRect(x: screen.minX + 244, y: screen.minY + 22, width: min(1240, screen.width - 40), height: 60)
+        let widthBefore = min(1240, screen.width - 40)
+        let placeX = Int(screen.midX - widthBefore / 2)
+        let place = "\(placeX),\(Int(screen.minY) + 22)"
+        let before = NSRect(x: CGFloat(placeX), y: screen.minY + 22, width: widthBefore, height: 60)
 
         // Value: protects=issue 14: an install made before layouts saved its bar's place alone (its width and height only
         //   after a resize); when the first launch cannot keep that in layout-before/, the bar stays where the version
