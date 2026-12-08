@@ -125,7 +125,7 @@ extension PreviewCheck {
             let chipCount = explainerText("String(document.querySelectorAll('pre.has-values .val').length)")
             let sourceText = explainerText("document.querySelector('pre.has-values .val-source')?.textContent || ''")
             // Locate top-left and bottom-right of rows 1-4 inside the visible <pre> box, convert to explainer window points
-            let coords = explainerText("(() => { const c = document.querySelector('pre.has-values code'); if (!c || !c.parentElement) return ''; c.scrollIntoView({ block: 'center', behavior: 'instant' }); const r = c.getBoundingClientRect(); const p = c.parentElement.getBoundingClientRect(); const x1 = Math.max(r.left, p.left) + 4; const x2 = Math.min(r.right - 4, p.right - 8); return [x1, r.top + 8, x2, r.bottom - 18].join(','); })()")
+            let coords = explainerText("(() => { const c = document.querySelector('pre.has-values code'); if (!c || !c.parentElement) return ''; c.scrollIntoView({ block: 'center', behavior: 'instant' }); const r = c.getBoundingClientRect(); const p = c.parentElement.getBoundingClientRect(); const x1 = Math.max(r.left - 2, p.left + 2); const x2 = Math.min(r.right - 4, p.right - 8); return [x1, r.top + 8, x2, r.bottom - 18].join(','); })()")
             let nums = coords.split(separator: ",").compactMap { Double($0) }
             var selected = ""
             if nums.count == 4 {
