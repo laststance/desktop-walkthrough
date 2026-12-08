@@ -548,4 +548,26 @@ describe('explainer/page.html value stylesheet contracts', () => {
       /@media \(prefers-contrast: more\) \{\s*:root \{ --val-fg: #e6edf3; --val-border: rgba\(255, 255, 255, \.6\); \}/,
     )
   })
+
+  // Value: protects=an @ header that is not a valid GitHub blob URL reports a values: error and renders no Handout card or byAddress entry;
+  //   fails_when=mistyped host or non-blob @ URL silently disappears in Explainer or renders a broken link in Handout;
+  //   no_claim=checking whether the GitHub repository actually exists
+  test('reports a values: error for an invalid @ target and drops it in both Explainer and Handout', () => {
+    // Arrange
+    const root = document.createElement('div')
+    root.append(
+      preCode('values', '@ https://gitub.com/acme/shop/blob/main/a.ts#L1-L2\nsource: run\n1: x = 1\n'),
+    )
+
+    // Act
+    const result = drawValues(root, { handout: true })
+
+    // Assert
+    expect(result.errors).toEqual([
+      'values: "@ https://gitub.com/acme/shop/blob/main/a.ts" is not a GitHub blob URL',
+    ])
+    expect(result.byAddress.size).toBe(0)
+    expect(root.querySelector('.val-block')).toBeNull()
+    expect(root.querySelector('code.language-values')).toBeNull()
+  })
 })

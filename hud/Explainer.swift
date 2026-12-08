@@ -128,8 +128,22 @@ final class PagePointer: NSResponder {
 private let selectionReportScript = """
 (() => {
   let timer = 0;
+  const cleanText = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return '';
+    if (!document.querySelector('.val, .val-source')) return String(sel);
+    let out = '';
+    for (let i = 0; i < sel.rangeCount; i++) {
+      const box = document.createElement('div');
+      box.appendChild(sel.getRangeAt(i).cloneContents());
+      box.querySelectorAll('.val, .val-source, .num').forEach(el => el.remove());
+      const rows = box.querySelectorAll(':scope > .row');
+      out += rows.length > 0 ? Array.from(rows, row => row.textContent || '').join('\\n') : (box.textContent || '');
+    }
+    return out;
+  };
   const report = () => {
-    try { window.webkit.messageHandlers.dw.postMessage({ type: 'selection', text: String(window.getSelection()) }); } catch (_) { /* no HUD */ }
+    try { window.webkit.messageHandlers.dw.postMessage({ type: 'selection', text: cleanText() }); } catch (_) { /* no HUD */ }
   };
   document.addEventListener('selectionchange', () => { clearTimeout(timer); timer = setTimeout(report, 60); });
 })();

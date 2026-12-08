@@ -171,21 +171,21 @@ awk 'BEGIN {
     else if (n == 113) print "  const remaining = limit - cart.items.length;"
     else printf "export const checkoutRow%d = %d;\n", n, n
   }
-}' > "$scratch/explain/code/files/0003.txt"
+}' > "$scratch/explain/code/files/0008.txt"
 : > "$scratch/explain/code/files/0005.txt"
 awk 'BEGIN { row = sprintf("%1023s", ""); gsub(/ /, "x", row); for (n = 1; n <= 1024; n++) print row; printf "x" }' \
   > "$scratch/explain/code/files/0006.txt"
 printf 'export const caf\351 = 1\n' > "$scratch/explain/code/files/0007.txt"
 board_bytes=$(wc -c < "$scratch/explain/code/files/0001.txt" | tr -d ' ')
 card_bytes=$(wc -c < "$scratch/explain/code/files/0002.txt" | tr -d ' ')
-checkout_bytes=$(wc -c < "$scratch/explain/code/files/0003.txt" | tr -d ' ')
+checkout_bytes=$(wc -c < "$scratch/explain/code/files/0008.txt" | tr -d ' ')
 cat > "$scratch/explain/code/index.json" <<JSON
 {
   "v": 1,
   "files": {
     "acme/shop@$commit:src/board/Board.tsx": {"status": "ok", "file": "0001.txt", "lines": 581, "bytes": $board_bytes, "source": "clone"},
     "acme/shop@$commit:src/board/Card.tsx": {"status": "ok", "file": "0002.txt", "lines": 40, "bytes": $card_bytes, "source": "gh"},
-    "acme/shop@$commit:src/cart/checkout.ts": {"status": "ok", "file": "0003.txt", "lines": 150, "bytes": $checkout_bytes, "source": "clone"},
+    "acme/shop@$commit:src/cart/checkout.ts": {"status": "ok", "file": "0008.txt", "lines": 150, "bytes": $checkout_bytes, "source": "clone"},
     "acme/shop@$commit:src/status/missing.ts": {"status": "missing", "reason": "the path is not in that commit"},
     "acme/shop@$commit:src/status/not-a-file.ts": {"status": "not-a-file", "reason": "the path is a folder"},
     "acme/shop@$commit:src/status/too-large.ts": {"status": "too-large", "reason": "the file has 1048577 bytes"},

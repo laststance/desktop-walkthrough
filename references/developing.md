@@ -149,8 +149,8 @@ A line of `scripts/hud-preview-check` reads as a line of the acting check does, 
 | S1, S2 | `swiftc` is installed; the check builds (each printed only when it fails) | as for the acting check |
 | S3 | the state folder is the one the script made for this run, no HUD lives in it, and its settings keep the scratch HUD off the keyboard | run the script, never the program inside a kept folder |
 | S4 | the scratch HUD drew its bar and page 1, holds no system-wide shortcut, its previews read the real pointer and the system's clock and hear clicks, and the page answered where its first code link is | read `preview.log` in the kept folder |
-| S5 | `dw`'s own `explain_build` built the two fixture pages (printed only when it fails) | `jq` is installed? then `scripts/dw-check` |
-| W1 to W43 | the running HUD's own objects and the previews' own pages, one case of the reader's each (below) | the line carries the value found and the value expected |
+| S5 | `dw`'s own `explain_build` built the three fixture pages (printed only when it fails) | `jq` is installed? then `scripts/dw-check` |
+| W1 to W46 | the running HUD's own objects and the previews' own pages, one case of the reader's each (below) | the line carries the value found and the value expected |
 | N0 | not checked: no screen session (as over ssh) | run it in a logged-in macOS session |
 | N2 | not checked: WebKit lays out no page for this process (it does only for the user logged in at the screen) | the same |
 | N3 | not checked: the libraries that render a page are not as `dw` pins them and could not be fetched | run it with a network connection, or after any walkthrough has shown a page |
@@ -200,8 +200,8 @@ A line of `scripts/hud-preview-check` reads as a line of the acting check does, 
 | W31 | another link shown in the same preview within 1.2 s of a press has its own copy button at once: doc.on.doc and its own tooltip and label |
 | W32 | the copy button's symbols, doc.on.doc, checkmark and exclamationmark.triangle, exist on the system |
 | W43 | under a Status bar in Default Layout a preview of a link at the top of the Explainer has its upper edge at or under the bar's lower edge, and a pinned preview moved 100 pt over it comes to rest at the bar's lower edge (`HUD.usableFrame`, `CodePreviews.keepHeadersInSight`) |
-| W44 | hovering a code link on page 3 with an `@` `values` block shows inline `.val` chips and `値：実行時の値` in the Code preview, and the copy button copies clean code without values |
-| W45 | dragging a selection across rows with `.val` chips in a Code preview copies clean code without values or hidden `値：` |
+| W44 | hovering a code link on page 3 with an `@` `values` block shows inline `.val` chips on rows 112 and 113, `値：テストの値` in `#note.val-note`, and one extra row (+20 pt) of panel height |
+| W45 | dragging a selection across rows 112 and 113 with `.val` chips in a Code preview selects clean code without values or hidden `値：`, and `.num` cells stay sticky under sideways scroll |
 | W46 | on page 3 of the Explainer, `applyCoupon` shows 3 `.val` chips and `値：実行時の値`, and dragging rows 1 to 4 selects clean code without values or `値：` |
 
 ## Checks for the layouts

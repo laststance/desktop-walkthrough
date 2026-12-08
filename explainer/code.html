@@ -421,11 +421,26 @@ function dragScrollStep(pointer, area, armed) {
    *   has been up 0.3 s and no release reached the page).
    * @param at - For 'up': `{ x, y }`, where the button was let go (the mouseup's place in the view).
    */
+  /** Serialize the current selection without `.val` chips or `.num` cells so fallback copy never leaks values. */
+  function selectionText() {
+    const selection = getSelection();
+    if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return '';
+    if (!document.querySelector('.val')) return String(selection);
+    let out = '';
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const box = document.createElement('div');
+      box.appendChild(selection.getRangeAt(i).cloneContents());
+      box.querySelectorAll('.val, .num').forEach(el => el.remove());
+      const rows = box.querySelectorAll(':scope > .row');
+      out += rows.length > 0 ? Array.from(rows, row => row.textContent || '').join('\n') : (box.textContent || '');
+    }
+    return out;
+  }
+
   function endDrag(reason, at) {
     if (drag === null) return;
     drag = null;
-    const selection = getSelection();
-    const text = selection === null ? '' : String(selection);
+    const text = selectionText();
     const message = { type: 'drag', active: false, reason, selected: text !== '' };
     // A release says where it happened and what it left selected; no other end has a place
     if (at) Object.assign(message, { x: at.x, y: at.y, text });

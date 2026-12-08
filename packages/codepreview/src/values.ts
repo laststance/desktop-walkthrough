@@ -3,6 +3,7 @@ import { EXPLAINER_PAGE, VALUES_BEGIN, VALUES_END, readText, scriptBetween } fro
 /** Parsed output of one ```values block (`parseValues`). */
 export type ParsedValues = {
   target: string | null
+  invalidTarget?: boolean
   source: 'run' | 'test' | 'example' | null
   entries: [number, string][]
   errors: string[]

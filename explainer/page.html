@@ -806,7 +806,9 @@ function cutValueChars(text, limit) {
  */
 function parseValues(source) {
   const lines = String(source == null ? '' : source).replace(/\r\n?/g, '\n').split('\n');
+  const GITHUB_BLOB_URL = /^https:\/\/github\.com\/[^/\s#?]+\/[^/\s#?]+\/blob\/[^/\s#?]+\/[^\s#?]+$/i;
   let target = null;
+  let invalidTarget = false;
   let declaredSource = null;
   let sourceConflict = false;
   let seenNonEmpty = false;
@@ -821,7 +823,13 @@ function parseValues(source) {
     if (!seenNonEmpty) {
       const targetMatch = /^@\s+(\S.*)$/.exec(trimmed);
       if (targetMatch) {
-        target = targetMatch[1].trim().replace(/#.*$/, '');
+        const stripped = targetMatch[1].trim().replace(/#.*$/, '');
+        if (GITHUB_BLOB_URL.test(stripped)) {
+          target = stripped;
+        } else {
+          invalidTarget = true;
+          errors.push(`values: "@ ${stripped}" is not a GitHub blob URL`);
+        }
         seenNonEmpty = true;
         continue;
       }
@@ -856,7 +864,9 @@ function parseValues(source) {
     errors.push('values: no source line (source: run | test | example)');
   }
   const resolved = sourceConflict ? 'example' : declaredSource;
-  return { target, source: resolved, entries, errors };
+  return invalidTarget
+    ? { target, invalidTarget: true, source: resolved, entries, errors }
+    : { target, source: resolved, entries, errors };
 }
 
 /**
@@ -1017,7 +1027,7 @@ function drawValues(root, { handout = false } = {}) {
   const blockPlans = rawBlocks.map(code => {
     const pre = code.parentElement;
     const parsed = parseValues(code.textContent);
-    const preceding = parsed.target === null ? findPrecedingCode(pre) : null;
+    const preceding = !parsed.invalidTarget && parsed.target === null ? findPrecedingCode(pre) : null;
     return { pre, parsed, preceding };
   });
 
@@ -1043,6 +1053,10 @@ function drawValues(root, { handout = false } = {}) {
 
   for (const { pre, parsed, preceding } of blockPlans) {
     errors.push(...parsed.errors);
+    if (parsed.invalidTarget) {
+      pre.remove();
+      continue;
+    }
     const blockSource = parsed.source || 'example';
 
     if (parsed.target !== null) {

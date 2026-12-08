@@ -1790,4 +1790,47 @@ describe('debugger-style values in explainer/code.html', () => {
     expect(contrastOf(fg, chipOnPage)).toBeGreaterThanOrEqual(4.5)
     expect(contrastOf(fg, chipOnLinked)).toBeGreaterThanOrEqual(4.5)
   })
+
+  // Value: protects=drag-release selection text posted to Swift strips .val chips and hidden 値： prefixes so fallback Command-C never leaks annotations;
+  //   fails_when=endDrag reports raw String(getSelection()) including .val text;
+  //   no_claim=native WebKit copy: action behavior
+  test('drag release posts selected code without .val chips or hidden 値： prefixes', () => {
+    // Arrange
+    page = mountCodePage()
+    page.dwCode(
+      file({
+        text: 'const a = 1;\nconst b = 2;\n',
+        lines: [1, 2],
+        open: [1, 2],
+        values: [
+          [1, 'a = 1'],
+          [2, 'b = 2'],
+        ],
+        source: 'run',
+      }),
+    )
+    const [row1, row2] = findAll('.row')
+    const code1 = row1?.querySelector('.code')
+    const code2 = row2?.querySelector('.code')
+    expect(code1).toBeTruthy()
+    expect(code2).toBeTruthy()
+    const range = document.createRange()
+    range.setStart(code1!, 0)
+    range.setEnd(code2!, code2!.childNodes.length)
+    const sel = window.getSelection()!
+    sel.removeAllRanges()
+    sel.addRange(range)
+
+    // Act: start a drag on row 1 and release on row 2
+    mouse(code1!, 'mousedown', { button: 0, buttons: 1, clientX: 20, clientY: 25 })
+    mouse(document, 'mouseup', { button: 0, buttons: 0, clientX: 80, clientY: 45 })
+    const dragEnd = dragMessages(page).find(
+      (m): m is { type: 'drag'; active: false; reason: string; text?: string } =>
+        typeof m === 'object' && m !== null && 'active' in m && m.active === false,
+    )
+
+    // Assert
+    expect(dragEnd?.text).toBe('const a = 1;\nconst b = 2;')
+    expect(dragEnd?.text).not.toContain('値：')
+  })
 })
