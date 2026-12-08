@@ -57,6 +57,14 @@ extension ActingCheck {
             if isStopOn() { Session.stop(false) }
             settings.set("mirror.visible", 0)
             hud.mirror.makeFirstResponder(nil)
+            hud.mirrorPreviousApp = nil
+            hud.input.previousApp = nil
+            let otherApps = NSWorkspace.shared.runningApplications.filter {
+                !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            }
+            let firstApp = otherApps.first
+            let secondApp = otherApps.dropFirst().first
+            if let firstApp { lastOtherApp = firstApp }
             hud.reloadFeed(force: true)
             let closedBefore = !hud.mirror.isVisible
             let activationsBeforeStop = mirrorActivations
@@ -67,6 +75,8 @@ extension ActingCheck {
             let openedSetting = settings.isOn("mirror.visible")
             let openedActivations = mirrorActivations
             let openedFocused = isFallbackInputFocused
+            let openedInputPreviousApp = hud.input.previousApp
+            let openedMirrorPreviousApp = hud.mirrorPreviousApp
 
             // Act 2: clear first responder and press Stop again (resuming)
             hud.mirror.makeFirstResponder(nil)
@@ -76,12 +86,15 @@ extension ActingCheck {
             let resumedActivations = mirrorActivations
             let resumedFocused = isFallbackInputFocused
 
-            // Act 3: Mirror is already open with no first responder; press Stop again
+            // Act 3: switch apps between Stops without Esc/Enter; press Stop with Mirror already open
+            if let secondApp { lastOtherApp = secondApp }
             let alreadyOpenBefore = hud.mirror.isVisible && settings.isOn("mirror.visible")
             let activationsBeforeAlreadyOpen = mirrorActivations
             hud.toggleStop()
             let alreadyOpenActivations = mirrorActivations
             let alreadyOpenFocused = isFallbackInputFocused
+            let refreshedInputPreviousApp = hud.input.previousApp
+            let refreshedMirrorPreviousApp = hud.mirrorPreviousApp
 
             // Assert
             expect.equal(closedBefore, true, "Mirror starts closed")
@@ -89,12 +102,24 @@ extension ActingCheck {
             expect.equal(openedVisible, true, "Mirror window visible after Stop")
             expect.equal(openedActivations, activationsBeforeStop + 1, "activateMirror called once when Stop opens Mirror")
             expect.equal(openedFocused, true, "fallback MessageField focused after Stop opens Mirror")
+            if let firstApp {
+                expect.isTrue(openedInputPreviousApp === firstApp, found: String(describing: openedInputPreviousApp?.processIdentifier),
+                              expected: "input.previousApp set from lastOtherApp (\(firstApp.processIdentifier))")
+            }
+            expect.isTrue(openedMirrorPreviousApp == nil, found: String(describing: openedMirrorPreviousApp?.processIdentifier),
+                          expected: "mirrorPreviousApp stays nil in fallback mode")
             expect.equal(resumedStopped, false, "Stop cleared on second press")
             expect.equal(resumedActivations, activationsBeforeResume, "resuming Stop does not activate Mirror")
             expect.equal(resumedFocused, false, "resuming Stop does not force-focus MessageField")
             expect.equal(alreadyOpenBefore, true, "Mirror is already open before third Stop")
             expect.equal(alreadyOpenActivations, activationsBeforeAlreadyOpen + 1, "activateMirror called when Stop pressed with Mirror already open")
             expect.equal(alreadyOpenFocused, true, "fallback MessageField focused when Stop pressed with Mirror already open")
+            if let secondApp {
+                expect.isTrue(refreshedInputPreviousApp === secondApp, found: String(describing: refreshedInputPreviousApp?.processIdentifier),
+                              expected: "input.previousApp refreshed to new lastOtherApp (\(secondApp.processIdentifier))")
+            }
+            expect.isTrue(refreshedMirrorPreviousApp == nil, found: String(describing: refreshedMirrorPreviousApp?.processIdentifier),
+                          expected: "mirrorPreviousApp stays nil across fallback Stops")
         }
 
         // Prepare minimal MirrorPage fixtures (stub page does not auto-post "ready", so delivery is deterministic)
@@ -120,9 +145,13 @@ extension ActingCheck {
             hud.mirror.makeFirstResponder(nil)
             hud.mirrorPreviousApp = nil
             focusDispatched = 0
-            let seededApp = NSWorkspace.shared.runningApplications.first {
+            let otherApps = NSWorkspace.shared.runningApplications.filter {
                 !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
             }
+            let seededApp = otherApps.first
+            let secondApp = otherApps.dropFirst().first
+            // Simulate a leftover fallback previousApp before transitioning to MirrorPage
+            hud.input.previousApp = seededApp
             if let seededApp { lastOtherApp = seededApp }
             let activationsBeforeColdStop = mirrorActivations
 
@@ -135,6 +164,7 @@ extension ActingCheck {
             let dispatchedBeforeMsg = focusDispatched
             let activationsAfterColdStop = mirrorActivations
             let rememberedApp = hud.mirrorPreviousApp
+            let fallbackPreviousAfterColdStop = hud.input.previousApp
 
             // Act 2: MirrorPage posts "ready"
             hud.mirrorPage.handlePageMessage(["type": "ready"])
@@ -151,13 +181,16 @@ extension ActingCheck {
             let activationsAfterResume = mirrorActivations
             let webViewFocusedAfterResume = isMirrorWebViewFocused
 
-            // Act 4: Mirror is already open and already ready -> press Stop -> focuses immediately
+            // Act 4: switch apps between Stops without Esc/Enter; press Stop while MirrorPage is already open and ready
+            if let secondApp { lastOtherApp = secondApp }
             let activationsBeforeWarmStop = mirrorActivations
             hud.toggleStop()
             let dispatchedAfterWarmStop = focusDispatched
             let pendingAfterWarmStop = hud.mirrorPage.pendingFocusInput
             let activationsAfterWarmStop = mirrorActivations
             let webViewFocusedAfterWarmStop = isMirrorWebViewFocused
+            let refreshedMirrorApp = hud.mirrorPreviousApp
+            let fallbackPreviousAfterWarmStop = hud.input.previousApp
 
             // Assert
             expect.equal(visibleAfterStop, true, "Mirror visible after Stop")
@@ -170,6 +203,8 @@ extension ActingCheck {
                 expect.isTrue(rememberedApp === seededApp, found: String(describing: rememberedApp?.processIdentifier),
                               expected: "mirrorPreviousApp set from lastOtherApp (\(seededApp.processIdentifier))")
             }
+            expect.isTrue(fallbackPreviousAfterColdStop == nil, found: String(describing: fallbackPreviousAfterColdStop?.processIdentifier),
+                          expected: "input.previousApp cleared when switching to MirrorPage")
             expect.equal(readyAfterMsg, true, "MirrorPage marked ready")
             expect.equal(pendingAfterMsg, false, "pendingFocusInput consumed on ready")
             expect.equal(dispatchedAfterMsg, 1, "queued focus dispatched once when ready arrived")
@@ -181,6 +216,12 @@ extension ActingCheck {
             expect.equal(pendingAfterWarmStop, false, "no pending flag left after immediate focus")
             expect.equal(activationsAfterWarmStop, activationsBeforeWarmStop + 1, "activateMirror called on already-open Stop")
             expect.equal(webViewFocusedAfterWarmStop, true, "Mirror webView became first responder on already-open Stop")
+            if let secondApp {
+                expect.isTrue(refreshedMirrorApp === secondApp, found: String(describing: refreshedMirrorApp?.processIdentifier),
+                              expected: "mirrorPreviousApp refreshed to new lastOtherApp (\(secondApp.processIdentifier))")
+            }
+            expect.isTrue(fallbackPreviousAfterWarmStop == nil, found: String(describing: fallbackPreviousAfterWarmStop?.processIdentifier),
+                          expected: "input.previousApp stays nil in MirrorPage mode")
         }
 
         // W62. Pending focus is cleared if Mirror is closed or Stop is toggled off before "ready" arrives.

@@ -29,6 +29,18 @@ func startActivationObserver() {
     }
 }
 
+/// The most recently active non-HUD app while it is still running, or nil if none is available.
+///
+/// Why it exists: Stop focus and direct clicks in both Mirror inputs must refresh from the latest
+/// live external app without duplicating termination checks. Called by {@link MessageField.becomeFirstResponder},
+/// {@link HUD.buildMirror} (`mirrorPage.onFocus`), and {@link HUD.focusMirrorInput}.
+///
+/// @returns `lastOtherApp` when present and not terminated, otherwise `nil`.
+private func currentOtherApp() -> NSRunningApplication? {
+    guard let app = lastOtherApp, !app.isTerminated else { return nil }
+    return app
+}
+
 /// Message box that makes the HUD the frontmost app while focused, so dictation tools (Aqua Voice etc.)
 /// that insert into the frontmost app's focused element reach it; the previous app gets focus back afterwards.
 final class MessageField: NSTextField {
@@ -37,7 +49,8 @@ final class MessageField: NSTextField {
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted, previousApp == nil, let last = lastOtherApp, !last.isTerminated { previousApp = last }
+        // Refresh from lastOtherApp so returning to the box after switching apps never restores a stale app
+        if accepted { previousApp = currentOtherApp() }
         return accepted
     }
 
@@ -246,8 +259,9 @@ extension HUD {
         }
         mirrorPage.onRelease = { [weak self] in self?.returnMirrorFocus() }
         mirrorPage.onFocus = { [weak self] focused in
-            guard let self, focused, self.mirrorPreviousApp == nil, let last = lastOtherApp, !last.isTerminated else { return }
-            self.mirrorPreviousApp = last
+            // Refresh from lastOtherApp on every focus gain so switching apps without Esc/Enter never restores a stale app
+            guard let self, focused else { return }
+            self.mirrorPreviousApp = currentOtherApp()
         }
         mirrorPage.canFocusPendingInput = { [weak self] in self?.canFocusMirror() ?? false }
 
@@ -395,15 +409,6 @@ extension HUD {
         )
     }
 
-    /// Capture the previously active app from `lastOtherApp` so Enter/Esc returns focus to it.
-    ///
-    /// Called by {@link HUD.focusMirrorInput} before activating the HUD app.
-    func rememberMirrorPreviousApp() {
-        guard let last = lastOtherApp, !last.isTerminated else { return }
-        if mirrorPreviousApp == nil { mirrorPreviousApp = last }
-        if input.previousApp == nil { input.previousApp = last }
-    }
-
     /// Bring the Mirror forward on the active Space, activate the HUD, and focus the active Input box
     /// (the Mirror page's textarea when available, otherwise the fallback AppKit message field).
     ///
@@ -414,10 +419,16 @@ extension HUD {
             mirrorPage.cancelPendingFocus()
             return
         }
-        // Record the previous app before activating the HUD so Esc/Enter restores focus cleanly
-        rememberMirrorPreviousApp()
-        // Select web page vs fallback feed immediately so the right input is visible before ordering front
+        // Select web page vs fallback feed first so only the active input records the previous app
         let paged = updateMirrorPage()
+        // Refresh only the active input's previous app before activating the HUD so Esc/Enter returns
+        // to the app the user was just in, never a stale app from an earlier Stop or mode switch
+        let previousApp = currentOtherApp()
+        if paged {
+            mirrorPreviousApp = previousApp
+        } else {
+            input.previousApp = previousApp
+        }
         activateMirror()
         if paged {
             mirrorPage.focusInput()
@@ -450,7 +461,7 @@ extension HUD {
     ///
     /// Why it exists: the page needs a Bridge that writes the Transcript, and a session keeps the
     /// Bridge it loaded until its plugins are reloaded; until then the older feed keeps the Mirror
-    /// useful. Called by {@link HUD.reloadFeed} on its timer.
+    /// useful. Called by {@link HUD.reloadFeed} on its timer and {@link HUD.focusMirrorInput}.
     ///
     /// @returns True while the page is what the Mirror shows.
     func updateMirrorPage() -> Bool {
@@ -458,6 +469,8 @@ extension HUD {
         if mirrorPage.webView.isHidden == paged {
             mirrorPage.webView.isHidden = !paged
             for view in [scroll, input, sendButton] as [NSView] { view.isHidden = paged }
+            // Clear the now-hidden input's remembered app so switching modes never leaves stale focus state behind
+            if paged { input.previousApp = nil } else { mirrorPreviousApp = nil }
         }
         if paged { mirrorPage.refresh(zoom: zoom) }
         return paged
