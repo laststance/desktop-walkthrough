@@ -1339,3 +1339,51 @@ test('losing ownership during a fifth retry ends the inbox batch without deliver
   expect(attempts).toBe(5)
   expect(h.appended).toEqual([])
 })
+
+// Value: protects=a transient stat failure on bridge/owner during a steady-state 600 ms tick does not synthesize a bogus generation key or re-anchor unread inbox lines to EOF;
+//   fails_when=ownerGenerationKey returns `${sid}:0` on stat failure and drops unread messages;
+//   no_claim=none beyond protects
+test('a transient stat failure on bridge/owner preserves unread inbox lines without EOF re-anchoring', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  await h.setRunningTurn($, 'turn-owner-stat')
+  await h.clock.advance(600)
+  let failOwnerStatOnce = true
+  h.statBlocker.set(async path => {
+    if (path === `${h.bridge}/owner` && failOwnerStatOnce) {
+      failOwnerStatOnce = false
+      throw new Error('EIO: transient stat failure')
+    }
+  })
+
+  // Act: fail owner stat on one 600 ms tick, queue an inbox line, then let stat recover and tick
+  await h.clock.advance(600)
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"落ちないメッセージ"}\n')
+  await h.clock.advance(600)
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.appended).toEqual(['The user sent this message from the HUD while you were working:\n落ちないメッセージ'])
+})
+
+// Value: protects=a partial (newline-less) control.jsonl write appended while prompt.submit is pending keeps bridge/stop on conservatively;
+//   fails_when=liftStopIfSuperseded ignores incomplete trailing lines and clears Stop;
+//   no_claim=none beyond protects
+test('a partial control.jsonl write while prompt.submit is pending keeps Stop on', async ($, on) => {
+  // Arrange
+  const h = await setupBridgeHarness($, on)
+  h.writeFile(`${h.bridge}/stop`, 'on')
+  await h.clock.advance(600)
+  h.submitBehavior.set(async () => {
+    h.appendFile(`${h.bridge}/control.jsonl`, '{"cmd":"sto')
+    return false
+  })
+
+  // Act
+  h.appendFile(`${h.bridge}/inbox.jsonl`, '{"text":"部分書き込み中"}\n')
+  await h.clock.advance(100)
+
+  // Assert
+  expect(h.submitted).toEqual(['部分書き込み中'])
+  expect(h.readFile(`${h.bridge}/stop`)).toBe('on')
+})

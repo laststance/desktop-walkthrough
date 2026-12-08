@@ -502,14 +502,14 @@ async function syncFeed($: EngineInterface) {
   await pushFeed($, entries)
 }
 
-/** Identify the current walkthrough owner generation so brief HUD heartbeat hiccups keep offsets while takeovers/restarts re-anchor. */
-async function ownerGenerationKey($: EngineInterface, ownerPath: string): Promise<string> {
+/** Identify the current walkthrough owner generation (`undefined` on `stat` error so callers never synthesize a bogus key). */
+async function ownerGenerationKey($: EngineInterface, ownerPath: string): Promise<string | undefined> {
   const sid = await $.session.id()
   try {
     const st = await $.fs.stat(ownerPath)
     return `${sid}:${st.mtimeMs}`
   } catch {
-    return `${sid}:0`
+    return undefined
   }
 }
 
@@ -523,6 +523,18 @@ async function isSameOwner($: EngineInterface, p: Paths, expectedKey: string): P
 async function isSameActiveOwner($: EngineInterface, p: Paths, expectedKey: string): Promise<boolean> {
   if (!(await isActive($))) return false
   return (await ownerGenerationKey($, p.owner)) === expectedKey
+}
+
+/** Deactivate only if the HUD is still on `expectedKey`, so a stale poll never clobbers a newer generation. */
+async function deactivateIfSameGeneration($: EngineInterface, expectedKey: string) {
+  if (S.anchoredOwnerKey !== expectedKey) return
+  S.wasActive = false
+  const stillOwner = await isOwner($)
+  if (!stillOwner && S.anchoredOwnerKey === expectedKey) {
+    S.anchoredOwnerKey = undefined
+    S.controlAnchoredKey = undefined
+    S.inboxAnchoredKey = undefined
+  }
 }
 
 type StopBoundary = { controlSize: number; stopSeq: number }
@@ -554,7 +566,7 @@ async function liftStopIfSuperseded(
     if (newer.reset && newer.offset > 0) {
       newer = await readNewLines($, p.control, 0)
     }
-    if (newer.lines.some(item => item.parsed?.cmd === 'stop')) return
+    if (newer.lines.some(item => !item.complete || item.parsed?.cmd === 'stop')) return
   } catch {
     // If control.jsonl became unreadable while pending, keep Stop conservative rather than clearing it blindly
     return
@@ -584,12 +596,7 @@ async function pollControl($: EngineInterface) {
     return
   }
   if (!(await isSameActiveOwner($, p, ownerKey))) {
-    S.wasActive = false
-    if (!(await isOwner($))) {
-      S.anchoredOwnerKey = undefined
-      S.controlAnchoredKey = undefined
-      S.inboxAnchoredKey = undefined
-    }
+    await deactivateIfSameGeneration($, ownerKey)
     return
   }
 
@@ -641,12 +648,7 @@ async function pollInbox($: EngineInterface) {
   }
   // Re-verify active ownership under the exact generation that read inbox.jsonl
   if (!(await isSameActiveOwner($, p, ownerKey))) {
-    S.wasActive = false
-    if (!(await isOwner($))) {
-      S.anchoredOwnerKey = undefined
-      S.controlAnchoredKey = undefined
-      S.inboxAnchoredKey = undefined
-    }
+    await deactivateIfSameGeneration($, ownerKey)
     return
   }
 
@@ -704,12 +706,7 @@ async function pollInbox($: EngineInterface) {
         S.inboxFailedOffset = -1
         S.inboxFailures = 0
         if (!(await isSameActiveOwner($, p, ownerKey))) {
-          S.wasActive = false
-          if (!(await isOwner($))) {
-            S.anchoredOwnerKey = undefined
-            S.controlAnchoredKey = undefined
-            S.inboxAnchoredKey = undefined
-          }
+          await deactivateIfSameGeneration($, ownerKey)
           return
         }
         await appendError($, p.errors, `inbox delivery failed after ${MAX_INBOX_RETRIES} attempts: ${String(err)}`)
@@ -726,12 +723,7 @@ async function pollInbox($: EngineInterface) {
     S.inboxFailures = 0
     // Discard shared-file completion effects if another session took ownership while delivery was pending
     if (!(await isSameActiveOwner($, p, ownerKey))) {
-      S.wasActive = false
-      if (!(await isOwner($))) {
-        S.anchoredOwnerKey = undefined
-        S.controlAnchoredKey = undefined
-        S.inboxAnchoredKey = undefined
-      }
+      await deactivateIfSameGeneration($, ownerKey)
       return
     }
     if (submittedViaPrompt) {
@@ -806,8 +798,17 @@ export const register: Register = on => {
           return
         }
         const p = await paths($)
-        const taking = !S.wasActive
         const ownerKey = await ownerGenerationKey($, p.owner)
+        if (ownerKey === undefined) {
+          if (!(await isOwner($))) {
+            S.wasActive = false
+            S.anchoredOwnerKey = undefined
+            S.controlAnchoredKey = undefined
+            S.inboxAnchoredKey = undefined
+          }
+          return
+        }
+        const taking = !S.wasActive || S.anchoredOwnerKey !== ownerKey
         if (S.anchoredOwnerKey !== ownerKey) {
           S.anchoredOwnerKey = ownerKey
           S.controlAnchoredKey = undefined
@@ -818,7 +819,9 @@ export const register: Register = on => {
         // Anchor control.jsonl and inbox.jsonl independently so an inbox stat failure never disables Stop polling
         if (S.controlAnchoredKey !== ownerKey) {
           try {
-            S.controlOffset = (await readNewLines($, p.control, -1)).offset
+            const offset = (await readNewLines($, p.control, -1)).offset
+            if (S.anchoredOwnerKey !== ownerKey) return
+            S.controlOffset = offset
             S.controlAnchoredKey = ownerKey
           } catch {
             // Retry on the next 600 ms tick
@@ -826,7 +829,9 @@ export const register: Register = on => {
         }
         if (S.inboxAnchoredKey !== ownerKey) {
           try {
-            S.inboxOffset = (await readNewLines($, p.inbox, -1)).offset
+            const offset = (await readNewLines($, p.inbox, -1)).offset
+            if (S.anchoredOwnerKey !== ownerKey) return
+            S.inboxOffset = offset
             S.inboxFailedOffset = -1
             S.inboxFailures = 0
             S.inboxAnchoredKey = ownerKey
@@ -834,15 +839,18 @@ export const register: Register = on => {
             // Keep inbox polling disabled until inbox.jsonl anchors on a later 600 ms tick
           }
         }
+        // Re-verify generation and active ownership after anchoring awaits before writing shared files
+        if (S.anchoredOwnerKey !== ownerKey || !(await isSameActiveOwner($, p, ownerKey))) return
         if (taking) {
           // Publish currently executing root tools (or remove any leftover marker from a prior session)
           await syncToolRunning($, p, ownerKey)
         }
+        if (S.anchoredOwnerKey !== ownerKey) return
         S.wasActive = true
         // `dw start` deletes the state file and waits for the owning session to write it back
         if (taking || !(await $.fs.exists(p.state))) await writeState($)
         await syncFeed($).catch(() => undefined)
-        if (taking) {
+        if (taking && (await isSameActiveOwner($, p, ownerKey))) {
           await pushFeed($, [], true)
           await flushMirror($, p.bridge, await $.session.id(), true).catch(() => undefined)
         }
