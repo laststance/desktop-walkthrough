@@ -6,7 +6,7 @@
  */
 
 /** Shell commands that drive the GUI: these wait while the person is typing in the HUD. */
-export const GUI_COMMAND = /agent-desktop|desktop-walkthrough|(^|[\s;&|(])dw\s/
+export const GUI_COMMAND = /agent-desktop|desktop-walkthrough|(^|[\s;&|(])(?:dw|"?\$\{?DW\}?"?)\s/
 
 /** Files belonging to this skill's own source or private notes. */
 const SKILL_FILE =

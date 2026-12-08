@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 // src/fs.ts
@@ -60,11 +61,54 @@ function atomicWrite(targetPath, content, mode = 384) {
 	const dir = path.dirname(targetPath);
 	fs.mkdirSync(dir, { recursive: true });
 	const tmp = `${targetPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
-	fs.writeFileSync(tmp, content, {
-		encoding: "utf8",
-		mode
-	});
-	fs.renameSync(tmp, targetPath);
+	try {
+		fs.writeFileSync(tmp, content, {
+			encoding: "utf8",
+			mode
+		});
+		fs.renameSync(tmp, targetPath);
+	} catch (err) {
+		try {
+			fs.unlinkSync(tmp);
+		} catch {}
+		throw err;
+	}
+}
+var EAGAIN_MAX_RETRIES = 200;
+var EAGAIN_WAIT_MS = 5;
+/**
+* Write every UTF-8 byte of `text` to `fd`, looping across partial writes and transient `EAGAIN`/`EINTR`.
+*
+* Throws on a zero-byte write or unrecoverable error so callers never commit or acknowledge
+* an incompletely published prompt or hook response.
+*
+* @param fd - Target file descriptor (e.g. `1` for stdout).
+* @param text - UTF-8 string to write completely.
+* @param writeFn - Optional writer override for deterministic unit tests.
+*/
+function writeAllSync(fd, text, writeFn = fs.writeSync) {
+	const buf = Buffer.from(text, "utf8");
+	let offset = 0;
+	let eagainRetries = 0;
+	const waitArr = new Int32Array(new SharedArrayBuffer(4));
+	while (offset < buf.length) {
+		let written;
+		try {
+			written = writeFn(fd, buf, offset, buf.length - offset);
+		} catch (err) {
+			const code = err?.code;
+			if (code === "EINTR") continue;
+			if ((code === "EAGAIN" || code === "EWOULDBLOCK") && eagainRetries < EAGAIN_MAX_RETRIES) {
+				eagainRetries += 1;
+				Atomics.wait(waitArr, 0, 0, EAGAIN_WAIT_MS);
+				continue;
+			}
+			throw err;
+		}
+		if (written <= 0) throw new Error(`short write on fd ${fd}: wrote ${offset} of ${buf.length} bytes`);
+		offset += written;
+		eagainRetries = 0;
+	}
 }
 /** Read trimmed UTF-8 text from `filePath`, or empty string when missing/unreadable. */
 function readTrimmed(filePath) {
@@ -105,6 +149,104 @@ function isAntigravityOwner(p, conversationId) {
 	const owner = readTrimmed(p.owner);
 	if (owner === "" || owner !== conversationId) return false;
 	return readTrimmed(p.harness) === "antigravity";
+}
+/** True when `conversationId` still owns the Antigravity walkthrough under the same `watch.gen` generation. */
+function isSameOwnership(p, expectedOwner, expectedGen) {
+	return isAntigravityOwner(p, expectedOwner) && readTrimmed(p.watchGen) === expectedGen;
+}
+var PRETOOL_COMMIT_PERL = `
+use strict;
+use warnings;
+use Fcntl qw(:flock);
+use Time::HiRes qw(stat);
+binmode(STDIN, ':raw');
+my ($lock_p, $owner_p, $harness_p, $gen_p, $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
+    $exp_owner, $exp_gen, $now_ms, $stale_ms, $tool_class, $has_status, $check_ask) = @ARGV;
+sub read_trim {
+  my ($f) = @_;
+  open(my $fh, '<:raw', $f) or return '';
+  local $/;
+  my $s = <$fh>;
+  close($fh);
+  return '' unless defined $s;
+  $s =~ s/^\\s+|\\s+$//g;
+  return $s;
+}
+sub atomic_write {
+  my ($dest, $content) = @_;
+  my $tmp = "$dest.tmp.$$." . int(rand(1_000_000));
+  my $ok = eval {
+    open(my $fh, '>:raw', $tmp) or die $!;
+    chmod(0600, $tmp);
+    print {$fh} $content or die $!;
+    close($fh) or die $!;
+    rename($tmp, $dest) or die $!;
+    1;
+  };
+  if (!$ok) {
+    my $err = $@;
+    unlink($tmp);
+    die $err;
+  }
+}
+open(my $lock, '+>>', $lock_p) or exit 1;
+flock($lock, LOCK_EX) or exit 1;
+my $harness = read_trim($harness_p);
+my $owner = read_trim($owner_p);
+my $gen = read_trim($gen_p);
+exit 0 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
+my @st = stat($alive_p);
+exit 0 unless @st;
+my $mtime_ms = $st[9] * 1000;
+exit 0 unless ($now_ms - $mtime_ms) < $stale_ms;
+atomic_write($tool_at_p, $now_ms);
+atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
+if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
+  local $/;
+  my $status_bytes = <STDIN>;
+  $status_bytes = '' unless defined $status_bytes;
+  atomic_write($status_p, $status_bytes);
+}
+exit 0;
+`;
+/**
+* Revalidate ownership, generation, and HUD liveness under kernel `flock(2)` on `bridge.lock`,
+* then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
+*
+* Why it exists: `PreToolUse` runs its typing wait outside `bridge.lock`; revalidating inside a
+* short locked section ensures a concurrent `dw start` takeover by another conversation cannot
+* have its HUD state stamped by the previous owner.
+*/
+function commitPreToolHudState(p, write) {
+	fs.mkdirSync(p.bridge, { recursive: true });
+	const hasStatus = write.statusText !== void 0;
+	execFileSync("perl", [
+		"-e",
+		PRETOOL_COMMIT_PERL,
+		p.lock,
+		p.owner,
+		p.harness,
+		p.watchGen,
+		p.alive,
+		p.ask,
+		p.toolAt,
+		p.toolClass,
+		p.status,
+		write.expectedOwner,
+		write.expectedGen,
+		String(write.nowMs),
+		String(HUD_STALE_MS),
+		write.toolClass ?? "",
+		hasStatus ? "1" : "0",
+		write.checkAskAbsent ? "1" : "0"
+	], {
+		input: hasStatus ? Buffer.from(write.statusText, "utf8") : Buffer.alloc(0),
+		stdio: [
+			"pipe",
+			"ignore",
+			"pipe"
+		]
+	});
 }
 /** Read current `bridge/state.json` if present and valid. */
 function readBridgeState(p) {
@@ -351,7 +493,7 @@ function maskSecrets(text) {
 * `待機中`, or `その他作業中`, and whether an un-narrated tool replaces the status line.
 */
 /** Shell commands that drive the GUI: these wait while the person is typing in the HUD. */
-var GUI_COMMAND = /agent-desktop|desktop-walkthrough|(^|[\s;&|(])dw\s/;
+var GUI_COMMAND = /agent-desktop|desktop-walkthrough|(^|[\s;&|(])(?:dw|"?\$\{?DW\}?"?)\s/;
 /** Files belonging to this skill's own source or private notes. */
 var SKILL_FILE = /(skills|plugins|repository)\/desktop-walkthrough\/|\.config\/desktop-walkthrough\/notes\.md/;
 /** Shell commands that edit, build, or test this skill rather than running a walkthrough with it. */
@@ -450,6 +592,38 @@ function describeAntigravityTool(tool, args) {
 * guarantees multi-byte UTF-8 characters never skew offsets and a partially written trailing record
 * is left untouched until its newline arrives.
 */
+/** Chunk size used when scanning backward for the last complete newline boundary on cursor init. */
+var TAIL_SCAN_CHUNK_BYTES = 4096;
+/**
+* Find the byte offset immediately after the last `\n` in `filePath` (or `0` if none exists).
+*
+* Keeps cursor initialization on a complete record boundary so an in-flight partial write without
+* its trailing newline is left unread rather than skipped mid-line.
+*/
+function findLastNewlineOffset(filePath, fileSize) {
+	if (fileSize <= 0) return 0;
+	const fd = fs.openSync(filePath, "r");
+	try {
+		let remaining = fileSize;
+		const buf = Buffer.allocUnsafe(Math.min(TAIL_SCAN_CHUNK_BYTES, fileSize));
+		while (remaining > 0) {
+			const chunkLen = Math.min(buf.length, remaining);
+			const chunkStart = remaining - chunkLen;
+			let got = 0;
+			while (got < chunkLen) {
+				const n = fs.readSync(fd, buf, got, chunkLen - got, chunkStart + got);
+				if (n <= 0) break;
+				got += n;
+			}
+			const idx = buf.subarray(0, got).lastIndexOf(10);
+			if (idx !== -1) return chunkStart + idx + 1;
+			remaining = chunkStart;
+		}
+		return 0;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
 /**
 * Read unread complete JSON lines from `filePath` starting at the byte offset in `offsetPath`.
 *
@@ -468,20 +642,23 @@ function peekUnreadJsonl(filePath, offsetPath) {
 		return {
 			records: [],
 			nextOffset: 0,
-			initializedToEnd: false
+			initializedToEnd: false,
+			consumedCompleteBytes: false
 		};
 	}
 	const rawOffset = readTrimmed(offsetPath);
 	const parsed = rawOffset === "" ? NaN : Number.parseInt(rawOffset, 10);
 	if (!Number.isFinite(parsed) || parsed < 0 || stat.size < parsed) return {
 		records: [],
-		nextOffset: stat.size,
-		initializedToEnd: true
+		nextOffset: findLastNewlineOffset(filePath, stat.size),
+		initializedToEnd: true,
+		consumedCompleteBytes: false
 	};
 	if (stat.size === parsed) return {
 		records: [],
 		nextOffset: parsed,
-		initializedToEnd: false
+		initializedToEnd: false,
+		consumedCompleteBytes: false
 	};
 	const length = stat.size - parsed;
 	const buf = Buffer.allocUnsafe(length);
@@ -501,7 +678,8 @@ function peekUnreadJsonl(filePath, offsetPath) {
 	if (lastNewline === -1) return {
 		records: [],
 		nextOffset: parsed,
-		initializedToEnd: false
+		initializedToEnd: false,
+		consumedCompleteBytes: false
 	};
 	const completeBytes = slice.subarray(0, lastNewline + 1);
 	const nextOffset = parsed + completeBytes.length;
@@ -517,7 +695,8 @@ function peekUnreadJsonl(filePath, offsetPath) {
 	return {
 		records,
 		nextOffset,
-		initializedToEnd: false
+		initializedToEnd: false,
+		consumedCompleteBytes: true
 	};
 }
 /**
@@ -548,15 +727,25 @@ var LIST_ITEMS = 200;
 */
 function clipText(text, maxLines = HEAD_LINES, maxChars = HEAD_CHARS) {
 	let lines = 1;
-	let cut = -1;
+	let origCut = -1;
 	for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) {
-		if (lines === maxLines && cut === -1) cut = at;
+		if (lines === maxLines && origCut === -1) origCut = at;
 		lines += 1;
 	}
-	if (cut === -1 && text.length <= maxChars) return maskSecrets(text);
-	const end = Math.min(cut === -1 ? text.length : cut, maxChars);
+	const masked = maskSecrets(text);
+	if (origCut === -1 && text.length <= maxChars && masked.length <= maxChars) return masked;
+	let maskedCut = -1;
+	let maskedLines = 1;
+	for (let at = masked.indexOf("\n"); at !== -1; at = masked.indexOf("\n", at + 1)) {
+		if (maskedLines === maxLines && maskedCut === -1) {
+			maskedCut = at;
+			break;
+		}
+		maskedLines += 1;
+	}
+	const end = Math.min(maskedCut === -1 ? masked.length : maskedCut, maxChars);
 	return {
-		head: maskSecrets(text.slice(0, end + 256)).slice(0, end),
+		head: masked.slice(0, end),
 		lines,
 		chars: text.length
 	};
@@ -579,10 +768,10 @@ function clipValue(value, depth = 0) {
 	}
 	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clipValue(item, depth + 1)]));
 }
-/** Mask and bound a prompt or reply text block. */
-function rowText(text) {
+/** Mask and bound a prompt, reply, notice, or feed summary text block. */
+function rowText(text, maxChars = TEXT_CHARS) {
 	const masked = maskSecrets(text);
-	return masked.length > TEXT_CHARS ? `${masked.slice(0, TEXT_CHARS)}…` : masked;
+	return masked.length > maxChars ? `${masked.slice(0, maxChars)}…` : masked;
 }
 /**
 * Unwrap Antigravity's JSON-stringified tool argument fields (e.g., `"\"echo hi\""` -> `"echo hi"`,
@@ -647,9 +836,30 @@ function parseTranscriptLines(raw) {
 	}
 	return steps;
 }
-/** Detect whether a `GENERIC` tool result represents an error. */
-function isToolOutputError(content) {
-	return /Encountered error in tool execution/.test(content) || /Command exited with code [1-9]\d*/.test(content);
+/** Transcript step statuses that explicitly indicate an interrupted or cancelled execution. */
+var INTERRUPTED_STATUSES = /* @__PURE__ */ new Set([
+	"CANCELLED",
+	"CANCELED",
+	"INTERRUPTED"
+]);
+/** True when a transcript step carries an explicit cancelled/interrupted status. */
+function isInterruptedStatus(status) {
+	return typeof status === "string" && INTERRUPTED_STATUSES.has(status.toUpperCase());
+}
+/**
+* Detect whether a paired tool result represents an error.
+*
+* Uses structured `status === 'ERROR'` across all tools. For `run_command`, non-zero exit codes
+* arrive with `status === 'DONE'`, so restrict the text fallback strictly to the `run_command`
+* metadata header before `Command output:` (never inspecting command stdout or other tools' output).
+*/
+function isToolResultError(toolName, resultStep) {
+	if (!resultStep) return false;
+	if (resultStep.status === "ERROR") return true;
+	if (toolName !== "run_command" || typeof resultStep.content !== "string") return false;
+	const outputIdx = resultStep.content.search(/^Command output:/m);
+	const header = outputIdx === -1 ? resultStep.content : resultStep.content.slice(0, outputIdx);
+	return /^Command exited with code [1-9]\d*\.?$/m.test(header);
 }
 /** Summarize a tool call for the plain `feed.jsonl` fallback view. */
 function formatFeedTool(tool, args) {
@@ -685,6 +895,13 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 	const feed = [];
 	let lastTurnStartMs;
 	let turnOutputTokens = 0;
+	let lastTurnStartIdx = -1;
+	for (let idx = 0; idx < steps.length; idx += 1) {
+		const candidate = steps[idx];
+		if (candidate?.type === "USER_INPUT" && typeof candidate.content === "string") {
+			if (extractUserRequest(candidate.content)?.origin === "composer") lastTurnStartIdx = idx;
+		}
+	}
 	for (let i = 0; i < steps.length; i += 1) {
 		const step = steps[i];
 		if (!step) continue;
@@ -736,6 +953,16 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 					if (candidate?.type !== "GENERIC") break;
 					pairedResults.push(candidate);
 				}
+				const inCurrentTurn = i > lastTurnStartIdx;
+				let turnInterruptedAfter = false;
+				let hasLaterPlannerInTurn = false;
+				for (let after = i + pairedResults.length + 1; after < steps.length; after += 1) {
+					const next = steps[after];
+					if (!next) continue;
+					if (next.type === "USER_INPUT" && typeof next.content === "string" && extractUserRequest(next.content)?.origin === "composer") break;
+					if (next.type === "ERROR_MESSAGE") turnInterruptedAfter = true;
+					else if (next.type === "PLANNER_RESPONSE") hasLaterPlannerInTurn = true;
+				}
 				for (let cIdx = 0; cIdx < calls.length; cIdx += 1) {
 					const call = calls[cIdx];
 					if (!call) continue;
@@ -744,13 +971,15 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 					const resultStep = pairedResults[cIdx];
 					const hasResult = resultStep !== void 0;
 					const rawOutput = typeof resultStep?.content === "string" ? resultStep.content : void 0;
-					const errored = rawOutput !== void 0 && isToolOutputError(rawOutput) || resultStep?.status === "ERROR";
+					const errored = isToolResultError(toolName, resultStep);
+					const interrupted = isInterruptedStatus(resultStep?.status) || !hasResult && (isInterruptedStatus(step.status) || turnInterruptedAfter);
+					const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlannerInTurn;
 					const toolEntry = {
 						tool: toolName,
 						input: clipValue(unwrappedArgs),
-						isRunning: !hasResult && isBusy,
+						isRunning,
 						isErrored: errored,
-						isInterrupted: false,
+						isInterrupted: interrupted,
 						...rawOutput === void 0 ? {} : { output: clipText(rawOutput) }
 					};
 					rows.push({
@@ -760,7 +989,7 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 					});
 					feed.push({
 						role: "tool",
-						text: maskSecrets(formatFeedTool(toolName, unwrappedArgs)),
+						text: rowText(formatFeedTool(toolName, unwrappedArgs), HEAD_CHARS),
 						ts
 					});
 				}
@@ -771,7 +1000,7 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 		if (step.type === "ERROR_MESSAGE" && typeof step.content === "string") {
 			const trimmed = step.content.trim();
 			if (trimmed === "") continue;
-			const text = maskSecrets(trimmed);
+			const text = rowText(trimmed);
 			rows.push({
 				kind: "notice",
 				id: `notice-${stepIdx}`,
@@ -898,10 +1127,13 @@ function processControlBatch(p, now) {
 			hadControl: false
 		};
 	}
-	if (batch.records.length === 0) return {
-		freshStop: false,
-		hadControl: false
-	};
+	if (batch.records.length === 0) {
+		if (batch.consumedCompleteBytes) commitOffset(p.controlOffset, batch.nextOffset);
+		return {
+			freshStop: false,
+			hadControl: false
+		};
+	}
 	let freshStop = false;
 	let hadControl = false;
 	for (const record of batch.records) if (record.cmd === "stop") {
@@ -921,27 +1153,107 @@ function processControlBatch(p, now) {
 	};
 }
 /**
-* Step 3 of deterministic batch precedence: consume unread `inbox.jsonl` lines only when delivery is allowed.
-* Returns collected prompt texts and commits offset + `bridge/ack` (`kind: "inbox"`).
+* Read-only stop check for `PreToolUse` (which runs outside `bridge.lock`).
+*
+* Inspects any unread complete `control.jsonl` commands first so a newly appended `stop` record
+* blocks tool calls immediately even before `bridge/stop` flips or a lifecycle hook drains controls,
+* without mutating `control.offset`.
 */
-function consumeInboxBatch(p, now) {
+function isStopActiveForPreTool(p) {
+	const batch = peekUnreadJsonl(p.control, p.controlOffset);
+	if (!batch.initializedToEnd && batch.records.length > 0) {
+		let lastCmd;
+		for (const record of batch.records) if (record.cmd === "stop" || record.cmd === "resume") lastCmd = record.cmd;
+		if (lastCmd !== void 0) return lastCmd === "stop";
+	}
+	return isStopOn(p);
+}
+/**
+* Step 3 of deterministic batch precedence: peek unread `inbox.jsonl` lines without committing
+* deliverable prompts yet.
+*
+* Initializes a missing offset and advances past complete rejected/blank lines (without ack), but
+* leaves `inbox.offset`, `stop`, and `bridge/ack` untouched until {@link publishInboxDelivery}
+* confirms the hook response was written completely.
+*/
+function peekInboxPrompts(p) {
 	const batch = peekUnreadJsonl(p.inbox, p.inboxOffset);
 	if (batch.initializedToEnd) {
 		commitOffset(p.inboxOffset, batch.nextOffset);
-		return [];
+		return;
 	}
-	if (batch.records.length === 0) return [];
+	if (batch.records.length === 0) {
+		if (batch.consumedCompleteBytes) commitOffset(p.inboxOffset, batch.nextOffset);
+		return;
+	}
 	const texts = [];
 	for (const record of batch.records) {
 		const text = typeof record.text === "string" ? record.text.trim() : "";
 		if (text !== "") texts.push(text);
 	}
-	commitOffset(p.inboxOffset, batch.nextOffset);
-	if (texts.length > 0) {
-		atomicWrite(p.stop, "off");
-		writeAck(p, "inbox", batch.nextOffset, now);
+	if (texts.length === 0) {
+		commitOffset(p.inboxOffset, batch.nextOffset);
+		return;
 	}
-	return texts;
+	return {
+		texts,
+		nextOffset: batch.nextOffset
+	};
+}
+/** Best-effort Mirror transcript sync that logs errors without replacing a prepared hook response. */
+function trySyncTranscript(p, context, sessionId, transcriptPath, overrideBusy, nowMs) {
+	try {
+		syncTranscript(p, sessionId, transcriptPath, overrideBusy, nowMs);
+	} catch (err) {
+		logBridgeError(p, `${context} syncTranscript`, err);
+	}
+}
+/**
+* Publish an inbox-delivery hook response completely before committing `inbox.offset`, clearing
+* `stop`, writing `bridge/ack`, and updating Mirror/state documents.
+*
+* Guarantees a broken stdout pipe never drops or acknowledges a prompt, and a Mirror error never
+* replaces a prepared delivery response with `{}`.
+*/
+function publishInboxDelivery(p, event, stdoutObj, pending, sid, prevSeq, transcriptPath, hudUp, markOtherClass, deps, now) {
+	if (deps.writeStdout) deps.writeStdout(`${JSON.stringify(stdoutObj)}\n`);
+	try {
+		commitOffset(p.inboxOffset, pending.nextOffset);
+	} catch (err) {
+		logBridgeError(p, `${event} commitOffset`, err);
+	}
+	try {
+		atomicWrite(p.stop, "off");
+	} catch (err) {
+		logBridgeError(p, `${event} clearStop`, err);
+	}
+	try {
+		writeAck(p, "inbox", pending.nextOffset, now());
+	} catch (err) {
+		logBridgeError(p, `${event} writeAck`, err);
+	}
+	if (markOtherClass && hudUp) try {
+		atomicWrite(p.toolClass, "other");
+	} catch (err) {
+		logBridgeError(p, `${event} toolClass`, err);
+	}
+	try {
+		writeBridgeState(p, {
+			busy: true,
+			stopped: false,
+			sessionId: sid,
+			at: now(),
+			...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
+		});
+	} catch (err) {
+		logBridgeError(p, `${event} writeBridgeState`, err);
+	}
+	if (hudUp) trySyncTranscript(p, event, sid, transcriptPath, true, now());
+	return {
+		stdout: stdoutObj,
+		exitCode: 0,
+		...deps.writeStdout ? { stdoutWritten: true } : {}
+	};
 }
 /** Format one or more HUD inbox messages for injection into the Antigravity trajectory. */
 function formatInjectedPrompts(texts) {
@@ -955,12 +1267,13 @@ var STOP_TERMINATE_MESSAGE = "⏹ HUD の停止ボタンが押されたため中
 * @param event - Hook event name (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`).
 * @param payload - Parsed camelCase JSON payload from stdin.
 * @param p - Resolved bridge paths.
-* @param deps - Optional clock/sleep overrides for deterministic tests.
+* @param deps - Optional clock/sleep/stdout overrides for CLI and deterministic tests.
 * @returns Structured stdout payload (`null` for empty stdout) and process exit code.
 */
 function handleHookEvent(event, payload, p, deps = {}) {
 	const now = deps.now ?? Date.now;
 	const sleepMs = deps.sleepMs ?? defaultSleepMs;
+	const commitHud = deps.commitPreToolHudState ?? commitPreToolHudState;
 	const conversationId = payload.conversationId;
 	if (isSubagent(payload)) return passthrough(event);
 	if (event === "SessionStart") {
@@ -974,7 +1287,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				at: now(),
 				...existing !== void 0 && existing.sessionId === conversationId && existing.syncSeq !== void 0 ? { syncSeq: existing.syncSeq } : {}
 			});
-			syncTranscript(p, conversationId, payload.transcriptPath, false, now());
+			trySyncTranscript(p, event, conversationId, payload.transcriptPath, false, now());
 		}
 		return {
 			stdout: {},
@@ -985,7 +1298,8 @@ function handleHookEvent(event, payload, p, deps = {}) {
 	const sid = conversationId;
 	const hudUp = isHudAlive(p, now());
 	if (event === "PreToolUse") {
-		if (isStopOn(p)) return {
+		const initialGen = readTrimmed(p.watchGen);
+		if (isStopActiveForPreTool(p)) return {
 			stdout: {
 				decision: "deny",
 				reason: "desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message."
@@ -998,7 +1312,11 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		if (isGui) {
 			const started = now();
 			while (shouldWait(p, now())) {
-				if (isStopOn(p)) return {
+				if (!isSameOwnership(p, sid, initialGen)) return {
+					stdout: null,
+					exitCode: 0
+				};
+				if (isStopActiveForPreTool(p)) return {
 					stdout: {
 						decision: "deny",
 						reason: "desktop-walkthrough: stopped from the HUD while waiting."
@@ -1008,7 +1326,11 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				if (now() - started >= TYPING_WAIT_LIMIT_MS) break;
 				sleepMs(TYPING_POLL_MS);
 			}
-			if (isStopOn(p)) return {
+			if (!isSameOwnership(p, sid, initialGen)) return {
+				stdout: null,
+				exitCode: 0
+			};
+			if (isStopActiveForPreTool(p)) return {
 				stdout: {
 					decision: "deny",
 					reason: "desktop-walkthrough: stopped from the HUD while waiting."
@@ -1016,11 +1338,21 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				exitCode: 0
 			};
 		}
-		if (isHudAlive(p, now())) {
-			atomicWrite(p.toolAt, String(now()));
+		if (isSameOwnership(p, sid, initialGen) && isHudAlive(p, now())) {
 			const toolClass = classifyAntigravityTool(toolName, args);
-			if (toolClass !== void 0) atomicWrite(p.toolClass, toolClass);
-			if (showsToolOnBar(toolName, isGui, fs.existsSync(p.ask))) atomicWrite(p.status, maskSecrets(describeAntigravityTool(toolName, args)));
+			const statusText = showsToolOnBar(toolName, isGui, fs.existsSync(p.ask)) ? maskSecrets(describeAntigravityTool(toolName, args)) : void 0;
+			try {
+				commitHud(p, {
+					expectedOwner: sid,
+					expectedGen: initialGen,
+					nowMs: now(),
+					...toolClass === void 0 ? {} : { toolClass },
+					...statusText === void 0 ? {} : { statusText },
+					checkAskAbsent: true
+				});
+			} catch (err) {
+				logBridgeError(p, "PreToolUse commitHud", err);
+			}
 		}
 		return {
 			stdout: null,
@@ -1028,34 +1360,24 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		};
 	}
 	if (event === "PostToolUse") {
-		if (hudUp) syncTranscript(p, sid, payload.transcriptPath, void 0, now());
+		if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, void 0, now());
 		return {
 			stdout: null,
 			exitCode: 0
 		};
 	}
-	const control = processControlBatch(p, now());
 	if (event === "PreInvocation") {
+		const stopBeforeControl = isStopOn(p);
+		const control = processControlBatch(p, now());
 		const isNewTurn = payload.invocationNum === 0;
-		if (isNewTurn && !control.freshStop && isStopOn(p)) atomicWrite(p.stop, "off");
-		const prompts = consumeInboxBatch(p, now());
+		if (isNewTurn && stopBeforeControl && !control.freshStop) {
+			atomicWrite(p.stop, "off");
+			processControlBatch(p, now());
+		}
+		const pendingInbox = peekInboxPrompts(p);
 		const existing = readBridgeState(p);
 		const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
-		if (prompts.length > 0) {
-			if (isNewTurn && hudUp) atomicWrite(p.toolClass, "other");
-			writeBridgeState(p, {
-				busy: true,
-				stopped: false,
-				sessionId: sid,
-				at: now(),
-				...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
-			});
-			if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now());
-			return {
-				stdout: { injectSteps: [{ userMessage: formatInjectedPrompts(prompts) }] },
-				exitCode: 0
-			};
-		}
+		if (pendingInbox) return publishInboxDelivery(p, event, { injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }] }, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, isNewTurn, deps, now);
 		if (isStopOn(p)) {
 			writeBridgeState(p, {
 				busy: false,
@@ -1064,7 +1386,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				at: now(),
 				...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
 			});
-			if (hudUp) syncTranscript(p, sid, payload.transcriptPath, false, now());
+			if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, false, now());
 			return {
 				stdout: {
 					injectSteps: [{ errorMessage: { userMessage: STOP_TERMINATE_MESSAGE } }],
@@ -1081,33 +1403,21 @@ function handleHookEvent(event, payload, p, deps = {}) {
 			at: now(),
 			...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
 		});
-		if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now());
+		if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, true, now());
 		return {
 			stdout: {},
 			exitCode: 0
 		};
 	}
+	processControlBatch(p, now());
 	if (event === "PostInvocation") {
-		const prompts = consumeInboxBatch(p, now());
+		const pendingInbox = peekInboxPrompts(p);
 		const existing = readBridgeState(p);
 		const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
-		if (prompts.length > 0) {
-			writeBridgeState(p, {
-				busy: true,
-				stopped: false,
-				sessionId: sid,
-				at: now(),
-				...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
-			});
-			if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now());
-			return {
-				stdout: {
-					injectSteps: [{ userMessage: formatInjectedPrompts(prompts) }],
-					terminationBehavior: "force_continue"
-				},
-				exitCode: 0
-			};
-		}
+		if (pendingInbox) return publishInboxDelivery(p, event, {
+			injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }],
+			terminationBehavior: "force_continue"
+		}, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, false, deps, now);
 		if (isStopOn(p)) {
 			writeBridgeState(p, {
 				busy: false,
@@ -1116,7 +1426,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				at: now(),
 				...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
 			});
-			if (hudUp) syncTranscript(p, sid, payload.transcriptPath, false, now());
+			if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, false, now());
 			return {
 				stdout: {
 					injectSteps: [{ errorMessage: { userMessage: STOP_TERMINATE_MESSAGE } }],
@@ -1125,7 +1435,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				exitCode: 0
 			};
 		}
-		if (hudUp) syncTranscript(p, sid, payload.transcriptPath, void 0, now());
+		if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, void 0, now());
 		return {
 			stdout: {},
 			exitCode: 0
@@ -1134,24 +1444,11 @@ function handleHookEvent(event, payload, p, deps = {}) {
 	const existing = readBridgeState(p);
 	const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
 	if (payload.continuationActive !== true && !isStopOn(p)) {
-		const prompts = consumeInboxBatch(p, now());
-		if (prompts.length > 0) {
-			writeBridgeState(p, {
-				busy: true,
-				stopped: false,
-				sessionId: sid,
-				at: now(),
-				...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
-			});
-			if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now());
-			return {
-				stdout: {
-					decision: "continue",
-					reason: formatInjectedPrompts(prompts)
-				},
-				exitCode: 0
-			};
-		}
+		const pendingInbox = peekInboxPrompts(p);
+		if (pendingInbox) return publishInboxDelivery(p, event, {
+			decision: "continue",
+			reason: formatInjectedPrompts(pendingInbox.texts)
+		}, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, false, deps, now);
 	}
 	writeBridgeState(p, {
 		busy: false,
@@ -1160,7 +1457,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		at: now(),
 		...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
 	});
-	if (hudUp) syncTranscript(p, sid, payload.transcriptPath, false, now());
+	if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, false, now());
 	return {
 		stdout: {},
 		exitCode: 0
@@ -1176,7 +1473,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 * @param p - Resolved bridge paths.
 * @param expectedOwner - Conversation ID captured when `dw watch-inbox` started.
 * @param expectedGen - Generation token from `bridge/watch.gen` captured at watcher startup.
-* @param writeStdout - Synchronous output writer (e.g. `fs.writeSync(1, text)`).
+* @param writeStdout - Synchronous output writer (e.g. `writeAllSync(1, text)`).
 * @param now - Clock function for tests.
 * @returns Exit code guiding `dw watch-inbox`.
 */
@@ -1199,7 +1496,10 @@ function handleWatchClaim(p, expectedOwner, expectedGen, writeStdout, now = Date
 		commitOffset(p.inboxOffset, batch.nextOffset);
 		return { exitCode: 11 };
 	}
-	if (batch.records.length === 0) return { exitCode: 11 };
+	if (batch.records.length === 0) {
+		if (batch.consumedCompleteBytes) commitOffset(p.inboxOffset, batch.nextOffset);
+		return { exitCode: 11 };
+	}
 	const texts = [];
 	for (const record of batch.records) {
 		const text = typeof record.text === "string" ? record.text.trim() : "";
@@ -1219,8 +1519,21 @@ function handleWatchClaim(p, expectedOwner, expectedGen, writeStdout, now = Date
 		};
 	}
 	commitOffset(p.inboxOffset, batch.nextOffset);
-	atomicWrite(p.stop, "off");
-	writeAck(p, "inbox", batch.nextOffset, now());
+	const warnings = [];
+	try {
+		atomicWrite(p.stop, "off");
+	} catch (err) {
+		warnings.push(`watch-inbox: stop write failed: ${String(err)}`);
+	}
+	try {
+		writeAck(p, "inbox", batch.nextOffset, now());
+	} catch (err) {
+		warnings.push(`watch-inbox: ack write failed: ${String(err)}`);
+	}
+	if (warnings.length > 0) return {
+		exitCode: 0,
+		stderr: `${warnings.join("\n")}\n`
+	};
 	return { exitCode: 0 };
 }
 // src/cli.ts
@@ -1254,16 +1567,22 @@ function parseFlag(args, name) {
 	const idx = args.indexOf(name);
 	return idx !== -1 && typeof args[idx + 1] === "string" ? args[idx + 1] : "";
 }
+/** Best-effort fallback `{}` write on error paths where stdout may already be closed. */
+function tryWriteEmptyJson() {
+	try {
+		writeAllSync(1, "{}\n");
+	} catch {}
+}
 function main() {
 	const args = process.argv.slice(2);
 	const mode = args[0] ?? "";
 	const p = resolvePaths();
 	if (mode === "watch-claim") {
 		const result = handleWatchClaim(p, parseFlag(args, "--owner"), parseFlag(args, "--gen"), (text) => {
-			fs.writeSync(1, text, void 0, "utf8");
+			writeAllSync(1, text);
 		});
 		if (result.stderr) try {
-			fs.writeSync(2, result.stderr, void 0, "utf8");
+			writeAllSync(2, result.stderr);
 		} catch {}
 		process.exit(result.exitCode);
 	}
@@ -1276,16 +1595,23 @@ function main() {
 		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) payload = parsed;
 	} catch (err) {
 		logBridgeError(p, `${event} invalid stdin JSON`, err);
-		if (event !== "PreToolUse" && event !== "PostToolUse") fs.writeSync(1, "{}\n", void 0, "utf8");
+		if (event !== "PreToolUse" && event !== "PostToolUse") tryWriteEmptyJson();
 		process.exit(0);
 	}
+	let wroteStdout = false;
 	try {
-		const response = handleHookEvent(event, payload, p);
-		if (response.stdout !== null) fs.writeSync(1, `${JSON.stringify(response.stdout)}\n`, void 0, "utf8");
+		const response = handleHookEvent(event, payload, p, { writeStdout: (text) => {
+			writeAllSync(1, text);
+			wroteStdout = true;
+		} });
+		if (response.stdout !== null && !response.stdoutWritten) {
+			writeAllSync(1, `${JSON.stringify(response.stdout)}\n`);
+			wroteStdout = true;
+		}
 		process.exit(response.exitCode);
 	} catch (err) {
 		logBridgeError(p, event, err);
-		if (event !== "PreToolUse" && event !== "PostToolUse") fs.writeSync(1, "{}\n", void 0, "utf8");
+		if (!wroteStdout && event !== "PreToolUse" && event !== "PostToolUse") tryWriteEmptyJson();
 		process.exit(0);
 	}
 }

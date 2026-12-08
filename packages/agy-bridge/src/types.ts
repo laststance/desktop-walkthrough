@@ -53,6 +53,8 @@ export interface HookResponse {
   /** JSON object to print on stdout, or `null` to emit empty stdout (passthrough). */
   stdout: Record<string, unknown> | null
   exitCode: number
+  /** True when the handler already flushed `stdout` before committing side effects (e.g. inbox delivery). */
+  stdoutWritten?: boolean
 }
 
 /** `bridge/state.json` shared with StatusHUD and `dw`. */

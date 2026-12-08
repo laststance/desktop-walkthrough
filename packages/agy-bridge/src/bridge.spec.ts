@@ -12,11 +12,25 @@ import path from 'node:path'
 import { liveDocumentSchema, transcriptDocumentSchema } from '@dw/protocol'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { classifyAntigravityTool, showsToolOnBar } from './classify'
+import { classifyAntigravityTool, isGuiToolCall, showsToolOnBar } from './classify'
 import { commitOffset, peekUnreadJsonl } from './cursor'
-import { atomicWrite, readBridgeState, readJson, readTrimmed, resolvePaths, writeBridgeState } from './fs'
+import {
+  atomicWrite,
+  readBridgeState,
+  readJson,
+  readTrimmed,
+  resolvePaths,
+  writeAllSync,
+  writeBridgeState,
+} from './fs'
 import { handleHookEvent, handleWatchClaim } from './hooks'
-import { convertTranscript, parseTranscriptLines, syncTranscript, unwrapToolArgs } from './transcript'
+import {
+  clipText,
+  convertTranscript,
+  parseTranscriptLines,
+  syncTranscript,
+  unwrapToolArgs,
+} from './transcript'
 import type { BridgePaths } from './types'
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../..')
@@ -811,13 +825,24 @@ describe('Raw-byte JSONL cursor and watch-claim delivery semantics', () => {
 
 describe('Subprocess fast-path (scripts/agy-hook) and kernel flock(2) mutual exclusion', () => {
   it('exits fast with empty stdout for non-owner, subagent, and owner-ID-in-lastUserInput without invoking Node', () => {
-    // Value: protects=scripts/agy-hook never spawns Node or blocks unrelated sessions even when the owner ID appears inside lastUserInput; fails_when=fast-path leaks stdout on PreToolUse or false-matches lastUserInput; no_claim=wall-clock latency measurement
+    // Value: protects=scripts/agy-hook never spawns Node or blocks unrelated sessions even when the owner ID appears inside lastUserInput; fails_when=fast-path launches Node or leaks stdout on PreToolUse; no_claim=wall-clock latency measurement
     // Arrange
     const now = Date.now()
     const { home, paths } = makeTempHome()
     activateOwner(paths, 'conv-owner-exact', 'gen-1', now)
     atomicWrite(paths.stop, 'on')
-    const env = { ...process.env, DW_HOME: home }
+
+    // Put a recording `node` shim first on PATH that logs each call and forwards to the real Node binary.
+    const shimDir = path.join(home, 'node-shim-bin')
+    const callsFile = path.join(home, 'node-calls.log')
+    fs.mkdirSync(shimDir, { recursive: true })
+    const shimPath = path.join(shimDir, 'node')
+    fs.writeFileSync(
+      shimPath,
+      `#!/bin/sh\necho called >> ${JSON.stringify(callsFile)}\nexec ${JSON.stringify(process.execPath)} "$@"\n`,
+      { mode: 0o755 },
+    )
+    const env = { ...process.env, DW_HOME: home, PATH: `${shimDir}:${process.env.PATH ?? ''}` }
 
     // Act — 3 payloads that must all bypass Node and emit empty stdout for PreToolUse
     const payloads = [
@@ -844,8 +869,9 @@ describe('Subprocess fast-path (scripts/agy-hook) and kernel flock(2) mutual exc
       // Assert
       expect(stdout).toBe('')
     }
+    expect(fs.existsSync(callsFile)).toBe(false)
 
-    // Active owner with stop=on MUST hit Node and emit deny JSON
+    // Active owner with stop=on MUST invoke Node exactly once and emit deny JSON
     const deniedStdout = execFileSync(AGY_HOOK, ['PreToolUse'], {
       input: JSON.stringify({
         conversationId: 'conv-owner-exact',
@@ -856,6 +882,8 @@ describe('Subprocess fast-path (scripts/agy-hook) and kernel flock(2) mutual exc
       encoding: 'utf8',
     })
     expect(JSON.parse(deniedStdout)).toMatchObject({ decision: 'deny' })
+    const invocations = fs.readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean)
+    expect(invocations).toHaveLength(1)
   })
 
   it('serializes concurrent processes via kernel flock(2) so a queued inbox prompt is delivered exactly once', async () => {
@@ -921,5 +949,334 @@ describe('Subprocess fast-path (scripts/agy-hook) and kernel flock(2) mutual exc
     const outcomes = [resultA, resultB].toSorted((a, b) => (a.code ?? 99) - (b.code ?? 99))
     expect(outcomes[0]).toEqual({ code: 0, stdout: 'exactly-once-message\n' })
     expect(outcomes[1]).toEqual({ code: 11, stdout: '' })
+  })
+})
+
+describe('CodeRabbit review hardening regressions', () => {
+  it('recognizes $DW and quoted ${DW} forms as GUI commands without matching $DW_HOME', () => {
+    // Value: protects=$DW focus-chat and "$DW" press trigger the typing wait and preserve bar narration; fails_when=unexpanded $DW bypasses GUI_COMMAND; no_claim=shell variable expansion
+    // Arrange & Act & Assert
+    expect(isGuiToolCall('run_command', { CommandLine: '$DW focus-chat' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: '"$DW" press Return' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: '"${DW}" say "hello"' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo ok && ${DW} ad click @e1' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo $DW_HOME' })).toBe(false)
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo "$DW_HOME"' })).toBe(false)
+  })
+
+  it('writes every UTF-8 byte across partial writes and EAGAIN, and throws on zero-byte write', () => {
+    // Value: protects=stdout delivery never commits an incompletely written batch on nonblocking pipes; fails_when=writeAllSync ignores short writes or zero-byte return; no_claim=kernel pipe buffer sizing
+    // Arrange
+    const chunks: Buffer[] = []
+    let calls = 0
+
+    // Act
+    writeAllSync(1, '日本語のメッセージ\n', (_fd, buf, offset, length) => {
+      calls += 1
+      if (calls === 2) {
+        const err = new Error('would block') as NodeJS.ErrnoException
+        err.code = 'EAGAIN'
+        throw err
+      }
+      const take = Math.min(4, length)
+      chunks.push(Buffer.from(buf.subarray(offset, offset + take)))
+      return take
+    })
+
+    // Assert
+    expect(Buffer.concat(chunks).toString('utf8')).toBe('日本語のメッセージ\n')
+    expect(() => writeAllSync(1, 'hello', () => 0)).toThrow(/short write/)
+  })
+
+  it('removes sibling temporary files when atomicWrite rename fails and preserves the original error', () => {
+    // Value: protects=failed atomic writes never accumulate orphan .tmp files in the state directory; fails_when=temp file remains after renameSync throws; no_claim=disk-full kernel error codes
+    // Arrange
+    const { paths } = makeTempHome()
+    const targetDir = path.join(paths.bridge, 'existing-dir')
+    fs.mkdirSync(targetDir)
+
+    // Act & Assert
+    expect(() => atomicWrite(targetDir, 'content')).toThrow()
+    const leftovers = fs.readdirSync(paths.bridge).filter((name) => name.includes('.tmp.'))
+    expect(leftovers).toEqual([])
+  })
+
+  it('initializes cursor at last complete newline boundary and advances past complete corrupt lines without ack', () => {
+    // Value: protects=in-flight partial JSONL lines are not skipped on init and rejected complete lines do not spin forever; fails_when=init lands mid-line or watch-claim re-parses corrupt lines; no_claim=filesystem append atomicity
+    // Arrange
+    const now = 1_700_000_000_000
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-owner', 'gen-1', now)
+    writeBridgeState(paths, { busy: false, stopped: false, sessionId: 'conv-owner', at: now })
+
+    const firstLine = '{"text":"older"}\n'
+    const partial = '{"text":"in-flight'
+    fs.writeFileSync(paths.inbox, `${firstLine}${partial}`, 'utf8')
+
+    // Act 1 — missing offset initializes at end of firstLine, leaving partial unread
+    const init = peekUnreadJsonl(paths.inbox, paths.inboxOffset)
+    expect(init.initializedToEnd).toBe(true)
+    expect(init.nextOffset).toBe(Buffer.byteLength(firstLine, 'utf8'))
+    commitOffset(paths.inboxOffset, init.nextOffset)
+
+    // Act 2 — complete the partial line; next poll delivers it
+    fs.appendFileSync(paths.inbox, '"}\n', 'utf8')
+    const afterPartial = peekUnreadJsonl(paths.inbox, paths.inboxOffset)
+    expect(afterPartial.records).toEqual([{ text: 'in-flight' }])
+    commitOffset(paths.inboxOffset, afterPartial.nextOffset)
+
+    // Act 3 — append complete corrupt line + non-object JSON line; watcher advances offset without ack
+    fs.appendFileSync(paths.inbox, 'not-json\n[1,2,3]\n', 'utf8')
+    const claim = handleWatchClaim(paths, 'conv-owner', 'gen-1', rejectStdout, () => now)
+
+    // Assert
+    expect(claim.exitCode).toBe(11)
+    expect(Number(readTrimmed(paths.inboxOffset))).toBe(fs.statSync(paths.inbox).size)
+    expect(fs.existsSync(paths.ack)).toBe(false)
+  })
+
+  it('does not commit or acknowledge an inbox prompt when hook stdout fails, and keeps delivery intact if Mirror fails', () => {
+    // Value: protects=broken stdout never drops/acks a prompt and Mirror failure never replaces injectSteps; fails_when=inbox offset commits before stdout or Mirror error aborts delivery; no_claim=Antigravity stdin/stdout transport
+    // Arrange
+    const now = 1_700_000_000_000
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-owner', 'gen-1', now)
+    commitOffset(paths.inboxOffset, 0)
+    fs.writeFileSync(paths.inbox, '{"text":"must not vanish"}\n', 'utf8')
+
+    // Act 1 — stdout fails: offset and ack must remain untouched
+    expect(() =>
+      handleHookEvent(
+        'PreInvocation',
+        { conversationId: 'conv-owner', rootConversationId: 'conv-owner', invocationNum: 0 },
+        paths,
+        {
+          now: () => now,
+          writeStdout: () => {
+            throw new Error('EPIPE')
+          },
+        },
+      ),
+    ).toThrow(/EPIPE/)
+    expect(readTrimmed(paths.inboxOffset)).toBe('0')
+    expect(fs.existsSync(paths.ack)).toBe(false)
+
+    // Act 2 — Mirror target is an unwritable directory so syncTranscript throws, yet stdout succeeds
+    fs.mkdirSync(paths.mirrorTranscript)
+    const transcriptPath = path.join(paths.home, 'transcript_full.jsonl')
+    fs.writeFileSync(transcriptPath, '{"type":"USER_INPUT","content":"hi"}\n', 'utf8')
+    const written: string[] = []
+    const res = handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-owner', rootConversationId: 'conv-owner', invocationNum: 0, transcriptPath },
+      paths,
+      {
+        now: () => now,
+        writeStdout: (text) => {
+          written.push(text)
+        },
+      },
+    )
+
+    // Assert — delivery succeeded, offset committed, ack written, Mirror failure logged without replacing response
+    expect(res.exitCode).toBe(0)
+    expect(res.stdoutWritten).toBe(true)
+    expect(JSON.parse(written[0] ?? '{}')).toMatchObject({
+      injectSteps: [{ userMessage: expect.stringContaining('must not vanish') }],
+    })
+    expect(Number(readTrimmed(paths.inboxOffset))).toBe(fs.statSync(paths.inbox).size)
+    expect(readJson<{ kind: string }>(paths.ack)?.kind).toBe('inbox')
+    expect(fs.readFileSync(paths.errors, 'utf8')).toContain('syncTranscript')
+  })
+
+  it('revalidates owner and generation after PreToolUse typing wait so takeover cannot deny or stamp another session', () => {
+    // Value: protects=conversation A waking from typing wait after conversation B takes over never denies A using B stop or stamps B HUD state; fails_when=PreToolUse reads B stop or writes B status/tool-at; no_claim=real macOS GUI timing
+    // Arrange
+    const now = Date.now()
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-A', 'gen-A', now)
+    atomicWrite(paths.typing, '')
+    atomicWrite(paths.status, 'B status untouched')
+
+    // Act — while conv-A sleeps in the typing wait, conv-B takes over and flips stop=on
+    const res = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-A',
+        rootConversationId: 'conv-A',
+        toolCall: { name: 'run_command', args: { CommandLine: '$DW say "A action"' } },
+      },
+      paths,
+      {
+        now: () => now,
+        sleepMs: () => {
+          activateOwner(paths, 'conv-B', 'gen-B', now)
+          atomicWrite(paths.stop, 'on')
+          fs.rmSync(paths.typing, { force: true })
+        },
+      },
+    )
+
+    // Assert — conv-A passes through without denial and never writes tool-at or status for conv-B
+    expect(res).toEqual({ stdout: null, exitCode: 0 })
+    expect(fs.existsSync(paths.toolAt)).toBe(false)
+    expect(readTrimmed(paths.status)).toBe('B status untouched')
+  })
+
+  it('keeps a stop pressed at turn start active for PreToolUse while still clearing stale earlier-turn stops', () => {
+    // Value: protects=a fresh Stop pressed at turn start blocks PreToolUse immediately while a fresh prompt clears a prior-turn stop; fails_when=PreInvocation clears a new stop or PreToolUse ignores unread control stop; no_claim=HUD AppKit event loop
+    // Arrange
+    const now = 1_700_000_000_000
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-owner', 'gen-1', now)
+    commitOffset(paths.controlOffset, 0)
+    // Case 1: unread stop in control.jsonl before bridge/stop flips -> PreToolUse denies immediately
+    fs.writeFileSync(paths.control, '{"cmd":"stop"}\n', 'utf8')
+    const deniedByControl = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-owner',
+        rootConversationId: 'conv-owner',
+        toolCall: { name: 'run_command', args: { CommandLine: 'ls' } },
+      },
+      paths,
+      { now: () => now },
+    )
+    expect(deniedByControl.stdout).toMatchObject({ decision: 'deny' })
+
+    // Case 2: PreInvocation consumes the fresh control stop and terminates (does NOT clear as stale)
+    const preTerm = handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-owner', rootConversationId: 'conv-owner', invocationNum: 0 },
+      paths,
+      { now: () => now },
+    )
+    expect(preTerm.stdout).toMatchObject({ terminationBehavior: 'terminate' })
+    expect(readTrimmed(paths.stop)).toBe('on')
+
+    // Case 3: next fresh user prompt with no new control clears the stale earlier-turn stop
+    const preCleared = handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-owner', rootConversationId: 'conv-owner', invocationNum: 0 },
+      paths,
+      { now: () => now + 1000 },
+    )
+    expect(preCleared.stdout).toEqual({})
+    expect(readTrimmed(paths.stop)).toBe('off')
+  })
+
+  it('returns exitCode 0 in handleWatchClaim when post-commit stop or ack write fails after stdout succeeded', () => {
+    // Value: protects=delivered idle prompts never exit with failed-output status if post-commit stop/ack fails; fails_when=handleWatchClaim throws after stdout and offset commit; no_claim=host Reactive Wakeup retry policy
+    // Arrange
+    const now = 1_700_000_000_000
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-owner', 'gen-1', now)
+    writeBridgeState(paths, { busy: false, stopped: false, sessionId: 'conv-owner', at: now })
+    commitOffset(paths.inboxOffset, 0)
+    fs.writeFileSync(paths.inbox, '{"text":"delivered ok"}\n', 'utf8')
+    // Turn ack path into a directory so atomicWrite(p.ack, ...) fails after commitOffset
+    fs.mkdirSync(paths.ack)
+
+    // Act
+    const emitted: string[] = []
+    const res = handleWatchClaim(
+      paths,
+      'conv-owner',
+      'gen-1',
+      (text) => {
+        emitted.push(text)
+      },
+      () => now,
+    )
+
+    // Assert
+    expect(res.exitCode).toBe(0)
+    expect(res.stderr).toContain('ack write failed')
+    expect(emitted).toEqual(['delivered ok\n'])
+    expect(Number(readTrimmed(paths.inboxOffset))).toBe(fs.statSync(paths.inbox).size)
+  })
+
+  it('masks full tool text before clipping, bounds feed/notices, avoids false errors, and scopes isRunning to current turn', () => {
+    // Value: protects=long credentials are never partially retained, read_file/stdout text never triggers false isErrored, old unfinished calls are not marked running, and feed/notice strings are bounded; fails_when=any of these four transcript invariants break; no_claim=Mirror WebView CSS truncation
+    // Arrange — secret whose required digit lies well past end + 256 (assembled at runtime)
+    const longSecret = ['sk', 'proj', `${'a'.repeat(400)}9`].join('-')
+    const clipped = clipText(`token=${longSecret}`, 40, 60)
+    expect(typeof clipped === 'string' ? clipped : clipped.head).not.toContain('aaaa')
+    expect(typeof clipped === 'string' ? clipped : clipped.head).toContain('sk-proj-•••')
+    expect(typeof clipped === 'object' ? clipped.chars : 0).toBe(`token=${longSecret}`.length)
+
+    const hugeCmd = `echo ${'x'.repeat(10_000)}`
+    const hugeErr = `err ${'y'.repeat(70_000)}`
+    const steps = [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>turn 1</USER_REQUEST>' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/doc.md"' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'File mentions: Command exited with code 1 in docs.',
+      },
+      // Unfinished tool call from turn 1 followed by ERROR_MESSAGE (interrupted)
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify(hugeCmd) } }],
+      },
+      { step_index: 4, type: 'ERROR_MESSAGE', content: hugeErr },
+      // Turn 2 with exit-0 command whose stdout contains "Command exited with code 1" and an active running tool
+      { step_index: 5, type: 'USER_INPUT', content: '<USER_REQUEST>turn 2</USER_REQUEST>' },
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: '"echo ok"' } },
+          { name: 'run_command', args: { CommandLine: '"false"' } },
+        ],
+      },
+      {
+        step_index: 7,
+        type: 'GENERIC',
+        status: 'DONE',
+        content:
+          'Created At: 2026-12-08\nCommand exited with code 0.\n\nCommand output:\nCommand exited with code 1\n',
+      },
+      {
+        step_index: 8,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-08\nCommand exited with code 1.\n\nCommand output:\nboom\n',
+      },
+      {
+        step_index: 9,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/live.ts"' } }],
+      },
+    ]
+
+    // Act
+    const converted = convertTranscript(steps, 'conv-t', true, 1_700_000_000_000)
+    const toolRows = converted.transcript.rows.filter((r) => r.kind === 'tool')
+    const noticeRow = converted.transcript.rows.find((r) => r.kind === 'notice')
+
+    // Assert
+    expect(toolRows[0]).toMatchObject({
+      id: 'tool-1-0',
+      isErrored: false,
+      isRunning: false,
+      isInterrupted: false,
+    })
+    expect(toolRows[1]).toMatchObject({ id: 'tool-3-0', isRunning: false, isInterrupted: true })
+    expect(toolRows[2]).toMatchObject({ id: 'tool-6-0', isErrored: false, isRunning: false })
+    expect(toolRows[3]).toMatchObject({ id: 'tool-6-1', isErrored: true, isRunning: false })
+    expect(toolRows[4]).toMatchObject({ id: 'tool-9-0', isRunning: true, isInterrupted: false })
+    expect(noticeRow && noticeRow.kind === 'notice' ? noticeRow.text.length : 0).toBeLessThanOrEqual(60_005)
+    const hugeToolFeed = converted.feed.find((f) => f.role === 'tool' && f.text.includes('run_command'))
+    expect(hugeToolFeed?.text.length ?? 0).toBeLessThanOrEqual(6_010)
+    const noticeFeed = converted.feed.find((f) => f.role === 'hud')
+    expect(noticeFeed?.text.length ?? 0).toBeLessThanOrEqual(60_010)
   })
 })

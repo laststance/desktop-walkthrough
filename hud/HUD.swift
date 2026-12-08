@@ -600,12 +600,16 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// Pressed again, it only clears the red state (sending a message clears it too).
     @objc func toggleStop() {
         if isStopOn() {
-            setStop(false)
             appendLine(controlPath, ["cmd": "resume"])
+            setStop(false)
         } else {
-            setStop(true)
+            // Append control record before flipping bridge/stop so PreInvocation sees the fresh stop
+            // rather than mistaking the flag for a stale stop from an earlier turn; capture sentAt first
+            // so an immediate control ack is never rejected as stale.
+            let sentAt = Date()
             appendLine(controlPath, ["cmd": "stop"])
-            notePending("停止", route: .stop)
+            setStop(true)
+            notePending("停止", route: .stop, at: sentAt)
             // The next thing the person does is tell the agent what to do instead
             settings.set("mirror.visible", 1)
         }

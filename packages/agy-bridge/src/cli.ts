@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs'
 
-import { logBridgeError, resolvePaths } from './fs'
+import { logBridgeError, resolvePaths, writeAllSync } from './fs'
 import { handleHookEvent, handleWatchClaim } from './hooks'
 import type { AntigravityHookPayload, HookEventName } from './types'
 
@@ -37,6 +37,15 @@ function parseFlag(args: readonly string[], name: string): string {
   return idx !== -1 && typeof args[idx + 1] === 'string' ? args[idx + 1]! : ''
 }
 
+/** Best-effort fallback `{}` write on error paths where stdout may already be closed. */
+function tryWriteEmptyJson(): void {
+  try {
+    writeAllSync(1, '{}\n')
+  } catch {
+    // Ignore secondary stdout failure while already handling an error
+  }
+}
+
 function main(): void {
   const args = process.argv.slice(2)
   const mode = args[0] ?? ''
@@ -46,11 +55,11 @@ function main(): void {
     const owner = parseFlag(args, '--owner')
     const gen = parseFlag(args, '--gen')
     const result = handleWatchClaim(p, owner, gen, (text) => {
-      fs.writeSync(1, text, undefined, 'utf8')
+      writeAllSync(1, text)
     })
     if (result.stderr) {
       try {
-        fs.writeSync(2, result.stderr, undefined, 'utf8')
+        writeAllSync(2, result.stderr)
       } catch {
         // Ignore stderr write failure
       }
@@ -73,23 +82,30 @@ function main(): void {
     } catch (err) {
       logBridgeError(p, `${event} invalid stdin JSON`, err)
       if (event !== 'PreToolUse' && event !== 'PostToolUse') {
-        fs.writeSync(1, '{}\n', undefined, 'utf8')
+        tryWriteEmptyJson()
       }
       process.exit(0)
     }
   }
 
+  let wroteStdout = false
   try {
-    const response = handleHookEvent(event, payload, p)
-    if (response.stdout !== null) {
-      fs.writeSync(1, `${JSON.stringify(response.stdout)}\n`, undefined, 'utf8')
+    const response = handleHookEvent(event, payload, p, {
+      writeStdout: (text) => {
+        writeAllSync(1, text)
+        wroteStdout = true
+      },
+    })
+    if (response.stdout !== null && !response.stdoutWritten) {
+      writeAllSync(1, `${JSON.stringify(response.stdout)}\n`)
+      wroteStdout = true
     }
     process.exit(response.exitCode)
   } catch (err) {
     logBridgeError(p, event, err)
-    // Fail open on unexpected bridge errors so a bug never wedges unrelated Antigravity sessions
-    if (event !== 'PreToolUse' && event !== 'PostToolUse') {
-      fs.writeSync(1, '{}\n', undefined, 'utf8')
+    // Fail open on unexpected bridge errors without emitting a second JSON document if stdout already flushed
+    if (!wroteStdout && event !== 'PreToolUse' && event !== 'PostToolUse') {
+      tryWriteEmptyJson()
     }
     process.exit(0)
   }

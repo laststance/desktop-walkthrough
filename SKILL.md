@@ -63,7 +63,7 @@ Only when the user chose pages at the start (Start, step 2). Choose by where the
 
 - One page per idea, written for the user's level: what this piece is for, why it is built this way, what would break without it. Put the page up before the action it explains, and `$DW say` which page to read.
 - A diagram for anything with a sequence, a relation or a before/after. `dw explain` reports each diagram that failed to render: fix the source and run it again with `--replace`.
-- **Tie every diagram to the real thing.** Under each diagram include the real screen (annotated screenshot or ` ```record ` log) and a table of GitHub commit-permalink code links (fix any missing-preview or past-EOF link `$DW explain` reports), with matching numbers and colours. See `references/explainer-markup.md` for hover-link syntax (`①`, `[n]`, `record`, `data-part`, `data-nolink`) and `<state>/explain/images/` embedding rules.
+- **Tie every diagram to the real thing.** Under each diagram include, as far as it exists, the real screen (annotated screenshot or ` ```record ` log) and a table of GitHub commit-permalink code links (fix any missing-preview or past-EOF link `$DW explain` reports), with matching numbers and colours. See `references/explainer-markup.md` for hover-link syntax (`①`, `[n]`, `record`, `data-part`, `data-nolink`) and `<state>/explain/images/` embedding rules.
 - `$DW step "<section>"` before the first page of a section: a page is filed under the section that is current when it is written.
 - A mistake found later is corrected in place: `$DW explain <file.md> --page N`.
 - A sentence that only makes sense on the HUD (「右の画面で」) goes in a `<!-- hud-only -->` block, so the record's Handout reads well without it (see Handout).

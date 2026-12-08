@@ -45,8 +45,9 @@ extension HUD {
     ///
     /// @param label - The words on the pressed control (shown back to the user).
     /// @param route - How it travels (decides what counts as "arrived").
-    func notePending(_ label: String, route: PendingInput.Route) {
-        pendingInput = PendingInput(label: label, route: route, at: Date())
+    /// @param at - Timestamp captured before publishing the input so an immediate ack is not rejected as stale.
+    func notePending(_ label: String, route: PendingInput.Route, at: Date = Date()) {
+        pendingInput = PendingInput(label: label, route: route, at: at)
         if pendingBar.superlayer == nil {
             pendingBar.anchorPoint = .zero
             pendingBar.zPosition = 10

@@ -18,6 +18,44 @@ export interface UnreadBatch {
   nextOffset: number
   /** True when the offset file did not exist yet (or the file shrank) and was initialized to EOF. */
   initializedToEnd: boolean
+  /** True when at least one complete newline-terminated byte range was consumed past the stored offset. */
+  consumedCompleteBytes: boolean
+}
+
+/** Chunk size used when scanning backward for the last complete newline boundary on cursor init. */
+const TAIL_SCAN_CHUNK_BYTES = 4_096
+
+/**
+ * Find the byte offset immediately after the last `\n` in `filePath` (or `0` if none exists).
+ *
+ * Keeps cursor initialization on a complete record boundary so an in-flight partial write without
+ * its trailing newline is left unread rather than skipped mid-line.
+ */
+function findLastNewlineOffset(filePath: string, fileSize: number): number {
+  if (fileSize <= 0) return 0
+  const fd = fs.openSync(filePath, 'r')
+  try {
+    let remaining = fileSize
+    const buf = Buffer.allocUnsafe(Math.min(TAIL_SCAN_CHUNK_BYTES, fileSize))
+    while (remaining > 0) {
+      const chunkLen = Math.min(buf.length, remaining)
+      const chunkStart = remaining - chunkLen
+      let got = 0
+      while (got < chunkLen) {
+        const n = fs.readSync(fd, buf, got, chunkLen - got, chunkStart + got)
+        if (n <= 0) break
+        got += n
+      }
+      const idx = buf.subarray(0, got).lastIndexOf(0x0a)
+      if (idx !== -1) {
+        return chunkStart + idx + 1
+      }
+      remaining = chunkStart
+    }
+    return 0
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 /**
@@ -35,17 +73,19 @@ export function peekUnreadJsonl(filePath: string, offsetPath: string): UnreadBat
   try {
     stat = fs.statSync(filePath)
   } catch {
-    return { records: [], nextOffset: 0, initializedToEnd: false }
+    return { records: [], nextOffset: 0, initializedToEnd: false, consumedCompleteBytes: false }
   }
 
   const rawOffset = readTrimmed(offsetPath)
   const parsed = rawOffset === '' ? Number.NaN : Number.parseInt(rawOffset, 10)
-  // First poll (no offset file) or file truncated/replaced: start at EOF so old lines are never replayed.
+  // First poll (no offset file) or file truncated/replaced: start after the last complete newline
+  // so old lines are never replayed while any in-flight partial trailing write remains unread.
   if (!Number.isFinite(parsed) || parsed < 0 || stat.size < parsed) {
-    return { records: [], nextOffset: stat.size, initializedToEnd: true }
+    const boundary = findLastNewlineOffset(filePath, stat.size)
+    return { records: [], nextOffset: boundary, initializedToEnd: true, consumedCompleteBytes: false }
   }
   if (stat.size === parsed) {
-    return { records: [], nextOffset: parsed, initializedToEnd: false }
+    return { records: [], nextOffset: parsed, initializedToEnd: false, consumedCompleteBytes: false }
   }
 
   const length = stat.size - parsed
@@ -66,7 +106,7 @@ export function peekUnreadJsonl(filePath: string, offsetPath: string): UnreadBat
   // Only advance through the last newline byte so a partial trailing write stays unread.
   const lastNewline = slice.lastIndexOf(0x0a)
   if (lastNewline === -1) {
-    return { records: [], nextOffset: parsed, initializedToEnd: false }
+    return { records: [], nextOffset: parsed, initializedToEnd: false, consumedCompleteBytes: false }
   }
 
   const completeBytes = slice.subarray(0, lastNewline + 1)
@@ -84,7 +124,7 @@ export function peekUnreadJsonl(filePath: string, offsetPath: string): UnreadBat
       // Skip corrupt line while still advancing past its newline so one bad line cannot wedge the queue.
     }
   }
-  return { records, nextOffset, initializedToEnd: false }
+  return { records, nextOffset, initializedToEnd: false, consumedCompleteBytes: true }
 }
 
 /**

@@ -58,14 +58,26 @@ export interface TranscriptStep {
  */
 export function clipText(text: string, maxLines = HEAD_LINES, maxChars = HEAD_CHARS): Text {
   let lines = 1
-  let cut = -1
+  let origCut = -1
   for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) {
-    if (lines === maxLines && cut === -1) cut = at
+    if (lines === maxLines && origCut === -1) origCut = at
     lines += 1
   }
-  if (cut === -1 && text.length <= maxChars) return maskSecrets(text)
-  const end = Math.min(cut === -1 ? text.length : cut, maxChars)
-  return { head: maskSecrets(text.slice(0, end + 256)).slice(0, end), lines, chars: text.length }
+  // Mask the full original text before clipping so credentials requiring evidence past the cut
+  // (e.g. a trailing digit or closing delimiter) are never retained in unmasked form.
+  const masked = maskSecrets(text)
+  if (origCut === -1 && text.length <= maxChars && masked.length <= maxChars) return masked
+  let maskedCut = -1
+  let maskedLines = 1
+  for (let at = masked.indexOf('\n'); at !== -1; at = masked.indexOf('\n', at + 1)) {
+    if (maskedLines === maxLines && maskedCut === -1) {
+      maskedCut = at
+      break
+    }
+    maskedLines += 1
+  }
+  const end = Math.min(maskedCut === -1 ? masked.length : maskedCut, maxChars)
+  return { head: masked.slice(0, end), lines, chars: text.length }
 }
 
 /**
@@ -89,10 +101,10 @@ export function clipValue(value: unknown, depth = 0): unknown {
   )
 }
 
-/** Mask and bound a prompt or reply text block. */
-function rowText(text: string): string {
+/** Mask and bound a prompt, reply, notice, or feed summary text block. */
+function rowText(text: string, maxChars = TEXT_CHARS): string {
   const masked = maskSecrets(text)
-  return masked.length > TEXT_CHARS ? `${masked.slice(0, TEXT_CHARS)}…` : masked
+  return masked.length > maxChars ? `${masked.slice(0, maxChars)}…` : masked
 }
 
 /**
@@ -171,11 +183,28 @@ export function parseTranscriptLines(raw: string): TranscriptStep[] {
   return steps
 }
 
-/** Detect whether a `GENERIC` tool result represents an error. */
-function isToolOutputError(content: string): boolean {
-  return (
-    /Encountered error in tool execution/.test(content) || /Command exited with code [1-9]\d*/.test(content)
-  )
+/** Transcript step statuses that explicitly indicate an interrupted or cancelled execution. */
+const INTERRUPTED_STATUSES: ReadonlySet<string> = new Set(['CANCELLED', 'CANCELED', 'INTERRUPTED'])
+
+/** True when a transcript step carries an explicit cancelled/interrupted status. */
+function isInterruptedStatus(status: string | undefined): boolean {
+  return typeof status === 'string' && INTERRUPTED_STATUSES.has(status.toUpperCase())
+}
+
+/**
+ * Detect whether a paired tool result represents an error.
+ *
+ * Uses structured `status === 'ERROR'` across all tools. For `run_command`, non-zero exit codes
+ * arrive with `status === 'DONE'`, so restrict the text fallback strictly to the `run_command`
+ * metadata header before `Command output:` (never inspecting command stdout or other tools' output).
+ */
+function isToolResultError(toolName: string, resultStep: TranscriptStep | undefined): boolean {
+  if (!resultStep) return false
+  if (resultStep.status === 'ERROR') return true
+  if (toolName !== 'run_command' || typeof resultStep.content !== 'string') return false
+  const outputIdx = resultStep.content.search(/^Command output:/m)
+  const header = outputIdx === -1 ? resultStep.content : resultStep.content.slice(0, outputIdx)
+  return /^Command exited with code [1-9]\d*\.?$/m.test(header)
 }
 
 /** Summarize a tool call for the plain `feed.jsonl` fallback view. */
@@ -228,6 +257,19 @@ export function convertTranscript(
   let lastTurnStartMs: number | undefined
   let turnOutputTokens = 0
 
+  // Locate the index of the latest composer USER_INPUT so only unresolved calls in the current
+  // turn are ever marked as running.
+  let lastTurnStartIdx = -1
+  for (let idx = 0; idx < steps.length; idx += 1) {
+    const candidate = steps[idx]
+    if (candidate?.type === 'USER_INPUT' && typeof candidate.content === 'string') {
+      const extracted = extractUserRequest(candidate.content)
+      if (extracted?.origin === 'composer') {
+        lastTurnStartIdx = idx
+      }
+    }
+  }
+
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i]
     if (!step) continue
@@ -266,6 +308,26 @@ export function convertTranscript(
           if (candidate?.type !== 'GENERIC') break
           pairedResults.push(candidate)
         }
+        const inCurrentTurn = i > lastTurnStartIdx
+        // Inspect subsequent steps within the same turn to tell active calls from interrupted/superseded ones.
+        let turnInterruptedAfter = false
+        let hasLaterPlannerInTurn = false
+        for (let after = i + pairedResults.length + 1; after < steps.length; after += 1) {
+          const next = steps[after]
+          if (!next) continue
+          if (
+            next.type === 'USER_INPUT' &&
+            typeof next.content === 'string' &&
+            extractUserRequest(next.content)?.origin === 'composer'
+          ) {
+            break
+          }
+          if (next.type === 'ERROR_MESSAGE') {
+            turnInterruptedAfter = true
+          } else if (next.type === 'PLANNER_RESPONSE') {
+            hasLaterPlannerInTurn = true
+          }
+        }
         for (let cIdx = 0; cIdx < calls.length; cIdx += 1) {
           const call = calls[cIdx]
           if (!call) continue
@@ -274,18 +336,21 @@ export function convertTranscript(
           const resultStep = pairedResults[cIdx]
           const hasResult = resultStep !== undefined
           const rawOutput = typeof resultStep?.content === 'string' ? resultStep.content : undefined
-          const errored =
-            (rawOutput !== undefined && isToolOutputError(rawOutput)) || resultStep?.status === 'ERROR'
+          const errored = isToolResultError(toolName, resultStep)
+          const interrupted =
+            isInterruptedStatus(resultStep?.status) ||
+            (!hasResult && (isInterruptedStatus(step.status) || turnInterruptedAfter))
+          const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlannerInTurn
           const toolEntry: ToolCall = {
             tool: toolName,
             input: clipValue(unwrappedArgs),
-            isRunning: !hasResult && isBusy,
+            isRunning,
             isErrored: errored,
-            isInterrupted: false,
+            isInterrupted: interrupted,
             ...(rawOutput === undefined ? {} : { output: clipText(rawOutput) }),
           }
           rows.push({ kind: 'tool', id: `tool-${stepIdx}-${cIdx}`, ...toolEntry })
-          feed.push({ role: 'tool', text: maskSecrets(formatFeedTool(toolName, unwrappedArgs)), ts })
+          feed.push({ role: 'tool', text: rowText(formatFeedTool(toolName, unwrappedArgs), HEAD_CHARS), ts })
         }
         // Advance past the paired GENERIC steps so they are not reprocessed.
         i += pairedResults.length
@@ -296,7 +361,7 @@ export function convertTranscript(
     if (step.type === 'ERROR_MESSAGE' && typeof step.content === 'string') {
       const trimmed = step.content.trim()
       if (trimmed === '') continue
-      const text = maskSecrets(trimmed)
+      const text = rowText(trimmed)
       rows.push({ kind: 'notice', id: `notice-${stepIdx}`, text, command: null })
       feed.push({ role: 'hud', text: `⚠️ ${text}`, ts })
     }

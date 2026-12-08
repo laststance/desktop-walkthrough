@@ -29,7 +29,7 @@ Unlike Claude Code's in-process TypeScript hook module (`hooks/register.ts`), An
 3. **Idle HUD prompts (`dw watch-inbox`)**:
    - Because Antigravity has no external API to start a new turn in an idle GUI conversation (`agy -r` targets the separate `~/.gemini/antigravity-cli/` store), run `$DW watch-inbox` as a background `run_command` (`WaitMsBeforeAsync: 500`) before ending a turn when expecting HUD messages.
    - `watch-inbox` shares `bridge/bridge.lock`, `bridge/inbox.offset`, and `bridge/watch.gen` with the hooks: while `busy: true` it defers to hook injection; while `busy: false` it claims one new inbox batch, prints it to stdout, advances the offset, writes `bridge/ack`, and exits `0` — triggering Antigravity's Reactive Wakeup to resume the conversation.
-   - Exit codes: `0` message delivered on stdout, `2` walkthrough/HUD ended or owner/generation changed, `75` timeout reached, `130` stop switch active without prompt, `1` usage/runtime error.
+   - Exit codes: `0` message delivered on stdout, `2` walkthrough/HUD ended or owner/generation changed, `75` timeout reached, `1` usage/runtime error.
 
 ## Known differences from Claude Code
 

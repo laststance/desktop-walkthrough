@@ -177,13 +177,17 @@ detect_harness() {
   fi
 }
 
-# Exact byte size of FILE (0 when absent); used to initialize raw-byte JSONL cursors on start.
-file_byte_size() {
-  if [ -f "$1" ]; then
-    /usr/bin/stat -f %z "$1" 2>/dev/null || printf '0'
-  else
-    printf '0'
-  fi
+# Exact byte offset after the last complete newline in FILE (0 when absent or no newline yet);
+# used to initialize raw-byte JSONL cursors on start without skipping an in-flight partial line.
+file_line_end_offset() {
+  [ -f "$1" ] || { printf '0'; return 0; }
+  perl -e '
+    open(my $fh, "<:raw", $ARGV[0]) or do { print 0; exit 0 };
+    local $/;
+    my $data = <$fh>;
+    my $pos = defined($data) ? rindex($data, "\n") : -1;
+    print($pos >= 0 ? $pos + 1 : 0);
+  ' "$1" 2>/dev/null || printf '0'
 }
 
 # Locate Node even when invoked from a minimal GUI PATH (matches scripts/agy-hook).
@@ -1178,7 +1182,7 @@ OSA
     echo "chat in front: Terminal window $id ($tty)"
     return 0
   fi
-  if [ "$harness" = "antigravity" ] || [ -s "$DW_HOME/chat_window" ]; then
+  if [ "$harness" = "antigravity" ]; then
     chat=$(read_trimmed "$DW_HOME/chat_window")
     [ -n "$chat" ] || chat=$(window_for_antigravity)
     rm -f "$DW_HOME/ask.json"
@@ -2828,27 +2832,24 @@ cmd_start() {
   watch_gen="$(date +%s)-$$-$RANDOM"
   # Serialize ownership, generation token, harness, and cursor initialization under bridge.lock so
   # any running watch-inbox or hook sees a clean handoff without replaying earlier inbox messages.
-  if hold_lock "$BRIDGE/bridge.lock" 9; then
-    echo off > "$BRIDGE/stop"
-    printf '%s\n' "$harness" > "$BRIDGE/harness"
-    printf '%s' "$sid" > "$BRIDGE/owner"
-    printf '%s\n' "$watch_gen" > "$BRIDGE/watch.gen"
-    printf '%s\n' "$(file_byte_size "$BRIDGE/inbox.jsonl")" > "$BRIDGE/inbox.offset"
-    printf '%s\n' "$(file_byte_size "$BRIDGE/control.jsonl")" > "$BRIDGE/control.offset"
-    rm -f "$BRIDGE/state.json" "$BRIDGE/ack"
-    if [ "$harness" = "antigravity" ] && [ -n "$sid" ] && mod_log_has_session "$sid"; then
-      now_ms=$(($(date +%s) * 1000))
-      jq -nc --arg sid "$sid" --argjson at "$now_ms" '{busy:true,stopped:false,sessionId:$sid,at:$at}' > "$BRIDGE/state.json"
-      bridge=connected
-    fi
-    release_lock 9
-  else
-    echo off > "$BRIDGE/stop"
-    printf '%s\n' "$harness" > "$BRIDGE/harness"
-    printf '%s' "$sid" > "$BRIDGE/owner"
-    printf '%s\n' "$watch_gen" > "$BRIDGE/watch.gen"
-    rm -f "$BRIDGE/state.json" "$BRIDGE/ack"
+  # Never activate a new owner if the lock cannot be acquired: stale offsets would expose old prompts.
+  if ! hold_lock "$BRIDGE/bridge.lock" 9; then
+    end_ad_session
+    return 1
   fi
+  echo off > "$BRIDGE/stop"
+  printf '%s\n' "$(file_line_end_offset "$BRIDGE/inbox.jsonl")" > "$BRIDGE/inbox.offset"
+  printf '%s\n' "$(file_line_end_offset "$BRIDGE/control.jsonl")" > "$BRIDGE/control.offset"
+  rm -f "$BRIDGE/state.json" "$BRIDGE/ack"
+  if [ "$harness" = "antigravity" ] && [ -n "$sid" ] && mod_log_has_session "$sid"; then
+    now_ms=$(($(date +%s) * 1000))
+    jq -nc --arg sid "$sid" --argjson at "$now_ms" '{busy:true,stopped:false,sessionId:$sid,at:$at}' > "$BRIDGE/state.json"
+    bridge=connected
+  fi
+  printf '%s\n' "$watch_gen" > "$BRIDGE/watch.gen"
+  printf '%s\n' "$harness" > "$BRIDGE/harness"
+  printf '%s' "$sid" > "$BRIDGE/owner"
+  release_lock 9
   echo "準備中…" > "$DW_HOME/status.txt"
   rm -f "$DW_HOME/hud-closed-by-user"
   printf '%s' "${owner:-}" > "$DW_HOME/owner.pid"

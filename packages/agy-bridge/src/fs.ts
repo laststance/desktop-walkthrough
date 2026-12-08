@@ -4,6 +4,7 @@
  * Why it exists: StatusHUD polls the state folder every 30–400 ms, so every write from the bridge
  * uses temp-file + atomic rename to guarantee the HUD never reads a half-written JSON document.
  */
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -68,8 +69,60 @@ export function atomicWrite(targetPath: string, content: string, mode = 0o600): 
   const dir = path.dirname(targetPath)
   fs.mkdirSync(dir, { recursive: true })
   const tmp = `${targetPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
-  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode })
-  fs.renameSync(tmp, targetPath)
+  try {
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode })
+    fs.renameSync(tmp, targetPath)
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp)
+    } catch {
+      // Best-effort cleanup of temp file; preserve the original write/rename error
+    }
+    throw err
+  }
+}
+
+/** Low-level synchronous write signature matching `fs.writeSync(fd, buf, offset, length)`. */
+export type SyncFdWriter = (fd: number, buffer: Buffer, offset: number, length: number) => number
+
+const EAGAIN_MAX_RETRIES = 200
+const EAGAIN_WAIT_MS = 5
+
+/**
+ * Write every UTF-8 byte of `text` to `fd`, looping across partial writes and transient `EAGAIN`/`EINTR`.
+ *
+ * Throws on a zero-byte write or unrecoverable error so callers never commit or acknowledge
+ * an incompletely published prompt or hook response.
+ *
+ * @param fd - Target file descriptor (e.g. `1` for stdout).
+ * @param text - UTF-8 string to write completely.
+ * @param writeFn - Optional writer override for deterministic unit tests.
+ */
+export function writeAllSync(fd: number, text: string, writeFn: SyncFdWriter = fs.writeSync): void {
+  const buf = Buffer.from(text, 'utf8')
+  let offset = 0
+  let eagainRetries = 0
+  const waitArr = new Int32Array(new SharedArrayBuffer(4))
+  while (offset < buf.length) {
+    let written: number
+    try {
+      written = writeFn(fd, buf, offset, buf.length - offset)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code === 'EINTR') continue
+      if ((code === 'EAGAIN' || code === 'EWOULDBLOCK') && eagainRetries < EAGAIN_MAX_RETRIES) {
+        eagainRetries += 1
+        Atomics.wait(waitArr, 0, 0, EAGAIN_WAIT_MS)
+        continue
+      }
+      throw err
+    }
+    if (written <= 0) {
+      throw new Error(`short write on fd ${fd}: wrote ${offset} of ${buf.length} bytes`)
+    }
+    offset += written
+    eagainRetries = 0
+  }
 }
 
 /** Read trimmed UTF-8 text from `filePath`, or empty string when missing/unreadable. */
@@ -119,6 +172,117 @@ export function isAntigravityOwner(p: BridgePaths, conversationId: string | unde
   const harness = readTrimmed(p.harness)
   // Empty harness defaults to non-Antigravity (legacy Claude Code `dw start` writes no harness file).
   return harness === 'antigravity'
+}
+
+/** True when `conversationId` still owns the Antigravity walkthrough under the same `watch.gen` generation. */
+export function isSameOwnership(p: BridgePaths, expectedOwner: string, expectedGen: string): boolean {
+  return isAntigravityOwner(p, expectedOwner) && readTrimmed(p.watchGen) === expectedGen
+}
+
+/** Payload for the short `bridge.lock`-protected HUD state commit at the end of `PreToolUse`. */
+export interface PreToolHudWrite {
+  expectedOwner: string
+  expectedGen: string
+  nowMs: number
+  toolClass?: string
+  statusText?: string
+  checkAskAbsent: boolean
+}
+
+const PRETOOL_COMMIT_PERL = `
+use strict;
+use warnings;
+use Fcntl qw(:flock);
+use Time::HiRes qw(stat);
+binmode(STDIN, ':raw');
+my ($lock_p, $owner_p, $harness_p, $gen_p, $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
+    $exp_owner, $exp_gen, $now_ms, $stale_ms, $tool_class, $has_status, $check_ask) = @ARGV;
+sub read_trim {
+  my ($f) = @_;
+  open(my $fh, '<:raw', $f) or return '';
+  local $/;
+  my $s = <$fh>;
+  close($fh);
+  return '' unless defined $s;
+  $s =~ s/^\\s+|\\s+$//g;
+  return $s;
+}
+sub atomic_write {
+  my ($dest, $content) = @_;
+  my $tmp = "$dest.tmp.$$." . int(rand(1_000_000));
+  my $ok = eval {
+    open(my $fh, '>:raw', $tmp) or die $!;
+    chmod(0600, $tmp);
+    print {$fh} $content or die $!;
+    close($fh) or die $!;
+    rename($tmp, $dest) or die $!;
+    1;
+  };
+  if (!$ok) {
+    my $err = $@;
+    unlink($tmp);
+    die $err;
+  }
+}
+open(my $lock, '+>>', $lock_p) or exit 1;
+flock($lock, LOCK_EX) or exit 1;
+my $harness = read_trim($harness_p);
+my $owner = read_trim($owner_p);
+my $gen = read_trim($gen_p);
+exit 0 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
+my @st = stat($alive_p);
+exit 0 unless @st;
+my $mtime_ms = $st[9] * 1000;
+exit 0 unless ($now_ms - $mtime_ms) < $stale_ms;
+atomic_write($tool_at_p, $now_ms);
+atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
+if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
+  local $/;
+  my $status_bytes = <STDIN>;
+  $status_bytes = '' unless defined $status_bytes;
+  atomic_write($status_p, $status_bytes);
+}
+exit 0;
+`
+
+/**
+ * Revalidate ownership, generation, and HUD liveness under kernel `flock(2)` on `bridge.lock`,
+ * then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
+ *
+ * Why it exists: `PreToolUse` runs its typing wait outside `bridge.lock`; revalidating inside a
+ * short locked section ensures a concurrent `dw start` takeover by another conversation cannot
+ * have its HUD state stamped by the previous owner.
+ */
+export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): void {
+  fs.mkdirSync(p.bridge, { recursive: true })
+  const hasStatus = write.statusText !== undefined
+  execFileSync(
+    'perl',
+    [
+      '-e',
+      PRETOOL_COMMIT_PERL,
+      p.lock,
+      p.owner,
+      p.harness,
+      p.watchGen,
+      p.alive,
+      p.ask,
+      p.toolAt,
+      p.toolClass,
+      p.status,
+      write.expectedOwner,
+      write.expectedGen,
+      String(write.nowMs),
+      String(HUD_STALE_MS),
+      write.toolClass ?? '',
+      hasStatus ? '1' : '0',
+      write.checkAskAbsent ? '1' : '0',
+    ],
+    {
+      input: hasStatus ? Buffer.from(write.statusText!, 'utf8') : Buffer.alloc(0),
+      stdio: ['pipe', 'ignore', 'pipe'],
+    },
+  )
 }
 
 /** Read current `bridge/state.json` if present and valid. */

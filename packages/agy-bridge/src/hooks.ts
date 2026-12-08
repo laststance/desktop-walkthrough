@@ -13,9 +13,13 @@ import { commitOffset, peekUnreadJsonl } from './cursor'
 import {
   appendModLog,
   atomicWrite,
+  commitPreToolHudState,
   isAntigravityOwner,
   isHudAlive,
+  isSameOwnership,
   isStopOn,
+  logBridgeError,
+  type PreToolHudWrite,
   readBridgeState,
   readTrimmed,
   shouldWait,
@@ -29,10 +33,12 @@ import type { AntigravityHookPayload, BridgePaths, HookEventName, HookResponse }
 const TYPING_WAIT_LIMIT_MS = 90_000
 const TYPING_POLL_MS = 500
 
-/** Optional dependencies injected by tests (clock and sleep). */
+/** Optional dependencies injected by tests or CLI (clock, sleep, stdout flush, locked PreTool HUD commit). */
 export interface HookRuntimeDeps {
   now?: () => number
   sleepMs?: (ms: number) => void
+  writeStdout?: (text: string) => void
+  commitPreToolHudState?: (p: BridgePaths, write: PreToolHudWrite) => void
 }
 
 /** Synchronous sleep using Atomics.wait (zero CPU spin, works cleanly in Node CLI). */
@@ -79,6 +85,10 @@ function processControlBatch(p: BridgePaths, now: number): ControlBatchResult {
     return { freshStop: false, hadControl: false }
   }
   if (batch.records.length === 0) {
+    // Advance past complete malformed/non-object lines without emitting an ack.
+    if (batch.consumedCompleteBytes) {
+      commitOffset(p.controlOffset, batch.nextOffset)
+    }
     return { freshStop: false, hadControl: false }
   }
   let freshStop = false
@@ -102,30 +112,151 @@ function processControlBatch(p: BridgePaths, now: number): ControlBatchResult {
 }
 
 /**
- * Step 3 of deterministic batch precedence: consume unread `inbox.jsonl` lines only when delivery is allowed.
- * Returns collected prompt texts and commits offset + `bridge/ack` (`kind: "inbox"`).
+ * Read-only stop check for `PreToolUse` (which runs outside `bridge.lock`).
+ *
+ * Inspects any unread complete `control.jsonl` commands first so a newly appended `stop` record
+ * blocks tool calls immediately even before `bridge/stop` flips or a lifecycle hook drains controls,
+ * without mutating `control.offset`.
  */
-function consumeInboxBatch(p: BridgePaths, now: number): string[] {
+function isStopActiveForPreTool(p: BridgePaths): boolean {
+  const batch = peekUnreadJsonl(p.control, p.controlOffset)
+  if (!batch.initializedToEnd && batch.records.length > 0) {
+    let lastCmd: 'stop' | 'resume' | undefined
+    for (const record of batch.records) {
+      if (record.cmd === 'stop' || record.cmd === 'resume') {
+        lastCmd = record.cmd
+      }
+    }
+    if (lastCmd !== undefined) {
+      return lastCmd === 'stop'
+    }
+  }
+  return isStopOn(p)
+}
+
+/** Peeked unread inbox prompts ready to inject, pending stdout flush before committing cursor/ack. */
+interface PendingInboxBatch {
+  texts: string[]
+  nextOffset: number
+}
+
+/**
+ * Step 3 of deterministic batch precedence: peek unread `inbox.jsonl` lines without committing
+ * deliverable prompts yet.
+ *
+ * Initializes a missing offset and advances past complete rejected/blank lines (without ack), but
+ * leaves `inbox.offset`, `stop`, and `bridge/ack` untouched until {@link publishInboxDelivery}
+ * confirms the hook response was written completely.
+ */
+function peekInboxPrompts(p: BridgePaths): PendingInboxBatch | undefined {
   const batch = peekUnreadJsonl(p.inbox, p.inboxOffset)
   if (batch.initializedToEnd) {
     commitOffset(p.inboxOffset, batch.nextOffset)
-    return []
+    return undefined
   }
   if (batch.records.length === 0) {
-    return []
+    if (batch.consumedCompleteBytes) {
+      commitOffset(p.inboxOffset, batch.nextOffset)
+    }
+    return undefined
   }
   const texts: string[] = []
   for (const record of batch.records) {
     const text = typeof record.text === 'string' ? record.text.trim() : ''
     if (text !== '') texts.push(text)
   }
-  commitOffset(p.inboxOffset, batch.nextOffset)
-  if (texts.length > 0) {
+  if (texts.length === 0) {
+    // Advance past valid JSON objects with empty text so they do not spin forever (no ack).
+    commitOffset(p.inboxOffset, batch.nextOffset)
+    return undefined
+  }
+  return { texts, nextOffset: batch.nextOffset }
+}
+
+/** Best-effort Mirror transcript sync that logs errors without replacing a prepared hook response. */
+function trySyncTranscript(
+  p: BridgePaths,
+  context: string,
+  sessionId: string,
+  transcriptPath: string | undefined,
+  overrideBusy: boolean | undefined,
+  nowMs: number,
+): void {
+  try {
+    syncTranscript(p, sessionId, transcriptPath, overrideBusy, nowMs)
+  } catch (err) {
+    logBridgeError(p, `${context} syncTranscript`, err)
+  }
+}
+
+/**
+ * Publish an inbox-delivery hook response completely before committing `inbox.offset`, clearing
+ * `stop`, writing `bridge/ack`, and updating Mirror/state documents.
+ *
+ * Guarantees a broken stdout pipe never drops or acknowledges a prompt, and a Mirror error never
+ * replaces a prepared delivery response with `{}`.
+ */
+function publishInboxDelivery(
+  p: BridgePaths,
+  event: HookEventName,
+  stdoutObj: Record<string, unknown>,
+  pending: PendingInboxBatch,
+  sid: string,
+  prevSeq: number | undefined,
+  transcriptPath: string | undefined,
+  hudUp: boolean,
+  markOtherClass: boolean,
+  deps: HookRuntimeDeps,
+  now: () => number,
+): HookResponse {
+  if (deps.writeStdout) {
+    deps.writeStdout(`${JSON.stringify(stdoutObj)}\n`)
+  }
+
+  // Stdout succeeded (or caller handles stdout in tests): commit cursor and update bridge state.
+  try {
+    commitOffset(p.inboxOffset, pending.nextOffset)
+  } catch (err) {
+    logBridgeError(p, `${event} commitOffset`, err)
+  }
+  try {
     // Speaking lifts a stop, matching `hooks/register.ts`.
     atomicWrite(p.stop, 'off')
-    writeAck(p, 'inbox', batch.nextOffset, now)
+  } catch (err) {
+    logBridgeError(p, `${event} clearStop`, err)
   }
-  return texts
+  try {
+    writeAck(p, 'inbox', pending.nextOffset, now())
+  } catch (err) {
+    logBridgeError(p, `${event} writeAck`, err)
+  }
+  if (markOtherClass && hudUp) {
+    try {
+      atomicWrite(p.toolClass, 'other')
+    } catch (err) {
+      logBridgeError(p, `${event} toolClass`, err)
+    }
+  }
+  try {
+    writeBridgeState(p, {
+      busy: true,
+      stopped: false,
+      sessionId: sid,
+      at: now(),
+      ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
+    })
+  } catch (err) {
+    logBridgeError(p, `${event} writeBridgeState`, err)
+  }
+  if (hudUp) {
+    trySyncTranscript(p, event, sid, transcriptPath, true, now())
+  }
+
+  return {
+    stdout: stdoutObj,
+    exitCode: 0,
+    ...(deps.writeStdout ? { stdoutWritten: true } : {}),
+  }
 }
 
 /** Format one or more HUD inbox messages for injection into the Antigravity trajectory. */
@@ -144,7 +275,7 @@ const STOP_TERMINATE_MESSAGE =
  * @param event - Hook event name (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`).
  * @param payload - Parsed camelCase JSON payload from stdin.
  * @param p - Resolved bridge paths.
- * @param deps - Optional clock/sleep overrides for deterministic tests.
+ * @param deps - Optional clock/sleep/stdout overrides for CLI and deterministic tests.
  * @returns Structured stdout payload (`null` for empty stdout) and process exit code.
  */
 export function handleHookEvent(
@@ -155,6 +286,7 @@ export function handleHookEvent(
 ): HookResponse {
   const now = deps.now ?? Date.now
   const sleepMs = deps.sleepMs ?? defaultSleepMs
+  const commitHud = deps.commitPreToolHudState ?? commitPreToolHudState
   const conversationId = payload.conversationId
 
   // Never gate or overwrite bridge state from subagents.
@@ -177,7 +309,7 @@ export function handleHookEvent(
           ? { syncSeq: existing.syncSeq }
           : {}),
       })
-      syncTranscript(p, conversationId!, payload.transcriptPath, false, now())
+      trySyncTranscript(p, event, conversationId!, payload.transcriptPath, false, now())
     }
     return { stdout: {}, exitCode: 0 }
   }
@@ -190,7 +322,8 @@ export function handleHookEvent(
   const hudUp = isHudAlive(p, now())
 
   if (event === 'PreToolUse') {
-    if (isStopOn(p)) {
+    const initialGen = readTrimmed(p.watchGen)
+    if (isStopActiveForPreTool(p)) {
       return {
         stdout: {
           decision: 'deny',
@@ -206,7 +339,11 @@ export function handleHookEvent(
     if (isGui) {
       const started = now()
       while (shouldWait(p, now())) {
-        if (isStopOn(p)) {
+        // Revalidate owner and generation after each wait so a takeover never applies another session's stop.
+        if (!isSameOwnership(p, sid, initialGen)) {
+          return { stdout: null, exitCode: 0 }
+        }
+        if (isStopActiveForPreTool(p)) {
           return {
             stdout: {
               decision: 'deny',
@@ -218,7 +355,10 @@ export function handleHookEvent(
         if (now() - started >= TYPING_WAIT_LIMIT_MS) break
         sleepMs(TYPING_POLL_MS)
       }
-      if (isStopOn(p)) {
+      if (!isSameOwnership(p, sid, initialGen)) {
+        return { stdout: null, exitCode: 0 }
+      }
+      if (isStopActiveForPreTool(p)) {
         return {
           stdout: {
             decision: 'deny',
@@ -228,14 +368,22 @@ export function handleHookEvent(
         }
       }
     }
-    if (isHudAlive(p, now())) {
-      atomicWrite(p.toolAt, String(now()))
+    if (isSameOwnership(p, sid, initialGen) && isHudAlive(p, now())) {
       const toolClass = classifyAntigravityTool(toolName, args)
-      if (toolClass !== undefined) {
-        atomicWrite(p.toolClass, toolClass)
-      }
-      if (showsToolOnBar(toolName, isGui, fs.existsSync(p.ask))) {
-        atomicWrite(p.status, maskSecrets(describeAntigravityTool(toolName, args)))
+      const mayShowStatus = showsToolOnBar(toolName, isGui, fs.existsSync(p.ask))
+      const statusText = mayShowStatus ? maskSecrets(describeAntigravityTool(toolName, args)) : undefined
+      try {
+        // Revalidate owner, generation, and HUD liveness under bridge.lock before stamping HUD state.
+        commitHud(p, {
+          expectedOwner: sid,
+          expectedGen: initialGen,
+          nowMs: now(),
+          ...(toolClass === undefined ? {} : { toolClass }),
+          ...(statusText === undefined ? {} : { statusText }),
+          checkAskAbsent: true,
+        })
+      } catch (err) {
+        logBridgeError(p, 'PreToolUse commitHud', err)
       }
     }
     // CRITICAL: empty stdout passes through without overriding Antigravity permission prompts.
@@ -244,42 +392,43 @@ export function handleHookEvent(
 
   if (event === 'PostToolUse') {
     if (hudUp) {
-      syncTranscript(p, sid, payload.transcriptPath, undefined, now())
+      trySyncTranscript(p, event, sid, payload.transcriptPath, undefined, now())
     }
     return { stdout: null, exitCode: 0 }
   }
 
-  // Deterministic 4-step precedence for PreInvocation / PostInvocation / Stop
-  const control = processControlBatch(p, now())
-
   if (event === 'PreInvocation') {
+    // Capture prior stop state BEFORE draining controls so a stop pressed after processControlBatch
+    // reads controls cannot be misclassified as a stale stop from an earlier turn.
+    const stopBeforeControl = isStopOn(p)
+    const control = processControlBatch(p, now())
     const isNewTurn = payload.invocationNum === 0
-    // Step 2: a fresh user prompt from Antigravity chat lifts any pre-existing stop from an earlier turn
-    if (isNewTurn && !control.freshStop && isStopOn(p)) {
+    // Step 2: a fresh user prompt from Antigravity chat lifts any pre-existing stop from an earlier turn.
+    if (isNewTurn && stopBeforeControl && !control.freshStop) {
       atomicWrite(p.stop, 'off')
+      // Re-check control.jsonl immediately in case a new stop landed between the first read and clearing stop.
+      processControlBatch(p, now())
     }
-    // Step 3: unread HUD inbox prompts lift stop and inject into this invocation
-    const prompts = consumeInboxBatch(p, now())
+    // Step 3: peek unread HUD inbox prompts (commit + ack only after stdout flushes completely).
+    const pendingInbox = peekInboxPrompts(p)
     const existing = readBridgeState(p)
     const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
 
-    // Step 4: decide terminate vs continue
-    if (prompts.length > 0) {
-      if (isNewTurn && hudUp) atomicWrite(p.toolClass, 'other')
-      writeBridgeState(p, {
-        busy: true,
-        stopped: false,
-        sessionId: sid,
-        at: now(),
-        ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
-      })
-      if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now())
-      return {
-        stdout: {
-          injectSteps: [{ userMessage: formatInjectedPrompts(prompts) }],
-        },
-        exitCode: 0,
-      }
+    // Step 4: decide inject vs terminate vs continue
+    if (pendingInbox) {
+      return publishInboxDelivery(
+        p,
+        event,
+        { injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }] },
+        pendingInbox,
+        sid,
+        prevSeq,
+        payload.transcriptPath,
+        hudUp,
+        isNewTurn,
+        deps,
+        now,
+      )
     }
     if (isStopOn(p)) {
       writeBridgeState(p, {
@@ -289,7 +438,7 @@ export function handleHookEvent(
         at: now(),
         ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
       })
-      if (hudUp) syncTranscript(p, sid, payload.transcriptPath, false, now())
+      if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, false, now())
       return {
         stdout: {
           injectSteps: [{ errorMessage: { userMessage: STOP_TERMINATE_MESSAGE } }],
@@ -309,31 +458,35 @@ export function handleHookEvent(
       at: now(),
       ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
     })
-    if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now())
+    if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, true, now())
     return { stdout: {}, exitCode: 0 }
   }
 
+  // Deterministic 4-step precedence for PostInvocation / Stop
+  processControlBatch(p, now())
+
   if (event === 'PostInvocation') {
-    const prompts = consumeInboxBatch(p, now())
+    const pendingInbox = peekInboxPrompts(p)
     const existing = readBridgeState(p)
     const prevSeq = existing?.sessionId === sid ? existing.syncSeq : undefined
 
-    if (prompts.length > 0) {
-      writeBridgeState(p, {
-        busy: true,
-        stopped: false,
-        sessionId: sid,
-        at: now(),
-        ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
-      })
-      if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now())
-      return {
-        stdout: {
-          injectSteps: [{ userMessage: formatInjectedPrompts(prompts) }],
+    if (pendingInbox) {
+      return publishInboxDelivery(
+        p,
+        event,
+        {
+          injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }],
           terminationBehavior: 'force_continue',
         },
-        exitCode: 0,
-      }
+        pendingInbox,
+        sid,
+        prevSeq,
+        payload.transcriptPath,
+        hudUp,
+        false,
+        deps,
+        now,
+      )
     }
     if (isStopOn(p)) {
       writeBridgeState(p, {
@@ -343,7 +496,7 @@ export function handleHookEvent(
         at: now(),
         ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
       })
-      if (hudUp) syncTranscript(p, sid, payload.transcriptPath, false, now())
+      if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, false, now())
       return {
         stdout: {
           injectSteps: [{ errorMessage: { userMessage: STOP_TERMINATE_MESSAGE } }],
@@ -352,7 +505,7 @@ export function handleHookEvent(
         exitCode: 0,
       }
     }
-    if (hudUp) syncTranscript(p, sid, payload.transcriptPath, undefined, now())
+    if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, undefined, now())
     return { stdout: {}, exitCode: 0 }
   }
 
@@ -362,23 +515,24 @@ export function handleHookEvent(
   const canContinue = payload.continuationActive !== true && !isStopOn(p)
   // Step 3: only consume inbox when Stop is actually allowed to continue; otherwise leave unread for watch-inbox.
   if (canContinue) {
-    const prompts = consumeInboxBatch(p, now())
-    if (prompts.length > 0) {
-      writeBridgeState(p, {
-        busy: true,
-        stopped: false,
-        sessionId: sid,
-        at: now(),
-        ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
-      })
-      if (hudUp) syncTranscript(p, sid, payload.transcriptPath, true, now())
-      return {
-        stdout: {
+    const pendingInbox = peekInboxPrompts(p)
+    if (pendingInbox) {
+      return publishInboxDelivery(
+        p,
+        event,
+        {
           decision: 'continue',
-          reason: formatInjectedPrompts(prompts),
+          reason: formatInjectedPrompts(pendingInbox.texts),
         },
-        exitCode: 0,
-      }
+        pendingInbox,
+        sid,
+        prevSeq,
+        payload.transcriptPath,
+        hudUp,
+        false,
+        deps,
+        now,
+      )
     }
   }
 
@@ -389,7 +543,7 @@ export function handleHookEvent(
     at: now(),
     ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
   })
-  if (hudUp) syncTranscript(p, sid, payload.transcriptPath, false, now())
+  if (hudUp) trySyncTranscript(p, event, sid, payload.transcriptPath, false, now())
   return { stdout: {}, exitCode: 0 }
 }
 
@@ -402,7 +556,7 @@ export interface WatchClaimResult {
    * - `1`: output write failed (e.g. broken pipe) — offset was NOT advanced.
    */
   exitCode: 0 | 1 | 2 | 11
-  /** Optional status message (printed on stderr for `2` or `1`). */
+  /** Optional status message (printed on stderr for `2`, `1`, or post-commit warnings). */
   stderr?: string
 }
 
@@ -416,7 +570,7 @@ export interface WatchClaimResult {
  * @param p - Resolved bridge paths.
  * @param expectedOwner - Conversation ID captured when `dw watch-inbox` started.
  * @param expectedGen - Generation token from `bridge/watch.gen` captured at watcher startup.
- * @param writeStdout - Synchronous output writer (e.g. `fs.writeSync(1, text)`).
+ * @param writeStdout - Synchronous output writer (e.g. `writeAllSync(1, text)`).
  * @param now - Clock function for tests.
  * @returns Exit code guiding `dw watch-inbox`.
  */
@@ -456,6 +610,10 @@ export function handleWatchClaim(
     return { exitCode: 11 }
   }
   if (batch.records.length === 0) {
+    // Advance past complete malformed/non-object lines without acknowledging a delivery.
+    if (batch.consumedCompleteBytes) {
+      commitOffset(p.inboxOffset, batch.nextOffset)
+    }
     return { exitCode: 11 }
   }
 
@@ -465,7 +623,7 @@ export function handleWatchClaim(
     if (text !== '') texts.push(text)
   }
   if (texts.length === 0) {
-    // Advance past blank/malformed lines so they do not spin forever.
+    // Advance past blank/empty-text lines so they do not spin forever (no ack).
     commitOffset(p.inboxOffset, batch.nextOffset)
     return { exitCode: 11 }
   }
@@ -479,7 +637,21 @@ export function handleWatchClaim(
   }
 
   commitOffset(p.inboxOffset, batch.nextOffset)
-  atomicWrite(p.stop, 'off')
-  writeAck(p, 'inbox', batch.nextOffset, now())
+  // Once stdout succeeded and the offset is committed, post-commit stop/ack write failures
+  // must not turn a delivered prompt into a failed-output status.
+  const warnings: string[] = []
+  try {
+    atomicWrite(p.stop, 'off')
+  } catch (err) {
+    warnings.push(`watch-inbox: stop write failed: ${String(err)}`)
+  }
+  try {
+    writeAck(p, 'inbox', batch.nextOffset, now())
+  } catch (err) {
+    warnings.push(`watch-inbox: ack write failed: ${String(err)}`)
+  }
+  if (warnings.length > 0) {
+    return { exitCode: 0, stderr: `${warnings.join('\n')}\n` }
+  }
   return { exitCode: 0 }
 }

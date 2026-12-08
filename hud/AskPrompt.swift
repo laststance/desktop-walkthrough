@@ -412,9 +412,11 @@ extension HUD {
     @objc func askExtraTapped(_ sender: NSButton) {
         guard !askID.isEmpty, askExtraLabels.indices.contains(sender.tag) else { return }
         let label = askExtraLabels[sender.tag]
+        // Capture send time before publishing so an immediate ack is not rejected as stale
+        let sentAt = Date()
         appendLine(inboxPath, ["text": "[HUD] フィードバック「\(label)」（確認「\(askQuestion)」は開いたままです）"])
         appendJournal("💬 フィードバック「\(label)」")
-        notePending(label, route: .message)
+        notePending(label, route: .message, at: sentAt)
         feedbackPressed(sender)
         // Show that it was sent, then let it be pressed again later ("still reading")
         (sender as? CapsuleButton)?.label = "✓ " + label
