@@ -434,17 +434,22 @@ extension HUD {
         // While the card and what it was about are still on screen
         if answer == "ok" { celebrateClear() }
         askOK.isBreathing = false
-        try? "\(askID) \(answer)".write(toFile: askAnswerPath, atomically: true, encoding: .utf8)
+        let waiterAlive = askWaiterAlive()
+        // One click gets strictly one delivery route: ask-answer when a shell waiter is polling,
+        // or inbox.jsonl as a chat message when no waiter exists (never both).
+        if waiterAlive {
+            try? "\(askID) \(answer)".write(toFile: askAnswerPath, atomically: true, encoding: .utf8)
+        }
         // Until the agent reacts, the bar shows that the press is on its way and when it arrived
-        notePending(answer == "ok" ? askOK.attributedTitle.string : askNo.title, route: askWaiterAlive() ? .answer : .message)
+        notePending(answer == "ok" ? askOK.attributedTitle.string : askNo.title, route: waiterAlive ? .answer : .message)
         // Nobody is waiting (the agent's bounded wait ended and its turn is over): deliver the answer
-        // as a message, the same way the mirror's message box does, so the click is never lost
-        if !askWaiterAlive() {
+        // as a message, the same way the mirror's message box does, so the click is never lost.
+        // Leave bridge/stop intact so the Bridge clears it only after accepting the message.
+        if !waiterAlive {
             let label = answer == "ok" ? askOK.attributedTitle.string : askNo.title
             let question = askQuestion
             appendLine(inboxPath, ["text": "[HUD] \(question) → 「\(label)」を押しました"])
             appendJournal("  → 「\(label)」（待ち受けが無かったので、メッセージで届けた）")
-            if isStopOn() { setStop(false) }
         }
         try? FileManager.default.removeItem(atPath: askPath)
         askPanel.orderOut(nil)

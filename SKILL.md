@@ -33,7 +33,7 @@ Each surface has one job. Put each thing on the surface that fits it.
 
 **Spaces & visibility.** Only the status bar and screen border show on every Space; other surfaces stay on the Space where they opened. Book/chat bar buttons summon explainer/mirror here. The prompt card follows the open note or page (or current Space if none); the hand button lights while the card is visible and shows a dot while it waits out of sight (another Space, behind the explainer, or put away). Chain `$DW front <window> &&` with `$DW explain` / `$DW note` so they land on the app's Space.
 
-**Whose turn the Mac is.** While `dw` narrates or acts, the bar shows `<Agent> using Mac` (`Claude` or `Antigravity`) beside the stop button and a blue screen border: the Mac is yours. Otherwise the Mac is the user's: `<Agent> preparing` (other work >6 s after a `dw` action in the same turn), 待機中 (turn ended or foreground `$DW ask`/`$DW wait-user`), スキル更新中 (editing this skill), その他作業中 (other work). Acting holds 6 s past the last action; a wait or stop ends preparing. Keep walkthrough actions, skill edits and checks in separate tool calls; act in tight stretches; after any user turn, begin with `$DW say` then `$DW front <window>` (if `dw press`/`dw click-xy` refuses focus twice, ask on the HUD).
+**Whose turn the Mac is.** While `dw` narrates or acts, the bar shows `<Agent> using Mac` (`Claude` or `Antigravity`) beside the stop button and a blue screen border: the Mac is yours. Otherwise the Mac is the user's: `<Agent> preparing` (other work or thinking >6 s after a `dw` action in the same turn), 待機中 (turn ended or foreground `$DW ask`/`$DW wait-user`), スキル更新中 (editing this skill), 考え中 (thinking with no tool call running), その他作業中 (other tool call). Acting holds 6 s past the last action; a wait or stop ends preparing. Keep walkthrough actions, skill edits and checks in separate tool calls; act in tight stretches; after any user turn, begin with `$DW say` then `$DW front <window>` (if `dw press`/`dw click-xy` refuses focus twice, ask on the HUD).
 
 **Reading marks.** Each block has a 読んだ ▼ button and notes have 理解した (HUD plays sounds, updates `✓ 4/9`, shows achievements and clear banners). Read `$DW explain --progress` (and `wait-user`'s `📖 page N: x/y` line) before asking what was read or when 質問・中断 arrives; never require marks to proceed.
 
@@ -101,6 +101,7 @@ The exit status is the answer, of these commands and of every `dw` command that 
 | 0 | the first answer (OK, 次へ, 完了しました) | go on; after a step of the user's own, check the result on screen |
 | 1 | the second answer (キャンセル, 質問・中断) | `$DW focus-chat` and ask in the chat what they need |
 | 75 | still unanswered, or the user is typing a message in the mirror | wait: `$DW ask --wait` / `$DW wait-user --wait` / `$DW gate`, and do nothing else. If you end the turn instead, a later click reaches you as a message |
+| 76 | a HUD message was queued while the question was open (may be unconfirmed if ack timed out) | if the message reached the session, read and answer it first; otherwise check `bridge/errors.txt` or ask in chat. The question stays on the HUD — run `$DW ask --wait` / `$DW wait-user --wait` afterwards |
 | 130 | the user pressed stop | do nothing more; wait for their message |
 | 3 | the HUD is closed | ask in the chat |
 

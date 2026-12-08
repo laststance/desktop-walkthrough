@@ -163,10 +163,12 @@ extension HUD {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             busyLabel.stringValue = "（Mod未接続）"
             modBusy = nil
+            modReportsTools = false
             return
         }
         let busy = obj["busy"] as? Bool ?? false
         modBusy = busy
+        modReportsTools = (obj["tools"] as? Bool) == true
         busyLabel.stringValue = busy ? "● 作業中" : "○ 待機中（メッセージ待ち）"
         busyLabel.textColor = busy ? NSColor.systemGreen : NSColor.systemYellow
     }
@@ -501,8 +503,7 @@ extension HUD {
         let sentAt = Date()
         appendLine(inboxPath, ["text": text.trimmingCharacters(in: .whitespacesAndNewlines)])
         notePending("メッセージ", route: .message, at: sentAt)
-        // Speaking lifts a stop, as typing in Claude Code would
-        if isStopOn() { setStop(false) }
+        // Leave bridge/stop intact here: the Bridge clears Stop only once the session accepts the prompt
     }
 }
 

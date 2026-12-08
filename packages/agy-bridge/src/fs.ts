@@ -50,6 +50,7 @@ export function resolvePaths(customHome?: string): BridgePaths {
     typing: path.join(home, 'typing'),
     alive: path.join(home, 'hud.alive'),
     toolClass: path.join(bridge, 'tool-class'),
+    toolRunning: path.join(bridge, 'tool-running'),
     toolAt: path.join(bridge, 'tool-at'),
     ack: path.join(bridge, 'ack'),
     mirrorTranscript: path.join(bridge, 'mirror-transcript.json'),
@@ -192,6 +193,8 @@ export interface PreToolHudWrite {
   writeHud?: boolean
   /** Maximum seconds to wait for `bridge.lock` before returning `'timeout'` (0 = unbounded). */
   lockTimeoutSec?: number
+  /** Tool call identifier from Antigravity hook payload, used to pop matching call from `bridge/tool-running`. */
+  toolCallId?: string
   toolClass?: string
   statusText?: string
   checkAskAbsent: boolean
@@ -204,13 +207,13 @@ const PRETOOL_COMMIT_PERL = `
 use strict;
 use warnings;
 use Fcntl qw(:flock);
-use JSON::PP qw(decode_json);
+use JSON::PP qw(decode_json encode_json);
 use Time::HiRes qw(stat time);
 binmode(STDIN, ':raw');
 my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
-    $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
+    $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $tool_running_p, $status_p,
     $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $check_typing,
-    $write_hud, $lock_timeout_sec, $tool_class, $has_status, $check_ask) = @ARGV;
+    $write_hud, $lock_timeout_sec, $tool_call_id, $tool_class, $has_status, $check_ask) = @ARGV;
 sub read_trim {
   my ($f) = @_;
   open(my $fh, '<:raw', $f) or return '';
@@ -293,11 +296,34 @@ exit 45 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || 
 exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
 exit 0 if $write_hud ne '1';
 my @st = stat($alive_p);
-exit 0 unless @st;
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
-my $mtime_ms = $st[9] * 1000;
-exit 0 unless ($age_now_ms - $mtime_ms) < $stale_ms;
-exit 43 if $check_typing eq '1' && -e $typing_p;
+my $hud_alive = (@st && ($age_now_ms - $st[9] * 1000) < $stale_ms) ? 1 : 0;
+exit 43 if $hud_alive && $check_typing eq '1' && -e $typing_p;
+# Track running tool calls independently of hud.alive freshness so a HUD restarting mid-call still sees it.
+{
+  my @calls = ();
+  if (open(my $rfh, '<:raw', $tool_running_p)) {
+    local $/;
+    my $raw = <$rfh>;
+    close($rfh);
+    my $parsed = eval { decode_json($raw) };
+    if (ref($parsed) eq 'HASH' && ref($parsed->{calls}) eq 'ARRAY') {
+      @calls = grep { ref($_) eq 'HASH' } @{ $parsed->{calls} };
+    }
+  }
+  my $eff_class = $tool_class ne '' ? $tool_class : 'other';
+  my $started_num = 0 + $now_ms;
+  push @calls, { id => $tool_call_id, class => $eff_class, startedAt => $started_num };
+  my $latest = $calls[-1];
+  my $doc = {
+    count => scalar(@calls),
+    class => $latest->{class},
+    startedAt => $latest->{startedAt},
+    calls => \\@calls,
+  };
+  atomic_write($tool_running_p, encode_json($doc));
+}
+exit 0 unless $hud_alive;
 atomic_write($tool_at_p, $now_ms);
 atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
 if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
@@ -346,6 +372,7 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
         p.ask,
         p.toolAt,
         p.toolClass,
+        p.toolRunning,
         p.status,
         write.expectedOwner,
         write.expectedGen,
@@ -355,6 +382,7 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
         write.checkTyping ? '1' : '0',
         writeHud ? '1' : '0',
         String(lockTimeoutSec),
+        write.toolCallId ?? '',
         write.toolClass ?? '',
         hasStatus ? '1' : '0',
         write.checkAskAbsent ? '1' : '0',
@@ -381,9 +409,71 @@ export function readBridgeState(p: BridgePaths): BridgeState | undefined {
   return readJson<BridgeState>(p.state)
 }
 
-/** Write `bridge/state.json` atomically. */
+/** Write `bridge/state.json` atomically (always advertising `tools: true`). */
 export function writeBridgeState(p: BridgePaths, state: BridgeState): void {
-  atomicWrite(p.state, JSON.stringify(state))
+  atomicWrite(p.state, JSON.stringify({ ...state, tools: true }))
+}
+
+interface RunningToolDoc {
+  count: number
+  class: string
+  startedAt: number
+  calls?: { id?: string; class: string; startedAt: number }[]
+}
+
+/**
+ * Remove one finished tool call from `bridge/tool-running` (deleting the file once none remain).
+ *
+ * Called under `bridge.lock` by `PostToolUse`.
+ */
+export function finishRunningTool(p: BridgePaths, toolCallId?: string): void {
+  const existing = readJson<RunningToolDoc>(p.toolRunning)
+  if (!existing) return
+  const calls = Array.isArray(existing.calls) ? [...existing.calls] : []
+  if (calls.length === 0) {
+    clearToolRunning(p)
+    return
+  }
+  let idx = -1
+  if (toolCallId && toolCallId !== '') {
+    for (let i = calls.length - 1; i >= 0; i -= 1) {
+      if (calls[i]?.id === toolCallId) {
+        idx = i
+        break
+      }
+    }
+    // Never pop an unrelated running tool carrying a different non-empty id; only fall back to an untagged entry.
+    if (idx < 0) {
+      for (let i = calls.length - 1; i >= 0; i -= 1) {
+        if (!calls[i]?.id) {
+          idx = i
+          break
+        }
+      }
+    }
+    if (idx < 0) return
+  } else {
+    idx = calls.length - 1
+  }
+  calls.splice(idx, 1)
+  const latest = calls[calls.length - 1]
+  if (!latest) {
+    clearToolRunning(p)
+    return
+  }
+  atomicWrite(
+    p.toolRunning,
+    JSON.stringify({ count: calls.length, class: latest.class, startedAt: latest.startedAt, calls }),
+  )
+}
+
+/** Remove `bridge/tool-running` if present (called on turn end, stop, or session start). */
+export function clearToolRunning(p: BridgePaths): void {
+  try {
+    fs.unlinkSync(p.toolRunning)
+  } catch {
+    // Missing file is the desired state
+  }
 }
 
 /** Record an acknowledgement in `bridge/ack` so `Pending.swift` can advance delivery progress. */

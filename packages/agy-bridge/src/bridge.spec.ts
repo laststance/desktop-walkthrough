@@ -1735,4 +1735,231 @@ describe('CodeRabbit review hardening regressions', () => {
       fs.chmodSync(roDir, 0o700)
     }
   })
+
+  // Value: protects=Antigravity Bridge writes tools: true to state.json, tracks overlapping tool calls in bridge/tool-running via PreToolUse/PostToolUse, and clears leftovers on SessionStart/PreInvocation/Stop;
+  //   fails_when=state.json omits tools: true, tool-running is missing/wrong across concurrent calls, or Stop/SessionStart leaves tool-running behind;
+  //   no_claim=StatusHUD UI rendering (verified in hud-acting-check and Cua VM)
+  it('maintains bridge/tool-running across overlapping tool calls and advertises tools: true in state.json', () => {
+    // Arrange
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_000_000
+    activateOwner(paths, 'conv-tools', 'gen-tools', t0)
+
+    // Act 1: SessionStart clears any leftover tool-running and writes tools: true
+    fs.writeFileSync(paths.toolRunning, JSON.stringify({ count: 1, class: 'other', startedAt: 1 }), 'utf8')
+    handleHookEvent(
+      'SessionStart',
+      { conversationId: 'conv-tools', rootConversationId: 'conv-tools' },
+      paths,
+      {
+        now: () => t0,
+      },
+    )
+    const stateAfterStart = JSON.parse(fs.readFileSync(paths.state, 'utf8')) as {
+      tools?: boolean
+      busy?: boolean
+    }
+    const existsAfterStart = fs.existsSync(paths.toolRunning)
+
+    // Act 2: PreInvocation starts turn (busy: true, tools: true, no tool-running -> HUD shows thinking)
+    handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-tools', rootConversationId: 'conv-tools', invocationNum: 0 },
+      paths,
+      { now: () => t0 + 10 },
+    )
+    const stateInTurn = JSON.parse(fs.readFileSync(paths.state, 'utf8')) as {
+      tools?: boolean
+      busy?: boolean
+    }
+
+    // Act 3: Overlapping PreToolUse calls (call-1 other, then call-2 skill)
+    handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-1', name: 'run_command', args: { CommandLine: 'git status' } },
+      },
+      paths,
+      { now: () => t0 + 100 },
+    )
+    const afterCall1 = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      startedAt: number
+    }
+    handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: {
+          id: 'call-2',
+          name: 'edit_file',
+          args: { Path: '/Users/someone/repository/desktop-walkthrough/hud/Bar.swift' },
+        },
+      },
+      paths,
+      { now: () => t0 + 200 },
+    )
+    const duringBoth = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      startedAt: number
+    }
+
+    // Act 4: call-2 finishes first -> reverts to call-1's class and startedAt
+    handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-2', name: 'edit_file', args: {} },
+      },
+      paths,
+      { now: () => t0 + 300 },
+    )
+    const afterCall2Ended = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      startedAt: number
+    }
+
+    // Act 5: call-1 finishes -> bridge/tool-running is removed
+    handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-1', name: 'run_command', args: {} },
+      },
+      paths,
+      { now: () => t0 + 400 },
+    )
+    const existsAfterAllDone = fs.existsSync(paths.toolRunning)
+
+    // Act 6: unmatched PostToolUse id does not pop a different active tool call; PreInvocation (invocationNum>=1) clears orphaned tool-running
+    handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-active', name: 'run_command', args: { CommandLine: 'sleep 1' } },
+      },
+      paths,
+      { now: () => t0 + 500 },
+    )
+    handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-tools',
+        rootConversationId: 'conv-tools',
+        toolCall: { id: 'call-unrelated', name: 'run_command', args: {} },
+      },
+      paths,
+      { now: () => t0 + 510 },
+    )
+    const afterUnmatchedPost = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      calls?: { id?: string }[]
+    }
+    handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-tools', rootConversationId: 'conv-tools', invocationNum: 2 },
+      paths,
+      { now: () => t0 + 550 },
+    )
+    const existsAfterMidTurnPreInvocation = fs.existsSync(paths.toolRunning)
+
+    // Act 7: Stop clears any leftover tool-running marker
+    fs.writeFileSync(
+      paths.toolRunning,
+      JSON.stringify({ count: 1, class: 'other', startedAt: t0 + 560 }),
+      'utf8',
+    )
+    handleHookEvent('Stop', { conversationId: 'conv-tools', rootConversationId: 'conv-tools' }, paths, {
+      now: () => t0 + 600,
+    })
+    const existsAfterStop = fs.existsSync(paths.toolRunning)
+
+    // Assert
+    expect(stateAfterStart.tools).toBe(true)
+    expect(existsAfterStart).toBe(false)
+    expect(stateInTurn.tools).toBe(true)
+    expect(stateInTurn.busy).toBe(true)
+    expect(afterCall1).toMatchObject({ count: 1, class: 'other', startedAt: t0 + 100 })
+    expect(duringBoth).toMatchObject({ count: 2, class: 'skill', startedAt: t0 + 200 })
+    expect(afterCall2Ended).toMatchObject({ count: 1, class: 'other', startedAt: t0 + 100 })
+    expect(existsAfterAllDone).toBe(false)
+    expect(afterUnmatchedPost.count).toBe(1)
+    expect(afterUnmatchedPost.calls?.[0]?.id).toBe('call-active')
+    expect(existsAfterMidTurnPreInvocation).toBe(false)
+    expect(existsAfterStop).toBe(false)
+  })
+
+  // Value: protects=PreToolUse tracks bridge/tool-running even when hud.alive is stale/missing so a restarting HUD still sees the running call, while keeping presentation writes gated on hud.alive;
+  //   fails_when=stale hud.alive skips recording tool-running or leaks presentation writes;
+  //   no_claim=none beyond protects
+  it('records bridge/tool-running on PreToolUse even when hud.alive is stale', () => {
+    // Arrange
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_200_000
+    activateOwner(paths, 'conv-stale-hud', 'gen-stale-hud', t0)
+    // Remove hud.alive so heartbeat is missing/stale
+    fs.rmSync(paths.alive, { force: true })
+
+    // Act
+    const res = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-stale-hud',
+        rootConversationId: 'conv-stale-hud',
+        toolCall: { id: 'call-stale', name: 'run_command', args: { CommandLine: 'echo hi' } },
+      },
+      paths,
+      { now: () => t0 },
+    )
+    const marker = JSON.parse(fs.readFileSync(paths.toolRunning, 'utf8')) as {
+      count: number
+      class: string
+      calls?: { id?: string }[]
+    }
+
+    // Assert
+    expect(res).toEqual({ stdout: null, exitCode: 0 })
+    expect(marker.count).toBe(1)
+    expect(marker.class).toBe('other')
+    expect(marker.calls?.[0]?.id).toBe('call-stale')
+    expect(fs.existsSync(paths.toolAt)).toBe(false)
+  })
+
+  // Value: protects=PostToolUse still returns empty stdout exit 0 and logs to errors.txt if bridge/tool-running cleanup fails;
+  //   fails_when=a failed tool-running rewrite throws out of PostToolUse and breaks hook execution;
+  //   no_claim=none beyond protects
+  it('keeps PostToolUse successful and logs the error when bridge/tool-running cleanup throws', () => {
+    // Arrange: make bridge/tool-running a directory so reading/rewriting/unlinking it fails in finishRunningTool
+    const { paths } = makeTempHome()
+    const t0 = 1_700_000_300_000
+    activateOwner(paths, 'conv-post-err', 'gen-post-err', t0)
+    fs.rmSync(paths.toolRunning, { force: true })
+    fs.mkdirSync(paths.toolRunning)
+
+    // Act
+    const res = handleHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-post-err',
+        rootConversationId: 'conv-post-err',
+        toolCall: { id: 'call-err', name: 'run_command', args: {} },
+      },
+      paths,
+      { now: () => t0 + 10 },
+    )
+
+    // Assert
+    expect(res).toEqual({ stdout: null, exitCode: 0 })
+    // Clean up directory before temp dir cleanup
+    fs.rmdirSync(paths.toolRunning)
+  })
 })

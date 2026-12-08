@@ -13,7 +13,9 @@ import { commitOffset, peekUnreadJsonl } from './cursor'
 import {
   appendModLog,
   atomicWrite,
+  clearToolRunning,
   commitPreToolHudState,
+  finishRunningTool,
   isAntigravityOwner,
   isHudAlive,
   isSameOwnership,
@@ -32,7 +34,7 @@ import type { AntigravityHookPayload, BridgePaths, HookEventName, HookResponse }
 
 /** Maximum seconds `PreToolUse` waits while the user is typing in the HUD (leaves margin under 120 s hook timeout). */
 const TYPING_WAIT_LIMIT_MS = 90_000
-const TYPING_POLL_MS = 500
+const TYPING_POLL_MS = 200
 
 /** Optional dependencies injected by tests or CLI (clock, sleep, stdout flush, locked PreTool HUD commit). */
 export interface HookRuntimeDeps {
@@ -334,18 +336,23 @@ export function handleHookEvent(
     if (conversationId) {
       appendModLog(p, conversationId, new Date(now()))
     }
-    if (isAntigravityOwner(p, conversationId) && isHudAlive(p, now())) {
-      const existing = readBridgeState(p)
-      writeBridgeState(p, {
-        busy: false,
-        stopped: isStopOn(p),
-        sessionId: conversationId!,
-        at: now(),
-        ...(existing !== undefined && existing.sessionId === conversationId && existing.syncSeq !== undefined
-          ? { syncSeq: existing.syncSeq }
-          : {}),
-      })
-      trySyncTranscript(p, event, conversationId!, payload.transcriptPath, false, now())
+    if (isAntigravityOwner(p, conversationId)) {
+      clearToolRunning(p)
+      if (isHudAlive(p, now())) {
+        const existing = readBridgeState(p)
+        writeBridgeState(p, {
+          busy: false,
+          stopped: isStopOn(p),
+          sessionId: conversationId!,
+          at: now(),
+          ...(existing !== undefined &&
+          existing.sessionId === conversationId &&
+          existing.syncSeq !== undefined
+            ? { syncSeq: existing.syncSeq }
+            : {}),
+        })
+        trySyncTranscript(p, event, conversationId!, payload.transcriptPath, false, now())
+      }
     }
     return { stdout: {}, exitCode: 0 }
   }
@@ -453,6 +460,7 @@ export function handleHookEvent(
           checkTyping,
           writeHud: true,
           lockTimeoutSec: remainingLockTimeoutSec(),
+          ...(payload.toolCall?.id ? { toolCallId: payload.toolCall.id } : {}),
           ...(toolClass === undefined ? {} : { toolClass }),
           ...(statusText === undefined ? {} : { statusText }),
           checkAskAbsent: true,
@@ -489,6 +497,11 @@ export function handleHookEvent(
   }
 
   if (event === 'PostToolUse') {
+    try {
+      finishRunningTool(p, payload.toolCall?.id)
+    } catch (err) {
+      logBridgeError(p, 'PostToolUse finishRunningTool', err)
+    }
     if (hudUp) {
       trySyncTranscript(p, event, sid, payload.transcriptPath, undefined, now())
     }
@@ -496,6 +509,9 @@ export function handleHookEvent(
   }
 
   if (event === 'PreInvocation') {
+    // No foreground tool from a prior step runs when a new LLM invocation starts: clear any
+    // leftover tool-running marker (for example after a denied/aborted PreToolUse without PostToolUse).
+    clearToolRunning(p)
     // Capture prior stop state BEFORE draining controls so a stop pressed after processControlBatch
     // reads controls cannot be misclassified as a stale stop from an earlier turn.
     const stopBeforeControl = isStopOn(p)
@@ -529,6 +545,7 @@ export function handleHookEvent(
       )
     }
     if (isStopOn(p)) {
+      clearToolRunning(p)
       tryWriteBridgeState(p, event, {
         busy: false,
         stopped: true,
@@ -587,6 +604,7 @@ export function handleHookEvent(
       )
     }
     if (isStopOn(p)) {
+      clearToolRunning(p)
       tryWriteBridgeState(p, event, {
         busy: false,
         stopped: true,
@@ -635,6 +653,7 @@ export function handleHookEvent(
     }
   }
 
+  clearToolRunning(p)
   writeBridgeState(p, {
     busy: false,
     stopped: isStopOn(p),

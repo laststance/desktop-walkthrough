@@ -892,6 +892,7 @@ final class StateBadge: NSView {
         let look: (label: String, symbol: String, tint: NSColor)
         switch activity {
         case .skill: look = ("スキル更新中", "hammer.fill", .systemPurple)
+        case .thinking: look = ("考え中", "brain", .secondaryLabelColor)
         // Preparing shows here only when its plate has no room (a narrow bar, the notch): it is other work
         case .other, .preparing: look = ("その他作業中", "gearshape.fill", .secondaryLabelColor)
         default: look = ("待機中", "pause.circle.fill", .secondaryLabelColor)

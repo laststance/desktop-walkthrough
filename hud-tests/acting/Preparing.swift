@@ -118,5 +118,46 @@ extension ActingCheck {
         w32.equal(hud.preparingLabel.isHidden, true, "preparing plate hidden after the turn ended")
         w32.equal(Array(spoken[spokenWhilePreparing...]), [], "lines spoken from preparing to a skill edit, back to preparing, and to waiting")
         report.record("W32", "VoiceOver hears the give-back once when preparing begins, and nothing when a skill edit, preparing again or the end of the turn follows", w32)
+
+        // W57. Value: protects=with a Bridge advertising tools: true and no tool running (and no dw action in this stretch),
+        //   the bar draws the 考え中 badge;
+        //   fails_when=thinking shows その他作業中 or 待機中 instead of 考え中;
+        //   no_claim=real Claude Code tool.run hook timing (the session files stand in for the Bridge)
+        Session.toolRunning(false)
+        Session.busy(true, tools: true)
+        let thinking = reach { self.hud.lastActivity == .thinking && self.badgeName == "状態：考え中" && !self.hud.stateBadge.isHidden }
+        var w57 = Expectation()
+        w57.isTrue(thinking, found: "state \(String(describing: hud.lastActivity)), badge \(badgeName), badge hidden: \(hud.stateBadge.isHidden)",
+                   expected: "the badge 考え中 while a turn runs with tools: true and no tool-running file")
+        w57.equal(hud.stopButton.isHidden, true, "stop button hidden while thinking")
+        w57.equal(hud.actingLabel.isHidden, true, "acting plate hidden while thinking")
+        w57.equal(hud.preparingLabel.isHidden, true, "preparing plate hidden while thinking")
+        report.record("W57", "with tools: true and no tool call running, the bar draws the badge 考え中", w57)
+
+        // W58. Value: protects=a narration (dw say) with no tool call running holds acting for 6 s then shows Claude preparing,
+        //   and on a narrow bar shows 考え中 while no tool runs and settles to その他作業中 after 2 s once a tool runs;
+        //   fails_when=narration without tool-running stays stuck on acting, skips the 6 s hold, flips the narrow-bar badge before 2 s, or fails to settle;
+        //   no_claim=how long the model itself takes to respond
+        Session.narrate()
+        let narratedActing = reach { self.hud.lastActivity == .performing && !self.hud.actingLabel.isHidden }
+        let narratedPreparing = reach(within: ActivityRule.holdSeconds + 3) { self.hud.lastActivity == .preparing && !self.hud.preparingLabel.isHidden }
+        // Narrow bar while preparing with no tool running -> 考え中; brief tool call (< 2 s) stays 考え中; after 2 s settles to その他作業中
+        let narrowedForThink = placeBar(x: home.minX, y: home.minY, width: 700)
+        let narrowThinkBadge = reach(within: 1) { self.hud.preparingLabel.isHidden && !self.hud.stateBadge.isHidden && self.badgeName == "状態：考え中" }
+        Session.toolRunning(true)
+        spin(0.8)
+        let badgeBeforeSettle = badgeName
+        let narrowOtherBadge = reach(within: ActivityRule.settleSeconds + 2) { self.badgeName == "状態：その他作業中" }
+        Session.toolRunning(false)
+        placeBar(x: home.minX, y: home.minY, width: home.width)
+        Session.busy(false, tools: true)
+        reach { self.hud.lastActivity == .waiting && self.badgeName == "状態：待機中" }
+        var w58 = Expectation()
+        w58.isTrue(narratedActing, found: "acting reached after narrate: \(narratedActing)", expected: "acting after dw say")
+        w58.isTrue(narratedPreparing, found: "preparing reached 6 s after narrate: \(narratedPreparing)", expected: "Claude preparing 6 s after dw say with no tool running")
+        w58.isTrue(narrowedForThink && narrowThinkBadge, found: "narrowed=\(narrowedForThink), badge=\(badgeName)", expected: "badge 状態：考え中 on narrow bar while preparing with no tool running")
+        w58.equal(badgeBeforeSettle, "状態：考え中", "narrow badge 1 s after tool starts (must wait out 2 s settle)")
+        w58.isTrue(narrowOtherBadge, found: "narrow badge with tool running settled after 2 s: \(narrowOtherBadge)", expected: "badge 状態：その他作業中 on narrow bar after 2 s settle")
+        report.record("W58", "a narration with no tool running shows Claude preparing after 6 s, and a narrow bar settles 考え中 -> その他作業中 after 2 s", w58)
     }
 }

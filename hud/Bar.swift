@@ -560,37 +560,69 @@ extension HUD {
     /// work after that, until a wait or a stop, is the agent preparing its next stretch.
     ///
     /// @returns The state for the bar's trailing end and the screen border (see {@link Activity}).
-    func currentActivity() -> Activity {
-        let step = ActivityRule.step(raw: rawActivity(), lastPerformingAt: lastPerformingAt, now: Date(), bridge: modBusy != nil)
-        lastPerformingAt = step.lastPerformingAt
-        return step.shown
+    /// Parsed contents of `bridge/tool-running` while a new Bridge is running one or more tools.
+    private func readToolRunning() -> (className: String, startedAt: Date?)? {
+        guard exists(toolRunningPath) else { return nil }
+        let fallbackDate = mtime(toolRunningPath)
+        guard let data = FileManager.default.contents(atPath: toolRunningPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ("", fallbackDate)
+        }
+        let className = (obj["class"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let startedAt: Date? = {
+            if let ms = obj["startedAt"] as? Double, ms > 0 {
+                return Date(timeIntervalSince1970: ms / 1000.0)
+            }
+            if let ms = obj["startedAt"] as? Int, ms > 0 {
+                return Date(timeIntervalSince1970: Double(ms) / 1000.0)
+            }
+            return fallbackDate
+        }()
+        return (className, startedAt ?? fallbackDate)
     }
 
-    /// The state as the files say it this instant, from the bridge's turn state, the class of its
-    /// newest tool call and the times `dw` last acted or narrated.
-    private func rawActivity() -> Activity {
-        if isStopOn() { return .stopped }
-        let tool = mtime(toolClassPath)
+    func currentActivity() -> Activity {
+        let now = Date()
+        let runningInfo = modReportsTools ? readToolRunning() : nil
+        let toolRunning: Bool? = modReportsTools ? (runningInfo != nil) : nil
+        lastToolRunning = toolRunning
+        let actedAt = [mtime(actionStampPath), mtime(narrationStampPath)].compactMap { $0 }.max()
+        let raw = rawActivity(toolRunning: toolRunning, runningInfo: runningInfo, now: now)
+        let step = ActivityRule.step(raw: raw, lastPerformingAt: lastPerformingAt, actedAt: actedAt,
+                                     lastEndedAt: lastActivityEndedAt, now: now, bridge: modBusy != nil)
+        lastPerformingAt = step.lastPerformingAt
+        lastActivityEndedAt = step.lastEndedAt
+        let settled = ActivityRule.settle(raw: step.shown, shown: lastActivity, differsSince: activityDiffersSince, now: now)
+        activityDiffersSince = settled.differsSince
+        return settled.shown
+    }
+
+    /// The state as the files say it this instant, from the bridge's turn state, whether a tool call
+    /// is running, the class of its newest tool call and the times `dw` last acted or narrated.
+    private func rawActivity(toolRunning: Bool?, runningInfo: (className: String, startedAt: Date?)?, now: Date) -> Activity {
+        // When a new Bridge reports a running tool, its own class and startedAt outrank stale
+        // `tool-class` values (quiet tools do not rewrite `tool-class`, and overlapping calls revert).
+        let tool = runningInfo?.startedAt ?? mtime(toolClassPath)
         let action = mtime(actionStampPath), narration = mtime(narrationStampPath)
         /// True when `dw` did that since the newest tool call began (without a tool class from the
         /// bridge: within the last seconds).
         func since(_ stamp: Date?) -> Bool {
             guard let stamp else { return false }
-            return tool.map { stamp >= $0 } ?? (Date().timeIntervalSince(stamp) < 15)
+            return tool.map { stamp >= $0 } ?? (now.timeIntervalSince(stamp) < 15)
         }
-        guard let busy = modBusy else {
-            // No bridge: only `dw` itself tells. Recent action or narration counts as the walkthrough acting
-            let recent = [action, narration].compactMap { $0 }.max().map { Date().timeIntervalSince($0) < 15 } ?? false
-            return recent ? .performing : (exists(askPath) ? .waiting : .other)
-        }
-        // The turn has ended: the agent waits for the user, or for something it started in the background
-        if !busy { return .waiting }
-        // Keys, clicks and window moves outrank everything: this is when a stop button is needed
-        if since(action) { return .performing }
-        let toolClass = ((try? String(contentsOfFile: toolClassPath, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if toolClass == "skill" { return .skill }
-        if toolClass == "waiting" { return .waiting }
-        return since(narration) ? .performing : .other
+        let recentWithoutBridge = [action, narration].compactMap { $0 }.max().map { now.timeIntervalSince($0) < 15 } ?? false
+        let fallbackClass = ((try? String(contentsOfFile: toolClassPath, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolClass = (runningInfo?.className.isEmpty == false ? runningInfo?.className : nil) ?? fallbackClass
+        return ActivityRule.raw(
+            stopped: isStopOn(),
+            busy: modBusy,
+            toolRunning: toolRunning,
+            toolClass: toolClass,
+            actedSinceTool: since(action),
+            narratedSinceTool: since(narration),
+            recentWithoutBridge: recentWithoutBridge,
+            askOpen: exists(askPath)
+        )
     }
 
     /// Show who has the Mac: the border and the acting label while the agent has it, the stop button
@@ -614,11 +646,27 @@ extension HUD {
         let handoff = ActingRule.handoff(performing: activity == .performing, typing: lastMode == "typing")
         if let line = ActingRule.spokenLine(before: lastHandoff, after: handoff, modeLine: modeLine, agent: agentIdentity.label) { announce(line) }
         lastHandoff = handoff
-        if changed {
-            let button = activity == .performing || activity == .stopped
-            stopButton.isHidden = !button
-            stateBadge.isHidden = button
-            if !button { stateBadge.show(activity) }
+        let rawBadge = ActivityRule.badgeActivity(for: activity, toolRunning: lastToolRunning)
+        let button = activity == .performing || activity == .stopped
+        if button {
+            if changed {
+                stopButton.isHidden = false
+                stateBadge.isHidden = true
+            }
+            lastBadgeActivity = nil
+            badgeDiffersSince = nil
+        } else {
+            // Settle narrow-bar badge transitions between .thinking and .other for 2 s just like main activity
+            let settledBadge = ActivityRule.settle(raw: rawBadge, shown: lastBadgeActivity, differsSince: badgeDiffersSince, now: Date())
+            badgeDiffersSince = settledBadge.differsSince
+            if changed {
+                stopButton.isHidden = true
+                stateBadge.isHidden = false
+            }
+            if changed || settledBadge.shown != lastBadgeActivity {
+                stateBadge.show(settledBadge.shown)
+                lastBadgeActivity = settledBadge.shown
+            }
         }
         // Every tick, after the switches above: the preparing plate and the badge share a place, and
         // the bar's width and the notch, not the state alone, decide between them

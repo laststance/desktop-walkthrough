@@ -34,5 +34,6 @@ Unlike Claude Code's in-process TypeScript hook module (`hooks/register.ts`), An
 ## Known differences from Claude Code
 
 - **Mid-stream stop**: Antigravity has no `turn.abort()` hook API. Pressing ⏹ Stop halts the next tool call (`PreToolUse` deny), next invocation (`terminationBehavior: "terminate"`), and running `dw` commands (`gate()` / `yield_to_user()`), but cannot cancel an in-flight model streaming chunk mid-response.
+- **Tool-running state (`bridge/tool-running`)**: `PreToolUse` records active tool calls in `bridge/tool-running` and `PostToolUse` / `PreInvocation` / `Stop` clear them (advertising `tools: true` in `bridge/state.json`). Because Antigravity fires `PreToolUse` before its permission prompt (no separate `tool.run` hook), a tool waiting on a permission dialog appears as running rather than `考え中`.
 - **Mirror granularity**: Mirror updates at each step boundary from `transcript_full.jsonl` (no character-by-character token streaming or terminal spinner animation).
 - **Tool name mapping**: `AskUserQuestion` → `ask_question`, `Bash` → `run_command`, `Read`/`Edit`/`Write` → `read_file`/`edit_file`/`write_file`.
