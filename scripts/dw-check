@@ -3758,6 +3758,213 @@ else
   unchecked "the explain_code cases (git is not installed)"
 fi
 
+echo "== dw stage and dw layout under the Status bar in Default Layout"
+# dw stage and dw layout with the screen's calls replaced: a primary display of 1728 × 1117 pt, a Dock that
+# hides itself, and each move and resize of a window written to $scratch/stage-moves, one line each. The
+# HUD's pid is this script's own ($$), written to hud.pid. Then "$@"
+stage_with_stand_ins() {
+  ad() {
+    case "$1" in
+      list-displays) echo '{"data":[{"is_primary":false,"bounds":{"width":1920,"height":1080}},{"is_primary":true,"bounds":{"width":1728,"height":1117}}]}' ;;
+      move-window|resize-window) printf '%s\n' "$*" >> "$scratch/stage-moves" ;;
+    esac
+  }
+  # The Dock hides itself: no room is kept for it
+  defaults() { if [ "${3:-}" = autohide ]; then echo 1; fi; }
+  printf '%s\n' "$$" > "$DW_HOME/hud.pid"
+  : > "$scratch/stage-moves"
+  rm -f "$DW_HOME/place.json"
+  "$@"
+}
+
+# Write the HUD's layout.json: TOP (none: no `top`), PID and PRIMARY as given
+layout_file() {
+  local top="$1" pid="$2" primary="$3"
+  jq -n --argjson pid "$pid" --argjson primary "$primary" --arg top "$top" \
+    '{name: "Default Layout", pid: $pid, screen: [0, 0, 1728, 1117], bar: [0, 1017, 1728, 24], primary: $primary}
+     + (if $top == "" then {} else {top: ($top | tonumber)} end)' > "$DW_HOME/layout.json"
+}
+
+# What dw stage did, as one line: its exit status, its last output line, place.json in compact form and the
+# window calls, each ended by ";"
+stage_result() {
+  local moves="" call
+  while IFS= read -r call; do moves="$moves$call;"; done < "$scratch/stage-moves"
+  printf '%s|%s|%s|%s' "$code" "$(printf '%s\n' "$out" | tail -n 1)" "$(jq -c . "$DW_HOME/place.json" 2>/dev/null)" "$moves"
+}
+
+# dw stage as it was before the Status bar had a layout: the app window from 33 pt under the top, 1016 pt high
+# (the 68 pt strip for the bar left under it), the explainer beside it, the bar asked for under the app
+stage_as_before="0|stage: w-42 1003pt wide on the left | explainer 725pt on the right | status bar under the app|{\"bar\":[6,4,991],\"explain\":[1003,0,725,1084]}|move-window --window-id w-42 --x 0 --y 33;resize-window --window-id w-42 --width 1003 --height 1016;"
+
+# Value: protects=issue 14, criterion 10: with the Status bar in Default Layout (a `top` of 76 in the running
+#   HUD's layout.json, on the primary display) dw stage starts the app window and the Explainer 76 pt under the
+#   screen's top, lets both reach down to the Dock, asks for no bar and says the bar is under the menu bar;
+#   fails_when=dw stage keeps its 33 pt and its 68 pt strip (the app's title bar under the bar), or moves the bar
+#   back under the app;
+#   why_new=dw stage placed windows from a fixed 33 pt;
+#   seam=stage_with_stand_ins replaces agent-desktop (ad) and defaults: no window moves, the display's size is given;
+#   in_dw's no-op gate;
+#   no_claim=that the HUD writes this file (hud-acting-check W37) and applies place.json (W1 of the preview
+#   check's fixture and the HUD's applyPlaceRequest); a Dock that stays on screen (its room is kept as before)
+layout_file 76 "$$" true
+# Act
+in_dw stage_with_stand_ins cmd_stage w-42
+# Assert
+result=$(stage_result)
+if [ "$result" = "0|stage: w-42 1003pt wide on the left | explainer 725pt on the right | status bar under the menu bar|{\"explain\":[1003,0,725,1041]}|move-window --window-id w-42 --x 0 --y 76;resize-window --window-id w-42 --width 1003 --height 1041;" ]; then
+  pass "dw stage starts the app and the Explainer under a Status bar in Default Layout, down to the Dock, and asks for no bar"
+else
+  fail "dw stage with a top of 76: $result"
+fi
+
+# Value: protects=issue 14, criterion 10: a bar dragged out of Default Layout (layout.json without `top`) leaves
+#   dw stage as it was: 33 pt, the strip under the app, the bar asked for there;
+#   fails_when=dw stage reads a top that is not there, or drops the bar from place.json whenever layout.json exists;
+#   why_new=dw stage placed windows from a fixed 33 pt;
+#   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
+#   no_claim=none beyond protects
+layout_file "" "$$" true
+# Act
+in_dw stage_with_stand_ins cmd_stage w-42
+# Assert
+result=$(stage_result)
+if [ "$result" = "$stage_as_before" ]; then
+  pass "dw stage with a Status bar out of its layout puts the app at 33 pt and the bar in its strip under the app, as before"
+else
+  fail "dw stage without a top: $result"
+fi
+
+# Value: protects=issue 14, criterion 10: a layout.json another HUD wrote (its pid is not the one in hud.pid) is no
+#   layout: an older HUD runs, or the file is left from one that is gone;
+#   fails_when=dw stage takes the `top` of any layout.json;
+#   why_new=dw stage placed windows from a fixed 33 pt;
+#   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
+#   no_claim=a pid in hud.pid that names a process that has ended (the file is from that HUD all the same)
+layout_file 76 $(($$ + 1)) true
+# Act
+in_dw stage_with_stand_ins cmd_stage w-42
+# Assert
+result=$(stage_result)
+if [ "$result" = "$stage_as_before" ]; then
+  pass "dw stage takes no top from a layout.json of another HUD's process"
+else
+  fail "dw stage with another pid: $result"
+fi
+
+# Value: protects=issue 14, criterion 10: a Status bar in Default Layout on another display than the primary one,
+#   which dw stage places windows on, gives dw stage no top;
+#   fails_when=dw stage takes the top of a bar on another display;
+#   why_new=dw stage placed windows from a fixed 33 pt;
+#   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
+#   no_claim=which display the HUD calls primary (NSScreen.screens.first)
+layout_file 76 "$$" false
+# Act
+in_dw stage_with_stand_ins cmd_stage w-42
+# Assert
+result=$(stage_result)
+if [ "$result" = "$stage_as_before" ]; then
+  pass "dw stage takes no top from a Status bar on a display that is not the primary one"
+else
+  fail "dw stage with primary false: $result"
+fi
+
+# Value: protects=issue 14: a layout.json that is not JSON, or lacks its pid, primary or top, or holds a top that is
+#   no whole number of points from 0 up, is no layout: dw stage does what it did before and fails on none of them;
+#   fails_when=a broken file stops dw stage (jq's error under set -u), or a top of -5 or 76.5 moves a window there;
+#   why_new=nothing read layout.json before;
+#   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
+#   no_claim=none beyond protects
+results=""
+for broken in 'not json {' "{\"pid\": $$, \"top\": 76}" "{\"primary\": true, \"top\": 76}" "{\"pid\": $$, \"primary\": true}" \
+  "{\"pid\": $$, \"primary\": true, \"top\": -5}" "{\"pid\": $$, \"primary\": true, \"top\": 76.5}" "{\"pid\": $$, \"primary\": true, \"top\": \"76\"}"; do
+  # Arrange
+  printf '%s\n' "$broken" > "$DW_HOME/layout.json"
+  # Act
+  in_dw stage_with_stand_ins cmd_stage w-42
+  # Assert, after the loop
+  [ "$(stage_result)" = "$stage_as_before" ] && results="${results}as before;" || results="${results}$(stage_result);"
+done
+if [ "$results" = "as before;as before;as before;as before;as before;as before;as before;" ]; then
+  pass "a layout.json that is not JSON, lacks its pid, primary or top, or holds a top that is no whole point leaves dw stage as before"
+else
+  fail "dw stage with a broken layout.json (not JSON, no primary, no pid, no top, -5, 76.5, a text): $results"
+fi
+
+# Value: protects=issue 14, criterion 17: dw layout starts both windows under a Status bar in Default Layout, as
+#   high as the screen leaves them, and at 33 pt otherwise;
+#   fails_when=dw layout keeps its fixed 33 pt (both title bars under the bar), or reads a top it may not use;
+#   why_new=dw layout placed windows from a fixed 33 pt;
+#   seam=stage_with_stand_ins (ad, defaults); in_dw's no-op gate;
+#   no_claim=where the HUD's bar is (the file is written by the case)
+layout_file 76 "$$" true
+# Act
+in_dw stage_with_stand_ins cmd_layout w-41 w-42
+under=$(stage_result)
+layout_file "" "$$" true
+in_dw stage_with_stand_ins cmd_layout w-41 w-42
+without=$(stage_result)
+# Assert
+if [ "$under" = "0|layout: w-41 | w-42 (864pt each)||move-window --window-id w-41 --x 0 --y 76;resize-window --window-id w-41 --width 864 --height 1041;move-window --window-id w-42 --x 864 --y 76;resize-window --window-id w-42 --width 864 --height 1041;" ] \
+  && [ "$without" = "0|layout: w-41 | w-42 (864pt each)||move-window --window-id w-41 --x 0 --y 33;resize-window --window-id w-41 --width 864 --height 1084;move-window --window-id w-42 --x 864 --y 33;resize-window --window-id w-42 --width 864 --height 1084;" ]; then
+  pass "dw layout starts both windows under a Status bar in Default Layout, and at 33 pt without one"
+else
+  fail "dw layout: with a top of 76 $under / without a top $without"
+fi
+rm -f "$DW_HOME/layout.json" "$DW_HOME/hud.pid" "$DW_HOME/place.json"
+
+# A stand-in for the HUD's binary: it writes hud.pid at once and, 2 s later, layout.json with its own pid and then
+# its first heartbeat (hud.alive), as the HUD does after its launch; it ends when quit appears, or after 20 s
+cat > "$scratch/slow-hud" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$$" > "$1/hud.pid"
+sleep 2
+printf '{"name": "Default Layout", "pid": %s, "primary": true, "top": 48}\n' "$$" > "$1/layout.json"
+date +%s > "$1/hud.alive"
+for _ in $(seq 1 100); do [ -e "$1/quit" ] && exit 0; sleep 0.2; done
+EOF
+chmod +x "$scratch/slow-hud"
+
+# launch_hud with the sleep it takes on a real Mac, and no assets to prepare. Then "$@"
+with_real_sleep() {
+  sleep() { command sleep "$@"; }
+  prepare_assets() { :; }
+  "$@"
+}
+
+# Value: protects=issue 14, criterion 16: dw start's HUD launch returns once the new HUD's first heartbeat is there,
+#   which the HUD writes after layout.json, so a dw stage run as the next command reads the new HUD's file with its
+#   pid; a heartbeat an earlier HUD left does not count;
+#   fails_when=launch_hud returns after its fixed 1.2 s again (a HUD that takes 2 s to start then has no layout.json
+#   yet, and dw stage goes the old way), or takes a stale hud.alive for the new HUD's;
+#   why_new=launch_hud waited 1.2 s and asked only whether the process lived;
+#   seam=HUD_BIN (the binary dw starts) is the stand-in script above; in_dw's no-op gate; with_real_sleep gives
+#   launch_hud its real sleep and no assets;
+#   no_claim=the real HUD's order of writes (its init writes layout.json before its first heartbeat: hud-acting-check
+#   W37 reads the file it wrote); the swiftc build launch_hud skips when the binary is newer than the sources
+mkdir -p "$DW_HOME/bin"
+cp "$scratch/slow-hud" "$DW_HOME/bin/StatusHUD"
+printf 'from an earlier HUD\n' > "$DW_HOME/hud.alive"
+rm -f "$DW_HOME/quit"
+# Act
+in_dw with_real_sleep launch_hud
+launched="$code"
+layout_pid=$(jq -r '.pid' "$DW_HOME/layout.json" 2>/dev/null)
+hud_pid=$(cat "$DW_HOME/hud.pid" 2>/dev/null)
+# What a dw stage run next would take
+in_dw layout_top
+top_after_start="$out"
+touch "$DW_HOME/quit"
+# Assert
+if [ "$launched" = 0 ] && [ -n "$hud_pid" ] && [ "$layout_pid" = "$hud_pid" ] && [ "$(cat "$DW_HOME/hud.alive")" != "from an earlier HUD" ] \
+  && [ "$top_after_start" = 48 ]; then
+  pass "dw start's HUD launch returns once the new HUD's heartbeat is there, with layout.json naming that HUD"
+else
+  fail "launch_hud (exit $launched: $out): layout.json pid '$layout_pid', hud.pid '$hud_pid', hud.alive '$(cat "$DW_HOME/hud.alive" 2>/dev/null)', top read then '$top_after_start'"
+fi
+sleep 0.5
+rm -rf "${DW_HOME:?}/bin" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/layout.json" "$DW_HOME/hud.log"
+
 echo "== The checks' arguments"
 # Written by the coverage audit of /gstack-ship.
 # Value: protects=a mistyped option stops scripts/check, hud-unit, hud-acting-check and hud-preview-check with
