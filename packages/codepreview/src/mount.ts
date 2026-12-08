@@ -12,6 +12,8 @@ export type CodeRequest = {
   open: [number, number]
   notice: [string, string] | null
   note: string | null
+  values?: [number, string][] | null
+  source?: string | null
 }
 
 /** A message the page posted to the HUD, with where the page was scrolled when it did. */

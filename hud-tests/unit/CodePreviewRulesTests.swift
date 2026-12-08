@@ -1411,3 +1411,113 @@ func copyFeedbackTests(_ report: TestReport) {
         expect.equal([feedback.symbol, feedback.label], ["exclamationmark.triangle", "コピーできませんでした"], "symbol and label")
     }
 }
+
+/// U152 to U156: debugger-style values decoded from `codeLink`, preview identity with values, and note-row height.
+func codePreviewValuesTests(_ report: TestReport) {
+    // Value: protects=issue 16, eng decision 2: valid [row, text] pairs and known source decode intact, while malformed pairs (wrong shape, non-number, boolean, 2^63 overflow, empty text) are dropped without trapping and missing values return empty + nil source;
+    //   fails_when=valid pairs are dropped, booleans pass as row 1, Double(Int.max) traps Int(), or empty values return a non-nil source;
+    //   no_claim=how WKWebView serializes JavaScript messages
+    report.test("U152", "decoding codeLink values keeps valid pairs, drops malformed shapes and 2^63 overflow, and returns nil source when empty") { expect in
+        // Arrange
+        let raw: [Any] = [
+            [NSNumber(value: 112), "cart.items.length = 3"],
+            [NSNumber(value: 113), "limit = 50"],
+            [NSNumber(value: true), "bool-as-row"],
+            [NSNumber(value: 1.5), "fractional-row"],
+            [NSNumber(value: Double(Int.max)), "overflow-2-pow-63"],
+            [NSNumber(value: Double.infinity), "inf-row"],
+            ["not-a-number", "bad"],
+            [NSNumber(value: 5), ""],
+            [NSNumber(value: 6)],
+            "not-a-pair",
+        ]
+        // Act
+        let decoded = parseCodeLinkValues(values: raw, source: "test")
+        let empty = parseCodeLinkValues(values: nil, source: "run")
+        // Assert
+        expect.equal(decoded.values, [112: "cart.items.length = 3", 113: "limit = 50"], "decoded values")
+        expect.equal(decoded.source, .test, "decoded source")
+        expect.equal(empty.values, [:], "empty values")
+        expect.equal(empty.source, nil, "source when no values")
+    }
+
+    // Value: protects=issue 16, criterion 19 and eng decision 2: a codeLink message with 600 values, a 300-char text, row 0, and source "x" keeps 500 values, cuts the 300-char text to 200 chars (199 + "…"), drops row 0, and maps unknown source "x" to .example (値：例の値);
+    //   fails_when=more than 500 values survive, 300-char text is not truncated to 200, row 0 survives, or source "x" fails to map to 値：例の値;
+    //   no_claim=page-side 500-entry limit (tested in packages/codepreview)
+    report.test("U153", "a codeLink message with 600 values, a 300-char text, row 0 and source x caps at 500 values, cuts to 200 chars, drops row 0 and labels 値：例の値") { expect in
+        // Arrange
+        let longText = String(repeating: "a", count: 300)
+        var raw: [Any] = [[NSNumber(value: 0), "row-zero"]]
+        raw.append([NSNumber(value: 1), longText])
+        for row in 2...600 {
+            raw.append([NSNumber(value: row), "v\(row)"])
+        }
+        // Act
+        let decoded = parseCodeLinkValues(values: raw, source: "x")
+        // Assert
+        expect.equal(decoded.values.count, 500, "capped value count")
+        expect.equal(decoded.values[0], nil, "row 0 dropped")
+        expect.equal(decoded.values[1], String(repeating: "a", count: 199) + "…", "300-char text cut to 200 chars")
+        expect.equal(decoded.values[1]?.count, 200, "truncated text length")
+        expect.equal(decoded.source, .example, "unknown source falls back to .example")
+        expect.equal(decoded.source?.label, "値：例の値", "label for unknown source")
+    }
+
+    // Value: protects=issue 16, design decision 2: all three known sources map to their exact Japanese labels;
+    //   fails_when=any source label changes wording;
+    //   no_claim=rendering in code.html (tested in dwCode.spec.ts)
+    report.test("U154", "run, test, and example sources label as 値：実行時の値, 値：テストの値, and 値：例の値") { expect in
+        // Arrange & Act
+        let labels = [CodeValueSource.run.label, CodeValueSource.test.label, CodeValueSource.example.label]
+        // Assert
+        expect.equal(labels, ["値：実行時の値", "値：テストの値", "値：例の値"], "source labels")
+    }
+
+    // Value: protects=issue 16, criterion 18 and eng decision 3: CodePreviewHover treats two links to the same file and lines with different values or different sources as distinct previews, while identical values+source open no second copy;
+    //   fails_when=CodeLink equality ignores values or valueSource so the second page's link opens no preview;
+    //   no_claim=real pinned panel list (CodePreviews passes pinned.compactMap(\.link))
+    report.test("U155", "with a link pinned, hovering the same lines with different values opens a second preview, while the same values open none") { expect in
+        // Arrange
+        var hover = CodePreviewHover()
+        let first = boardLink.withValues([290: "count = 1"], source: .run)
+        let same = boardLink.withValues([290: "count = 1"], source: .run)
+        let diffValues = boardLink.withValues([290: "count = 2"], source: .run)
+        let diffSource = boardLink.withValues([290: "count = 1"], source: .test)
+        let onLink = CGPoint(x: 1190, y: 609)
+        // Act: same values as pinned -> none; different values -> show; different source -> show
+        _ = hover.step(now: 100.0, point: onLink, link: (same, boardAnchor), unpinned: nil, pinned: [first])
+        let stepSame = hover.step(now: 100.3, point: onLink, link: (same, boardAnchor), unpinned: nil, pinned: [first])
+        _ = hover.step(now: 101.0, point: onLink, link: (diffValues, boardAnchor), unpinned: nil, pinned: [first])
+        let stepDiffValues = hover.step(now: 101.3, point: onLink, link: (diffValues, boardAnchor), unpinned: nil, pinned: [first])
+        _ = hover.step(now: 102.0, point: onLink, link: (diffSource, boardAnchor), unpinned: nil, pinned: [first])
+        let stepDiffSource = hover.step(now: 102.3, point: onLink, link: (diffSource, boardAnchor), unpinned: nil, pinned: [first])
+        // Assert
+        expect.equal(stepSame, .none, "identical values already pinned")
+        expect.equal(stepDiffValues, .show(diffValues, anchor: boardAnchor), "different values open a new preview")
+        expect.equal(stepDiffSource, .show(diffSource, anchor: boardAnchor), "different source opens a new preview")
+    }
+
+    // Value: protects=issue 16, design decision 2 and criterion 15: in-range values add the source note row (+1 row = +20 pt at 100% zoom), out-of-range values alone add no note row, and linked lines past file end show the past-end warning note instead of values;
+    //   fails_when=values do not add a note row to preview height, past-end values still add a note row, or values override the past-end warning;
+    //   no_claim=real NSWindow frame sizing (checked on screen by hud-preview-check)
+    report.test("U156", "in-range values add one note row to preview height, past-end values add none, and past-end lines keep the warning note") { expect in
+        // Arrange
+        let open = 107...118 // 12 rows
+        // Act
+        let withValues = codePreviewNote(lines: 110...115, fileLines: 150, values: [112: "cart = 3"], source: .test)
+        let onlyPastEndValues = codePreviewNote(lines: 110...115, fileLines: 150, values: [999: "past"], source: .test)
+        let pastEndLines = codePreviewNote(lines: 200...210, fileLines: 150, values: [10: "ignored"], source: .run)
+        let rowsPlain = codePreviewTotalRows(open: open, isNotice: false, hasNote: false)
+        let rowsWithValues = codePreviewTotalRows(open: open, isNotice: false, hasNote: withValues != nil)
+        let heightPlain = codePreviewHeight(rows: rowsPlain, zoom: 1)
+        let heightWithValues = codePreviewHeight(rows: rowsWithValues, zoom: 1)
+        // Assert
+        expect.equal(withValues?.text, "値：テストの値", "note text for in-range values")
+        expect.equal(withValues?.isValues, true, "note is values label")
+        expect.equal(onlyPastEndValues == nil, true, "no note when all value rows lie past EOF")
+        expect.equal(pastEndLines?.text, "この行はファイルにありません（全 150 行）", "past-end warning wins over values")
+        expect.equal(pastEndLines?.isValues, false, "past-end warning is not a values label")
+        expect.equal(rowsWithValues - rowsPlain, 1, "extra row count for values note")
+        expect.equal(heightWithValues - heightPlain, 20, "extra 20 pt height at 100% zoom")
+    }
+}

@@ -76,6 +76,8 @@ enum Fixture {
     static let top = FixtureLink(href: "src/board/Board.tsx#L20-L30", path: "src/board/Board.tsx", lines: 20...30)
     static let middle = FixtureLink(href: "src/board/Board.tsx#L300-L330", path: "src/board/Board.tsx", lines: 300...330)
     static let bottom = FixtureLink(href: "src/board/Board.tsx#L560-L581", path: "src/board/Board.tsx", lines: 560...581)
+    // Page 3, with debugger-style values
+    static let checkout = FixtureLink(href: "src/cart/checkout.ts#L110-L115", path: "src/cart/checkout.ts", lines: 110...115)
 }
 
 // MARK: endings

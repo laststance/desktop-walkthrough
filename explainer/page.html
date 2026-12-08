@@ -12,7 +12,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'; style-src file: 'unsafe-inline'; img-src file: data:; font-src file: data:">
 <link rel="stylesheet" href="../vendor/highlight.css">
 <style>
-  :root { color-scheme: dark; --accent: #5ccc9e; --line: rgba(255, 255, 255, .16); }
+  :root { color-scheme: dark; --accent: #5ccc9e; --line: rgba(255, 255, 255, .16); --val-fg: #b1bac4; --val-bg: rgba(110, 118, 129, .22); --val-border: rgba(240, 246, 252, .22); }
   html { background: transparent; }
   body {
     margin: 0; padding: 16px 22px 48px; color: #e9e9e9;
@@ -52,6 +52,45 @@
     border-radius: 12px; padding: 5px 10px; min-height: 24px; box-sizing: border-box; cursor: pointer; opacity: .85;
   }
   .copy:active { opacity: 1; background: rgba(92, 204, 158, .35); }
+  /* Debugger-style values beside a code row (```values): upright chip, not italic, unselectable */
+  .val {
+    display: inline; position: relative; margin-left: 2ch; padding: 0 6px; border-radius: 4px;
+    font-style: normal; font-weight: normal; color: var(--val-fg); background: var(--val-bg);
+    border: 1px solid var(--val-border);
+    -webkit-user-select: none; user-select: none;
+  }
+  /* Visually hidden "値：" prefix for VoiceOver; excluded from copy and selection */
+  .val-sr {
+    position: absolute; top: 0; left: 0; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+    -webkit-user-select: none; user-select: none;
+  }
+  /* A code block that carries values shows its source label on the lower row beside コピー */
+  pre.has-values { padding-bottom: 10px; }
+  pre.has-values > .copy { top: auto; bottom: 6px; }
+  .val-source {
+    margin-top: 8px; padding-right: 84px;
+    font: 11px/1.6 -apple-system, "Hiragino Sans", sans-serif; color: var(--val-fg);
+    -webkit-user-select: none; user-select: none;
+  }
+  /* Handout: an @ values block has no Code preview there, so it stands inline with its link and lines */
+  .val-block {
+    background: #0d1117; border: 1px solid rgba(255, 255, 255, .12);
+    border-radius: 8px; padding: 10px 14px; margin: .8em 0;
+  }
+  .val-block-head {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px;
+    margin-bottom: 6px; font: 12px/1.4 -apple-system, "Hiragino Sans", sans-serif;
+  }
+  .val-block-path { font-family: "SF Mono", Menlo, monospace; }
+  .val-block-source { font-size: 11px; color: var(--val-fg); }
+  .val-block-list {
+    margin: 0; padding: 0; list-style: none; overflow-x: auto;
+    font: .86em/1.55 "SF Mono", Menlo, monospace; color: var(--val-fg); white-space: pre;
+  }
+  @media (prefers-contrast: more) {
+    :root { --val-fg: #e6edf3; --val-border: rgba(255, 255, 255, .6); }
+  }
   .table-wrap { overflow-x: auto; margin: .8em 0; }
   table { border-collapse: collapse; font-size: .92em; }
   th, td { border: 1px solid rgba(255, 255, 255, .2); padding: .35em .65em; text-align: left; vertical-align: top; overflow-wrap: break-word; }
@@ -728,6 +767,390 @@ function startHoverLinks({ native = true } = {}) {
 }
 </script>
 <!-- handout: hover links end -->
+<!-- hud: values begin -->
+<script>
+// ---- debugger-style values (```values) ----
+// Why they exist: code blocks and linked files in Code preview show variable names without what
+// they hold. A ```values block pairs rows with realistic values from the project being explained,
+// shown as upright chips beside each row and never included in copy or selection (issue 16).
+// packages/codepreview loads these four functions from between the two markers for its tests.
+
+/** Labels shown for each declared value source (issue 16, design decision 2). */
+const VALUE_SOURCE_LABELS = { run: '値：実行時の値', test: '値：テストの値', example: '値：例の値' };
+/** Maximum inline chip length (79 chars + "…") and title length (199 chars + "…"). */
+const VALUE_ROW_LIMIT = 80;
+const VALUE_TITLE_LIMIT = 200;
+/** Maximum value entries kept on one page before stopping with an error (eng decision 2). */
+const VALUE_PAGE_LIMIT = 500;
+
+/** Cut `text` to at most `limit` Unicode characters, ending with `…` when cut. */
+function cutValueChars(text, limit) {
+  const chars = Array.from(text);
+  return chars.length <= limit ? text : `${chars.slice(0, limit - 1).join('')}…`;
+}
+
+/**
+ * Parse one ```values fenced block into its optional `@` target, `source`, `[row, text]` entries
+ * and format errors.
+ *
+ * @param source - Raw text of a `language-values` block.
+ * @returns `{ target, source, entries, errors }`:
+ *   - `target`: GitHub address after `@` (without `#…`), or null for a code-block values block
+ *   - `source`: `'run' | 'test' | 'example'`, or null when missing or conflicting inside the block
+ *   - `entries`: `[row, text][]` in file order (row >= 1)
+ *   - `errors`: diagnostic strings reported in the page's `rendered` report
+ *
+ * @example
+ * parseValues('source: run\n1: cart = {id: 1042}\n')
+ * // { target: null, source: 'run', entries: [[1, 'cart = {id: 1042}']], errors: [] }
+ */
+function parseValues(source) {
+  const lines = String(source == null ? '' : source).replace(/\r\n?/g, '\n').split('\n');
+  let target = null;
+  let declaredSource = null;
+  let sourceConflict = false;
+  let seenNonEmpty = false;
+  const entries = [];
+  const errors = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed === '') continue;
+    const lineNumber = i + 1;
+    // First non-empty line starting with "@ <address>" targets a linked file
+    if (!seenNonEmpty) {
+      const targetMatch = /^@\s+(\S.*)$/.exec(trimmed);
+      if (targetMatch) {
+        target = targetMatch[1].trim().replace(/#.*$/, '');
+        seenNonEmpty = true;
+        continue;
+      }
+    }
+    seenNonEmpty = true;
+    // Optional (required when entries exist) provenance line: source: run | test | example
+    const sourceMatch = /^source:\s*(run|test|example)$/.exec(trimmed);
+    if (sourceMatch) {
+      if (declaredSource !== null && declaredSource !== sourceMatch[1]) sourceConflict = true;
+      else declaredSource = sourceMatch[1];
+      continue;
+    }
+    // Entry line: <digits>:<space><text>
+    const entryMatch = /^(\d+):[ \t]+(.+)$/.exec(trimmed);
+    if (!entryMatch) {
+      errors.push(`values: line ${lineNumber} is not "<row>: <text>"`);
+      continue;
+    }
+    const row = Number(entryMatch[1]);
+    if (row === 0) {
+      errors.push('values: row 0 is not a row (rows count from 1)');
+      continue;
+    }
+    if (!Number.isSafeInteger(row)) {
+      errors.push(`values: line ${lineNumber} is not "<row>: <text>"`);
+      continue;
+    }
+    entries.push([row, entryMatch[2]]);
+  }
+
+  if (entries.length > 0 && declaredSource === null) {
+    errors.push('values: no source line (source: run | test | example)');
+  }
+  const resolved = sourceConflict ? 'example' : declaredSource;
+  return { target, source: resolved, entries, errors };
+}
+
+/**
+ * Merge `[row, text]` entries per row in order (two spaces apart) and produce both the inline
+ * row text (cut after 79 characters + `…`) and the `title` text (cut after 199 characters + `…`).
+ *
+ * @param entries - `[row, text]` pairs in order.
+ * @returns `Map<row, { text, title }>`.
+ *
+ * @example
+ * valuesByRow([[1, 'a = 1'], [1, 'b = 2']]) // Map { 1 => { text: 'a = 1  b = 2', title: 'a = 1  b = 2' } }
+ */
+function valuesByRow(entries) {
+  const joined = new Map();
+  for (const [row, text] of entries) {
+    const prev = joined.get(row);
+    joined.set(row, prev === undefined ? text : `${prev}  ${text}`);
+  }
+  const byRow = new Map();
+  for (const [row, full] of joined) {
+    byRow.set(row, {
+      text: cutValueChars(full, VALUE_ROW_LIMIT),
+      title: cutValueChars(full, VALUE_TITLE_LIMIT),
+    });
+  }
+  return byRow;
+}
+
+/**
+ * Read a code block's text without any `.val` chips (and their visually hidden `値：` prefixes).
+ *
+ * Why it exists: the copy button must copy the original code byte-for-byte even after debugger
+ * values have been inserted into the highlighted DOM. Called by the page's copy button and by
+ * {@link drawValues} to count the code block's rows.
+ *
+ * @param code - The `<code>` element inside a `<pre>`.
+ * @returns Plain code text free of `.val` content.
+ */
+function codeText(code) {
+  let out = '';
+  for (const node of code.childNodes) {
+    if (node.nodeType === Node.ELEMENT_NODE && node.classList && node.classList.contains('val')) continue;
+    if (node.nodeType === Node.ELEMENT_NODE && node.querySelector && node.querySelector('.val')) {
+      const clone = node.cloneNode(true);
+      for (const chip of clone.querySelectorAll('.val')) chip.remove();
+      out += clone.textContent;
+    } else {
+      out += node.textContent;
+    }
+  }
+  return out;
+}
+
+/**
+ * Process every `pre > code.language-values` block under `root`: attach values and source lines
+ * to preceding code blocks, collect `@` blocks for code links (or render them inline in Handout
+ * mode), remove the raw `values` blocks, and return errors and per-address values.
+ *
+ * @param root - Container element (e.g. `#content`) after syntax highlighting has run.
+ * @param options.handout - True when rendering for `dw handout`: `@` blocks render inline with
+ *   a link to the file, source label, and `L<row>  <text>` rows.
+ * @returns `{ errors, byAddress }` where `byAddress` is `Map<address, { values, source }>`.
+ */
+function drawValues(root, { handout = false } = {}) {
+  const errors = [];
+  const rawBlocks = [...root.querySelectorAll('pre > code.language-values')];
+  if (rawBlocks.length === 0) return { errors, byAddress: new Map() };
+
+  /** Build one unselectable `.val` chip with visually hidden `値：` prefix for VoiceOver. */
+  function makeValSpan({ text, title }) {
+    const span = document.createElement('span');
+    span.className = 'val';
+    span.title = title;
+    const prefix = document.createElement('span');
+    prefix.className = 'val-sr';
+    prefix.textContent = '値：';
+    span.append(prefix, document.createTextNode(text));
+    return span;
+  }
+
+  /** Count rows of a code block the same way `codeLineCount` and `splitHighlighted` do. */
+  function countCodeRows(raw) {
+    if (raw === '') return 0;
+    const normalized = raw.replace(/\r\n?/g, '\n');
+    let feeds = 0;
+    for (let i = 0; i < normalized.length; i++) if (normalized[i] === '\n') feeds += 1;
+    return normalized.endsWith('\n') ? feeds : feeds + 1;
+  }
+
+  /** Insert `<span class="val">` before each target row's line break (or at end of last row). */
+  function insertValuesIntoCode(code, byRow) {
+    if (byRow.size === 0) return;
+    const textNodes = [];
+    const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.parentElement && node.parentElement.closest('.val')) continue;
+      textNodes.push(node);
+    }
+    let currentRow = 1;
+    let endedWithNewline = false;
+    for (let i = 0; i < textNodes.length; i++) {
+      let node = textNodes[i];
+      while (node) {
+        const nl = node.data.indexOf('\n');
+        if (nl < 0) {
+          if (node.data.length > 0) endedWithNewline = false;
+          break;
+        }
+        endedWithNewline = true;
+        // Split right before \n (dropping any \r immediately preceding \n onto the line itself)
+        const insertAt = nl > 0 && node.data[nl - 1] === '\r' ? nl - 1 : nl;
+        const stepLen = nl - insertAt + 1;
+        if (byRow.has(currentRow)) {
+          if (insertAt > 0) node = node.splitText(insertAt);
+          node.parentNode.insertBefore(makeValSpan(byRow.get(currentRow)), node);
+          currentRow += 1;
+          if (node.data.length > stepLen) node = node.splitText(stepLen);
+          else break;
+        } else {
+          currentRow += 1;
+          if (node.data.length > nl + 1) node = node.splitText(nl + 1);
+          else break;
+        }
+      }
+    }
+    if (!endedWithNewline && byRow.has(currentRow)) {
+      code.appendChild(makeValSpan(byRow.get(currentRow)));
+    }
+  }
+
+  /** Combine source names across blocks: keep the common one when all agree, else `'example'`. */
+  function combineSource(sources) {
+    if (sources.length === 0) return 'example';
+    const first = sources[0];
+    return sources.every(item => item === first) ? first : 'example';
+  }
+
+  /** Extract a readable repository path from a GitHub `/blob/<ref>/<path>` address. */
+  function pathOfAddress(address) {
+    const match = /^https:\/\/github\.com\/[^/]+\/[^/]+\/blob\/[^/]+\/([^?#]+)/.exec(address);
+    if (!match) return address;
+    try { return decodeURIComponent(match[1]); } catch (_) { return match[1]; }
+  }
+
+  /** Find the nearest preceding fenced code block with only `values` blocks between the two. */
+  function findPrecedingCode(pre) {
+    let sibling = pre.previousElementSibling;
+    while (sibling && sibling.matches('pre') && sibling.querySelector(':scope > code.language-values')) {
+      sibling = sibling.previousElementSibling;
+    }
+    if (!sibling || !sibling.matches('pre:not(.record)')) return null;
+    const code = sibling.querySelector(':scope > code:not(.language-values)');
+    return code ? { pre: sibling, code } : null;
+  }
+
+  // Resolve target code blocks BEFORE removing any `values` blocks from the DOM
+  const blockPlans = rawBlocks.map(code => {
+    const pre = code.parentElement;
+    const parsed = parseValues(code.textContent);
+    const preceding = parsed.target === null ? findPrecedingCode(pre) : null;
+    return { pre, parsed, preceding };
+  });
+
+  const codeGroups = new Map();
+  const addressGroups = new Map();
+  let pageEntries = 0;
+  let limitReported = false;
+
+  /** Enforce the 500-entry-per-page cap once across all blocks on the page. */
+  function takeUnderLimit(entries) {
+    if (pageEntries + entries.length <= VALUE_PAGE_LIMIT) {
+      pageEntries += entries.length;
+      return entries;
+    }
+    if (!limitReported) {
+      limitReported = true;
+      errors.push('values: more than 500 entries');
+    }
+    const room = Math.max(0, VALUE_PAGE_LIMIT - pageEntries);
+    pageEntries = VALUE_PAGE_LIMIT;
+    return entries.slice(0, room);
+  }
+
+  for (const { pre, parsed, preceding } of blockPlans) {
+    errors.push(...parsed.errors);
+    const blockSource = parsed.source || 'example';
+
+    if (parsed.target !== null) {
+      const kept = takeUnderLimit(parsed.entries);
+      if (kept.length > 0) {
+        let group = addressGroups.get(parsed.target);
+        if (!group) {
+          group = { entries: [], sources: [] };
+          addressGroups.set(parsed.target, group);
+        }
+        group.entries.push(...kept);
+        group.sources.push(blockSource);
+      }
+      if (handout && kept.length > 0) {
+        const blockByRow = valuesByRow(kept);
+        const card = document.createElement('div');
+        card.className = 'val-block';
+        card.setAttribute('data-nolink', '');
+        const head = document.createElement('div');
+        head.className = 'val-block-head';
+        const pathLabel = pathOfAddress(parsed.target);
+        if (/^https?:\/\//i.test(parsed.target)) {
+          const anchor = document.createElement('a');
+          anchor.className = 'val-block-path';
+          anchor.setAttribute('href', parsed.target);
+          anchor.textContent = pathLabel;
+          head.appendChild(anchor);
+        } else {
+          const span = document.createElement('span');
+          span.className = 'val-block-path';
+          span.textContent = pathLabel;
+          head.appendChild(span);
+        }
+        const sourceEl = document.createElement('span');
+        sourceEl.className = 'val-block-source';
+        sourceEl.textContent = VALUE_SOURCE_LABELS[blockSource] || VALUE_SOURCE_LABELS.example;
+        head.appendChild(sourceEl);
+        const list = document.createElement('ul');
+        list.className = 'val-block-list';
+        for (const [row, entry] of blockByRow) {
+          const item = document.createElement('li');
+          item.title = entry.title;
+          item.textContent = `L${row}  ${entry.text}`;
+          list.appendChild(item);
+        }
+        card.append(head, list);
+        pre.replaceWith(card);
+      } else {
+        pre.remove();
+      }
+      continue;
+    }
+
+    if (!preceding) {
+      errors.push('values: no code block before it');
+      pre.remove();
+      continue;
+    }
+
+    const rowCount = countCodeRows(codeText(preceding.code));
+    const kept = takeUnderLimit(parsed.entries);
+    const valid = [];
+    for (const [row, text] of kept) {
+      if (row > rowCount) {
+        errors.push(`values: row ${row} is past the block's ${rowCount} rows`);
+        continue;
+      }
+      valid.push([row, text]);
+    }
+    if (valid.length > 0) {
+      let group = codeGroups.get(preceding.pre);
+      if (!group) {
+        group = { code: preceding.code, entries: [], sources: [] };
+        codeGroups.set(preceding.pre, group);
+      }
+      group.entries.push(...valid);
+      group.sources.push(blockSource);
+    }
+    pre.remove();
+  }
+
+  for (const [pre, group] of codeGroups) {
+    const byRow = valuesByRow(group.entries);
+    if (byRow.size === 0) continue;
+    insertValuesIntoCode(group.code, byRow);
+    const resolvedSource = combineSource(group.sources);
+    pre.classList.add('has-values');
+    const sourceRow = document.createElement('div');
+    sourceRow.className = 'val-source';
+    sourceRow.textContent = VALUE_SOURCE_LABELS[resolvedSource] || VALUE_SOURCE_LABELS.example;
+    pre.appendChild(sourceRow);
+  }
+
+  const byAddress = new Map();
+  for (const [address, group] of addressGroups) {
+    const byRow = valuesByRow(group.entries);
+    if (byRow.size === 0) continue;
+    const resolvedSource = combineSource(group.sources);
+    byAddress.set(address, {
+      values: [...byRow.entries()].map(([row, { title }]) => [row, title]),
+      source: resolvedSource,
+    });
+  }
+
+  return { errors, byAddress };
+}
+</script>
+<!-- hud: values end -->
 <!-- hud: code links begin -->
 <script>
 // ---- code links ----
@@ -768,15 +1191,16 @@ function isCodeLinkHref(href) {
  * script in the HUD; the function it returns is called through `dwPointer` on every pointer move.
  *
  * @param post - Sends a message to the HUD: `{type: 'codeLink', href, rect: [left, top, width, height]}`
- *   (the link's box in CSS pixels of the viewport) when the link or its box changed, and
- *   `{type: 'codeLink', href: null}` when the pointer left the last one.
+ *   (plus `values` and `source` when the page declared `@` values for that address) when the link
+ *   or its box changed, and `{type: 'codeLink', href: null}` when the pointer left the last one.
+ * @param valuesByAddress - Optional `Map<address, { values, source }>` from {@link drawValues}.
  * @returns `at(x, y)`: the pointer is at that point of the viewport; `at()`: it is gone.
  *
  * @example
  * const codeLinks = startCodeLinks(post);
  * codeLinks.at(120, 340);
  */
-function startCodeLinks(post) {
+function startCodeLinks(post, valuesByAddress) {
   /** Where the pointer is, or null when it is gone. */
   let place = null;
   /** The last link and box the HUD was told ("" = it was told there is none). */
@@ -798,7 +1222,16 @@ function startCodeLinks(post) {
     const now = `${href}\n${rect.join(',')}`;
     if (now === told) return;
     told = now;
-    post({ type: 'codeLink', href, rect });
+    const message = { type: 'codeLink', href, rect };
+    if (valuesByAddress && typeof valuesByAddress.get === 'function') {
+      const noFragment = href.replace(/#.*$/, '');
+      const found = valuesByAddress.get(noFragment) || valuesByAddress.get(noFragment.replace(/\?.*$/, ''));
+      if (found && Array.isArray(found.values) && found.values.length > 0) {
+        message.values = found.values;
+        message.source = found.source || 'example';
+      }
+    }
+    post(message);
   }
 
   // The page moves under a pointer that stands still: what is under it is read again once the scroll is over
@@ -922,8 +1355,8 @@ function startCodeLinks(post) {
     wrap.appendChild(table);
   }
 
-  // ```mermaid blocks become diagrams, ```record blocks recorded logs; every other block gets
-  // highlighting and a copy button
+  // ```mermaid blocks become diagrams, ```record blocks recorded logs, ```values blocks debugger
+  // values beside code or code links; every other block gets highlighting and a copy button
   const diagrams = [];
   for (const code of content.querySelectorAll('pre > code')) {
     if (code.classList.contains('language-mermaid')) {
@@ -938,18 +1371,24 @@ function startCodeLinks(post) {
       code.parentElement.replaceWith(recordBlock(code.textContent));
       continue;
     }
+    if (code.classList.contains('language-values')) continue;
     if (window.hljs) { try { hljs.highlightElement(code); } catch (_) { /* unknown language: leave as is */ } }
-    // The Handout's controller adds copy buttons of its own
-    if (handout) continue;
-    const button = document.createElement('button');
-    button.className = 'copy';
-    button.textContent = 'コピー';
-    button.addEventListener('click', () => {
-      post({ type: 'copy', text: code.textContent });
-      button.textContent = 'コピーしました';
-      setTimeout(() => { button.textContent = 'コピー'; }, 1200);
-    });
-    code.parentElement.appendChild(button);
+  }
+  const { errors: valueErrors, byAddress: valuesByAddress } = drawValues(content, { handout });
+  errors.push(...valueErrors);
+  // The Handout's controller adds copy buttons of its own
+  if (!handout) {
+    for (const code of content.querySelectorAll('pre:not(.record) > code')) {
+      const button = document.createElement('button');
+      button.className = 'copy';
+      button.textContent = 'コピー';
+      button.addEventListener('click', () => {
+        post({ type: 'copy', text: codeText(code) });
+        button.textContent = 'コピーしました';
+        setTimeout(() => { button.textContent = 'コピー'; }, 1200);
+      });
+      code.parentElement.appendChild(button);
+    }
   }
 
   // ---- reading marks ----
@@ -1032,9 +1471,11 @@ function startCodeLinks(post) {
       go.style.pointerEvents = 'auto';
       go.style.top = `${top + height - 12}px`;
       go.textContent = read.has(focus) ? '先へ ▼' : '読んだ ▼';
-      // A code block carries its copy button at its upper right: the frame's button keeps clear of it
+      // Keep clear of a copy button at the focused block's bottom-right (pre.has-values) or the next block's top-right
       const below = blocks[focus + 1];
-      go.style.right = below && below.lastElementChild.matches('pre:not(.record)') ? '96px' : '20px';
+      const hasBottomCopy = block.lastElementChild && block.lastElementChild.matches('pre.has-values');
+      const belowHasTopCopy = below && below.lastElementChild && below.lastElementChild.matches('pre:not(.record):not(.has-values)');
+      go.style.right = hasBottomCopy || belowHasTopCopy ? '96px' : '20px';
       if (scroll) {
         const view = document.scrollingElement;
         const behavior = reduced ? 'auto' : 'smooth';
@@ -1158,7 +1599,7 @@ function startCodeLinks(post) {
   if (!handout) {
     const hoverLinks = startHoverLinks({ native: !(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.dw) });
     // The same pointer tells the HUD which code link it is on (the code preview)
-    const codeLinks = startCodeLinks(post);
+    const codeLinks = startCodeLinks(post, valuesByAddress);
     window.dwPointer = (x, y) => { hoverLinks.at(x, y); codeLinks.at(x, y); };
   }
   const report = { type: 'rendered', page: data.n, diagrams: diagrams.length, errors };

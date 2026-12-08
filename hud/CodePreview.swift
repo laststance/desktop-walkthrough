@@ -32,13 +32,19 @@ struct CodePreviewContent {
     let marked: ClosedRange<Int>?
     /// The two rows shown in place of the code, when there is no code to show.
     let notice: [String]?
-    /// One row over the code that stays in place: the linked lines are past the end of the file.
+    /// One row over the code that stays in place: past-end warning or values source label.
     let note: String?
+    /// True when `note` is the values source label (`値：…`), false for a past-end warning or none.
+    let isValuesNote: Bool
+    /// Debugger-style values within the file's lines (empty for a notice or when linked lines are past end).
+    let values: [Int: String]
+    /// Where `values` came from; nil when `values` is empty.
+    let valueSource: CodeValueSource?
     /// True for a notice whose code may still arrive in the index.
     let mayArrive: Bool
 
     /// Rows the panel is tall enough for.
-    var rows: Int { (notice == nil ? open.count : 2) + (note == nil ? 0 : 1) }
+    var rows: Int { codePreviewTotalRows(open: open, isNotice: notice != nil, hasNote: note != nil) }
     /// The fewest rows the panel is tall enough for.
     var minRows: Int { notice == nil ? CodePreviewLayout.minRows : 2 }
     /// Rows of the page above the first linked row when the preview opens: that row sits level with the link.
@@ -415,10 +421,19 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
 
         requestID += 1
         let lines: Any = content.marked.map { [$0.lowerBound, $0.upperBound] } ?? NSNull()
+        let valuesPayload: Any = content.values.isEmpty
+            ? NSNull()
+            : content.values.keys.sorted().map { [$0, content.values[$0] ?? ""] as [Any] }
+        let noticeValue: Any = content.notice ?? NSNull()
+        let noteValue: Any = (content.isValuesNote ? nil : content.note) ?? NSNull()
+        let sourceValue: Any = content.valueSource?.rawValue ?? NSNull()
         let object: [String: Any] = [
             "id": requestID, "path": content.link.path, "text": content.text, "lines": lines,
             "open": [content.open.lowerBound, content.open.upperBound],
-            "notice": content.notice ?? NSNull(), "note": content.note ?? NSNull(),
+            "notice": noticeValue,
+            "note": noteValue,
+            "values": valuesPayload,
+            "source": sourceValue,
         ]
         request = (try? JSONSerialization.data(withJSONObject: object)).flatMap { String(data: $0, encoding: .utf8) }
             .map { "window.dwCode && dwCode(\($0))" }
@@ -494,7 +509,7 @@ final class CodePreviewPanel: NSObject, WKNavigationDelegate, WKScriptMessageHan
         panel.orderOut(nil)
         // The page lets go of the file: a spare panel holds no megabyte of text
         if page == .ready {
-            webView.evaluateJavaScript("window.dwCode && dwCode({ id: 0, path: '', text: '', lines: null, open: [1, 1], notice: ['', ''], note: null })")
+            webView.evaluateJavaScript("window.dwCode && dwCode({ id: 0, path: '', text: '', lines: null, open: [1, 1], notice: ['', ''], note: null, values: null, source: null })")
         }
     }
 
@@ -707,23 +722,29 @@ final class CodePreviews {
     /// Listen to the explainer: which link its page has under the pointer, and when its page or its panel changes.
     func attach(to explainer: Explainer) {
         self.explainer = explainer
-        explainer.onCodeLink = { [weak self] href, rect in self?.linkChanged(href: href, rect: rect) }
+        explainer.onCodeLink = { [weak self] href, rect, values, source in
+            self?.linkChanged(href: href, rect: rect, values: values, source: source)
+        }
         explainer.onChange = { [weak self] pageLoaded in self?.explainerChanged(pageLoaded: pageLoaded) }
     }
 
     /// The explainer's page said which link is under the pointer.
     ///
     /// What the page says is data: the `href` is read by {@link parseCodeLink}, which refuses
-    /// everything but a file on github.com, and nothing else of the message is used but the place.
+    /// everything but a file on github.com, and any optional `values` / `source` are validated by
+    /// {@link parseCodeLinkValues} before they reach a preview.
     ///
     /// @param href - The link's `href` as the page wrote it; nil when the pointer is on no link.
     /// @param rect - The link's box on screen.
-    func linkChanged(href: String?, rect: CGRect) {
+    /// @param values - Optional `[[row, text], ...]` debugger-style values from the page.
+    /// @param source - Optional `"run" | "test" | "example"` provenance string from the page.
+    func linkChanged(href: String?, rect: CGRect, values: Any? = nil, source: Any? = nil) {
         guard settings.isOn("explain.codePreview"), let href, let parsed = parseCodeLink(href) else {
             link = nil
             return
         }
-        link = (parsed, rect)
+        let validated = parseCodeLinkValues(values: values, source: source)
+        link = (parsed.withValues(validated.values, source: validated.source), rect)
     }
 
     /// One step of the fast timer: show the code of the link the pointer rests on, close the preview it
@@ -875,6 +896,7 @@ final class CodePreviews {
         func notice(_ status: String?) -> CodePreviewContent {
             CodePreviewContent(link: link, anchor: anchor, text: "", open: 1...2, marked: nil,
                                notice: [CodePreviewNotice.first(status: status), CodePreviewNotice.second], note: nil,
+                               isValuesNote: false, values: [:], valueSource: nil,
                                mayArrive: CodePreviewNotice.mayArrive(status: status))
         }
         switch codeEntry(key: link.key, index: FileManager.default.contents(atPath: codeIndexPath)) {
@@ -887,11 +909,14 @@ final class CodePreviews {
             guard let data = FileManager.default.contents(atPath: "\(codeFilesDir)/\(file)"), !data.isEmpty, data.count <= codeFileLimit,
                   let text = String(data: data, encoding: .utf8) else { return notice("unread") }
             let fileLines = codeLineCount(text)
-            let isPastEnd = link.lines.map { $0.lowerBound > fileLines } ?? false
+            let noteInfo = codePreviewNote(lines: link.lines, fileLines: fileLines, values: link.values, source: link.valueSource)
+            let activeValues = (noteInfo?.isValues == true) ? link.values.filter { $0.key >= 1 && $0.key <= fileLines } : [:]
+            let activeSource = activeValues.isEmpty ? nil : (link.valueSource ?? .example)
             return CodePreviewContent(link: link, anchor: anchor, text: text,
                                       open: codePreviewRows(lines: link.lines, fileLines: fileLines),
                                       marked: codePreviewMarked(lines: link.lines, fileLines: fileLines), notice: nil,
-                                      note: isPastEnd ? CodePreviewNotice.pastEnd(fileLines: fileLines) : nil, mayArrive: false)
+                                      note: noteInfo?.text, isValuesNote: noteInfo?.isValues ?? false,
+                                      values: activeValues, valueSource: activeSource, mayArrive: false)
         }
     }
 

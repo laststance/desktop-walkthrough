@@ -562,3 +562,64 @@ describe('a page that moves under a pointer that stands still', () => {
     expect(posted).toEqual([])
   })
 })
+
+describe('code links carry debugger values attached to their address', () => {
+  // Value: protects=issue 16, criteria 6 and 15: resting on a link whose address (without fragment) matches an @ values block posts values and source; a link to another file posts neither key;
+  //   fails_when=values or source are omitted on a matching link, leaked onto another file's link, or fail to match when #L… is present;
+  //   no_claim=how the HUD validates or renders the posted values (Swift unit tests and dwCode.spec.ts)
+  test('posts values and source for a matching address and omits them for another file', () => {
+    // Arrange
+    const checkout =
+      'https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/cart/checkout.ts'
+    const other =
+      'https://github.com/acme/shop/blob/0123456789abcdef0123456789abcdef01234567/src/cart/other.ts'
+    drawPage([
+      {
+        href: `${checkout}#L110-L115`,
+        boxes: [{ left: 100, top: 200, width: 120, height: 20 }],
+      },
+      {
+        href: `${other}#L1-L5`,
+        boxes: [{ left: 300, top: 200, width: 120, height: 20 }],
+      },
+    ])
+    const byAddress = new Map([
+      [
+        checkout,
+        {
+          values: [
+            [112, 'cart.items.length = 3'],
+            [113, 'limit = 50'],
+          ] as [number, string][],
+          source: 'test',
+        },
+      ],
+    ])
+    const codeLinks = startCodeLinks(post, byAddress)
+
+    // Act
+    codeLinks.at(120, 210)
+    codeLinks.at(320, 210)
+
+    // Assert
+    expect(posted).toEqual([
+      {
+        type: 'codeLink',
+        href: `${checkout}#L110-L115`,
+        rect: [100, 200, 120, 20],
+        values: [
+          [112, 'cart.items.length = 3'],
+          [113, 'limit = 50'],
+        ],
+        source: 'test',
+      },
+      {
+        type: 'codeLink',
+        href: `${other}#L1-L5`,
+        rect: [300, 200, 120, 20],
+      },
+    ])
+    expect('values' in (posted[1] as Record<string, unknown>)).toBe(false)
+    expect('source' in (posted[1] as Record<string, unknown>)).toBe(false)
+  })
+})

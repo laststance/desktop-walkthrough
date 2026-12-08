@@ -124,6 +124,10 @@ final class PreviewCheck {
         endsADragWhoseReleaseIsLost()
         endsWebKitsAutoscrollWithALostRelease()
         copiesWithItsButton()
+        // Debugger-style values on page 3 (Values.swift: W44 to W46)
+        showsValuesOnCodePreview()
+        excludesValuesFromCodePreviewSelection()
+        excludesValuesFromExplainerSelection()
         // Default Layout moves the bar to the top and back to the fixture's place (Layout.swift)
         keepsClearOfTheBar()
         // Last: it clears the explainer's pages and writes them back
@@ -1211,9 +1215,9 @@ final class PreviewCheck {
             startOver()
             let wired = explainer.onCodeLink
             var handed: [String] = []
-            explainer.onCodeLink = { href, box in
+            explainer.onCodeLink = { href, box, values, source in
                 handed.append("\(href ?? "no link") \(box)")
-                wired?(href, box)
+                wired?(href, box, values, source)
             }
             // Act: the page posts Board.tsx#L289-L307 with a top and a height at the end of the number range
             explainer.evaluate("""

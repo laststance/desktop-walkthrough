@@ -23,6 +23,12 @@ export const RULES_BEGIN = '<!-- code preview: rules begin -->'
 /** Comment in code.html after that script. */
 export const RULES_END = '<!-- code preview: rules end -->'
 
+/** Comment in page.html before the script of its debugger values. */
+export const VALUES_BEGIN = '<!-- hud: values begin -->'
+
+/** Comment in page.html after that script. */
+export const VALUES_END = '<!-- hud: values end -->'
+
 /** Comment in page.html before the script of its code links. */
 export const CODE_LINKS_BEGIN = '<!-- hud: code links begin -->'
 

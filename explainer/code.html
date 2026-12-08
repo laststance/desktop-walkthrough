@@ -25,7 +25,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'; style-src file: 'unsafe-inline'; img-src file: data:; font-src file: data:">
 <link rel="stylesheet" href="vendor/highlight.css">
 <style>
-  :root { color-scheme: dark; }
+  :root { color-scheme: dark; --val-fg: #b1bac4; --val-bg: rgba(110, 118, 129, .22); --val-border: rgba(240, 246, 252, .22); }
   html, body { margin: 0; background: #0d1117; }
   /* The document itself scrolls, both ways. Nothing wraps: a row is one line */
   body {
@@ -71,6 +71,19 @@
      this small: 4.1:1 on the page and 3.3:1 on a linked row. This blue reads at 7.5:1 and 6.0:1; the
      theme keeps the heading bold */
   .code .hljs-section { color: #58a6ff; }
+  /* Debugger-style values beside a row of code: upright chip, not italic, unselectable */
+  .val {
+    display: inline; position: relative; margin-left: 2ch; padding: 0 6px; border-radius: 4px;
+    font-style: normal; font-weight: normal; color: var(--val-fg); background: var(--val-bg);
+    border: 1px solid var(--val-border);
+    -webkit-user-select: none; user-select: none;
+  }
+  /* Visually hidden "値：" prefix for VoiceOver; excluded from copy and selection */
+  .val-sr {
+    position: absolute; top: 0; left: 0; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+    -webkit-user-select: none; user-select: none;
+  }
 
   /* A notice: two rows in place of the code, in the system's font */
   .notice-row {
@@ -90,12 +103,14 @@
     -webkit-user-select: none; user-select: none;
   }
 
+  #note.val-note { color: var(--val-fg); }
   #note + #rows { margin-top: 20px; }
 
   /* System setting "Increase contrast": the dimmed texts at full strength */
   @media (prefers-contrast: more) {
     .num { color: #9198a1; }
     .notice-hint { color: #c9d1d9; }
+    :root { --val-fg: #e6edf3; --val-border: rgba(255, 255, 255, .6); }
   }
 </style>
 </head>
@@ -522,8 +537,44 @@ function dragScrollStep(pointer, area, armed) {
     scroller.scrollTop = (open[0] - 1) * ROW_HEIGHT;
   }
 
-  /** The rows of a file, the linked ones marked. */
-  function drawCode(path, text, linked) {
+  /** Source labels shown in the note row above code that carries values (issue 16, design decision 2). */
+  const VALUE_SOURCES = { run: '値：実行時の値', test: '値：テストの値', example: '値：例の値' };
+
+  /** Cut a value text to `limit` Unicode characters, ending with `…` when longer. */
+  function cutValue(text, limit) {
+    const chars = Array.from(text);
+    return chars.length <= limit ? text : `${chars.slice(0, limit - 1).join('')}…`;
+  }
+
+  /** Valid `[row, text]` pairs from a `dwCode` request, keyed by 1-based row number. */
+  function valuesMap(values) {
+    const map = new Map();
+    if (!Array.isArray(values)) return map;
+    for (const pair of values) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const row = pair[0];
+      const valueText = pair[1];
+      if (typeof row !== 'number' || !Number.isInteger(row) || row < 1) continue;
+      if (typeof valueText !== 'string' || valueText === '') continue;
+      map.set(row, valueText);
+    }
+    return map;
+  }
+
+  /** Build one unselectable `.val` chip with a visually hidden `値：` prefix and `title` up to 200 chars. */
+  function makeValChip(rawText) {
+    const span = document.createElement('span');
+    span.className = 'val';
+    span.title = cutValue(rawText, 200);
+    const prefix = document.createElement('span');
+    prefix.className = 'val-sr';
+    prefix.textContent = '値：';
+    span.append(prefix, document.createTextNode(cutValue(rawText, 80)));
+    return span;
+  }
+
+  /** The rows of a file, the linked ones marked and any in-range values appended as `.val` chips. */
+  function drawCode(path, text, linked, values) {
     const html = rowsHtml(text, languageOf(path, window.hljs), window.hljs);
     // The number cell is as wide as the largest row number, and no narrower than two digits
     rows.style.setProperty('--digits', String(Math.max(2, String(html.length).length)));
@@ -536,6 +587,21 @@ function dragScrollStep(pointer, area, armed) {
         + `<span class="num">${n}</span><span class="code">${code}</span></div>`;
     }
     rows.innerHTML = parts.join('');
+    let drawn = 0;
+    if (values && values.size > 0) {
+      for (const [row, rawText] of values) {
+        if (row < 1 || row > html.length) continue;
+        const rowEl = rows.children[row - 1];
+        const cell = rowEl && rowEl.querySelector('.code');
+        if (!cell) continue;
+        const chip = makeValChip(rawText);
+        // Keep the chip on the row itself when a blank row ends with <br>
+        if (cell.lastChild && cell.lastChild.nodeName === 'BR') cell.insertBefore(chip, cell.lastChild);
+        else cell.appendChild(chip);
+        drawn += 1;
+      }
+    }
+    return drawn;
   }
 
   /** Two rows of text in place of the code. */
@@ -551,7 +617,7 @@ function dragScrollStep(pointer, area, armed) {
   }
 
   /** The note row above the code; no element at all when there is no note. */
-  function drawNote(text) {
+  function drawNote(text, isValues) {
     let note = document.getElementById('note');
     if (typeof text !== 'string' || text === '') {
       if (note) note.remove();
@@ -562,6 +628,7 @@ function dragScrollStep(pointer, area, armed) {
       note.id = 'note';
       document.body.insertBefore(note, rows);
     }
+    note.classList.toggle('val-note', Boolean(isValues));
     note.textContent = text;
   }
 
@@ -582,19 +649,37 @@ function dragScrollStep(pointer, area, armed) {
    * @param request.open - `[first, last]`: the rows the panel is sized for; row `first` is scrolled to the top.
    * @param request.notice - Two rows of text shown in place of the code, or null.
    * @param request.note - One row of text above the code that stays in place while the code scrolls, or null.
+   * @param request.values - Optional `[[row, text], ...]` debugger-style values shown beside their rows.
+   * @param request.source - Optional `'run' | 'test' | 'example'` shown in the note row when values are drawn.
    * @returns Nothing.
    *
    * @example
    * dwCode({ id: 1, path: 'src/a.ts', text: 'let a = 1\n', lines: [1, 1], open: [1, 1], notice: null, note: null });
    */
   window.dwCode = request => {
-    const { id, path, text, lines, open: openRows, notice, note } = request || {};
+    const { id, path, text, lines, open: openRows, notice, note, values, source } = request || {};
     endDrag('redraw');
     open = range(openRows) || [1, 1];
     document.title = path == null ? '' : String(path);
-    if (Array.isArray(notice)) drawNotice(notice);
-    else drawCode(path == null ? '' : String(path), text == null ? '' : String(text), range(lines));
-    drawNote(note);
+    const hasWarningNote = typeof note === 'string' && note !== '';
+    if (Array.isArray(notice)) {
+      drawNotice(notice);
+      drawNote(note, false);
+    } else {
+      // Past-end warning overrides values: show the warning note and no value chips
+      const activeValues = hasWarningNote ? null : valuesMap(values);
+      const drawn = drawCode(path == null ? '' : String(path), text == null ? '' : String(text), range(lines), activeValues);
+      if (hasWarningNote) {
+        drawNote(note, false);
+      } else if (drawn > 0) {
+        const label = typeof source === 'string' && Object.prototype.hasOwnProperty.call(VALUE_SOURCES, source)
+          ? VALUE_SOURCES[source]
+          : VALUE_SOURCES.example;
+        drawNote(label, true);
+      } else {
+        drawNote(null, false);
+      }
+    }
     // Nothing selected in what is now shown. The web view is reused for the next file, and WebKit keeps
     // a selection whose rows were replaced; the HUD forgets the selection when it shows a file (present),
     // and a release in the page reads the selection to decide whether the preview is pinned

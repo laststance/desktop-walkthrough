@@ -53,11 +53,12 @@ function headingOf(entry: TocEntry): string {
   return entry.section ? `【${entry.section}】${entry.title}` : entry.title
 }
 
-/** Where arrow keys keep their own meaning: fields, editable text, and a page's code, tables and diagrams. */
-const ARROW_KEY_OWNERS = 'input, textarea, select, [contenteditable], pre, .table-wrap, .diagram'
+/** Where arrow keys keep their own meaning: fields, editable text, and a page's code, tables, value lists and diagrams. */
+const ARROW_KEY_OWNERS =
+  'input, textarea, select, [contenteditable], pre, .table-wrap, .diagram, .val-block-list'
 
 /** The blocks of a page that can be wider than their box and scroll sideways. */
-const SIDEWAYS_SCROLLERS = 'pre, .table-wrap, .diagram'
+const SIDEWAYS_SCROLLERS = 'pre, .table-wrap, .diagram, .val-block-list'
 
 /**
  * Whether arrow keys typed at a target belong to it rather than to paging.
@@ -367,6 +368,13 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
   })
 
   // ---- code copy ----
+  /** A code block's text without debugger-style `.val` chips (and their hidden `値：` prefixes). */
+  const codeTextWithoutValues = (code: HTMLElement): string => {
+    if (code.querySelector('.val') === null) return code.textContent ?? ''
+    const clone = code.cloneNode(true) as HTMLElement
+    for (const chip of clone.querySelectorAll('.val')) chip.remove()
+    return clone.textContent ?? ''
+  }
   for (const code of pages.flatMap((page) => Array.from(page.querySelectorAll<HTMLElement>('pre > code')))) {
     const button = create(doc, 'button', {
       className: 'copy',
@@ -375,7 +383,7 @@ export function startHandout(doc: Document, store: WidthStore | null): void {
     })
     button.addEventListener('click', async () => {
       // Say it is done only once the clipboard took the text
-      const copied = await copyText(doc, code.textContent ?? '')
+      const copied = await copyText(doc, codeTextWithoutValues(code))
       button.textContent = copied ? COPY_LABELS.done : COPY_LABELS.failed
       view.setTimeout(() => {
         button.textContent = COPY_LABELS.idle

@@ -472,9 +472,10 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
     var onReading: (([String: Any]) -> Void)?
     /// A page finished loading: the number of the page on screen.
     var onPageLoaded: ((Int) -> Void)?
-    /// The page said which code link is under the pointer: its `href` as the page wrote it and its
-    /// box on screen, or nil when the pointer is on none (see {@link CodePreviews.linkChanged}).
-    var onCodeLink: ((String?, NSRect) -> Void)?
+    /// The page said which code link is under the pointer: its `href` as the page wrote it, its
+    /// box on screen, and any optional debugger-style `values` and `source` from the page, or nil
+    /// when the pointer is on none (see {@link CodePreviews.linkChanged}).
+    var onCodeLink: ((String?, NSRect, Any?, Any?) -> Void)?
     /// A page was loaded (true), or the panel was shown or put away (false): a code preview that
     /// follows a link of the page goes with it (see {@link CodePreviews.explainerChanged}).
     var onChange: ((Bool) -> Void)?
@@ -880,7 +881,8 @@ final class Explainer: NSObject, WKNavigationDelegate, WKScriptMessageHandler, N
         case "codeLink":
             // What the page says is data: a link without a box on screen is no link
             let box = screenRect(pageRect: body["rect"])
-            onCodeLink?(box == nil ? nil : body["href"] as? String, box ?? .zero)
+            onCodeLink?(box == nil ? nil : body["href"] as? String, box ?? .zero,
+                        box == nil ? nil : body["values"], box == nil ? nil : body["source"])
         default:
             break
         }

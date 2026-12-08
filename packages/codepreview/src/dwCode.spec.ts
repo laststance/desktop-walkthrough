@@ -1637,3 +1637,157 @@ describe('the page loads what the HUD gives it, from its own folder', () => {
     expect(policy.exec(codePage)?.[0]).toBe(policy.exec(note)?.[0])
   })
 })
+
+describe('debugger-style values in explainer/code.html', () => {
+  const css = styleOf(readText(CODE_PAGE))
+
+  // Value: protects=issue 16, criteria 6, 15 and 17 + design decisions 2, 3 and 5: dwCode draws .val chips on matching rows with visually hidden 値：, truncates inline text at 79+… while keeping title up to 199+…, and displays the source label in #note.val-note;
+  //   fails_when=values miss their rows, lack the hidden 値： prefix or title, or the note row shows yellow instead of --val-fg;
+  //   no_claim=actual WKWebView selection exclusion (checked on screen by hud-preview-check)
+  test('draws .val chips on their rows with hidden 値：, truncation, and #note.val-note source label', () => {
+    // Arrange
+    page = mountCodePage()
+    const longVal = 'v'.repeat(100)
+    const veryLongVal = 'w'.repeat(250)
+    const text = Array.from({ length: 120 }, (_, i) => `const line${i + 1} = ${i + 1};`).join('\n') + '\n'
+
+    // Act
+    page.dwCode(
+      file({
+        path: 'src/cart/checkout.ts',
+        text,
+        lines: [110, 115],
+        open: [107, 118],
+        values: [
+          [112, 'cart.items.length = 3'],
+          [113, longVal],
+          [114, veryLongVal],
+        ],
+        source: 'test',
+      }),
+    )
+
+    // Assert
+    const note = find('#note')
+    expect(note.textContent).toBe('値：テストの値')
+    expect(note.classList.contains('val-note')).toBe(true)
+    const row112Val = find('.row[data-line="112"] .val')
+    expect(row112Val.textContent).toBe('値：cart.items.length = 3')
+    expect(row112Val.querySelector('.val-sr')?.textContent).toBe('値：')
+    expect(row112Val.getAttribute('title')).toBe('cart.items.length = 3')
+    const row113Val = find('.row[data-line="113"] .val')
+    expect(row113Val.textContent).toBe(`値：${'v'.repeat(79)}…`)
+    expect(row113Val.getAttribute('title')).toBe(longVal)
+    const row114Val = find('.row[data-line="114"] .val')
+    expect(row114Val.textContent).toBe(`値：${'w'.repeat(79)}…`)
+    expect(row114Val.getAttribute('title')).toBe(`${'w'.repeat(199)}…`)
+    expect(document.querySelector('.row[data-line="111"] .val')).toBeNull()
+  })
+
+  // Value: protects=issue 16, criterion 8: value rows past the file's end are omitted, and when no value lies inside the file no #note row is drawn;
+  //   fails_when=past-end value rows throw, append to the wrong row, or leave a spurious source note row;
+  //   no_claim=none beyond protects
+  test('omits value rows past the file end and hides #note when none fit', () => {
+    // Arrange
+    page = mountCodePage()
+
+    // Act
+    page.dwCode(
+      file({
+        text: 'const a = 1;\nconst b = 2;\n',
+        lines: [1, 2],
+        open: [1, 2],
+        values: [[99, 'past end']],
+        source: 'run',
+      }),
+    )
+
+    // Assert
+    expect(findAll('.val')).toHaveLength(0)
+    expect(document.getElementById('note')).toBeNull()
+  })
+
+  // Value: protects=issue 16, design decision 2: when a past-end warning note is passed, that warning note is shown in yellow (no .val-note) and no value chips are drawn;
+  //   fails_when=values overwrite the warning note or render chips underneath a past-end warning;
+  //   no_claim=none beyond protects
+  test('shows past-end warning note without values when request.note is set', () => {
+    // Arrange
+    page = mountCodePage()
+
+    // Act
+    page.dwCode(
+      file({
+        text: 'const a = 1;\nconst b = 2;\n',
+        lines: null,
+        open: [1, 2],
+        note: 'この行はファイルにありません（全 2 行）',
+        values: [[1, 'a = 1']],
+        source: 'run',
+      }),
+    )
+
+    // Assert
+    const note = find('#note')
+    expect(note.textContent).toBe('この行はファイルにありません（全 2 行）')
+    expect(note.classList.contains('val-note')).toBe(false)
+    expect(findAll('.val')).toHaveLength(0)
+  })
+
+  // Value: protects=issue 16, criterion 11: HTML-like value text reaches code.html as literal text and creates zero injected elements;
+  //   fails_when=value text is interpolated into HTML string templates instead of textContent/createTextNode;
+  //   no_claim=none beyond protects
+  test('renders HTML-like value text literally without creating any element', () => {
+    // Arrange
+    page = mountCodePage()
+
+    // Act
+    page.dwCode(
+      file({
+        text: 'const x = input;\n',
+        lines: [1, 1],
+        open: [1, 1],
+        values: [[1, '<img src=x onerror=alert(1)>']],
+        source: 'example',
+      }),
+    )
+
+    // Assert
+    expect(document.querySelector('img')).toBeNull()
+    expect(find('.row[data-line="1"] .val').textContent).toBe('値：<img src=x onerror=alert(1)>')
+  })
+
+  // Value: protects=issue 16, design decisions 1 and 2 and criterion 16: .val is upright and unselectable, #note.val-note uses var(--val-fg), and --val-fg over --val-bg on a linked row achieves >= 4.5:1 contrast;
+  //   fails_when=.val becomes italic or selectable, #note.val-note stays yellow, or contrast drops below 4.5:1;
+  //   no_claim=actual monitor colour calibration
+  test('.val is upright and unselectable, #note.val-note uses --val-fg, and contrast on a linked row is >= 4.5:1', () => {
+    // Arrange
+    const rootDecl = declarationsOf(css, ':root')
+    const pageDecl = declarationsOf(css, 'html, body')
+    const linkedDecl = declarationsOf(css, '.row.linked')
+    const valDecl = declarationsOf(css, '.val')
+    const valSrDecl = declarationsOf(css, '.val-sr')
+    const valNoteDecl = declarationsOf(css, '#note.val-note')
+    const parseRgba = (value: string): [[number, number, number], number] => {
+      const m = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)/.exec(value)
+      expect(m).not.toBeNull()
+      return [[Number(m?.[1]), Number(m?.[2]), Number(m?.[3])], Number(m?.[4])]
+    }
+    const [valBgRgb, valBgAlpha] = parseRgba(rootDecl['--val-bg'] ?? '')
+    const [linkedRgb, linkedAlpha] = parseRgba(linkedDecl['background'] ?? '')
+    const pageColour = channelsOf(pageDecl['background'] ?? '')
+    const linkedRow = tinted(pageColour, linkedRgb, linkedAlpha)
+    const chipOnPage = tinted(pageColour, valBgRgb, valBgAlpha)
+    const chipOnLinked = tinted(linkedRow, valBgRgb, valBgAlpha)
+    const fg = channelsOf(rootDecl['--val-fg'] ?? '')
+
+    // Act & Assert
+    expect(valDecl['font-style']).toBe('normal')
+    expect(valDecl['user-select']).toBe('none')
+    expect(valDecl['-webkit-user-select']).toBe('none')
+    expect(valSrDecl['user-select']).toBe('none')
+    expect(valSrDecl['-webkit-user-select']).toBe('none')
+    expect(valNoteDecl['color']).toBe('var(--val-fg)')
+    expect(contrastOf(fg, chipOnPage)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastOf(fg, chipOnLinked)).toBeGreaterThanOrEqual(4.5)
+  })
+})

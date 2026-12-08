@@ -10,12 +10,18 @@ import {
 /** What `startCodeLinks` returns: the pointer is at a point of the viewport, or (no arguments) it is gone. */
 export type CodeLinkPointer = { at(x?: number, y?: number): void }
 
+/** Values attached to one GitHub address (without fragment) by `drawValues`. */
+export type AddressValues = { values: [number, string][]; source: string }
+
 /** What the script between the "code links" markers of explainer/page.html defines. */
 export type CodeLinks = {
   /** Whether the HUD should be told about a link: a file on GitHub, by the start of its form only. */
   isCodeLinkHref(href: unknown): boolean
-  /** Tell `post` which code link the pointer is on, and where that link is. */
-  startCodeLinks(post: (message: unknown) => void): CodeLinkPointer
+  /** Tell `post` which code link the pointer is on, where that link is, and any values attached to its address. */
+  startCodeLinks(
+    post: (message: unknown) => void,
+    valuesByAddress?: Map<string, AddressValues>,
+  ): CodeLinkPointer
 }
 
 /**

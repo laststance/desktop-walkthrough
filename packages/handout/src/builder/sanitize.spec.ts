@@ -221,3 +221,24 @@ test("a rule in a diagram's style that reaches past its SVG goes, and the diagra
   expect(sanitized).toContain('<style>#p2-d1 .node { fill: rgb(92, 204, 158); }</style>')
   expect(sanitized).not.toContain('#page-2')
 })
+
+test('debugger-style value chips, source labels, and inline @ value blocks survive sanitization intact', () => {
+  // Arrange
+  const html = [
+    '<pre class="has-values"><code>const x = 1;<span class="val" title="x = 1" data-nolink=""><span class="val-sr">値：</span>x = 1</span></code><div class="val-source" data-nolink="">値：実行時の値</div></pre>',
+    '<div class="val-block" data-nolink=""><div class="val-block-head"><a class="val-block-path" href="https://github.com/o/r/blob/abc/a.ts">a.ts</a><span class="val-block-source">値：テストの値</span></div><div class="val-block-list">L12  total = 4860</div></div>',
+  ].join('')
+
+  // Act
+  const sanitized = sanitizePage(html)
+
+  // Assert
+  expect(sanitized).toContain('class="has-values"')
+  expect(sanitized).toContain('class="val" title="x = 1" data-nolink=""')
+  expect(sanitized).toContain('<span class="val-sr">値：</span>x = 1')
+  expect(sanitized).toContain('class="val-source" data-nolink="">値：実行時の値</div>')
+  expect(sanitized).toContain('class="val-block" data-nolink=""')
+  expect(sanitized).toContain('class="val-block-path"')
+  expect(sanitized).toContain('target="_blank" rel="noopener noreferrer"')
+  expect(sanitized).toContain('class="val-block-list">L12  total = 4860</div>')
+})

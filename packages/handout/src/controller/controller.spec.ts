@@ -592,3 +592,33 @@ test('a shared link past the last page opens the last page, and a link that is n
   expect(visiblePages()).toEqual(['page-1'])
   expect(location.hash).toBe('#1')
 })
+
+// Value: protects=issue 16, criteria 9 and 17: the Handout copy button copies only the code text and strips .val chips (including their hidden 値： prefixes);
+//   fails_when=copyText reads raw code.textContent so debugger values or 値： leak onto the clipboard;
+//   no_claim=real browser clipboard permissions (navigator.clipboard.writeText is stubbed)
+test('the copy button of a code block with debugger values copies the code without .val chips or hidden 値：', async () => {
+  // Arrange
+  loadHandout()
+  const code = document.querySelector<HTMLElement>('#page-1 pre > code')
+  if (!code) throw new Error('expected #page-1 pre > code')
+  code.innerHTML =
+    'const total = price - discount;<span class="val" title="total = 4860"><span class="val-sr">値：</span>total = 4860</span>\nreturn total;\n'
+  const copied: string[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copied.push(text)
+      },
+    },
+  })
+  startHandout(document, memoryStore())
+  const button = document.querySelector<HTMLButtonElement>('#page-1 pre > button.copy')
+
+  // Act
+  button?.click()
+  await Promise.resolve()
+
+  // Assert
+  expect(copied).toEqual(['const total = price - discount;\nreturn total;\n'])
+})
