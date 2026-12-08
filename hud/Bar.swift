@@ -375,7 +375,8 @@ extension HUD {
 
     /// Put the bar where its saved files say (`hud-position`, `hud-width`, `hud-height`, as a drag or
     /// a resize left them): a saved place as a version before layouts placed it, no saved place in
-    /// Default Layout ({@link LayoutRule.launchFrame}).
+    /// Default Layout ({@link LayoutRule.launchFrame}), and a saved frame that is not on a connected
+    /// screen in Default Layout too ({@link LayoutRule.isOnScreen}).
     ///
     /// Called once at launch by {@link HUD.buildStatusBar}, and by {@link HUD.resetBarFrame} after
     /// it removed the files: a bar with no saved frame starts in Default Layout.
@@ -390,13 +391,18 @@ extension HUD {
         let parts = ((try? String(contentsOfFile: positionPath, encoding: .utf8)) ?? "").split(separator: ",")
             .compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let place = parts.count == 2 ? CGPoint(x: parts[0], y: parts[1]) : nil
-        panel.setFrame(LayoutRule.launchFrame(screen: screen.frame, layout: defaultBarFrame(on: screen), place: place,
-                                              width: number(widthPath), height: number(heightPath)), display: true)
+        let saved = LayoutRule.launchFrame(screen: screen.frame, layout: defaultBarFrame(on: screen), place: place,
+                                           width: number(widthPath), height: number(heightPath))
+        // A frame saved on a display that is gone, or taller than those connected now, would leave the bar and
+        // its stop button above or beside the screen: such a bar starts in Default Layout, as one with no saved frame does
+        let onScreen = LayoutRule.isOnScreen(saved, screens: NSScreen.screens.map(\.frame))
+        panel.setFrame(onScreen ? saved : defaultBarFrame(on: screen), display: true)
         layoutBarForHeight()
-        // A bar the HUD placed by itself (no saved place: a new state folder, or the reset) is kept as a chosen
-        // layout is, in all three files: a place alone is then only ever an earlier version's, which launchFrame
-        // keeps as that version placed it. A move that keeps the bar's size writes hud-position alone (windowDidMove)
-        if place == nil { saveBarFrame() }
+        // A bar the HUD placed by itself (no saved place: a new state folder, or the reset; or a saved frame off
+        // every screen) is kept as a chosen layout is, in all three files: a place alone is then only ever an
+        // earlier version's, which launchFrame keeps as that version placed it. A move that keeps the bar's size
+        // writes hud-position alone (windowDidMove)
+        if place == nil || !onScreen { saveBarFrame() }
     }
 
     /// Keep the bar's frame in its three files: `hud-position`, `hud-width` and `hud-height`.

@@ -2,7 +2,7 @@
 // once more on a scratch folder of its own (`hud-acting-check <folder> --first-launch`), which starts the
 // real HUD as hud/main.swift does, writes what that HUD shows into `first-launch.json` and ends. The
 // HUD of the check itself cannot start a second time: its state folder is fixed for its process.
-// W41 to W43, W46 to W49, W51, W52 and the second half of W39 read those reports and the files the HUD left in the folder.
+// W41 to W43, W46 to W49, W51, W52, W56 and the second half of W39 read those reports and the files the HUD left in the folder.
 import AppKit
 
 /// What one first launch reported: the HUD's own objects a moment after it started.
@@ -152,12 +152,13 @@ extension ActingCheck {
         ]
     }
 
-    /// W41 to W43, W51, W52 and W46 to W49: a first launch applies Default Layout once and keeps what was
+    /// W41 to W43, W51, W52, W46 to W49 and W56: a first launch applies Default Layout once and keeps what was
     /// there, whatever happens to settings.json or to a launch cut off; a later launch leaves a dragged bar
     /// where it is; a launch that cannot keep what was there applies nothing, and a bar with a saved place
     /// alone then starts as before layouts; README.md's way back
     /// gives the next launch the bar from before the layout; a bar the HUD placed by itself, at a launch
-    /// or by 位置と幅 → リセット, is in Default Layout at the next launch too.
+    /// or by 位置と幅 → リセット, is in Default Layout at the next launch too; a bar saved off every connected
+    /// screen starts in Default Layout.
     func firstLaunches() {
         let earlier = earlierFrames()
         let folder = firstLaunchFolder("first-launch", appliedBefore: false, frames: earlier)
@@ -441,6 +442,31 @@ extension ActingCheck {
             expect.isTrue(same(kept, reset.layoutBar), found: "the bar's files after the reset: \(kept)", expected: "the layout's frame \(reset.layoutBar) in all three")
             expect.equal(file?["pid"] as? Int, again.pid, "layout.json's pid (the second launch's)")
             expect.equal(file?["top"] as? Int, Int((again.screen.maxY - again.layoutBar.minY).rounded(.up)), "layout.json's top")
+        }
+
+        // Value: protects=issue 14: a bar whose saved frame lies on no connected screen (Default Layout chosen on a
+        //   taller or wider display that is gone, or under another scaling) starts in Default Layout on the screen it
+        //   starts on, its stop button there, and keeps that frame in its three files;
+        //   fails_when=placeStatusBar restores the saved frame as it was saved: the bar starts above the screen's top
+        //   edge, where neither its stop button nor its settings can be pressed;
+        //   why_new=every launch before restored a saved frame on the screen it was saved on;
+        //   seam=the bar's three files written by the check with a 2560 pt wide, 24 pt high frame 275 pt above this
+        //   screen's top edge (Default Layout of a 2560 x 1440 display over a 1117 pt one); a first launch of this
+        //   program on a folder of its own;
+        //   no_claim=a display unplugged while the HUD runs (nothing observes a change of the screens)
+        report.test("W56", "a bar saved off every connected screen, as Default Layout on a larger display leaves it, starts in Default Layout on this screen and keeps it there") { expect in
+            // Arrange: the layout applied before, and the bar's three files above this screen's top edge
+            let folder = firstLaunchFolder("off-screen", appliedBefore: true,
+                                           frames: ["hud-position": "\(Int(screen.minX)),\(Int(screen.maxY) + 275)", "hud-width": "2560", "hud-height": "24"])
+            // Act
+            let launched = firstLaunch(in: folder)
+            let kept = savedBarFrame(in: folder)
+            // Assert
+            guard let launched else { return expect.isTrue(false, found: "no report (see \(folder)/first-launch.out and hud.log)", expected: "the launch's report") }
+            expect.isTrue(same(launched.bar, launched.layoutBar), found: "the bar at \(launched.bar)", expected: "Default Layout's frame \(launched.layoutBar)")
+            expect.isTrue(launched.screen.contains(launched.bar), found: "the bar at \(launched.bar), the screen at \(launched.screen)",
+                          expected: "the whole bar on the screen")
+            expect.isTrue(same(kept, launched.layoutBar), found: "the bar's files after the launch: \(kept)", expected: "the layout's frame \(launched.layoutBar) in all three")
         }
     }
 

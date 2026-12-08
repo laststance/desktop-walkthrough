@@ -190,6 +190,32 @@ enum LayoutRule {
         return CGRect(x: Double(layout.minX), y: Double(layout.maxY) - h, width: width ?? Double(layout.width), height: h)
     }
 
+    /// Whether the bar's frame is on one of the connected screens: one screen holds it from its top
+    /// edge to its bottom edge, and the bar meets that screen across.
+    ///
+    /// Why it exists: the bar's saved frame is restored as it was saved, and Default Layout saves the
+    /// top strip of the screen it was chosen on. A frame saved on a display that is gone, or on one
+    /// taller than those connected now (an external display, another scaling), would leave the bar
+    /// and its stop button above or beside the screen, where nothing can be pressed. A bar the user
+    /// dragged partly past a side edge stays theirs. Called by `HUD.placeStatusBar` at launch, which
+    /// starts a bar that is not on a screen in Default Layout instead.
+    ///
+    /// @param frame - The bar's frame from its saved files ({@link LayoutRule.launchFrame}).
+    /// @param screens - The frames of the connected screens.
+    /// @returns True when one screen's frame, grown by 1 pt for rounding, spans the bar's whole height
+    ///   and meets the bar.
+    ///
+    /// @example
+    /// ```swift
+    /// LayoutRule.isOnScreen(CGRect(x: 0, y: 1392, width: 2560, height: 24), screens: [CGRect(x: 0, y: 0, width: 1728, height: 1117)]) // false
+    /// ```
+    static func isOnScreen(_ frame: CGRect, screens: [CGRect]) -> Bool {
+        screens.contains { screen in
+            let grown = screen.insetBy(dx: -1, dy: -1)
+            return grown.minY <= frame.minY && frame.maxY <= grown.maxY && grown.intersects(frame)
+        }
+    }
+
     /// How long the surfaces take to reach the places of a layout that was chosen.
     ///
     /// @param reduceMotion - The system's "Reduce motion".
