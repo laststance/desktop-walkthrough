@@ -2,7 +2,7 @@
 
 A personal Claude Code skill and plugin (macOS): the agent operates real apps the way a person would while an on-screen HUD says what it is doing, so you can learn by watching.
 
-## Layout
+## Where things are
 
 | Path | What it is |
 | --- | --- |
@@ -21,7 +21,8 @@ A personal Claude Code skill and plugin (macOS): the agent operates real apps th
 | `package.json`, `pnpm-workspace.yaml`, `turbo.json` | The pnpm workspace and its tasks (`pnpm check`): `packages/*`, `hooks` and `hud` are its packages |
 | `scripts/dw` | Helper CLI: HUD lifecycle, narration, focus checks, non-blocking Terminal commands |
 | `scripts/check` | Static checks: bash 3.2 syntax and pitfalls, shellcheck, Swift typecheck, the HUD's unit tests (`scripts/hud-unit`), plugin validate, hooks tests and types, and the workspace's lint, types, tests and build when its dependencies are installed. With `--screen` it also runs `scripts/hud-acting-check` and `scripts/hud-preview-check` |
-| `hud/HUD.swift` | The HUD class (stored views, launch, settings, stop, lifecycle) and the state-file paths shared with `dw` and the hooks |
+| `hud/HUD.swift` | The HUD class (stored views, launch, settings, stop, lifecycle) and the state-file paths shared with `dw` and the hooks; Default Layout applied, and the area every other surface keeps to (`usableFrame`) |
+| `hud/LayoutRules.swift` | The rules of the settings card's `Layout` menu as plain functions: where the Status bar goes in Default Layout, how another surface keeps clear of it, how high the bar's controls are |
 | `hud/Bar.swift`, `hud/Mirror.swift`, `hud/AskPrompt.swift`, `hud/Explainer.swift`, `hud/Note.swift` | One surface each: status bar (with the session state at its end), conversation mirror, prompt card with answers and feedback buttons, explainer panel (long-form pages in a web view), note popup beside what it explains |
 | `hud/MirrorPage.swift` | The web view that hosts the mirror's page: it hands the page what the bridge wrote and takes what the user did in it (a prompt, Esc, focus) |
 | `hud/Border.swift`, `hud/BorderGlow.swift`, `hud/Pending.swift` | The glowing blue border around the screen while the walkthrough acts (a click-through window per screen; its shape, line width, colour and fade as plain functions); the delivery progress of a press (on its way, taken, reacted) |
@@ -59,6 +60,16 @@ The mirror shows the session's conversation the way Claude Code's own terminal s
 What it cannot show, because Claude Code does not tell a plugin: your own status line, the list of agents under the footer, the row a compaction leaves, and thinking-token estimates while the model thinks (the token count catches up when the response ends). Rows drawn before the bridge loaded appear only if the terminal draws them again.
 
 Until the bridge of a session has written its first transcript (a session that loaded the plugin before this version, until `/reload-plugins`), the mirror shows its earlier plain feed.
+
+## Default Layout
+
+The settings card (the slider icon on the bar) opens on `Layout`: its row `Layout を適用` lists `Default Layout`, which puts the Status bar directly under the macOS menu bar, across the whole screen and about as high as the menu bar, where it reads like a second menu bar. The Explainer, the Mirror and a prompt card you placed move out from under it, and every other surface (a code preview, a note, the settings card) keeps to the area under it. The button reads `Default Layout` while the bar is there and `選択…` once you drag or resize it away; choose it again to bring the bar back. `位置と幅 → リセット` and a HUD with no saved place put the bar there too. `dw stage` and `dw layout` then start the app windows under the bar.
+
+The first launch of a HUD with layouts applies Default Layout once by itself and says so on the bar. Before it does, it copies the frames you had (`hud-position`, `hud-width`, `hud-height`, `explain-frame`, `mirror-frame`, `ask-position`, those that existed) into `~/.local/state/desktop-walkthrough/layout-before/`. To put them back, quit the HUD (its settings → HUD → 終了, or `scripts/dw end`), copy them into the state folder while no HUD runs, and start the next walkthrough:
+
+```sh
+cp ~/.local/state/desktop-walkthrough/layout-before/* ~/.local/state/desktop-walkthrough/
+```
 
 ## Requirements
 

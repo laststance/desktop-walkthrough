@@ -1,11 +1,11 @@
-// Phase J of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W45, read from
+// The last part of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W45, read from
 // the HUD's own objects and files. W41 to W43 and the second half of W39 start this program once more
 // as a first launch of the HUD on scratch folders of their own (FirstLaunch.swift). The phase moves
 // the bar to the top of the screen, so it runs last.
 import AppKit
 
 extension ActingCheck {
-    // MARK: J, layouts
+    // MARK: layouts
 
     /// The sentence the status line shows after the first launch applied Default Layout.
     static let noticeLine = "Default Layout を適用しました（設定 → Layout）"
@@ -74,7 +74,7 @@ extension ActingCheck {
         spin(0.05)
     }
 
-    /// Phase J: W45, W44, W34 to W37, W40, W38, W39, then the first launches (W41 to W43).
+    /// The `Layout` menu and Default Layout: W45, W44, W34 to W37, W40, W38, W39, then the first launches (W41 to W43).
     func phaseLayout() {
         symbolsExist()
         noticeLasts()
@@ -247,7 +247,7 @@ extension ActingCheck {
     // MARK: the surfaces
 
     private func mirrorResetUnderTheBar() {
-        // Value: protects=issue 14, criterion 17: with the bar in Default Layout a reset Mirror starts at the bar's lower
+        // Value: protects=issue 14: with the bar in Default Layout a reset Mirror starts at the bar's lower
         //   edge, not under the bar (its top was a fixed 33 pt under the screen's top);
         //   fails_when=defaultMirrorFrame stops asking HUD.usableFrame, and the Mirror's header lies under the bar;
         //   why_new=the Mirror's default frame never knew where the bar was;
@@ -268,7 +268,7 @@ extension ActingCheck {
     }
 
     private func pressesAtTheEdges() {
-        // Value: protects=issue 14, criterion 8: on a bar of 24 pt every button is 20 pt high or more and the status line
+        // Value: protects=issue 14: on a bar of 24 pt every button is 20 pt high or more and the status line
         //   13 pt or more; on one of 38 pt the buttons are 30 pt high; at both heights a press 1 pt inside the top or the
         //   bottom edge of 停止 and of the settings button presses the button and leaves the bar's height as it was,
         //   while the top edge beside them still takes the pointer for the height handle;
@@ -333,7 +333,7 @@ extension ActingCheck {
     }
 
     private func resetPutsTheBarInTheLayout() {
-        // Value: protects=issue 14, criterion 7: ステータスバー → 位置と幅 → リセット puts the bar in Default Layout (it
+        // Value: protects=issue 14: ステータスバー → 位置と幅 → リセット puts the bar in Default Layout (it
         //   went to the bottom centre), and a HUD with no saved frame at all starts there;
         //   fails_when=resetBarFrame or placeStatusBar keeps the bottom centre, or a reset leaves the saved files;
         //   why_new=the reset and the first place were the bottom centre;

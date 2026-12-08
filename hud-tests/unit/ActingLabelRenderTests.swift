@@ -70,7 +70,7 @@ private func inkedRows(_ grid: PixelGrid) -> (first: Int, last: Int)? {
     return (first, last)
 }
 
-/// V1 to V8: what the acting label draws.
+/// V1 to V13: what the acting label and the preparing label draw.
 func actingLabelRenderTests(_ report: TestReport) {
     report.test("V1", "the light is in the middle of the label halfway through a pass") { expect in
         // Arrange
@@ -281,7 +281,7 @@ func actingLabelRenderTests(_ report: TestReport) {
                       expected: "the preparing text ends 4 pixels or more before the acting text")
     }
 
-    // Value: protects=issue 14, criterion 8: on a bar of 24 pt, Default Layout under a menu bar of 24 or less, the
+    // Value: protects=issue 14: on a bar of 24 pt, Default Layout under a menu bar of 24 or less, the
     //   plate beside 停止 (which takes the stop button's height) is 20 pt high and its 13 pt words are drawn whole,
     //   1 pt clear of its top and bottom edge;
     //   fails_when=barControlHeight gives that bar controls too low for a line of text (14 pt cut the feet off the
@@ -305,7 +305,7 @@ func actingLabelRenderTests(_ report: TestReport) {
                       expected: "every inked row 1 pt or more inside the plate's top and bottom edge")
     }
 
-    // Value: protects=issue 14, criterion 8: on a bar as high as a 38 pt menu bar the plate is 30 pt high and its
+    // Value: protects=issue 14: on a bar as high as a 38 pt menu bar the plate is 30 pt high and its
     //   words are drawn whole in its middle;
     //   fails_when=the controls of that bar keep 36 pt (2 pt from the bar's edges), or the words are drawn off centre;
     //   why_new=V1 to V11 draw the label at 36 pt only;

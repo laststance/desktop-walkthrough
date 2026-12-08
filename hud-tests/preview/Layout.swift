@@ -5,7 +5,7 @@ import AppKit
 extension PreviewCheck {
     /// W43: a preview of a link at the top of the Explainer, and a pinned one dragged upward, under a bar in Default Layout.
     func keepsClearOfTheBar() {
-        // Value: protects=issue 14, criterion 13: with the bar in Default Layout a preview of a link at the top of the
+        // Value: protects=issue 14: with the bar in Default Layout a preview of a link at the top of the
         //   Explainer has its upper edge at or under the bar's lower edge, so its header (path, copy, pin, close) can
         //   be read and pressed, and a pinned preview dragged upward comes to rest there too;
         //   fails_when=CodePreviews places or keeps a preview in the screen's visible frame, whose top is the menu

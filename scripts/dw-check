@@ -3797,7 +3797,7 @@ stage_result() {
 # (the 68 pt strip for the bar left under it), the explainer beside it, the bar asked for under the app
 stage_as_before="0|stage: w-42 1003pt wide on the left | explainer 725pt on the right | status bar under the app|{\"bar\":[6,4,991],\"explain\":[1003,0,725,1084]}|move-window --window-id w-42 --x 0 --y 33;resize-window --window-id w-42 --width 1003 --height 1016;"
 
-# Value: protects=issue 14, criterion 10: with the Status bar in Default Layout (a `top` of 76 in the running
+# Value: protects=issue 14: with the Status bar in Default Layout (a `top` of 76 in the running
 #   HUD's layout.json, on the primary display) dw stage starts the app window and the Explainer 76 pt under the
 #   screen's top, lets both reach down to the Dock, asks for no bar and says the bar is under the menu bar;
 #   fails_when=dw stage keeps its 33 pt and its 68 pt strip (the app's title bar under the bar), or moves the bar
@@ -3818,7 +3818,7 @@ else
   fail "dw stage with a top of 76: $result"
 fi
 
-# Value: protects=issue 14, criterion 10: a bar dragged out of Default Layout (layout.json without `top`) leaves
+# Value: protects=issue 14: a bar dragged out of Default Layout (layout.json without `top`) leaves
 #   dw stage as it was: 33 pt, the strip under the app, the bar asked for there;
 #   fails_when=dw stage reads a top that is not there, or drops the bar from place.json whenever layout.json exists;
 #   why_new=dw stage placed windows from a fixed 33 pt;
@@ -3835,7 +3835,7 @@ else
   fail "dw stage without a top: $result"
 fi
 
-# Value: protects=issue 14, criterion 10: a layout.json another HUD wrote (its pid is not the one in hud.pid) is no
+# Value: protects=issue 14: a layout.json another HUD wrote (its pid is not the one in hud.pid) is no
 #   layout: an older HUD runs, or the file is left from one that is gone;
 #   fails_when=dw stage takes the `top` of any layout.json;
 #   why_new=dw stage placed windows from a fixed 33 pt;
@@ -3852,7 +3852,7 @@ else
   fail "dw stage with another pid: $result"
 fi
 
-# Value: protects=issue 14, criterion 10: a Status bar in Default Layout on another display than the primary one,
+# Value: protects=issue 14: a Status bar in Default Layout on another display than the primary one,
 #   which dw stage places windows on, gives dw stage no top;
 #   fails_when=dw stage takes the top of a bar on another display;
 #   why_new=dw stage placed windows from a fixed 33 pt;
@@ -3891,7 +3891,7 @@ else
   fail "dw stage with a broken layout.json (not JSON, no primary, no pid, no top, -5, 76.5, a text): $results"
 fi
 
-# Value: protects=issue 14, criterion 17: dw layout starts both windows under a Status bar in Default Layout, as
+# Value: protects=issue 14: dw layout starts both windows under a Status bar in Default Layout, as
 #   high as the screen leaves them, and at 33 pt otherwise;
 #   fails_when=dw layout keeps its fixed 33 pt (both title bars under the bar), or reads a top it may not use;
 #   why_new=dw layout placed windows from a fixed 33 pt;
@@ -3932,7 +3932,7 @@ with_real_sleep() {
   "$@"
 }
 
-# Value: protects=issue 14, criterion 16: dw start's HUD launch returns once the new HUD's first heartbeat is there,
+# Value: protects=issue 14: dw start's HUD launch returns once the new HUD's first heartbeat is there,
 #   which the HUD writes after layout.json, so a dw stage run as the next command reads the new HUD's file with its
 #   pid; a heartbeat an earlier HUD left does not count;
 #   fails_when=launch_hud returns after its fixed 1.2 s again (a HUD that takes 2 s to start then has no layout.json

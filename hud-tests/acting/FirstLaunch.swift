@@ -146,7 +146,7 @@ extension ActingCheck {
         let folder = firstLaunchFolder("first-launch", appliedBefore: false, frames: earlier)
         let names = earlier.keys.sorted()
 
-        // Value: protects=issue 14, criteria 5, 6 and 15: the first launch of this version, on frames an earlier
+        // Value: protects=issue 14: the first launch of this version, on frames an earlier
         //   version saved, puts the bar in Default Layout once (settings.json then says layout.applied 1), copies the
         //   saved frames that existed into layout-before/ byte for byte, says so on the status line and to VoiceOver,
         //   lowers the Explainer's top to the bar's lower edge and leaves its lower edge, and leaves a Mirror in the
@@ -186,7 +186,7 @@ extension ActingCheck {
             expect.equal(try? String(contentsOfFile: "\(folder)/mirror-frame", encoding: .utf8), earlier["mirror-frame"], "mirror-frame, byte for byte")
         }
 
-        // Value: protects=issue 14, criterion 5: a bar the user drags away after the first launch stays where they put
+        // Value: protects=issue 14: a bar the user drags away after the first launch stays where they put
         //   it when the HUD starts again: the layout is applied once, not at every launch;
         //   fails_when=layout.applied is not stored or not read, so every launch moves the bar back under the menu bar;
         //   why_new=nothing applied a layout at a launch before;
@@ -207,7 +207,7 @@ extension ActingCheck {
             expect.equal(names.map { try? String(contentsOfFile: "\(folder)/layout-before/\($0)", encoding: .utf8) }, keptBefore, "layout-before/ after the second launch")
         }
 
-        // Value: protects=issue 14, criterion 18: when the earlier frames cannot be kept (layout-before/ cannot be
+        // Value: protects=issue 14: when the earlier frames cannot be kept (layout-before/ cannot be
         //   written), the first launch applies nothing: the bar stays where its files put it, settings.json gets no
         //   layout.applied (the next launch tries again), and hud.log says why;
         //   fails_when=the layout is applied anyway and the earlier frames are lost, or it is marked as applied;

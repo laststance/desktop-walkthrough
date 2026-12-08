@@ -14,7 +14,7 @@ private let layoutBar = CGRect(x: 0, y: 1069, width: 1728, height: 24)
 
 /// U107 to U110: how high the menu bar's strip is.
 func menuBarHeightTests(_ report: TestReport) {
-    // Value: protects=issue 14, criterion 3: on a display whose menu bar is 38 pt high the strip is 38 pt, so the
+    // Value: protects=issue 14: on a display whose menu bar is 38 pt high the strip is 38 pt, so the
     //   bar sits under it and not over its lower part;
     //   fails_when=the rule takes the notch's 32 pt or the status bar's 24 pt in place of the visible frame's gap;
     //   why_new=nothing measured the menu bar before;
@@ -28,7 +28,7 @@ func menuBarHeightTests(_ report: TestReport) {
         expect.equal(height, 38, "the menu bar's strip")
     }
 
-    // Value: protects=issue 14, criterion 3: a menu bar that hides itself still has the strip it comes down into, so
+    // Value: protects=issue 14: a menu bar that hides itself still has the strip it comes down into, so
     //   Default Layout does not put the bar at the screen's very top, under the menu bar when it shows;
     //   fails_when=the rule takes the visible frame's gap alone, which is 0 while the menu bar hides;
     //   why_new=nothing measured the menu bar before;
@@ -43,7 +43,7 @@ func menuBarHeightTests(_ report: TestReport) {
         expect.equal(height, 24, "the menu bar's strip")
     }
 
-    // Value: protects=issue 14, criterion 3: on a display with a notch a hidden menu bar counts as high as the notch,
+    // Value: protects=issue 14: on a display with a notch a hidden menu bar counts as high as the notch,
     //   so the bar never lies beside the camera housing;
     //   fails_when=the notch's height is left out of the rule;
     //   why_new=nothing measured the menu bar before;
@@ -76,7 +76,7 @@ func menuBarHeightTests(_ report: TestReport) {
 
 /// U111 to U113: where the Status bar goes in Default Layout.
 func defaultBarFrameTests(_ report: TestReport) {
-    // Value: protects=issue 14, criterion 2: on a screen with a 38 pt menu bar the bar is 38 pt high, directly under
+    // Value: protects=issue 14: on a screen with a 38 pt menu bar the bar is 38 pt high, directly under
     //   the menu bar, across the whole screen;
     //   fails_when=the bar keeps its own height (60), is not full width, or its top edge is not the menu bar's lower edge;
     //   why_new=the bar's first place was the bottom centre;
@@ -90,7 +90,7 @@ func defaultBarFrameTests(_ report: TestReport) {
         expect.equal(frame, CGRect(x: 0, y: 1041, width: 1728, height: 38), "the bar's frame")
     }
 
-    // Value: protects=issue 14, criterion 3: under a menu bar of 20 pt the bar keeps 24 pt, the least a control can
+    // Value: protects=issue 14: under a menu bar of 20 pt the bar keeps 24 pt, the least a control can
     //   be used in, and its top edge stays at the menu bar's lower edge;
     //   fails_when=the floor of 24 is lost, or the bar is grown upward over the menu bar;
     //   why_new=nothing placed the bar by the menu bar before;
@@ -106,7 +106,7 @@ func defaultBarFrameTests(_ report: TestReport) {
         expect.equal(frame, CGRect(x: 0, y: 856, width: 1440, height: 24), "the bar's frame")
     }
 
-    // Value: protects=issue 14, criterion 3: under a menu bar of 50 pt the bar is at most 44 pt high, and on a
+    // Value: protects=issue 14: under a menu bar of 50 pt the bar is at most 44 pt high, and on a
     //   screen right of the primary one it starts at that screen's left edge;
     //   fails_when=the ceiling of 44 is lost, or the bar starts at x 0 whatever the screen;
     //   why_new=nothing placed the bar by the menu bar before;
@@ -125,7 +125,7 @@ func defaultBarFrameTests(_ report: TestReport) {
 
 /// U114 to U118: a surface moved out from under the Status bar's strip.
 func clearedTests(_ report: TestReport) {
-    // Value: protects=issue 14, criterion 4: a surface the strip does not touch stays where it is (the HUD then
+    // Value: protects=issue 14: a surface the strip does not touch stays where it is (the HUD then
     //   rewrites none of its saved frame);
     //   fails_when=every surface is moved under the bar, or lowered by the bar's height;
     //   why_new=nothing moved a surface for the bar before;
@@ -140,7 +140,7 @@ func clearedTests(_ report: TestReport) {
         expect.equal(frame, CGRect(x: 864, y: 40, width: 864, height: 500), "the Mirror's frame")
     }
 
-    // Value: protects=issue 14, criterion 4 and criterion 6: an Explainer whose top lies under the strip keeps its
+    // Value: protects=issue 14: an Explainer whose top lies under the strip keeps its
     //   lower edge and loses the part under the bar;
     //   fails_when=the whole frame is moved down (its lower edge leaves the screen) or the top is left under the bar;
     //   why_new=nothing moved a surface for the bar before;
@@ -155,7 +155,7 @@ func clearedTests(_ report: TestReport) {
         expect.equal(frame, CGRect(x: 1002, y: 0, width: 726, height: 1069), "the Explainer's frame")
     }
 
-    // Value: protects=issue 14, criterion 4: a surface that would be left under its least height keeps that height,
+    // Value: protects=issue 14: a surface that would be left under its least height keeps that height,
     //   its top edge at the bar's lower edge;
     //   fails_when=the surface is shrunk below its least height, or left under the bar;
     //   why_new=nothing moved a surface for the bar before;
@@ -170,7 +170,7 @@ func clearedTests(_ report: TestReport) {
         expect.equal(frame, CGRect(x: 864, y: 849, width: 864, height: 220), "the Mirror's frame")
     }
 
-    // Value: protects=issue 14, criterion 4: clearing the bar wins over staying on screen;
+    // Value: protects=issue 14: clearing the bar wins over staying on screen;
     //   fails_when=the frame is pushed back onto the screen, over the bar again;
     //   why_new=nothing moved a surface for the bar before;
     //   seam=none, a pure function;
@@ -241,7 +241,7 @@ func usableFrameTests(_ report: TestReport) {
 
 /// U121 to U124: how high the Status bar's controls are.
 func barControlHeightTests(_ report: TestReport) {
-    // Value: protects=issue 14, criterion 8: on the thinnest bar the handles allow every control is 20 pt high,
+    // Value: protects=issue 14: on the thinnest bar the handles allow every control is 20 pt high,
     //   2 pt under the bar's height;
     //   fails_when=the controls shrink to 14 pt (18 for those with text), or grow past the bar's edges;
     //   why_new=the heights were worked out inside HUD.layoutBarForHeight, out of the unit build;
@@ -254,7 +254,7 @@ func barControlHeightTests(_ report: TestReport) {
         expect.equal(height, 20, "control height")
     }
 
-    // Value: protects=issue 14, criterion 8: on a bar of 24 pt, Default Layout's least, every control is 20 pt high;
+    // Value: protects=issue 14: on a bar of 24 pt, Default Layout's least, every control is 20 pt high;
     //   fails_when=a control is under 20 pt there;
     //   why_new=the heights were worked out inside HUD.layoutBarForHeight;
     //   seam=none, a pure function;
@@ -266,7 +266,7 @@ func barControlHeightTests(_ report: TestReport) {
         expect.equal(height, 20, "control height")
     }
 
-    // Value: protects=issue 14, criterion 8: on a bar as high as a 38 pt menu bar the controls are 30 pt high;
+    // Value: protects=issue 14: on a bar as high as a 38 pt menu bar the controls are 30 pt high;
     //   fails_when=the margin of 8 pt changes, or the controls keep 36 pt and touch the bar's edges;
     //   why_new=the heights were worked out inside HUD.layoutBarForHeight;
     //   seam=none, a pure function;
