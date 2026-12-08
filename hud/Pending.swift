@@ -2,7 +2,22 @@
 // or sends a message, the bar shows that the input is on its way, that the session took it, and it
 // goes away once the agent has visibly reacted. Methods of the HUD class; stored state is in HUD.swift.
 import AppKit
+import Darwin
 import QuartzCore
+
+/// Read a file's contents and modification time from the same open file descriptor so an atomic
+/// rename by another writer cannot pair old bytes with a newer file's mtime.
+private func readFileSnapshot(_ path: String) -> (data: Data, mtime: Date)? {
+    guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? handle.close() }
+    var st = stat()
+    guard fstat(handle.fileDescriptor, &st) == 0 else { return nil }
+    let data = handle.readDataToEndOfFile()
+    let mtime = Date(
+        timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000
+    )
+    return (data, mtime)
+}
 
 /// Written by the bridge mod after it handed a HUD message or a stop to the session: `{"kind", "at"}`.
 let bridgeAckPath = "\(bridgeDir)/ack"
@@ -95,9 +110,10 @@ extension HUD {
             // bridge/ack proves delivery; Claude Code keeps the legacy feedPath fallback.
             case .message:
                 if isAntigravity {
+                    let ack = readFileSnapshot(bridgeAckPath)
                     taken = BridgeAckRule.matches(
-                        ackData: FileManager.default.contents(atPath: bridgeAckPath),
-                        ackMtime: mtime(bridgeAckPath),
+                        ackData: ack?.data,
+                        ackMtime: ack?.mtime,
                         since: pending.at,
                         expectedKind: BridgeAckRule.expectedAckKind(isStop: false)
                     )
@@ -106,9 +122,10 @@ extension HUD {
                 }
             case .stop:
                 if isAntigravity {
+                    let ack = readFileSnapshot(bridgeAckPath)
                     taken = BridgeAckRule.matches(
-                        ackData: FileManager.default.contents(atPath: bridgeAckPath),
-                        ackMtime: mtime(bridgeAckPath),
+                        ackData: ack?.data,
+                        ackMtime: ack?.mtime,
                         since: pending.at,
                         expectedKind: BridgeAckRule.expectedAckKind(isStop: true)
                     ) || modBusy == false

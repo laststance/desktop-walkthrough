@@ -2794,11 +2794,12 @@ launch_hud() {
   fi
   # The heartbeat a HUD that is gone left behind is not the new one's
   rm -f "$DW_HOME/hud.alive"
+  # Close fd 6 (bridge.lock) in the detached HUD process so the lock ends with cmd_start.
   DW_CLAUDE_WINDOW="$(cat "$DW_HOME/chat_window" 2>/dev/null)" \
     DW_OWNER_PID="$(cat "$DW_HOME/owner.pid" 2>/dev/null)" \
     DW_AGENT_LABEL="$(cat "$DW_HOME/agent_label" 2>/dev/null)" \
     DW_AGENT_APP="$(cat "$DW_HOME/agent_app" 2>/dev/null)" \
-    nohup "$HUD_BIN" "$DW_HOME" > "$DW_HOME/hud.log" 2>&1 &
+    nohup "$HUD_BIN" "$DW_HOME" > "$DW_HOME/hud.log" 2>&1 6>&- &
   local launched=$! waited=0
   # Until its first heartbeat, which it writes after layout.json: a dw stage right after dw start then reads
   # this HUD's file. Up to 10 s; a HUD that ended at launch is not waited for
@@ -2870,7 +2871,6 @@ cmd_start() {
   printf '%s\n' "$watch_gen" > "$BRIDGE/watch.gen"
   printf '%s\n' "$harness" > "$BRIDGE/harness"
   printf '%s' "$sid" > "$BRIDGE/owner"
-  release_lock 6
   echo "準備中…" > "$DW_HOME/status.txt"
   rm -f "$DW_HOME/hud-closed-by-user"
   printf '%s' "${owner:-}" > "$DW_HOME/owner.pid"
@@ -2878,6 +2878,13 @@ cmd_start() {
   printf '%s' "$agent_label" > "$DW_HOME/agent_label"
   printf '%s' "$agent_app" > "$DW_HOME/agent_app"
   launch_hud
+  # Every walkthrough is recorded; without a name the folder is named after the time it started
+  record="$RECORDS/${name:-$(date +%Y-%m-%d-%H%M)}"
+  record_init "$record"
+  set_record_dir "$record"
+  # Release bridge.lock (fd 6) only after HUD launch and record initialization complete so a concurrent
+  # cmd_end cannot remove ownership or record_dir mid-startup.
+  release_lock 6
   if [ "$bridge" != connected ] && [ -n "$sid" ]; then
     if [ "$harness" = "antigravity" ]; then
       if state_has_session "$sid" || mod_log_has_session "$sid"; then
@@ -2890,10 +2897,6 @@ cmd_start() {
       done
     fi
   fi
-  # Every walkthrough is recorded; without a name the folder is named after the time it started
-  record="$RECORDS/${name:-$(date +%Y-%m-%d-%H%M)}"
-  record_init "$record"
-  set_record_dir "$record"
   echo "state:    $DW_HOME"
   echo "record:   $record (dw record <name> renames it)"
   echo "hud:      $(hud_alive && echo "running (pid $(cat "$DW_HOME/hud.pid"))" || echo "NOT running: see $DW_HOME/hud.log")"
@@ -2976,7 +2979,7 @@ cmd_resume() {
   [ -n "$name" ] || die "usage: dw resume <record name> (dw records lists them)"
   dir="$RECORDS/$name"
   [ -f "$dir/journal.md" ] || die "no such record: $dir (dw records lists them)"
-  cmd_start --name "$name" --pages-of "$dir"
+  cmd_start --name "$name" --pages-of "$dir" || return 1
   journal_writable "$dir" && printf '\n## 再開 %s\n\n' "$(date '+%Y-%m-%d %H:%M')" >> "$dir/journal.md"
   journal "⏯ 再開：解説 ${RESTORED_COUNT} 枚をパネルに戻した（次のページは $((RESTORED_LAST + 1))）"
   echo "resumed:  $RESTORED_COUNT page(s) back in the explainer (open or closed as the user left it); the next page is $((RESTORED_LAST + 1))"
@@ -3002,8 +3005,10 @@ cmd_end() {
     "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/hud-closed-by-user" "$DW_HOME/hud-hidden" \
     "$DW_HOME/agent_label" "$DW_HOME/agent_app"
   rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness"
-  release_lock 6
+  # End the agent-desktop session before releasing bridge.lock so a concurrent cmd_start cannot write
+  # a new ad_session that this shutdown would immediately terminate.
   end_ad_session
+  release_lock 6
   echo "ended: HUD closed, agent-desktop session ended (terminals from 'dw term open' stay open: dw term close -n NAME)"
 }
 

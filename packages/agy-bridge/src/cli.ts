@@ -79,8 +79,9 @@ function main(): void {
       if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
         payload = parsed as AntigravityHookPayload
       }
-    } catch (err) {
-      logBridgeError(p, `${event} invalid stdin JSON`, err)
+    } catch {
+      // Log a fixed message so malformed stdin containing private user text never persists in errors.txt.
+      logBridgeError(p, `${event} invalid stdin JSON`, 'malformed JSON on stdin')
       if (event !== 'PreToolUse' && event !== 'PostToolUse') {
         tryWriteEmptyJson()
       }

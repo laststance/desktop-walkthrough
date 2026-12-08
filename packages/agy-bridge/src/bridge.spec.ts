@@ -16,6 +16,7 @@ import { classifyAntigravityTool, isGuiToolCall, showsToolOnBar } from './classi
 import { commitOffset, peekUnreadJsonl } from './cursor'
 import {
   atomicWrite,
+  commitPreToolHudState,
   readBridgeState,
   readJson,
   readTrimmed,
@@ -26,6 +27,7 @@ import {
 import { handleHookEvent, handleWatchClaim } from './hooks'
 import {
   clipText,
+  clipValue,
   convertTranscript,
   parseTranscriptLines,
   syncTranscript,
@@ -35,7 +37,7 @@ import type { BridgePaths } from './types'
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../..')
 const AGY_HOOK = path.join(REPO_ROOT, 'scripts/agy-hook')
-const BRIDGE_DIST = path.join(REPO_ROOT, 'packages/agy-bridge/dist/bridge.mjs')
+const DW_SCRIPT = path.join(REPO_ROOT, 'scripts/dw')
 
 const tempDirs: string[] = []
 
@@ -925,29 +927,38 @@ describe('Subprocess fast-path (scripts/agy-hook) and kernel flock(2) mutual exc
     const holderDone = new Promise<void>((resolve) => holder.once('close', () => resolve()))
 
     await new Promise<void>((resolve, reject) => {
-      holder.stdout.once('data', () => resolve())
-      holder.once('error', reject)
+      let stderr = ''
+      let settled = false
+      holder.stderr.on('data', (chunk) => {
+        stderr += String(chunk)
+      })
+      holder.stdout.on('data', (chunk) => {
+        if (!settled && String(chunk).includes('LOCKED')) {
+          settled = true
+          resolve()
+        }
+      })
+      holder.once('error', (err) => {
+        if (!settled) {
+          settled = true
+          reject(err)
+        }
+      })
+      holder.once('close', (code) => {
+        if (!settled) {
+          settled = true
+          reject(new Error(`lock holder exited before LOCKED (code=${code}, stderr=${stderr.trim()})`))
+        }
+      })
     })
 
-    const runLockedClaim = (): Promise<{ code: number | null; stdout: string }> =>
+    // Exercise the real production lock entry points: scripts/dw watch-inbox vs scripts/agy-hook PreInvocation.
+    const runWatchInbox = (): Promise<{ code: number | null; stdout: string }> =>
       new Promise((resolve, reject) => {
-        const child = spawn(
-          'perl',
-          [
-            '-MFcntl=:flock,F_SETFD',
-            '-e',
-            'open(my $lock, "+>>", $ARGV[0]) or exit 1; flock($lock, LOCK_EX) or exit 1; fcntl($lock, F_SETFD, 0) or exit 1; shift @ARGV; exec @ARGV or exit 127;',
-            paths.lock,
-            process.execPath,
-            BRIDGE_DIST,
-            'watch-claim',
-            '--owner',
-            'conv-owner-lock',
-            '--gen',
-            'gen-lock',
-          ],
-          { env: { ...process.env, DW_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] },
-        )
+        const child = spawn(DW_SCRIPT, ['watch-inbox', '--timeout', '2'], {
+          env: { ...process.env, DW_HOME: home, DW_WATCH_POLL_INTERVAL: '0.05' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
         let stdout = ''
         child.stdout.on('data', (chunk) => {
           stdout += String(chunk)
@@ -956,30 +967,58 @@ describe('Subprocess fast-path (scripts/agy-hook) and kernel flock(2) mutual exc
         child.once('close', (code) => resolve({ code, stdout }))
       })
 
-    // Act — launch 2 racing watch-claim processes while the lock is held, then wait for all
-    const [resultA, resultB] = await Promise.all([runLockedClaim(), runLockedClaim()])
+    const runPreInvocationHook = (): Promise<{ code: number | null; stdout: string }> =>
+      new Promise((resolve, reject) => {
+        const child = spawn(AGY_HOOK, ['PreInvocation'], {
+          env: { ...process.env, DW_HOME: home },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        child.stdout.on('data', (chunk) => {
+          stdout += String(chunk)
+        })
+        child.once('error', reject)
+        child.once('close', (code) => resolve({ code, stdout }))
+        child.stdin.end(
+          JSON.stringify({
+            conversationId: 'conv-owner-lock',
+            rootConversationId: 'conv-owner-lock',
+            invocationNum: 0,
+          }),
+        )
+      })
+
+    // Act — race the production watcher and production hook against the same queued prompt while locked
+    const [watchResult, hookResult] = await Promise.all([runWatchInbox(), runPreInvocationHook()])
     await holderDone
 
-    // Assert — strictly one process delivers (exit 0) and the other sees empty queue (exit 11)
-    const outcomes = [resultA, resultB].toSorted((a, b) => (a.code ?? 99) - (b.code ?? 99))
-    expect(outcomes[0]).toEqual({ code: 0, stdout: 'exactly-once-message\n' })
-    expect(outcomes[1]).toEqual({ code: 11, stdout: '' })
+    // Assert — strictly one production entry point delivers the prompt
+    const watchDelivered = watchResult.code === 0 && watchResult.stdout.includes('exactly-once-message')
+    const hookDelivered = hookResult.code === 0 && hookResult.stdout.includes('exactly-once-message')
+    expect(Number(watchDelivered) + Number(hookDelivered)).toBe(1)
   })
 })
 
 describe('CodeRabbit review hardening regressions', () => {
   it('recognizes $DW and quoted ${DW} forms as GUI commands without matching $DW_HOME', () => {
-    // Value: protects=$DW focus-chat and "$DW" press trigger the typing wait and preserve bar narration; fails_when=unexpanded $DW bypasses GUI_COMMAND; no_claim=shell variable expansion
+    // Value: protects=$DW, quoted executables, and command substitutions trigger the typing wait while quoted arguments do not; fails_when=unexpanded $DW or single-quoted paths miss or quoted semicolons false-match; no_claim=full POSIX shell grammar
     // Arrange & Act & Assert
     expect(isGuiToolCall('run_command', { CommandLine: '$DW focus-chat' })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: '"$DW" press Return' })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: '"${DW}" say "hello"' })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: 'echo ok && ${DW} ad click @e1' })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: '/usr/local/bin/dw click e4' })).toBe(true)
+    expect(isGuiToolCall('run_command', { CommandLine: "'/usr/local/bin/dw' click e4" })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: 'DW_HOME=/tmp scripts/dw say "hi"' })).toBe(true)
     expect(isGuiToolCall('run_command', { CommandLine: '/opt/homebrew/bin/agent-desktop snapshot' })).toBe(
       true,
     )
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo "done $(/usr/local/bin/dw say hi)"' })).toBe(
+      true,
+    )
+    expect(isGuiToolCall('run_command', { CommandLine: "echo 'text; dw click e4'" })).toBe(false)
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo "text; dw click e4"' })).toBe(false)
+    expect(isGuiToolCall('run_command', { CommandLine: "'$DW' focus-chat" })).toBe(false)
     expect(isGuiToolCall('run_command', { CommandLine: 'echo desktop-walkthrough' })).toBe(false)
     expect(isGuiToolCall('run_command', { CommandLine: 'echo dw' })).toBe(false)
     expect(isGuiToolCall('run_command', { CommandLine: 'echo agent-desktop' })).toBe(false)
@@ -1027,8 +1066,8 @@ describe('CodeRabbit review hardening regressions', () => {
     expect(fs.readFileSync(paths.errors, 'utf8')).toContain('processControlBatch writeAck')
   })
 
-  it('omits startedAt when composer step lacks created_at and clears mirror-live busy state when Stop cannot read transcript', () => {
-    // Value: protects=live.startedAt never drifts forward across syncs and Stop clears Mirror busy spinner even if transcript is unreadable; fails_when=missing created_at substitutes now or unreadable transcript leaves isBusy true; no_claim=WebView animation state
+  it('omits startedAt when composer step lacks created_at, keeps untimed feed timestamps stable, preserves newer rows on stale Stop, and redacts secret input keys', () => {
+    // Value: protects=untimed steps produce stable live/feed docs, stale Stop clears busy without clobbering newer rows, and secret object keys are masked; fails_when=any of these transcript invariants break; no_claim=WebView animation state
     // Arrange
     const { paths } = makeTempHome()
     const steps = [
@@ -1038,71 +1077,187 @@ describe('CodeRabbit review hardening regressions', () => {
     const second = convertTranscript(steps, 'conv-t', true, 1_700_000_050_000)
     expect(first.live.startedAt).toBeUndefined()
     expect(second.live.startedAt).toBeUndefined()
+    expect(first.feed).toEqual(second.feed)
 
-    // Seed existing readable transcript and busy mirror-live, then sync idle with missing transcript path
-    atomicWrite(paths.mirrorTranscript, JSON.stringify({ v: 1, sessionId: 'conv-t', dropped: 0, rows: [] }))
+    // Secret object keys (including colliding redacted keys) must be masked in clipValue
+    const secretA = ['ghp', `1111111111${'a'.repeat(26)}`].join('_')
+    const secretB = ['ghp', `2222222222${'b'.repeat(26)}`].join('_')
+    const clippedObj = clipValue({ [secretA]: 'v1', [secretB]: 'v2', Path: '/tmp/ok.ts' }) as Record<
+      string,
+      unknown
+    >
+    expect(Object.keys(clippedObj).join(',')).not.toContain('1111111111')
+    expect(Object.keys(clippedObj).join(',')).not.toContain('2222222222')
+    expect(clippedObj.Path).toBe('/tmp/ok.ts')
+    expect(Object.keys(clippedObj)).toHaveLength(3)
+
+    // Seed existing readable transcript with syncSeq=4 and busy mirror-live, then sync stale 1-step Stop
+    writeBridgeState(paths, {
+      busy: true,
+      stopped: false,
+      sessionId: 'conv-t',
+      at: 1_700_000_000_000,
+      syncSeq: 4,
+    })
+    atomicWrite(
+      paths.mirrorTranscript,
+      JSON.stringify({
+        v: 1,
+        sessionId: 'conv-t',
+        dropped: 0,
+        rows: [{ kind: 'prompt', id: 'keep-4', text: 'four', origin: 'composer' }],
+      }),
+    )
     atomicWrite(
       paths.mirrorLive,
       JSON.stringify({ v: 1, isBusy: true, spinner: { word: 'Working', suffix: '…', mode: 'responding' } }),
     )
+    const stalePath = path.join(paths.home, 'stale.jsonl')
+    fs.writeFileSync(
+      stalePath,
+      '{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>only one</USER_REQUEST>"}\n',
+      'utf8',
+    )
 
-    // Act
-    const synced = syncTranscript(
+    // Act 1 — stale snapshot on Stop clears mirror-live busy state while preserving the newer rows
+    const staleSynced = syncTranscript(paths, 'conv-t', stalePath, false, 1_700_000_055_000)
+    expect(staleSynced).toBe(false)
+    expect(readJson<{ isBusy: boolean }>(paths.mirrorLive)).toEqual({ v: 1, isBusy: false })
+    expect(readJson<{ rows: Array<{ id: string }> }>(paths.mirrorTranscript)?.rows[0]?.id).toBe('keep-4')
+
+    // Act 2 — unreadable transcript on Stop also clears busy while preserving existing transcript
+    atomicWrite(paths.mirrorLive, JSON.stringify({ v: 1, isBusy: true }))
+    const missingSynced = syncTranscript(
       paths,
       'conv-t',
       path.join(paths.home, 'missing.jsonl'),
       false,
       1_700_000_060_000,
     )
-
-    // Assert
-    expect(synced).toBe(false)
+    expect(missingSynced).toBe(false)
     expect(readJson<{ isBusy: boolean }>(paths.mirrorLive)).toEqual({ v: 1, isBusy: false })
-    expect(readJson<{ sessionId: string }>(paths.mirrorTranscript)?.sessionId).toBe('conv-t')
+    expect(readJson<{ rows: Array<{ id: string }> }>(paths.mirrorTranscript)?.rows[0]?.id).toBe('keep-4')
   })
 
-  it('rechecks Stop under bridge.lock in PreToolUse and denies if Stop arrived while waiting for the lock', async () => {
-    // Value: protects=a Stop pressed while PreToolUse waits for bridge.lock denies the tool instead of allowing it; fails_when=final locked commit ignores stop state; no_claim=real macOS GUI timing
-    // Arrange
+  it('rechecks Stop and GUI typing flag inside final locked commitPreToolHudState', () => {
+    // Value: protects=Stop or typing arriving after PreToolUse passes initial checks is still caught under bridge.lock; fails_when=final locked commit ignores stop or GUI typing; no_claim=real macOS GUI timing
+    // Arrange (case 1: Stop arrives deterministically AFTER initial Stop check, right before real commitPreToolHudState)
     const now = Date.now()
     const { paths } = makeTempHome()
     activateOwner(paths, 'conv-owner', 'gen-1', now)
     commitOffset(paths.controlOffset, 0)
+    let enteredFinalCheck = false
 
-    // Hold bridge.lock for 150ms, flip stop=on right before releasing the lock
-    const holder = spawn(
-      'perl',
-      [
-        '-MFcntl=:flock',
-        '-e',
-        '$|=1; open(my $l, "+>>", $ARGV[0]) or exit 1; flock($l, LOCK_EX) or exit 1; print "LOCKED\\n"; select(undef,undef,undef,0.15); open(my $s, ">", $ARGV[1]) or exit 1; print {$s} "on"; close($s);',
-        paths.lock,
-        paths.stop,
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
-    )
-    const holderDone = new Promise<void>((resolve) => holder.once('close', () => resolve()))
-    await new Promise<void>((resolve, reject) => {
-      holder.stdout.once('data', () => resolve())
-      holder.once('error', reject)
-    })
-
-    // Act — PreToolUse sees stop=off initially, blocks on bridge.lock inside commitPreToolHudState,
-    // and must observe stop=on once the lock is acquired.
-    const res = handleHookEvent(
+    // Act (case 1)
+    const stoppedRes = handleHookEvent(
       'PreToolUse',
       {
         conversationId: 'conv-owner',
         rootConversationId: 'conv-owner',
-        toolCall: { name: 'run_command', args: { CommandLine: 'echo after-lock' } },
+        toolCall: { name: 'run_command', args: { CommandLine: 'echo after-initial-check' } },
       },
       paths,
+      {
+        commitPreToolHudState: (p, write) => {
+          enteredFinalCheck = true
+          // Flip stop=on ONLY after the handler has passed its initial Stop check
+          atomicWrite(p.stop, 'on')
+          return commitPreToolHudState(p, write)
+        },
+      },
     )
-    await holderDone
 
-    // Assert
-    expect(res.stdout).toMatchObject({ decision: 'deny' })
+    // Assert (case 1)
+    expect(enteredFinalCheck).toBe(true)
+    expect(stoppedRes.stdout).toMatchObject({ decision: 'deny' })
     expect(fs.existsSync(paths.toolAt)).toBe(false)
+
+    // Arrange (case 2: GUI tool passes initial typing check, then typing appears before final lock -> loops and waits)
+    atomicWrite(paths.stop, 'off')
+    let commitAttempts = 0
+    let slept = 0
+    const guiRes = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-owner',
+        rootConversationId: 'conv-owner',
+        toolCall: { name: 'run_command', args: { CommandLine: '$DW click @e1' } },
+      },
+      paths,
+      {
+        sleepMs: () => {
+          slept += 1
+          fs.rmSync(paths.typing, { force: true })
+        },
+        commitPreToolHudState: (p, write) => {
+          commitAttempts += 1
+          if (commitAttempts === 1) {
+            atomicWrite(p.typing, '')
+          }
+          return commitPreToolHudState(p, write)
+        },
+      },
+    )
+
+    // Assert (case 2)
+    expect(guiRes).toEqual({ stdout: null, exitCode: 0 })
+    expect(commitAttempts).toBe(2)
+    expect(slept).toBeGreaterThanOrEqual(1)
+    expect(fs.existsSync(paths.toolAt)).toBe(true)
+  })
+
+  it('still terminates on Stop when state.json cannot be written and does not ack when inbox.offset commit fails', () => {
+    // Value: protects=state.json write error never cancels Stop termination and failed inbox.offset commit never writes bridge/ack; fails_when=termination throws or uncommitted prompt gets acked; no_claim=OS disk-full semantics
+    // Arrange (case 1: unwritable state.json on Stop termination)
+    const now = 1_700_000_000_000
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-owner', 'gen-1', now)
+    atomicWrite(paths.stop, 'on')
+    fs.mkdirSync(paths.state)
+
+    // Act (case 1)
+    const preTerm = handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-owner', invocationNum: 1 },
+      paths,
+      {
+        now: () => now,
+      },
+    )
+    const postTerm = handleHookEvent('PostInvocation', { conversationId: 'conv-owner' }, paths, {
+      now: () => now,
+    })
+
+    // Assert (case 1)
+    expect(preTerm.stdout).toMatchObject({ terminationBehavior: 'terminate' })
+    expect(postTerm.stdout).toMatchObject({ terminationBehavior: 'terminate' })
+
+    // Arrange (case 2: commitOffset fails after stdout succeeds -> must NOT write bridge/ack)
+    const { paths: p2 } = makeTempHome()
+    activateOwner(p2, 'conv-owner', 'gen-1', now)
+    commitOffset(p2.inboxOffset, 0)
+    fs.writeFileSync(p2.inbox, '{"text":"ack only if committed"}\n', 'utf8')
+    const written: string[] = []
+    const delivered = handleHookEvent(
+      'PreInvocation',
+      { conversationId: 'conv-owner', invocationNum: 0 },
+      p2,
+      {
+        now: () => now,
+        writeStdout: (text) => {
+          written.push(text)
+          // Replace inbox.offset with a directory right before commitOffset runs so commit fails
+          fs.rmSync(p2.inboxOffset, { force: true })
+          fs.mkdirSync(p2.inboxOffset)
+        },
+      },
+    )
+
+    // Assert (case 2)
+    expect(delivered.exitCode).toBe(0)
+    expect(written).toHaveLength(1)
+    expect(fs.existsSync(p2.ack)).toBe(false)
+    expect(fs.readFileSync(p2.errors, 'utf8')).toContain('commitOffset')
   })
 
   it('writes every UTF-8 byte across partial writes and EAGAIN, and throws on zero-byte write', () => {

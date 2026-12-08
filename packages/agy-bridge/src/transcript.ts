@@ -96,9 +96,20 @@ export function clipValue(value: unknown, depth = 0): unknown {
     if (value.length > LIST_ITEMS) kept.push({ __dwMore: value.length - LIST_ITEMS })
     return kept
   }
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, clipValue(item, depth + 1)]),
-  )
+  const out: Record<string, unknown> = {}
+  for (const [rawKey, item] of Object.entries(value as Record<string, unknown>)) {
+    const maskedKey = maskSecrets(rawKey)
+    let key = maskedKey
+    if (Object.prototype.hasOwnProperty.call(out, key)) {
+      let suffix = 2
+      while (Object.prototype.hasOwnProperty.call(out, `${maskedKey}#${suffix}`)) {
+        suffix += 1
+      }
+      key = `${maskedKey}#${suffix}`
+    }
+    out[key] = clipValue(item, depth + 1)
+  }
+  return out
 }
 
 /** Mask and bound a prompt, reply, notice, or feed summary text block. */
@@ -259,23 +270,41 @@ export function convertTranscript(
   steps: readonly TranscriptStep[],
   sessionId: string,
   isBusy: boolean,
-  now = Date.now(),
+  _now = Date.now(),
 ): ConvertedTranscript {
   const rows: Row[] = []
   const feed: FeedEntry[] = []
   let lastTurnStartMs: number | undefined
   let turnOutputTokens = 0
 
-  // Locate the index of the latest composer USER_INPUT so only unresolved calls in the current
-  // turn are ever marked as running.
+  // Single O(N) reverse pass computes:
+  // 1) `lastTurnStartIdx`: the latest composer USER_INPUT index so only current-turn calls can be running;
+  // 2) `hasLaterErrorInTurn[i]` and `hasLaterPlannerInTurn[i]`: suffix flags within each turn so
+  //    unresolved calls never trigger an O(N^2) inner scan while holding bridge.lock.
   let lastTurnStartIdx = -1
-  for (let idx = 0; idx < steps.length; idx += 1) {
+  const hasLaterErrorInTurn = new Uint8Array(steps.length)
+  const hasLaterPlannerInTurn = new Uint8Array(steps.length)
+  let seenErrorInTurn = false
+  let seenPlannerInTurn = false
+  for (let idx = steps.length - 1; idx >= 0; idx -= 1) {
+    hasLaterErrorInTurn[idx] = seenErrorInTurn ? 1 : 0
+    hasLaterPlannerInTurn[idx] = seenPlannerInTurn ? 1 : 0
     const candidate = steps[idx]
-    if (candidate?.type === 'USER_INPUT' && typeof candidate.content === 'string') {
-      const extracted = extractUserRequest(candidate.content)
-      if (extracted?.origin === 'composer') {
+    if (!candidate) continue
+    if (
+      candidate.type === 'USER_INPUT' &&
+      typeof candidate.content === 'string' &&
+      extractUserRequest(candidate.content)?.origin === 'composer'
+    ) {
+      if (lastTurnStartIdx === -1) {
         lastTurnStartIdx = idx
       }
+      seenErrorInTurn = false
+      seenPlannerInTurn = false
+    } else if (candidate.type === 'ERROR_MESSAGE') {
+      seenErrorInTurn = true
+    } else if (candidate.type === 'PLANNER_RESPONSE') {
+      seenPlannerInTurn = true
     }
   }
 
@@ -284,7 +313,9 @@ export function convertTranscript(
     if (!step) continue
     const stepIdx = typeof step.step_index === 'number' ? step.step_index : i
     const parsedTs = parseOptionalTimestamp(step.created_at)
-    const ts = parsedTs ?? now
+    // Use a deterministic step index when a transcript record has no created_at so repeated syncs
+    // of untimed steps produce byte-identical feed.jsonl entries and stable fold keys.
+    const ts = parsedTs ?? stepIdx
 
     if (step.type === 'USER_INPUT' && typeof step.content === 'string') {
       const extracted = extractUserRequest(step.content)
@@ -321,25 +352,9 @@ export function convertTranscript(
           pairedResults.push(candidate)
         }
         const inCurrentTurn = i > lastTurnStartIdx
-        // Inspect subsequent steps within the same turn to tell active calls from interrupted/superseded ones.
-        let turnInterruptedAfter = false
-        let hasLaterPlannerInTurn = false
-        for (let after = i + pairedResults.length + 1; after < steps.length; after += 1) {
-          const next = steps[after]
-          if (!next) continue
-          if (
-            next.type === 'USER_INPUT' &&
-            typeof next.content === 'string' &&
-            extractUserRequest(next.content)?.origin === 'composer'
-          ) {
-            break
-          }
-          if (next.type === 'ERROR_MESSAGE') {
-            turnInterruptedAfter = true
-          } else if (next.type === 'PLANNER_RESPONSE') {
-            hasLaterPlannerInTurn = true
-          }
-        }
+        const tailIdx = i + pairedResults.length
+        const turnInterruptedAfter = hasLaterErrorInTurn[tailIdx] === 1
+        const hasLaterPlanner = hasLaterPlannerInTurn[tailIdx] === 1
         for (let cIdx = 0; cIdx < calls.length; cIdx += 1) {
           const call = calls[cIdx]
           if (!call) continue
@@ -352,7 +367,7 @@ export function convertTranscript(
           const interrupted =
             isInterruptedStatus(resultStep?.status) ||
             (!hasResult && (isInterruptedStatus(step.status) || turnInterruptedAfter))
-          const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlannerInTurn
+          const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlanner
           const toolEntry: ToolCall = {
             tool: toolName,
             input: clipValue(unwrappedArgs),
@@ -443,7 +458,11 @@ export function syncTranscript(
   const prevSeq = sameSession && typeof currentState?.syncSeq === 'number' ? currentState.syncSeq : -1
 
   // Reject stale snapshot from a delayed hook (fewer steps than already published for this session)
-  if (steps.length < prevSeq && overrideBusy === undefined) {
+  // while still publishing any explicit busy/idle transition to mirror-live.json.
+  if (steps.length < prevSeq) {
+    if (overrideBusy !== undefined) {
+      atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)))
+    }
     return false
   }
 

@@ -195,12 +195,25 @@ function trySyncTranscript(
   }
 }
 
+/** Best-effort `bridge/state.json` write that logs errors without aborting a prepared termination response. */
+function tryWriteBridgeState(
+  p: BridgePaths,
+  context: string,
+  state: Parameters<typeof writeBridgeState>[1],
+): void {
+  try {
+    writeBridgeState(p, state)
+  } catch (err) {
+    logBridgeError(p, `${context} writeBridgeState`, err)
+  }
+}
+
 /**
  * Publish an inbox-delivery hook response completely before committing `inbox.offset`, clearing
  * `stop`, writing `bridge/ack`, and updating Mirror/state documents.
  *
- * Guarantees a broken stdout pipe never drops or acknowledges a prompt, and a Mirror error never
- * replaces a prepared delivery response with `{}`.
+ * Guarantees a broken stdout pipe never drops or acknowledges a prompt, an uncommitted cursor is
+ * never acknowledged, and a Mirror error never replaces a prepared delivery response with `{}`.
  */
 function publishInboxDelivery(
   p: BridgePaths,
@@ -219,9 +232,12 @@ function publishInboxDelivery(
     deps.writeStdout(`${JSON.stringify(stdoutObj)}\n`)
   }
 
-  // Stdout succeeded (or caller handles stdout in tests): commit cursor and update bridge state.
+  // Stdout succeeded (or caller handles stdout in tests): commit cursor first, and only acknowledge
+  // the batch when the cursor commit actually succeeded.
+  let offsetCommitted = false
   try {
     commitOffset(p.inboxOffset, pending.nextOffset)
+    offsetCommitted = true
   } catch (err) {
     logBridgeError(p, `${event} commitOffset`, err)
   }
@@ -231,10 +247,12 @@ function publishInboxDelivery(
   } catch (err) {
     logBridgeError(p, `${event} clearStop`, err)
   }
-  try {
-    writeAck(p, 'inbox', pending.nextOffset, now())
-  } catch (err) {
-    logBridgeError(p, `${event} writeAck`, err)
+  if (offsetCommitted) {
+    try {
+      writeAck(p, 'inbox', pending.nextOffset, now())
+    } catch (err) {
+      logBridgeError(p, `${event} writeAck`, err)
+    }
   }
   if (markOtherClass && hudUp) {
     try {
@@ -243,17 +261,13 @@ function publishInboxDelivery(
       logBridgeError(p, `${event} toolClass`, err)
     }
   }
-  try {
-    writeBridgeState(p, {
-      busy: true,
-      stopped: false,
-      sessionId: sid,
-      at: now(),
-      ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
-    })
-  } catch (err) {
-    logBridgeError(p, `${event} writeBridgeState`, err)
-  }
+  tryWriteBridgeState(p, event, {
+    busy: true,
+    stopped: false,
+    sessionId: sid,
+    at: now(),
+    ...(prevSeq === undefined ? {} : { syncSeq: prevSeq }),
+  })
   if (hudUp) {
     trySyncTranscript(p, event, sid, transcriptPath, true, now())
   }
@@ -351,10 +365,28 @@ export function handleHookEvent(
     const toolName = payload.toolCall?.name ?? ''
     const args = payload.toolCall?.args ?? {}
     const isGui = isGuiToolCall(toolName, args)
-    if (isGui) {
-      const started = now()
-      while (shouldWait(p, now())) {
-        // Revalidate owner and generation after each wait so a takeover never applies another session's stop.
+    const toolClass = classifyAntigravityTool(toolName, args)
+    const started = now()
+
+    while (true) {
+      if (isGui) {
+        while (shouldWait(p, now())) {
+          // Revalidate owner and generation after each wait so a takeover never applies another session's stop.
+          if (!isSameOwnership(p, sid, initialGen)) {
+            return { stdout: null, exitCode: 0 }
+          }
+          if (isStopActiveForPreTool(p)) {
+            return {
+              stdout: {
+                decision: 'deny',
+                reason: 'desktop-walkthrough: stopped from the HUD while waiting.',
+              },
+              exitCode: 0,
+            }
+          }
+          if (now() - started >= TYPING_WAIT_LIMIT_MS) break
+          sleepMs(TYPING_POLL_MS)
+        }
         if (!isSameOwnership(p, sid, initialGen)) {
           return { stdout: null, exitCode: 0 }
         }
@@ -367,34 +399,22 @@ export function handleHookEvent(
             exitCode: 0,
           }
         }
-        if (now() - started >= TYPING_WAIT_LIMIT_MS) break
-        sleepMs(TYPING_POLL_MS)
       }
       if (!isSameOwnership(p, sid, initialGen)) {
         return { stdout: null, exitCode: 0 }
       }
-      if (isStopActiveForPreTool(p)) {
-        return {
-          stdout: {
-            decision: 'deny',
-            reason: 'desktop-walkthrough: stopped from the HUD while waiting.',
-          },
-          exitCode: 0,
-        }
-      }
-    }
-    if (isSameOwnership(p, sid, initialGen)) {
-      const toolClass = classifyAntigravityTool(toolName, args)
       const mayShowStatus = showsToolOnBar(toolName, isGui, fs.existsSync(p.ask))
       const statusText = mayShowStatus ? maskSecrets(describeAntigravityTool(toolName, args)) : undefined
+      const checkTyping = isGui && now() - started < TYPING_WAIT_LIMIT_MS
       let commitOutcome: PreToolCommitResult = 'committed'
       try {
-        // Revalidate owner, generation, Stop state, and live heartbeat under bridge.lock before stamping HUD state.
+        // Revalidate owner, generation, Stop state, live heartbeat, and GUI typing flag under bridge.lock.
         commitOutcome = commitHud(p, {
           expectedOwner: sid,
           expectedGen: initialGen,
           nowMs: now(),
           useLiveClock: deps.now === undefined,
+          checkTyping,
           ...(toolClass === undefined ? {} : { toolClass }),
           ...(statusText === undefined ? {} : { statusText }),
           checkAskAbsent: true,
@@ -412,6 +432,12 @@ export function handleHookEvent(
           exitCode: 0,
         }
       }
+      if (commitOutcome === 'typing' && now() - started < TYPING_WAIT_LIMIT_MS) {
+        // User started typing while this GUI tool waited for bridge.lock: return to bounded wait outside lock.
+        sleepMs(TYPING_POLL_MS)
+        continue
+      }
+      break
     }
     // CRITICAL: empty stdout passes through without overriding Antigravity permission prompts.
     return { stdout: null, exitCode: 0 }
@@ -458,7 +484,7 @@ export function handleHookEvent(
       )
     }
     if (isStopOn(p)) {
-      writeBridgeState(p, {
+      tryWriteBridgeState(p, event, {
         busy: false,
         stopped: true,
         sessionId: sid,
@@ -516,7 +542,7 @@ export function handleHookEvent(
       )
     }
     if (isStopOn(p)) {
-      writeBridgeState(p, {
+      tryWriteBridgeState(p, event, {
         busy: false,
         stopped: true,
         sessionId: sid,

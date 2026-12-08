@@ -162,8 +162,9 @@ use JSON::PP qw(decode_json);
 use Time::HiRes qw(stat time);
 binmode(STDIN, ':raw');
 my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
-    $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
-    $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $tool_class, $has_status, $check_ask) = @ARGV;
+    $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
+    $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $check_typing,
+    $tool_class, $has_status, $check_ask) = @ARGV;
 sub read_trim {
   my ($f) = @_;
   open(my $fh, '<:raw', $f) or return '';
@@ -244,6 +245,7 @@ exit 0 unless @st;
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
 my $mtime_ms = $st[9] * 1000;
 exit 0 unless ($age_now_ms - $mtime_ms) < $stale_ms;
+exit 43 if $check_typing eq '1' && -e $typing_p;
 atomic_write($tool_at_p, $now_ms);
 atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
 if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
@@ -255,12 +257,12 @@ if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
 exit 0;
 `;
 /**
-* Revalidate ownership, generation, stop state, and heartbeat age under kernel `flock(2)` on
-* `bridge.lock`, then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
+* Revalidate ownership, generation, stop state, heartbeat age, and optional typing flag under
+* kernel `flock(2)` on `bridge.lock`, then atomically stamp `tool-at`, `tool-class`, and `status.txt`.
 *
-* Returns `'stopped'` when Stop is active for the still-owning conversation so `PreToolUse` can
-* deny the tool even if Stop arrived while waiting on `bridge.lock`, while returning `'committed'`
-* (without writing) after a takeover by another conversation.
+* Returns `'stopped'` when Stop is active for the still-owning conversation, `'typing'` when a
+* GUI tool must return to the bounded wait because the user began typing while waiting for the
+* lock, or `'committed'` otherwise (including silent no-op after a takeover).
 */
 function commitPreToolHudState(p, write) {
 	fs.mkdirSync(p.bridge, { recursive: true });
@@ -277,6 +279,7 @@ function commitPreToolHudState(p, write) {
 			p.control,
 			p.controlOffset,
 			p.alive,
+			p.typing,
 			p.ask,
 			p.toolAt,
 			p.toolClass,
@@ -286,6 +289,7 @@ function commitPreToolHudState(p, write) {
 			String(write.nowMs),
 			String(HUD_STALE_MS),
 			write.useLiveClock ? "1" : "0",
+			write.checkTyping ? "1" : "0",
 			write.toolClass ?? "",
 			hasStatus ? "1" : "0",
 			write.checkAskAbsent ? "1" : "0"
@@ -299,7 +303,9 @@ function commitPreToolHudState(p, write) {
 		});
 		return "committed";
 	} catch (err) {
-		if (err?.status === 42) return "stopped";
+		const code = err?.status;
+		if (code === 42) return "stopped";
+		if (code === 43) return "typing";
 		throw err;
 	}
 }
@@ -542,21 +548,138 @@ function maskSecrets(text) {
 }
 // src/classify.ts
 /**
-* Antigravity tool classification and status-bar formatting, mirroring `hooks/register.ts`.
-*
-* Why it exists: the HUD decides whether the bar shows `<Agent> using Mac`, `スキル更新中`,
-* `待機中`, or `その他作業中`, and whether an un-narrated tool replaces the status line.
+* Split a shell command string into simple commands (executable + first arg) while respecting
+* single quotes, double quotes, backslash escapes, and `$(...)` command substitutions.
 */
-/** Command-position prefix: start of command or shell separator followed by optional env assignments. */
-var CMD_PREFIX = /(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)\s+)*/;
-/** Shell commands that drive the GUI: these wait while the person is typing in the HUD. */
-var GUI_COMMAND = new RegExp(`${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?(?:agent-desktop|dw)"?|"?\\$\\{?DW\\}?"?)(?=$|[\\s;&|)\\n])`);
+function extractSimpleCommands(command) {
+	const result = [];
+	let tokens = [];
+	let cur = "";
+	let hasToken = false;
+	let curSingleQuoted = false;
+	let curHadOther = false;
+	let inSingle = false;
+	let inDouble = false;
+	const resumeDouble = [];
+	const flushToken = () => {
+		if (!hasToken) return;
+		tokens.push({
+			value: cur,
+			singleQuoted: curSingleQuoted && !curHadOther
+		});
+		cur = "";
+		hasToken = false;
+		curSingleQuoted = false;
+		curHadOther = false;
+	};
+	const flushCommand = () => {
+		flushToken();
+		let idx = 0;
+		while (idx < tokens.length) {
+			const tok = tokens[idx];
+			if (!tok.singleQuoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.value)) {
+				idx += 1;
+				continue;
+			}
+			break;
+		}
+		const exeTok = tokens[idx];
+		if (exeTok) {
+			const argTok = tokens[idx + 1];
+			result.push({
+				exe: exeTok.value,
+				exeSingleQuoted: exeTok.singleQuoted,
+				...argTok ? { firstArg: argTok.value } : {}
+			});
+		}
+		tokens = [];
+	};
+	for (let i = 0; i < command.length; i += 1) {
+		const ch = command[i];
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			else {
+				cur += ch;
+				hasToken = true;
+			}
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\"") inDouble = false;
+			else if (ch === "\\" && i + 1 < command.length) {
+				i += 1;
+				cur += command[i];
+				hasToken = true;
+				curHadOther = true;
+			} else if (ch === "$" && command[i + 1] === "(") {
+				flushCommand();
+				resumeDouble.push(true);
+				inDouble = false;
+				i += 1;
+			} else {
+				cur += ch;
+				hasToken = true;
+				curHadOther = true;
+			}
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			hasToken = true;
+			curSingleQuoted = true;
+			continue;
+		}
+		if (ch === "\"") {
+			inDouble = true;
+			hasToken = true;
+			curHadOther = true;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			i += 1;
+			cur += command[i];
+			hasToken = true;
+			curHadOther = true;
+			continue;
+		}
+		if (ch === ")" && resumeDouble.length > 0) {
+			flushCommand();
+			inDouble = resumeDouble.pop() ?? false;
+			continue;
+		}
+		if (ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "\n") {
+			flushCommand();
+			continue;
+		}
+		if (ch === " " || ch === "	" || ch === "\r") {
+			flushToken();
+			continue;
+		}
+		cur += ch;
+		hasToken = true;
+		curHadOther = true;
+	}
+	flushCommand();
+	return result;
+}
+/** True when a command executable token invokes `dw` (bare, path-qualified, or `$DW` / `${DW}`). */
+function isDwExecutable(cmd) {
+	if (!cmd.exeSingleQuoted && /^\$\{?DW\}?$/.test(cmd.exe)) return true;
+	return cmd.exe.slice(cmd.exe.lastIndexOf("/") + 1) === "dw";
+}
+/** True when a command executable token invokes `dw` or `agent-desktop`. */
+function isGuiExecutable(cmd) {
+	if (isDwExecutable(cmd)) return true;
+	return cmd.exe.slice(cmd.exe.lastIndexOf("/") + 1) === "agent-desktop";
+}
 /** Files belonging to this skill's own source or private notes. */
 var SKILL_FILE = /(skills|plugins|repository)\/desktop-walkthrough\/|\.config\/desktop-walkthrough\/notes\.md/;
 /** Shell commands that edit, build, or test this skill rather than running a walkthrough with it. */
 var SKILL_COMMAND = /desktop-walkthrough\/(hud|hooks|packages|explainer|references|\.claude-plugin|\.antigravity-plugin|hooks\.json|SKILL\.md|README\.md|scripts\/(check|agy-hook|hud-unit|hud-acting-check|hud-preview-check|dw-check|handout-check))|cd\s+\S*(skills|plugins|repository)\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/;
-/** Shell commands that block until the user answers a HUD prompt card. */
-var WAIT_COMMAND = new RegExp(`${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?dw"?|"?\\$\\{?DW\\}?"?)\\s+(?:wait-user|ask)\\b`);
+/** True when any simple command in `command` runs `dw wait-user` or `dw ask`. */
+function isWaitCommand(command) {
+	return extractSimpleCommands(command).some((cmd) => isDwExecutable(cmd) && (cmd.firstArg === "wait-user" || cmd.firstArg === "ask"));
+}
 /** Antigravity tools that exist solely to wait for the user or a timer. */
 var WAITING_TOOLS = /* @__PURE__ */ new Set(["ask_question", "schedule"]);
 /** Antigravity tools that only read or update internal chat UI state: never overwrite the bar narration. */
@@ -588,7 +711,7 @@ function commandOfTool(tool, args) {
 */
 function isGuiToolCall(tool, args) {
 	const command = commandOfTool(tool, args);
-	return command !== "" && GUI_COMMAND.test(command);
+	return command !== "" && extractSimpleCommands(command).some(isGuiExecutable);
 }
 /**
 * Whether an Antigravity tool call may replace `status.txt` on the bar with its own description.
@@ -616,7 +739,7 @@ function classifyAntigravityTool(tool, args) {
 	if (tool === "run_command") {
 		const command = text("CommandLine");
 		const waitMs = typeof args.WaitMsBeforeAsync === "number" ? args.WaitMsBeforeAsync : 5e3;
-		if (!(args.IsDaemon === true || waitMs <= 1e3) && WAIT_COMMAND.test(command)) return "waiting";
+		if (!(args.IsDaemon === true || waitMs <= 1e3) && isWaitCommand(command)) return "waiting";
 		return SKILL_COMMAND.test(command) ? "skill" : "other";
 	}
 	const target = text("Path") || text("Cwd") || text("ScriptPath");
@@ -839,7 +962,18 @@ function clipValue(value, depth = 0) {
 		if (value.length > LIST_ITEMS) kept.push({ __dwMore: value.length - LIST_ITEMS });
 		return kept;
 	}
-	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clipValue(item, depth + 1)]));
+	const out = {};
+	for (const [rawKey, item] of Object.entries(value)) {
+		const maskedKey = maskSecrets(rawKey);
+		let key = maskedKey;
+		if (Object.prototype.hasOwnProperty.call(out, key)) {
+			let suffix = 2;
+			while (Object.prototype.hasOwnProperty.call(out, `${maskedKey}#${suffix}`)) suffix += 1;
+			key = `${maskedKey}#${suffix}`;
+		}
+		out[key] = clipValue(item, depth + 1);
+	}
+	return out;
 }
 /** Mask and bound a prompt, reply, notice, or feed summary text block. */
 function rowText(text, maxChars = TEXT_CHARS) {
@@ -975,24 +1109,34 @@ function buildFallbackLive(isBusy) {
 * @param now - Current epoch ms used when step timestamps are absent.
 * @returns Schema-valid `TranscriptDocument`, `LiveDocument`, `FeedEntry[]`, and `stepCount`.
 */
-function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
+function convertTranscript(steps, sessionId, isBusy, _now = Date.now()) {
 	const rows = [];
 	const feed = [];
 	let lastTurnStartMs;
 	let turnOutputTokens = 0;
 	let lastTurnStartIdx = -1;
-	for (let idx = 0; idx < steps.length; idx += 1) {
+	const hasLaterErrorInTurn = new Uint8Array(steps.length);
+	const hasLaterPlannerInTurn = new Uint8Array(steps.length);
+	let seenErrorInTurn = false;
+	let seenPlannerInTurn = false;
+	for (let idx = steps.length - 1; idx >= 0; idx -= 1) {
+		hasLaterErrorInTurn[idx] = seenErrorInTurn ? 1 : 0;
+		hasLaterPlannerInTurn[idx] = seenPlannerInTurn ? 1 : 0;
 		const candidate = steps[idx];
-		if (candidate?.type === "USER_INPUT" && typeof candidate.content === "string") {
-			if (extractUserRequest(candidate.content)?.origin === "composer") lastTurnStartIdx = idx;
-		}
+		if (!candidate) continue;
+		if (candidate.type === "USER_INPUT" && typeof candidate.content === "string" && extractUserRequest(candidate.content)?.origin === "composer") {
+			if (lastTurnStartIdx === -1) lastTurnStartIdx = idx;
+			seenErrorInTurn = false;
+			seenPlannerInTurn = false;
+		} else if (candidate.type === "ERROR_MESSAGE") seenErrorInTurn = true;
+		else if (candidate.type === "PLANNER_RESPONSE") seenPlannerInTurn = true;
 	}
 	for (let i = 0; i < steps.length; i += 1) {
 		const step = steps[i];
 		if (!step) continue;
 		const stepIdx = typeof step.step_index === "number" ? step.step_index : i;
 		const parsedTs = parseOptionalTimestamp(step.created_at);
-		const ts = parsedTs ?? now;
+		const ts = parsedTs ?? stepIdx;
 		if (step.type === "USER_INPUT" && typeof step.content === "string") {
 			const extracted = extractUserRequest(step.content);
 			if (!extracted) continue;
@@ -1040,15 +1184,9 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 					pairedResults.push(candidate);
 				}
 				const inCurrentTurn = i > lastTurnStartIdx;
-				let turnInterruptedAfter = false;
-				let hasLaterPlannerInTurn = false;
-				for (let after = i + pairedResults.length + 1; after < steps.length; after += 1) {
-					const next = steps[after];
-					if (!next) continue;
-					if (next.type === "USER_INPUT" && typeof next.content === "string" && extractUserRequest(next.content)?.origin === "composer") break;
-					if (next.type === "ERROR_MESSAGE") turnInterruptedAfter = true;
-					else if (next.type === "PLANNER_RESPONSE") hasLaterPlannerInTurn = true;
-				}
+				const tailIdx = i + pairedResults.length;
+				const turnInterruptedAfter = hasLaterErrorInTurn[tailIdx] === 1;
+				const hasLaterPlanner = hasLaterPlannerInTurn[tailIdx] === 1;
 				for (let cIdx = 0; cIdx < calls.length; cIdx += 1) {
 					const call = calls[cIdx];
 					if (!call) continue;
@@ -1059,7 +1197,7 @@ function convertTranscript(steps, sessionId, isBusy, now = Date.now()) {
 					const rawOutput = typeof resultStep?.content === "string" ? resultStep.content : void 0;
 					const errored = isToolResultError(toolName, resultStep);
 					const interrupted = isInterruptedStatus(resultStep?.status) || !hasResult && (isInterruptedStatus(step.status) || turnInterruptedAfter);
-					const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlannerInTurn;
+					const isRunning = !hasResult && isBusy && inCurrentTurn && !interrupted && !hasLaterPlanner;
 					const toolEntry = {
 						tool: toolName,
 						input: clipValue(unwrappedArgs),
@@ -1155,7 +1293,10 @@ function syncTranscript(p, sessionId, transcriptPath, overrideBusy, now = Date.n
 	const currentState = readBridgeState(p);
 	const sameSession = currentState?.sessionId === sessionId;
 	const prevSeq = sameSession && typeof currentState?.syncSeq === "number" ? currentState.syncSeq : -1;
-	if (steps.length < prevSeq && overrideBusy === void 0) return false;
+	if (steps.length < prevSeq) {
+		if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
+		return false;
+	}
 	let effectiveBusy = false;
 	if (overrideBusy !== void 0) effectiveBusy = overrideBusy;
 	else if (sameSession) effectiveBusy = currentState?.busy ?? false;
@@ -1302,17 +1443,27 @@ function trySyncTranscript(p, context, sessionId, transcriptPath, overrideBusy, 
 		logBridgeError(p, `${context} syncTranscript`, err);
 	}
 }
+/** Best-effort `bridge/state.json` write that logs errors without aborting a prepared termination response. */
+function tryWriteBridgeState(p, context, state) {
+	try {
+		writeBridgeState(p, state);
+	} catch (err) {
+		logBridgeError(p, `${context} writeBridgeState`, err);
+	}
+}
 /**
 * Publish an inbox-delivery hook response completely before committing `inbox.offset`, clearing
 * `stop`, writing `bridge/ack`, and updating Mirror/state documents.
 *
-* Guarantees a broken stdout pipe never drops or acknowledges a prompt, and a Mirror error never
-* replaces a prepared delivery response with `{}`.
+* Guarantees a broken stdout pipe never drops or acknowledges a prompt, an uncommitted cursor is
+* never acknowledged, and a Mirror error never replaces a prepared delivery response with `{}`.
 */
 function publishInboxDelivery(p, event, stdoutObj, pending, sid, prevSeq, transcriptPath, hudUp, markOtherClass, deps, now) {
 	if (deps.writeStdout) deps.writeStdout(`${JSON.stringify(stdoutObj)}\n`);
+	let offsetCommitted = false;
 	try {
 		commitOffset(p.inboxOffset, pending.nextOffset);
+		offsetCommitted = true;
 	} catch (err) {
 		logBridgeError(p, `${event} commitOffset`, err);
 	}
@@ -1321,7 +1472,7 @@ function publishInboxDelivery(p, event, stdoutObj, pending, sid, prevSeq, transc
 	} catch (err) {
 		logBridgeError(p, `${event} clearStop`, err);
 	}
-	try {
+	if (offsetCommitted) try {
 		writeAck(p, "inbox", pending.nextOffset, now());
 	} catch (err) {
 		logBridgeError(p, `${event} writeAck`, err);
@@ -1331,17 +1482,13 @@ function publishInboxDelivery(p, event, stdoutObj, pending, sid, prevSeq, transc
 	} catch (err) {
 		logBridgeError(p, `${event} toolClass`, err);
 	}
-	try {
-		writeBridgeState(p, {
-			busy: true,
-			stopped: false,
-			sessionId: sid,
-			at: now(),
-			...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
-		});
-	} catch (err) {
-		logBridgeError(p, `${event} writeBridgeState`, err);
-	}
+	tryWriteBridgeState(p, event, {
+		busy: true,
+		stopped: false,
+		sessionId: sid,
+		at: now(),
+		...prevSeq === void 0 ? {} : { syncSeq: prevSeq }
+	});
 	if (hudUp) trySyncTranscript(p, event, sid, transcriptPath, true, now());
 	return {
 		stdout: stdoutObj,
@@ -1410,9 +1557,25 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		const toolName = payload.toolCall?.name ?? "";
 		const args = payload.toolCall?.args ?? {};
 		const isGui = isGuiToolCall(toolName, args);
-		if (isGui) {
-			const started = now();
-			while (shouldWait(p, now())) {
+		const toolClass = classifyAntigravityTool(toolName, args);
+		const started = now();
+		while (true) {
+			if (isGui) {
+				while (shouldWait(p, now())) {
+					if (!isSameOwnership(p, sid, initialGen)) return {
+						stdout: null,
+						exitCode: 0
+					};
+					if (isStopActiveForPreTool(p)) return {
+						stdout: {
+							decision: "deny",
+							reason: "desktop-walkthrough: stopped from the HUD while waiting."
+						},
+						exitCode: 0
+					};
+					if (now() - started >= TYPING_WAIT_LIMIT_MS) break;
+					sleepMs(TYPING_POLL_MS);
+				}
 				if (!isSameOwnership(p, sid, initialGen)) return {
 					stdout: null,
 					exitCode: 0
@@ -1424,24 +1587,13 @@ function handleHookEvent(event, payload, p, deps = {}) {
 					},
 					exitCode: 0
 				};
-				if (now() - started >= TYPING_WAIT_LIMIT_MS) break;
-				sleepMs(TYPING_POLL_MS);
 			}
 			if (!isSameOwnership(p, sid, initialGen)) return {
 				stdout: null,
 				exitCode: 0
 			};
-			if (isStopActiveForPreTool(p)) return {
-				stdout: {
-					decision: "deny",
-					reason: "desktop-walkthrough: stopped from the HUD while waiting."
-				},
-				exitCode: 0
-			};
-		}
-		if (isSameOwnership(p, sid, initialGen)) {
-			const toolClass = classifyAntigravityTool(toolName, args);
 			const statusText = showsToolOnBar(toolName, isGui, fs.existsSync(p.ask)) ? maskSecrets(describeAntigravityTool(toolName, args)) : void 0;
+			const checkTyping = isGui && now() - started < TYPING_WAIT_LIMIT_MS;
 			let commitOutcome = "committed";
 			try {
 				commitOutcome = commitHud(p, {
@@ -1449,6 +1601,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 					expectedGen: initialGen,
 					nowMs: now(),
 					useLiveClock: deps.now === void 0,
+					checkTyping,
 					...toolClass === void 0 ? {} : { toolClass },
 					...statusText === void 0 ? {} : { statusText },
 					checkAskAbsent: true
@@ -1463,6 +1616,11 @@ function handleHookEvent(event, payload, p, deps = {}) {
 				},
 				exitCode: 0
 			};
+			if (commitOutcome === "typing" && now() - started < TYPING_WAIT_LIMIT_MS) {
+				sleepMs(TYPING_POLL_MS);
+				continue;
+			}
+			break;
 		}
 		return {
 			stdout: null,
@@ -1489,7 +1647,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 		const prevSeq = existing?.sessionId === sid ? existing.syncSeq : void 0;
 		if (pendingInbox) return publishInboxDelivery(p, event, { injectSteps: [{ userMessage: formatInjectedPrompts(pendingInbox.texts) }] }, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, isNewTurn, deps, now);
 		if (isStopOn(p)) {
-			writeBridgeState(p, {
+			tryWriteBridgeState(p, event, {
 				busy: false,
 				stopped: true,
 				sessionId: sid,
@@ -1529,7 +1687,7 @@ function handleHookEvent(event, payload, p, deps = {}) {
 			terminationBehavior: "force_continue"
 		}, pendingInbox, sid, prevSeq, payload.transcriptPath, hudUp, false, deps, now);
 		if (isStopOn(p)) {
-			writeBridgeState(p, {
+			tryWriteBridgeState(p, event, {
 				busy: false,
 				stopped: true,
 				sessionId: sid,
@@ -1715,8 +1873,8 @@ function main() {
 	if (raw !== "") try {
 		const parsed = JSON.parse(raw);
 		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) payload = parsed;
-	} catch (err) {
-		logBridgeError(p, `${event} invalid stdin JSON`, err);
+	} catch {
+		logBridgeError(p, `${event} invalid stdin JSON`, "malformed JSON on stdin");
 		if (event !== "PreToolUse" && event !== "PostToolUse") tryWriteEmptyJson();
 		process.exit(0);
 	}

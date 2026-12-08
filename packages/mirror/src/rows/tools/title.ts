@@ -243,6 +243,8 @@ export function describeCall(call: ToolCall): CallTitle | null {
         range = `L${start}-${end}`
       } else if (start !== undefined) {
         range = `L${start}+`
+      } else if (end !== undefined) {
+        range = `through L${end}`
       }
       return { name: 'Read', summary: range ? `${shown} · ${range}` : shown }
     }

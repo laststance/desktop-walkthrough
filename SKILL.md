@@ -11,7 +11,7 @@ argument-hint: "[task, tutorial URL or app to demonstrate | clear]"
 
 The user watches the screen, not the chat. Every action is visible, announced before it happens, and checked after. GUI primitives come from the `agent-desktop` skill (load it and its platform guide first); this skill adds the HUD, the safety checks and the rhythm.
 
-Resolve `DW` once (Claude Code or Antigravity): `for p in ~/.gemini/config/plugins/desktop-walkthrough/scripts/dw ~/.agents/skills/desktop-walkthrough/scripts/dw ~/.claude/skills/desktop-walkthrough/scripts/dw; do [ -x "$p" ] && { DW="$p"; break; }; done` (run `$DW` with no arguments for commands). macOS only. State lives in `~/.local/state/desktop-walkthrough/` and survives a reboot. On Antigravity, read `AskUserQuestion` as `ask_question`, `Bash` as `run_command`, and see `references/antigravity.md`.
+Resolve `DW` once from this loaded skill's `scripts/dw` first (fallback: `for p in ~/.gemini/config/plugins/desktop-walkthrough/scripts/dw ~/.agents/skills/desktop-walkthrough/scripts/dw ~/.claude/skills/desktop-walkthrough/scripts/dw; do [ -x "$p" ] && { DW="$p"; break; }; done`; run `$DW` with no arguments for commands). macOS only. State lives in `~/.local/state/desktop-walkthrough/` and survives a reboot. On Antigravity, read `AskUserQuestion` as `ask_question`, `Bash` as `run_command`, and see `references/antigravity.md`.
 
 Argument `clear`: run `$DW clear` (closes the HUD, the agent-desktop session and the idle terminals it opened), report what it printed, and stop.
 

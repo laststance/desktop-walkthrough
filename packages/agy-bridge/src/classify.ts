@@ -5,13 +5,148 @@
  * `待機中`, or `その他作業中`, and whether an un-narrated tool replaces the status line.
  */
 
-/** Command-position prefix: start of command or shell separator followed by optional env assignments. */
-const CMD_PREFIX = /(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)\s+)*/
+/** One simple shell command extracted by the quote-aware scanner. */
+interface SimpleCommand {
+  /** Executable token with outer quotes stripped. */
+  exe: string
+  /** True when the entire executable token was single-quoted (no variable expansion). */
+  exeSingleQuoted: boolean
+  /** First positional argument after the executable, if any. */
+  firstArg?: string
+}
 
-/** Shell commands that drive the GUI: these wait while the person is typing in the HUD. */
-export const GUI_COMMAND = new RegExp(
-  `${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?(?:agent-desktop|dw)"?|"?\\$\\{?DW\\}?"?)(?=$|[\\s;&|)\\n])`,
-)
+/**
+ * Split a shell command string into simple commands (executable + first arg) while respecting
+ * single quotes, double quotes, backslash escapes, and `$(...)` command substitutions.
+ */
+function extractSimpleCommands(command: string): SimpleCommand[] {
+  const result: SimpleCommand[] = []
+  let tokens: Array<{ value: string; singleQuoted: boolean }> = []
+  let cur = ''
+  let hasToken = false
+  let curSingleQuoted = false
+  let curHadOther = false
+  let inSingle = false
+  let inDouble = false
+  const resumeDouble: boolean[] = []
+
+  const flushToken = (): void => {
+    if (!hasToken) return
+    tokens.push({ value: cur, singleQuoted: curSingleQuoted && !curHadOther })
+    cur = ''
+    hasToken = false
+    curSingleQuoted = false
+    curHadOther = false
+  }
+
+  const flushCommand = (): void => {
+    flushToken()
+    // Skip leading VAR=val environment assignments to reach the actual executable token.
+    let idx = 0
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!
+      if (!tok.singleQuoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.value)) {
+        idx += 1
+        continue
+      }
+      break
+    }
+    const exeTok = tokens[idx]
+    if (exeTok) {
+      const argTok = tokens[idx + 1]
+      result.push({
+        exe: exeTok.value,
+        exeSingleQuoted: exeTok.singleQuoted,
+        ...(argTok ? { firstArg: argTok.value } : {}),
+      })
+    }
+    tokens = []
+  }
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false
+      } else {
+        cur += ch
+        hasToken = true
+      }
+      continue
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false
+      } else if (ch === '\\' && i + 1 < command.length) {
+        i += 1
+        cur += command[i]!
+        hasToken = true
+        curHadOther = true
+      } else if (ch === '$' && command[i + 1] === '(') {
+        flushCommand()
+        resumeDouble.push(true)
+        inDouble = false
+        i += 1
+      } else {
+        cur += ch
+        hasToken = true
+        curHadOther = true
+      }
+      continue
+    }
+    if (ch === "'") {
+      inSingle = true
+      hasToken = true
+      curSingleQuoted = true
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      hasToken = true
+      curHadOther = true
+      continue
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      i += 1
+      cur += command[i]!
+      hasToken = true
+      curHadOther = true
+      continue
+    }
+    if (ch === ')' && resumeDouble.length > 0) {
+      flushCommand()
+      inDouble = resumeDouble.pop() ?? false
+      continue
+    }
+    if (ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')' || ch === '\n') {
+      flushCommand()
+      continue
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      flushToken()
+      continue
+    }
+    cur += ch
+    hasToken = true
+    curHadOther = true
+  }
+  flushCommand()
+  return result
+}
+
+/** True when a command executable token invokes `dw` (bare, path-qualified, or `$DW` / `${DW}`). */
+function isDwExecutable(cmd: SimpleCommand): boolean {
+  if (!cmd.exeSingleQuoted && /^\$\{?DW\}?$/.test(cmd.exe)) return true
+  const base = cmd.exe.slice(cmd.exe.lastIndexOf('/') + 1)
+  return base === 'dw'
+}
+
+/** True when a command executable token invokes `dw` or `agent-desktop`. */
+function isGuiExecutable(cmd: SimpleCommand): boolean {
+  if (isDwExecutable(cmd)) return true
+  const base = cmd.exe.slice(cmd.exe.lastIndexOf('/') + 1)
+  return base === 'agent-desktop'
+}
 
 /** Files belonging to this skill's own source or private notes. */
 const SKILL_FILE =
@@ -21,10 +156,12 @@ const SKILL_FILE =
 const SKILL_COMMAND =
   /desktop-walkthrough\/(hud|hooks|packages|explainer|references|\.claude-plugin|\.antigravity-plugin|hooks\.json|SKILL\.md|README\.md|scripts\/(check|agy-hook|hud-unit|hud-acting-check|hud-preview-check|dw-check|handout-check))|cd\s+\S*(skills|plugins|repository)\/desktop-walkthrough(?![\w/.-])|\bStatusHUD\b|\bDW_HOME=/
 
-/** Shell commands that block until the user answers a HUD prompt card. */
-const WAIT_COMMAND = new RegExp(
-  `${CMD_PREFIX.source}(?:"?(?:[^\\s"'\`;&|()]*\\/)?dw"?|"?\\$\\{?DW\\}?"?)\\s+(?:wait-user|ask)\\b`,
-)
+/** True when any simple command in `command` runs `dw wait-user` or `dw ask`. */
+function isWaitCommand(command: string): boolean {
+  return extractSimpleCommands(command).some(
+    (cmd) => isDwExecutable(cmd) && (cmd.firstArg === 'wait-user' || cmd.firstArg === 'ask'),
+  )
+}
 
 /** Antigravity tools that exist solely to wait for the user or a timer. */
 const WAITING_TOOLS: ReadonlySet<string> = new Set(['ask_question', 'schedule'])
@@ -63,7 +200,7 @@ export function commandOfTool(tool: string, args: Record<string, unknown>): stri
  */
 export function isGuiToolCall(tool: string, args: Record<string, unknown>): boolean {
   const command = commandOfTool(tool, args)
-  return command !== '' && GUI_COMMAND.test(command)
+  return command !== '' && extractSimpleCommands(command).some(isGuiExecutable)
 }
 
 /**
@@ -95,7 +232,7 @@ export function classifyAntigravityTool(tool: string, args: Record<string, unkno
     const waitMs = typeof args.WaitMsBeforeAsync === 'number' ? args.WaitMsBeforeAsync : 5_000
     // Commands backgrounded immediately (<= 1000 ms wait or daemon) keep the agent moving
     const isBackgroundWait = args.IsDaemon === true || waitMs <= 1_000
-    if (!isBackgroundWait && WAIT_COMMAND.test(command)) return 'waiting'
+    if (!isBackgroundWait && isWaitCommand(command)) return 'waiting'
     return SKILL_COMMAND.test(command) ? 'skill' : 'other'
   }
   const target = text('Path') || text('Cwd') || text('ScriptPath')

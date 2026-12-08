@@ -403,19 +403,26 @@ test('formats Antigravity run_command with command summary', () => {
 })
 
 test('formats Antigravity read_file with display path and line range', () => {
-  // Value: protects=Mirror shows concise Read(path · Lstart-end) for Antigravity read_file calls; fails_when=Path or line range is omitted or raw object is dumped; no_claim=file content body rendering
+  // Value: protects=Mirror shows concise Read(path · range) for Antigravity read_file calls including EndLine-only ranges; fails_when=Path or line range is omitted or raw object is dumped; no_claim=file content body rendering
   // Arrange
   const readRow = tool('agy-read', 'read_file', {
     Path: '/Users/dev/project/src/app.ts',
     StartLine: 10,
     EndLine: 40,
   })
+  const startOnly = tool('agy-read-start', 'read_file', {
+    Path: '/Users/dev/project/src/app.ts',
+    StartLine: 25,
+  })
+  const endOnly = tool('agy-read-end', 'read_file', {
+    Path: '/Users/dev/project/src/app.ts',
+    EndLine: 40,
+  })
 
-  // Act
-  const { text } = draw(readRow)
-
-  // Assert
-  expect(text).toBe('⏺Read(~/project/src/app.ts · L10-40)')
+  // Act & Assert
+  expect(draw(readRow).text).toBe('⏺Read(~/project/src/app.ts · L10-40)')
+  expect(draw(startOnly).text).toBe('⏺Read(~/project/src/app.ts · L25+)')
+  expect(draw(endOnly).text).toBe('⏺Read(~/project/src/app.ts · through L40)')
 })
 
 test('formats Antigravity edit_file and write_file with display paths', () => {

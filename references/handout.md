@@ -47,7 +47,7 @@ A page can hold text for one audience only, between two lines that hold nothing 
 
 - `HANDOUT_EMPTY`: show pages with `$DW explain` while recording, or pass another record name from `$DW records`.
 - `HANDOUT_RECORD`: re-run once no page is being written; check permissions; ensure one plain file per page number under `pages/`; remove symlinks/pipes/folders/line-break filenames or leftover hidden `.NN.aside.*` / `.N.clearing.*` files.
-- `HANDOUT_MARKER`: fix markers in `pages/NN-*.md` at column 0 on their own lines, and refresh the running HUD copy with `$DW explain <file> --page N`.
+- `HANDOUT_MARKER`: fix markers in `pages/NN-*.md` at column 0 on their own lines; if that exported record is currently running, refresh its HUD copy with `$DW explain <file> --page N --record <record-name>`.
 - `HANDOUT_VENDOR`: run `$DW doctor` and verify network access so `dw` can fetch pinned vendor libraries.
 - `HANDOUT_SECRET`: remove the literal value from the page/metadata (reference `op://…` instead, or re-save image without metadata) and re-export.
 - `HANDOUT_DIAGRAM` / `HANDOUT_OVERFLOW`: fix the Mermaid diagram at the reported line or remove inline styles changing diagram text size; run `$DW doctor` if every diagram fails.

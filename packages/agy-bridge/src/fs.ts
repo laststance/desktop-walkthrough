@@ -186,13 +186,15 @@ export interface PreToolHudWrite {
   nowMs: number
   /** When true, evaluate heartbeat age against the live clock read AFTER acquiring `bridge.lock`. */
   useLiveClock: boolean
+  /** When true (GUI command within typing-wait budget), return `'typing'` if live HUD holds the typing flag. */
+  checkTyping: boolean
   toolClass?: string
   statusText?: string
   checkAskAbsent: boolean
 }
 
 /** Result of the final `bridge.lock`-protected `PreToolUse` check and HUD stamp. */
-export type PreToolCommitResult = 'committed' | 'stopped'
+export type PreToolCommitResult = 'committed' | 'stopped' | 'typing'
 
 const PRETOOL_COMMIT_PERL = `
 use strict;
@@ -202,8 +204,9 @@ use JSON::PP qw(decode_json);
 use Time::HiRes qw(stat time);
 binmode(STDIN, ':raw');
 my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
-    $alive_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
-    $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $tool_class, $has_status, $check_ask) = @ARGV;
+    $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
+    $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $check_typing,
+    $tool_class, $has_status, $check_ask) = @ARGV;
 sub read_trim {
   my ($f) = @_;
   open(my $fh, '<:raw', $f) or return '';
@@ -284,6 +287,7 @@ exit 0 unless @st;
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
 my $mtime_ms = $st[9] * 1000;
 exit 0 unless ($age_now_ms - $mtime_ms) < $stale_ms;
+exit 43 if $check_typing eq '1' && -e $typing_p;
 atomic_write($tool_at_p, $now_ms);
 atomic_write($tool_class_p, $tool_class) if $tool_class ne '';
 if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
@@ -296,12 +300,12 @@ exit 0;
 `
 
 /**
- * Revalidate ownership, generation, stop state, and heartbeat age under kernel `flock(2)` on
- * `bridge.lock`, then atomically stamp `tool-at`, optional `tool-class`, and optional `status.txt`.
+ * Revalidate ownership, generation, stop state, heartbeat age, and optional typing flag under
+ * kernel `flock(2)` on `bridge.lock`, then atomically stamp `tool-at`, `tool-class`, and `status.txt`.
  *
- * Returns `'stopped'` when Stop is active for the still-owning conversation so `PreToolUse` can
- * deny the tool even if Stop arrived while waiting on `bridge.lock`, while returning `'committed'`
- * (without writing) after a takeover by another conversation.
+ * Returns `'stopped'` when Stop is active for the still-owning conversation, `'typing'` when a
+ * GUI tool must return to the bounded wait because the user began typing while waiting for the
+ * lock, or `'committed'` otherwise (including silent no-op after a takeover).
  */
 export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): PreToolCommitResult {
   fs.mkdirSync(p.bridge, { recursive: true })
@@ -320,6 +324,7 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
         p.control,
         p.controlOffset,
         p.alive,
+        p.typing,
         p.ask,
         p.toolAt,
         p.toolClass,
@@ -329,6 +334,7 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
         String(write.nowMs),
         String(HUD_STALE_MS),
         write.useLiveClock ? '1' : '0',
+        write.checkTyping ? '1' : '0',
         write.toolClass ?? '',
         hasStatus ? '1' : '0',
         write.checkAskAbsent ? '1' : '0',
@@ -340,9 +346,9 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
     )
     return 'committed'
   } catch (err) {
-    if ((err as { status?: number } | null)?.status === 42) {
-      return 'stopped'
-    }
+    const code = (err as { status?: number } | null)?.status
+    if (code === 42) return 'stopped'
+    if (code === 43) return 'typing'
     throw err
   }
 }

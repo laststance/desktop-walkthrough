@@ -4676,7 +4676,7 @@ lock_out=$(
     ' _ "$scratch/dwlib" 2>&1
 )
 lock_code=$?
-# Act (also verify cmd_end refuses to remove ownership files while bridge.lock is contended)
+# Act (also verify cmd_end and cmd_resume fail cleanly while bridge.lock is contended)
 end_lock_out=$(
   DW_HOME="$lock_home" DW_LOCK_WAIT=0 bash -c '
     source "$1"
@@ -4686,19 +4686,31 @@ end_lock_out=$(
   ' _ "$scratch/dwlib" 2>&1
 )
 end_lock_code=$?
+mkdir -p "$lock_home/records/paused-rec"
+printf '# paused\n' > "$lock_home/records/paused-rec/journal.md"
+resume_lock_out=$(
+  DW_HOME="$lock_home" DW_LOCK_WAIT=0 bash -c '
+    source "$1"
+    need() { :; }
+    cmd_resume paused-rec
+  ' _ "$scratch/dwlib" 2>&1
+)
+resume_lock_code=$?
 kill "$lock_holder_pid" 2>/dev/null || true
 wait "$lock_holder_pid" 2>/dev/null || true
 # Assert
 if [ "$lock_code" != 0 ] \
   && [ "$end_lock_code" != 0 ] \
+  && [ "$resume_lock_code" != 0 ] \
+  && ! grep -q '再開' "$lock_home/records/paused-rec/journal.md" \
   && [ -f "$lock_home/explain/pages/01.md" ] \
   && [ "$(cat "$lock_home/bridge/owner")" = "conv-existing" ] \
   && [ "$(tr -d '\r\n' < "$lock_home/bridge/watch.gen")" = "gen-existing" ] \
   && [ "$(tr -d '\r\n' < "$lock_home/bridge/inbox.offset")" = "0" ] \
   && ! printf '%s' "$lock_out" | grep -q 'WRONG_'; then
-  pass "cmd_start and cmd_end fail without dismantling state or removing ownership when bridge.lock is contended"
+  pass "cmd_start, cmd_resume, and cmd_end fail without dismantling state or mutating journal/ownership when bridge.lock is contended"
 else
-  fail "bridge.lock contention: start=$lock_code end=$end_lock_code owner=$(cat "$lock_home/bridge/owner" 2>/dev/null) page=$(test -f "$lock_home/explain/pages/01.md" && echo ok) out=$lock_out end_out=$end_lock_out"
+  fail "bridge.lock contention: start=$lock_code end=$end_lock_code resume=$resume_lock_code owner=$(cat "$lock_home/bridge/owner" 2>/dev/null) page=$(test -f "$lock_home/explain/pages/01.md" && echo ok) out=$lock_out end_out=$end_lock_out resume_out=$resume_lock_out"
 fi
 
 if (source "$scratch/dwlib" && find_node >/dev/null 2>&1); then
