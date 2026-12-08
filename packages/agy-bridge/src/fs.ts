@@ -179,7 +179,7 @@ export function isSameOwnership(p: BridgePaths, expectedOwner: string, expectedG
   return isAntigravityOwner(p, expectedOwner) && readTrimmed(p.watchGen) === expectedGen
 }
 
-/** Payload for the short `bridge.lock`-protected HUD state commit at the end of `PreToolUse`. */
+/** Payload for the short `bridge.lock`-protected `PreToolUse` check and HUD state commit. */
 export interface PreToolHudWrite {
   expectedOwner: string
   expectedGen: string
@@ -188,13 +188,17 @@ export interface PreToolHudWrite {
   useLiveClock: boolean
   /** When true (GUI command within typing-wait budget), return `'typing'` if live HUD holds the typing flag. */
   checkTyping: boolean
+  /** When false, only validate ownership + Stop under `bridge.lock` without writing HUD files. */
+  writeHud?: boolean
+  /** Maximum seconds to wait for `bridge.lock` before returning `'timeout'` (0 = unbounded). */
+  lockTimeoutSec?: number
   toolClass?: string
   statusText?: string
   checkAskAbsent: boolean
 }
 
-/** Result of the final `bridge.lock`-protected `PreToolUse` check and HUD stamp. */
-export type PreToolCommitResult = 'committed' | 'stopped' | 'typing'
+/** Result of a `bridge.lock`-protected `PreToolUse` ownership/Stop/typing check and optional HUD stamp. */
+export type PreToolCommitResult = 'committed' | 'stopped' | 'typing' | 'stale_owner' | 'timeout'
 
 const PRETOOL_COMMIT_PERL = `
 use strict;
@@ -206,7 +210,7 @@ binmode(STDIN, ':raw');
 my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
     $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
     $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $check_typing,
-    $tool_class, $has_status, $check_ask) = @ARGV;
+    $write_hud, $lock_timeout_sec, $tool_class, $has_status, $check_ask) = @ARGV;
 sub read_trim {
   my ($f) = @_;
   open(my $fh, '<:raw', $f) or return '';
@@ -275,13 +279,19 @@ sub atomic_write {
     die $err;
   }
 }
+if ($lock_timeout_sec > 0) {
+  $SIG{ALRM} = sub { exit 44 };
+  alarm($lock_timeout_sec);
+}
 open(my $lock, '+>>', $lock_p) or exit 1;
 flock($lock, LOCK_EX) or exit 1;
+alarm(0);
 my $harness = read_trim($harness_p);
 my $owner = read_trim($owner_p);
 my $gen = read_trim($gen_p);
-exit 0 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
+exit 45 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
 exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
+exit 0 if $write_hud ne '1';
 my @st = stat($alive_p);
 exit 0 unless @st;
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
@@ -300,16 +310,24 @@ exit 0;
 `
 
 /**
- * Revalidate ownership, generation, stop state, heartbeat age, and optional typing flag under
- * kernel `flock(2)` on `bridge.lock`, then atomically stamp `tool-at`, `tool-class`, and `status.txt`.
+ * Revalidate ownership, generation, stop state, heartbeat age, and optional typing flag under a
+ * deadline-bounded kernel `flock(2)` on `bridge.lock`, then optionally stamp `tool-at`, `tool-class`,
+ * and `status.txt`.
  *
- * Returns `'stopped'` when Stop is active for the still-owning conversation, `'typing'` when a
- * GUI tool must return to the bounded wait because the user began typing while waiting for the
- * lock, or `'committed'` otherwise (including silent no-op after a takeover).
+ * Returns `'stopped'` only when Stop is active for the still-owning `(owner, watch.gen)` pair,
+ * `'stale_owner'` after a takeover, `'typing'` when a GUI tool must return to its bounded wait,
+ * `'timeout'` when the lock wait budget expired, or `'committed'` otherwise.
  */
 export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): PreToolCommitResult {
   fs.mkdirSync(p.bridge, { recursive: true })
-  const hasStatus = write.statusText !== undefined
+  const writeHud = write.writeHud !== false
+  const hasStatus = writeHud && write.statusText !== undefined
+  const lockTimeoutSec =
+    typeof write.lockTimeoutSec === 'number' &&
+    Number.isFinite(write.lockTimeoutSec) &&
+    write.lockTimeoutSec > 0
+      ? Math.max(1, Math.ceil(write.lockTimeoutSec))
+      : 0
   try {
     execFileSync(
       'perl',
@@ -335,6 +353,8 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
         String(HUD_STALE_MS),
         write.useLiveClock ? '1' : '0',
         write.checkTyping ? '1' : '0',
+        writeHud ? '1' : '0',
+        String(lockTimeoutSec),
         write.toolClass ?? '',
         hasStatus ? '1' : '0',
         write.checkAskAbsent ? '1' : '0',
@@ -342,13 +362,16 @@ export function commitPreToolHudState(p: BridgePaths, write: PreToolHudWrite): P
       {
         input: hasStatus ? Buffer.from(write.statusText!, 'utf8') : Buffer.alloc(0),
         stdio: ['pipe', 'ignore', 'pipe'],
+        ...(lockTimeoutSec > 0 ? { timeout: (lockTimeoutSec + 2) * 1000 } : {}),
       },
     )
     return 'committed'
   } catch (err) {
-    const code = (err as { status?: number } | null)?.status
-    if (code === 42) return 'stopped'
-    if (code === 43) return 'typing'
+    const e = err as { status?: number; code?: string; killed?: boolean } | null
+    if (e?.status === 42) return 'stopped'
+    if (e?.status === 43) return 'typing'
+    if (e?.status === 44 || e?.code === 'ETIMEDOUT' || e?.killed === true) return 'timeout'
+    if (e?.status === 45) return 'stale_owner'
     throw err
   }
 }

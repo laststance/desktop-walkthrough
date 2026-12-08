@@ -100,14 +100,20 @@ export function clipValue(value: unknown, depth = 0): unknown {
   for (const [rawKey, item] of Object.entries(value as Record<string, unknown>)) {
     const maskedKey = maskSecrets(rawKey)
     let key = maskedKey
-    if (Object.prototype.hasOwnProperty.call(out, key)) {
+    if (Object.hasOwn(out, key)) {
       let suffix = 2
-      while (Object.prototype.hasOwnProperty.call(out, `${maskedKey}#${suffix}`)) {
+      while (Object.hasOwn(out, `${maskedKey}#${suffix}`)) {
         suffix += 1
       }
       key = `${maskedKey}#${suffix}`
     }
-    out[key] = clipValue(item, depth + 1)
+    // Use defineProperty so an own "__proto__" key is preserved instead of invoking the prototype setter.
+    Object.defineProperty(out, key, {
+      value: clipValue(item, depth + 1),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    })
   }
   return out
 }
@@ -126,6 +132,7 @@ export function unwrapToolArgs(args: Record<string, unknown> | undefined): Recor
   if (!args || typeof args !== 'object') return {}
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(args)) {
+    let unwrapped: unknown = value
     if (typeof value === 'string') {
       const trimmed = value.trim()
       if (
@@ -137,14 +144,18 @@ export function unwrapToolArgs(args: Record<string, unknown> | undefined): Recor
         /^-?\d+(?:\.\d+)?$/.test(trimmed)
       ) {
         try {
-          out[key] = JSON.parse(trimmed)
-          continue
+          unwrapped = JSON.parse(trimmed)
         } catch {
           // Leave raw string as-is when not valid JSON
         }
       }
     }
-    out[key] = value
+    Object.defineProperty(out, key, {
+      value: unwrapped,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    })
   }
   return out
 }

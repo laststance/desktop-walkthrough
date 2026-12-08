@@ -164,7 +164,7 @@ binmode(STDIN, ':raw');
 my ($lock_p, $owner_p, $harness_p, $gen_p, $stop_p, $control_p, $control_off_p,
     $alive_p, $typing_p, $ask_p, $tool_at_p, $tool_class_p, $status_p,
     $exp_owner, $exp_gen, $now_ms, $stale_ms, $use_live_clock, $check_typing,
-    $tool_class, $has_status, $check_ask) = @ARGV;
+    $write_hud, $lock_timeout_sec, $tool_class, $has_status, $check_ask) = @ARGV;
 sub read_trim {
   my ($f) = @_;
   open(my $fh, '<:raw', $f) or return '';
@@ -233,13 +233,19 @@ sub atomic_write {
     die $err;
   }
 }
+if ($lock_timeout_sec > 0) {
+  $SIG{ALRM} = sub { exit 44 };
+  alarm($lock_timeout_sec);
+}
 open(my $lock, '+>>', $lock_p) or exit 1;
 flock($lock, LOCK_EX) or exit 1;
+alarm(0);
 my $harness = read_trim($harness_p);
 my $owner = read_trim($owner_p);
 my $gen = read_trim($gen_p);
-exit 0 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
+exit 45 if $harness ne 'antigravity' || $owner eq '' || $owner ne $exp_owner || $gen ne $exp_gen;
 exit 42 if is_stop_active($stop_p, $control_p, $control_off_p);
+exit 0 if $write_hud ne '1';
 my @st = stat($alive_p);
 exit 0 unless @st;
 my $age_now_ms = $use_live_clock eq '1' ? (time() * 1000) : $now_ms;
@@ -257,16 +263,19 @@ if ($has_status eq '1' && ($check_ask ne '1' || !-e $ask_p)) {
 exit 0;
 `;
 /**
-* Revalidate ownership, generation, stop state, heartbeat age, and optional typing flag under
-* kernel `flock(2)` on `bridge.lock`, then atomically stamp `tool-at`, `tool-class`, and `status.txt`.
+* Revalidate ownership, generation, stop state, heartbeat age, and optional typing flag under a
+* deadline-bounded kernel `flock(2)` on `bridge.lock`, then optionally stamp `tool-at`, `tool-class`,
+* and `status.txt`.
 *
-* Returns `'stopped'` when Stop is active for the still-owning conversation, `'typing'` when a
-* GUI tool must return to the bounded wait because the user began typing while waiting for the
-* lock, or `'committed'` otherwise (including silent no-op after a takeover).
+* Returns `'stopped'` only when Stop is active for the still-owning `(owner, watch.gen)` pair,
+* `'stale_owner'` after a takeover, `'typing'` when a GUI tool must return to its bounded wait,
+* `'timeout'` when the lock wait budget expired, or `'committed'` otherwise.
 */
 function commitPreToolHudState(p, write) {
 	fs.mkdirSync(p.bridge, { recursive: true });
-	const hasStatus = write.statusText !== void 0;
+	const writeHud = write.writeHud !== false;
+	const hasStatus = writeHud && write.statusText !== void 0;
+	const lockTimeoutSec = typeof write.lockTimeoutSec === "number" && Number.isFinite(write.lockTimeoutSec) && write.lockTimeoutSec > 0 ? Math.max(1, Math.ceil(write.lockTimeoutSec)) : 0;
 	try {
 		execFileSync("perl", [
 			"-e",
@@ -290,6 +299,8 @@ function commitPreToolHudState(p, write) {
 			String(HUD_STALE_MS),
 			write.useLiveClock ? "1" : "0",
 			write.checkTyping ? "1" : "0",
+			writeHud ? "1" : "0",
+			String(lockTimeoutSec),
 			write.toolClass ?? "",
 			hasStatus ? "1" : "0",
 			write.checkAskAbsent ? "1" : "0"
@@ -299,13 +310,16 @@ function commitPreToolHudState(p, write) {
 				"pipe",
 				"ignore",
 				"pipe"
-			]
+			],
+			...lockTimeoutSec > 0 ? { timeout: (lockTimeoutSec + 2) * 1e3 } : {}
 		});
 		return "committed";
 	} catch (err) {
-		const code = err?.status;
-		if (code === 42) return "stopped";
-		if (code === 43) return "typing";
+		const e = err;
+		if (e?.status === 42) return "stopped";
+		if (e?.status === 43) return "typing";
+		if (e?.status === 44 || e?.code === "ETIMEDOUT" || e?.killed === true) return "timeout";
+		if (e?.status === 45) return "stale_owner";
 		throw err;
 	}
 }
@@ -560,7 +574,7 @@ function extractSimpleCommands(command) {
 	let curHadOther = false;
 	let inSingle = false;
 	let inDouble = false;
-	const resumeDouble = [];
+	const subshellFrames = [];
 	const flushToken = () => {
 		if (!hasToken) return;
 		tokens.push({
@@ -613,7 +627,10 @@ function extractSimpleCommands(command) {
 				curHadOther = true;
 			} else if (ch === "$" && command[i + 1] === "(") {
 				flushCommand();
-				resumeDouble.push(true);
+				subshellFrames.push({
+					resumeDouble: true,
+					parenDepth: 1
+				});
 				inDouble = false;
 				i += 1;
 			} else {
@@ -642,12 +659,25 @@ function extractSimpleCommands(command) {
 			curHadOther = true;
 			continue;
 		}
-		if (ch === ")" && resumeDouble.length > 0) {
+		if (ch === "(") {
+			const top = subshellFrames[subshellFrames.length - 1];
+			if (top) top.parenDepth += 1;
 			flushCommand();
-			inDouble = resumeDouble.pop() ?? false;
 			continue;
 		}
-		if (ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "\n") {
+		if (ch === ")") {
+			flushCommand();
+			const top = subshellFrames[subshellFrames.length - 1];
+			if (top) {
+				top.parenDepth -= 1;
+				if (top.parenDepth === 0) {
+					subshellFrames.pop();
+					inDouble = top.resumeDouble;
+				}
+			}
+			continue;
+		}
+		if (ch === ";" || ch === "&" || ch === "|" || ch === "\n") {
 			flushCommand();
 			continue;
 		}
@@ -843,8 +873,8 @@ function peekUnreadJsonl(filePath, offsetPath) {
 			consumedCompleteBytes: false
 		};
 	}
-	const parsed = rawOffset === "" ? NaN : Number.parseInt(rawOffset, 10);
-	if (!Number.isFinite(parsed) || parsed < 0 || stat.size < parsed) return {
+	const parsed = /^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN;
+	if (!Number.isSafeInteger(parsed) || parsed < 0 || stat.size < parsed) return {
 		records: [],
 		nextOffset: findLastNewlineOffset(filePath, stat.size),
 		initializedToEnd: true,
@@ -966,12 +996,17 @@ function clipValue(value, depth = 0) {
 	for (const [rawKey, item] of Object.entries(value)) {
 		const maskedKey = maskSecrets(rawKey);
 		let key = maskedKey;
-		if (Object.prototype.hasOwnProperty.call(out, key)) {
+		if (Object.hasOwn(out, key)) {
 			let suffix = 2;
-			while (Object.prototype.hasOwnProperty.call(out, `${maskedKey}#${suffix}`)) suffix += 1;
+			while (Object.hasOwn(out, `${maskedKey}#${suffix}`)) suffix += 1;
 			key = `${maskedKey}#${suffix}`;
 		}
-		out[key] = clipValue(item, depth + 1);
+		Object.defineProperty(out, key, {
+			value: clipValue(item, depth + 1),
+			enumerable: true,
+			writable: true,
+			configurable: true
+		});
 	}
 	return out;
 }
@@ -988,14 +1023,19 @@ function unwrapToolArgs(args) {
 	if (!args || typeof args !== "object") return {};
 	const out = {};
 	for (const [key, value] of Object.entries(args)) {
+		let unwrapped = value;
 		if (typeof value === "string") {
 			const trimmed = value.trim();
 			if (trimmed.startsWith("\"") && trimmed.endsWith("\"") || trimmed.startsWith("{") && trimmed.endsWith("}") || trimmed.startsWith("[") && trimmed.endsWith("]") || trimmed === "true" || trimmed === "false" || /^-?\d+(?:\.\d+)?$/.test(trimmed)) try {
-				out[key] = JSON.parse(trimmed);
-				continue;
+				unwrapped = JSON.parse(trimmed);
 			} catch {}
 		}
-		out[key] = value;
+		Object.defineProperty(out, key, {
+			value: unwrapped,
+			enumerable: true,
+			writable: true,
+			configurable: true
+		});
 	}
 	return out;
 }
@@ -1376,8 +1416,14 @@ function processControlBatch(p, now) {
 		freshStop = false;
 		hadControl = true;
 	}
-	commitOffset(p.controlOffset, batch.nextOffset);
-	if (hadControl) try {
+	let offsetCommitted = false;
+	try {
+		commitOffset(p.controlOffset, batch.nextOffset);
+		offsetCommitted = true;
+	} catch (err) {
+		logBridgeError(p, "processControlBatch commitOffset", err);
+	}
+	if (hadControl && offsetCommitted) try {
 		writeAck(p, "control", batch.nextOffset, now);
 	} catch (err) {
 		logBridgeError(p, "processControlBatch writeAck", err);
@@ -1547,18 +1593,47 @@ function handleHookEvent(event, payload, p, deps = {}) {
 	const hudUp = isHudAlive(p, now());
 	if (event === "PreToolUse") {
 		const initialGen = readTrimmed(p.watchGen);
-		if (isStopActiveForPreTool(p)) return {
-			stdout: {
-				decision: "deny",
-				reason: "desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message."
-			},
-			exitCode: 0
+		const started = now();
+		const remainingLockTimeoutSec = () => {
+			const remainingMs = 105e3 - (now() - started);
+			return Math.max(1, Math.min(15, Math.ceil(remainingMs / 1e3)));
 		};
+		/** Confirm ownership, generation, and Stop atomically under bridge.lock before ever returning deny. */
+		const confirmStopUnderLock = () => {
+			try {
+				return commitHud(p, {
+					expectedOwner: sid,
+					expectedGen: initialGen,
+					nowMs: now(),
+					useLiveClock: deps.now === void 0,
+					checkTyping: false,
+					writeHud: false,
+					lockTimeoutSec: remainingLockTimeoutSec(),
+					checkAskAbsent: true
+				});
+			} catch (err) {
+				logBridgeError(p, "PreToolUse confirmStop", err);
+				return "committed";
+			}
+		};
+		if (isStopActiveForPreTool(p)) {
+			const stopCheck = confirmStopUnderLock();
+			if (stopCheck === "stale_owner") return {
+				stdout: null,
+				exitCode: 0
+			};
+			if (stopCheck === "stopped") return {
+				stdout: {
+					decision: "deny",
+					reason: "desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message."
+				},
+				exitCode: 0
+			};
+		}
 		const toolName = payload.toolCall?.name ?? "";
 		const args = payload.toolCall?.args ?? {};
 		const isGui = isGuiToolCall(toolName, args);
 		const toolClass = classifyAntigravityTool(toolName, args);
-		const started = now();
 		while (true) {
 			if (isGui) {
 				while (shouldWait(p, now())) {
@@ -1566,13 +1641,20 @@ function handleHookEvent(event, payload, p, deps = {}) {
 						stdout: null,
 						exitCode: 0
 					};
-					if (isStopActiveForPreTool(p)) return {
-						stdout: {
-							decision: "deny",
-							reason: "desktop-walkthrough: stopped from the HUD while waiting."
-						},
-						exitCode: 0
-					};
+					if (isStopActiveForPreTool(p)) {
+						const stopCheck = confirmStopUnderLock();
+						if (stopCheck === "stale_owner") return {
+							stdout: null,
+							exitCode: 0
+						};
+						if (stopCheck === "stopped") return {
+							stdout: {
+								decision: "deny",
+								reason: "desktop-walkthrough: stopped from the HUD while waiting."
+							},
+							exitCode: 0
+						};
+					}
 					if (now() - started >= TYPING_WAIT_LIMIT_MS) break;
 					sleepMs(TYPING_POLL_MS);
 				}
@@ -1580,13 +1662,20 @@ function handleHookEvent(event, payload, p, deps = {}) {
 					stdout: null,
 					exitCode: 0
 				};
-				if (isStopActiveForPreTool(p)) return {
-					stdout: {
-						decision: "deny",
-						reason: "desktop-walkthrough: stopped from the HUD while waiting."
-					},
-					exitCode: 0
-				};
+				if (isStopActiveForPreTool(p)) {
+					const stopCheck = confirmStopUnderLock();
+					if (stopCheck === "stale_owner") return {
+						stdout: null,
+						exitCode: 0
+					};
+					if (stopCheck === "stopped") return {
+						stdout: {
+							decision: "deny",
+							reason: "desktop-walkthrough: stopped from the HUD while waiting."
+						},
+						exitCode: 0
+					};
+				}
 			}
 			if (!isSameOwnership(p, sid, initialGen)) return {
 				stdout: null,
@@ -1602,12 +1691,25 @@ function handleHookEvent(event, payload, p, deps = {}) {
 					nowMs: now(),
 					useLiveClock: deps.now === void 0,
 					checkTyping,
+					writeHud: true,
+					lockTimeoutSec: remainingLockTimeoutSec(),
 					...toolClass === void 0 ? {} : { toolClass },
 					...statusText === void 0 ? {} : { statusText },
 					checkAskAbsent: true
 				});
 			} catch (err) {
 				logBridgeError(p, "PreToolUse commitHud", err);
+			}
+			if (commitOutcome === "stale_owner") return {
+				stdout: null,
+				exitCode: 0
+			};
+			if (commitOutcome === "timeout") {
+				logBridgeError(p, "PreToolUse commitHud", "bridge.lock wait timed out");
+				return {
+					stdout: null,
+					exitCode: 0
+				};
 			}
 			if (commitOutcome === "stopped") return {
 				stdout: {

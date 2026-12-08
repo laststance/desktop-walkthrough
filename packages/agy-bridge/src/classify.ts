@@ -28,7 +28,9 @@ function extractSimpleCommands(command: string): SimpleCommand[] {
   let curHadOther = false
   let inSingle = false
   let inDouble = false
-  const resumeDouble: boolean[] = []
+  // Track command substitutions launched from inside double quotes along with nested paren depth
+  // so an inner `(pwd)` does not restore double quoting before the substitution's matching `)`.
+  const subshellFrames: Array<{ resumeDouble: boolean; parenDepth: number }> = []
 
   const flushToken = (): void => {
     if (!hasToken) return
@@ -84,7 +86,7 @@ function extractSimpleCommands(command: string): SimpleCommand[] {
         curHadOther = true
       } else if (ch === '$' && command[i + 1] === '(') {
         flushCommand()
-        resumeDouble.push(true)
+        subshellFrames.push({ resumeDouble: true, parenDepth: 1 })
         inDouble = false
         i += 1
       } else {
@@ -113,12 +115,25 @@ function extractSimpleCommands(command: string): SimpleCommand[] {
       curHadOther = true
       continue
     }
-    if (ch === ')' && resumeDouble.length > 0) {
+    if (ch === '(') {
+      const top = subshellFrames[subshellFrames.length - 1]
+      if (top) top.parenDepth += 1
       flushCommand()
-      inDouble = resumeDouble.pop() ?? false
       continue
     }
-    if (ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')' || ch === '\n') {
+    if (ch === ')') {
+      flushCommand()
+      const top = subshellFrames[subshellFrames.length - 1]
+      if (top) {
+        top.parenDepth -= 1
+        if (top.parenDepth === 0) {
+          subshellFrames.pop()
+          inDouble = top.resumeDouble
+        }
+      }
+      continue
+    }
+    if (ch === ';' || ch === '&' || ch === '|' || ch === '\n') {
       flushCommand()
       continue
     }

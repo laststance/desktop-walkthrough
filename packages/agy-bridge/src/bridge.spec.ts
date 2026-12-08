@@ -1575,4 +1575,138 @@ describe('CodeRabbit review hardening regressions', () => {
     const noticeFeed = converted.feed.find((f) => f.role === 'hud')
     expect(noticeFeed?.text.length ?? 0).toBeLessThanOrEqual(60_010)
   })
+
+  it('tracks nested parens in command substitutions, rejects non-decimal offsets, and preserves own __proto__ keys', () => {
+    // Value: protects=nested subshell parens in double quotes still classify dw, corrupt offsets like 0junk do not replay from 0, and __proto__ keys stay own properties; fails_when=any of these edge cases regress; no_claim=POSIX arithmetic expansion
+    // Arrange & Act & Assert — nested parens in double-quoted command substitution
+    expect(isGuiToolCall('run_command', { CommandLine: 'echo "result: $( (pwd); dw click e4 )"' })).toBe(true)
+
+    // Corrupt offset "0junk" must trigger malformed recovery (initializedToEnd) rather than replaying from 0
+    const { paths } = makeTempHome()
+    fs.writeFileSync(paths.inbox, '{"text":"old"}\n', 'utf8')
+    atomicWrite(paths.inboxOffset, '0junk\n')
+    const malformed = peekUnreadJsonl(paths.inbox, paths.inboxOffset)
+    expect(malformed.initializedToEnd).toBe(true)
+    expect(malformed.records).toEqual([])
+    expect(malformed.nextOffset).toBe(fs.statSync(paths.inbox).size)
+
+    // Own "__proto__" property preserved in unwrapToolArgs and clipValue without mutating prototype
+    const rawArgs = JSON.parse('{"__proto__":"\\"kept\\"","nested":{"__proto__":"inner"}}') as Record<
+      string,
+      unknown
+    >
+    const unwrapped = unwrapToolArgs(rawArgs)
+    expect(Object.hasOwn(unwrapped, '__proto__')).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(unwrapped, '__proto__')?.value).toBe('kept')
+    const clipped = clipValue(unwrapped) as Record<string, unknown>
+    expect(Object.hasOwn(clipped, '__proto__')).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(clipped, '__proto__')?.value).toBe('kept')
+    expect(Object.hasOwn(clipped.nested as Record<string, unknown>, '__proto__')).toBe(true)
+  })
+
+  it('validates ownership atomically under bridge.lock before PreToolUse deny, bounds lock timeout, and preserves Stop when control.offset commit fails', async () => {
+    // Value: protects=takeover before PreToolUse Stop check never denies old owner, lock wait times out cleanly, and failed control.offset write never cancels Stop termination; fails_when=old owner is denied, lock hangs, or Stop returns {}; no_claim=kernel scheduler fairness
+    // Arrange (case 1: conversation B takes over right before locked Stop check -> conversation A passes through)
+    const now = Date.now()
+    const { paths } = makeTempHome()
+    activateOwner(paths, 'conv-A', 'gen-A', now)
+    atomicWrite(paths.stop, 'on')
+    let checkedUnderLock = false
+
+    // Act (case 1)
+    const takeoverRes = handleHookEvent(
+      'PreToolUse',
+      {
+        conversationId: 'conv-A',
+        rootConversationId: 'conv-A',
+        toolCall: { name: 'run_command', args: { CommandLine: 'ls' } },
+      },
+      paths,
+      {
+        commitPreToolHudState: (p, write) => {
+          checkedUnderLock = true
+          // Simulate conversation B taking over before lock acquisition completes
+          activateOwner(p, 'conv-B', 'gen-B', now)
+          atomicWrite(p.stop, 'on')
+          return commitPreToolHudState(p, write)
+        },
+      },
+    )
+
+    // Assert (case 1)
+    expect(checkedUnderLock).toBe(true)
+    expect(takeoverRes).toEqual({ stdout: null, exitCode: 0 })
+
+    // Arrange (case 2: bridge.lock held past 1s lockTimeoutSec -> commitPreToolHudState returns 'timeout' promptly)
+    const { paths: pLock } = makeTempHome()
+    activateOwner(pLock, 'conv-lock', 'gen-lock', now)
+    const holder = spawn(
+      'perl',
+      [
+        '-MFcntl=:flock',
+        '-e',
+        '$|=1; open(my $l, "+>>", $ARGV[0]) or exit 1; flock($l, LOCK_EX) or exit 1; print "LOCKED\\n"; sleep 10;',
+        pLock.lock,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      holder.stdout.on('data', (chunk) => {
+        if (!settled && String(chunk).includes('LOCKED')) {
+          settled = true
+          resolve()
+        }
+      })
+      holder.once('close', (code) => {
+        if (!settled) {
+          settled = true
+          reject(new Error(`holder exited early: ${code}`))
+        }
+      })
+      holder.once('error', reject)
+    })
+    const outcome = commitPreToolHudState(pLock, {
+      expectedOwner: 'conv-lock',
+      expectedGen: 'gen-lock',
+      nowMs: now,
+      useLiveClock: true,
+      checkTyping: false,
+      writeHud: true,
+      lockTimeoutSec: 1,
+      checkAskAbsent: true,
+    })
+    holder.kill()
+    await new Promise<void>((resolve) => holder.once('close', () => resolve()))
+    expect(outcome).toBe('timeout')
+
+    // Arrange (case 3: control.offset write fails after stop=on -> PreInvocation still terminates without ack)
+    const { paths: pCtrl } = makeTempHome()
+    activateOwner(pCtrl, 'conv-ctrl', 'gen-ctrl', now)
+    commitOffset(pCtrl.controlOffset, 0)
+    fs.writeFileSync(pCtrl.control, '{"cmd":"stop"}\n', 'utf8')
+    // Make control.offset read-only inside an unwritable subdir? Replace control.offset right before commit?
+    // Even simpler: pre-read works on file, while making bridge dir unwritable blocks tmp file creation in commitOffset.
+    // Instead verify directly by pointing controlOffset at a read-only parent directory containing "0".
+    const roDir = path.join(pCtrl.home, 'ro-ctrl')
+    fs.mkdirSync(roDir)
+    const roOffset = path.join(roDir, 'control.offset')
+    fs.writeFileSync(roOffset, '0\n', 'utf8')
+    fs.chmodSync(roDir, 0o500)
+    const pCtrlRo: BridgePaths = { ...pCtrl, controlOffset: roOffset }
+    try {
+      const termRes = handleHookEvent(
+        'PreInvocation',
+        { conversationId: 'conv-ctrl', rootConversationId: 'conv-ctrl', invocationNum: 0 },
+        pCtrlRo,
+        { now: () => now },
+      )
+      expect(termRes.stdout).toMatchObject({ terminationBehavior: 'terminate' })
+      expect(readTrimmed(pCtrlRo.stop)).toBe('on')
+      expect(fs.existsSync(pCtrlRo.ack)).toBe(false)
+      expect(fs.readFileSync(pCtrlRo.errors, 'utf8')).toContain('processControlBatch commitOffset')
+    } finally {
+      fs.chmodSync(roDir, 0o700)
+    }
+  })
 })

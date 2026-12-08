@@ -105,8 +105,15 @@ function processControlBatch(p: BridgePaths, now: number): ControlBatchResult {
       hadControl = true
     }
   }
-  commitOffset(p.controlOffset, batch.nextOffset)
-  if (hadControl) {
+  // Preserve applied Stop even if committing control.offset fails; leave record unread and skip ack.
+  let offsetCommitted = false
+  try {
+    commitOffset(p.controlOffset, batch.nextOffset)
+    offsetCommitted = true
+  } catch (err) {
+    logBridgeError(p, 'processControlBatch commitOffset', err)
+  }
+  if (hadControl && offsetCommitted) {
     // Best-effort ack: an ack write failure after committing stop must never cancel Stop termination.
     try {
       writeAck(p, 'control', batch.nextOffset, now)
@@ -352,21 +359,51 @@ export function handleHookEvent(
 
   if (event === 'PreToolUse') {
     const initialGen = readTrimmed(p.watchGen)
+    const started = now()
+    // Remaining lock wait budget keeps the total PreToolUse hook well under the 120 s hook timeout.
+    const remainingLockTimeoutSec = (): number => {
+      const remainingMs = TYPING_WAIT_LIMIT_MS + 15_000 - (now() - started)
+      return Math.max(1, Math.min(15, Math.ceil(remainingMs / 1000)))
+    }
+    /** Confirm ownership, generation, and Stop atomically under bridge.lock before ever returning deny. */
+    const confirmStopUnderLock = (): PreToolCommitResult => {
+      try {
+        return commitHud(p, {
+          expectedOwner: sid,
+          expectedGen: initialGen,
+          nowMs: now(),
+          useLiveClock: deps.now === undefined,
+          checkTyping: false,
+          writeHud: false,
+          lockTimeoutSec: remainingLockTimeoutSec(),
+          checkAskAbsent: true,
+        })
+      } catch (err) {
+        logBridgeError(p, 'PreToolUse confirmStop', err)
+        return 'committed'
+      }
+    }
+
     if (isStopActiveForPreTool(p)) {
-      return {
-        stdout: {
-          decision: 'deny',
-          reason:
-            'desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message.',
-        },
-        exitCode: 0,
+      const stopCheck = confirmStopUnderLock()
+      if (stopCheck === 'stale_owner') {
+        return { stdout: null, exitCode: 0 }
+      }
+      if (stopCheck === 'stopped') {
+        return {
+          stdout: {
+            decision: 'deny',
+            reason:
+              'desktop-walkthrough: the user pressed ⏹ Stop on the HUD. Do not continue; wait for their message.',
+          },
+          exitCode: 0,
+        }
       }
     }
     const toolName = payload.toolCall?.name ?? ''
     const args = payload.toolCall?.args ?? {}
     const isGui = isGuiToolCall(toolName, args)
     const toolClass = classifyAntigravityTool(toolName, args)
-    const started = now()
 
     while (true) {
       if (isGui) {
@@ -376,12 +413,18 @@ export function handleHookEvent(
             return { stdout: null, exitCode: 0 }
           }
           if (isStopActiveForPreTool(p)) {
-            return {
-              stdout: {
-                decision: 'deny',
-                reason: 'desktop-walkthrough: stopped from the HUD while waiting.',
-              },
-              exitCode: 0,
+            const stopCheck = confirmStopUnderLock()
+            if (stopCheck === 'stale_owner') {
+              return { stdout: null, exitCode: 0 }
+            }
+            if (stopCheck === 'stopped') {
+              return {
+                stdout: {
+                  decision: 'deny',
+                  reason: 'desktop-walkthrough: stopped from the HUD while waiting.',
+                },
+                exitCode: 0,
+              }
             }
           }
           if (now() - started >= TYPING_WAIT_LIMIT_MS) break
@@ -391,12 +434,18 @@ export function handleHookEvent(
           return { stdout: null, exitCode: 0 }
         }
         if (isStopActiveForPreTool(p)) {
-          return {
-            stdout: {
-              decision: 'deny',
-              reason: 'desktop-walkthrough: stopped from the HUD while waiting.',
-            },
-            exitCode: 0,
+          const stopCheck = confirmStopUnderLock()
+          if (stopCheck === 'stale_owner') {
+            return { stdout: null, exitCode: 0 }
+          }
+          if (stopCheck === 'stopped') {
+            return {
+              stdout: {
+                decision: 'deny',
+                reason: 'desktop-walkthrough: stopped from the HUD while waiting.',
+              },
+              exitCode: 0,
+            }
           }
         }
       }
@@ -408,19 +457,29 @@ export function handleHookEvent(
       const checkTyping = isGui && now() - started < TYPING_WAIT_LIMIT_MS
       let commitOutcome: PreToolCommitResult = 'committed'
       try {
-        // Revalidate owner, generation, Stop state, live heartbeat, and GUI typing flag under bridge.lock.
+        // Revalidate owner, generation, Stop state, live heartbeat, and GUI typing flag under a
+        // deadline-bounded bridge.lock.
         commitOutcome = commitHud(p, {
           expectedOwner: sid,
           expectedGen: initialGen,
           nowMs: now(),
           useLiveClock: deps.now === undefined,
           checkTyping,
+          writeHud: true,
+          lockTimeoutSec: remainingLockTimeoutSec(),
           ...(toolClass === undefined ? {} : { toolClass }),
           ...(statusText === undefined ? {} : { statusText }),
           checkAskAbsent: true,
         })
       } catch (err) {
         logBridgeError(p, 'PreToolUse commitHud', err)
+      }
+      if (commitOutcome === 'stale_owner') {
+        return { stdout: null, exitCode: 0 }
+      }
+      if (commitOutcome === 'timeout') {
+        logBridgeError(p, 'PreToolUse commitHud', 'bridge.lock wait timed out')
+        return { stdout: null, exitCode: 0 }
       }
       if (commitOutcome === 'stopped') {
         return {

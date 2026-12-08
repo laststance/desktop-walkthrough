@@ -89,10 +89,12 @@ export function peekUnreadJsonl(filePath: string, offsetPath: string): UnreadBat
     return { records: [], nextOffset: 0, initializedToEnd: false, consumedCompleteBytes: false }
   }
 
-  const parsed = rawOffset === '' ? Number.NaN : Number.parseInt(rawOffset, 10)
+  // Validate the entire decimal string so corrupt prefixes like "0junk" take malformed recovery
+  // instead of replaying from byte 0.
+  const parsed = /^\d+$/.test(rawOffset) ? Number(rawOffset) : Number.NaN
   // Empty/malformed offset or file truncated/replaced: start after the last complete newline
   // so old lines are never replayed while any in-flight partial trailing write remains unread.
-  if (!Number.isFinite(parsed) || parsed < 0 || stat.size < parsed) {
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || stat.size < parsed) {
     const boundary = findLastNewlineOffset(filePath, stat.size)
     return { records: [], nextOffset: boundary, initializedToEnd: true, consumedCompleteBytes: false }
   }

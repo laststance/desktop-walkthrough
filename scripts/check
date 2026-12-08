@@ -105,9 +105,14 @@ validate_plugin() {
 
 # Antigravity truncates skill files past 24,000 bytes; keep SKILL.md under that limit and symlinked under skills/
 skill_size() {
-  local bytes
+  local bytes target
   if [ ! -L skills/desktop-walkthrough/SKILL.md ] || [ ! -f skills/desktop-walkthrough/SKILL.md ]; then
     echo "skills/desktop-walkthrough/SKILL.md must be a symlink to ../../SKILL.md"
+    return 1
+  fi
+  target=$(readlink skills/desktop-walkthrough/SKILL.md 2>/dev/null || true)
+  if [ "$target" != "../../SKILL.md" ]; then
+    echo "skills/desktop-walkthrough/SKILL.md points to '$target' (must be '../../SKILL.md')"
     return 1
   fi
   bytes=$(wc -c < SKILL.md | tr -d ' ')
