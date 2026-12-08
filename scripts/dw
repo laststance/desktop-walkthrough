@@ -2944,7 +2944,7 @@ cmd_start() {
   echo off > "$BRIDGE/stop"
   printf '%s\n' "$(file_line_end_offset "$BRIDGE/inbox.jsonl")" > "$BRIDGE/inbox.offset"
   printf '%s\n' "$(file_line_end_offset "$BRIDGE/control.jsonl")" > "$BRIDGE/control.offset"
-  rm -f "$BRIDGE/state.json" "$BRIDGE/ack" "$BRIDGE/tool-running"
+  rm -f "$BRIDGE/state.json" "$BRIDGE/ack" "$BRIDGE/tool-running" "$BRIDGE/transcript-cache.json"
   if [ "$harness" = "antigravity" ] && [ -n "$sid" ] && mod_log_has_session "$sid"; then
     now_ms=$(($(date +%s) * 1000))
     jq -nc --arg sid "$sid" --argjson at "$now_ms" '{busy:true,stopped:false,sessionId:$sid,at:$at,tools:true}' > "$BRIDGE/state.json"

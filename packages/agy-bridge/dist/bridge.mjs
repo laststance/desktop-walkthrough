@@ -1691,6 +1691,58 @@ function updateSyncSeq(p, currentState, sameSession, prevSeq, stepCount, allowRe
 		});
 	}
 }
+/** Leading header byte budget for checking `mirror-transcript.json` ownership (matches `hud/MirrorPage.swift`). */
+var MIRROR_HEADER_BYTES = 512;
+/**
+* Check whether `bridge/mirror-transcript.json` exists and belongs to `sessionId` by reading only its leading bytes.
+*
+* Why it exists: Antigravity and Claude Code share `bridge/mirror-transcript.json` and `bridge/feed.jsonl`,
+* while Claude Code never deletes `bridge/transcript-cache.json`. Checking the leading header lets a cache-hit
+* or incremental sync detect cross-harness overwrites without reading hundreds of kilobytes of rows or
+* re-reading `transcript_full.jsonl`.
+*
+* @param mirrorTranscriptPath - Path to `bridge/mirror-transcript.json`.
+* @param sessionId - Expected owning Antigravity conversation ID.
+* @returns True only when the file is readable and its top-level `sessionId` matches `sessionId`.
+*/
+function mirrorBelongsToSession(mirrorTranscriptPath, sessionId) {
+	if (sessionId === "") return false;
+	let fd;
+	try {
+		fd = fs.openSync(mirrorTranscriptPath, "r");
+	} catch {
+		return false;
+	}
+	try {
+		const readLen = Math.max(MIRROR_HEADER_BYTES, Buffer.byteLength(JSON.stringify(sessionId), "utf8") + 64);
+		const buf = Buffer.allocUnsafe(readLen);
+		let bytesRead = 0;
+		while (bytesRead < readLen) {
+			const n = fs.readSync(fd, buf, bytesRead, readLen - bytesRead, bytesRead);
+			if (n <= 0) break;
+			bytesRead += n;
+		}
+		if (bytesRead <= 0) return false;
+		const head = buf.subarray(0, bytesRead).toString("utf8");
+		const match = /^\s*\{(?:\s*"(?:v|dropped)"\s*:\s*\d+\s*,)*\s*"sessionId"\s*:\s*("(?:\\.|[^"\\])*")/.exec(head);
+		if (!match?.[1]) return false;
+		return JSON.parse(match[1]) === sessionId;
+	} catch {
+		return false;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+/**
+* Determine whether both `mirror-transcript.json` and `feed.jsonl` must be rewritten from cache.
+*
+* True on the first sync of a fresh `state.json` (no `syncSeq` yet, e.g. right after `dw start`)
+* or whenever `mirror-transcript.json` is missing or owned by another session (e.g. Claude Code
+* overwrote the shared bridge files without removing `transcript-cache.json`).
+*/
+function needsSessionMirrorRefresh(mirrorTranscriptPath, sessionId, currentState, sameSession) {
+	return sameSession && currentState?.syncSeq === void 0 || !mirrorBelongsToSession(mirrorTranscriptPath, sessionId);
+}
 /** Publish a cache-hit sync when no new complete transcript lines arrived. */
 function publishWithoutNewSteps(p, cache, currentState, sameSession, prevSeq, effectiveBusy, overrideBusy) {
 	if (cache.stepCount < prevSeq) {
@@ -1698,8 +1750,9 @@ function publishWithoutNewSteps(p, cache, currentState, sameSession, prevSeq, ef
 		return false;
 	}
 	const runningChanged = reconcileRunningFlags(cache, effectiveBusy);
-	if (runningChanged || !fs.existsSync(p.mirrorTranscript)) atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(cache.sessionId, cache)));
-	if (!fs.existsSync(p.feed)) atomicWrite(p.feed, formatFeedJsonl(cache.feed));
+	const forceMirrorRefresh = needsSessionMirrorRefresh(p.mirrorTranscript, cache.sessionId, currentState, sameSession);
+	if (forceMirrorRefresh || runningChanged) atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(cache.sessionId, cache)));
+	if (forceMirrorRefresh || !fs.existsSync(p.feed)) atomicWrite(p.feed, formatFeedJsonl(cache.feed));
 	atomicWrite(p.mirrorLive, JSON.stringify(buildLiveDocument(effectiveBusy, cache.lastTurnStartMs, cache.turnOutputTokens)));
 	if (runningChanged) tryWriteTranscriptCache(p, cache);
 	updateSyncSeq(p, currentState, sameSession, prevSeq, cache.stepCount);
@@ -1788,8 +1841,9 @@ function syncTranscript(p, sessionId, transcriptPath, overrideBusy, _now = Date.
 				if (overrideBusy !== void 0) atomicWrite(p.mirrorLive, JSON.stringify(buildFallbackLive(overrideBusy)));
 				return false;
 			}
-			if (mutation.rowsMutated || runningChanged || !fs.existsSync(p.mirrorTranscript)) atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(sessionId, cached)));
-			if (mutation.feedMutated || !fs.existsSync(p.feed)) atomicWrite(p.feed, formatFeedJsonl(cached.feed));
+			const forceMirrorRefresh = needsSessionMirrorRefresh(p.mirrorTranscript, sessionId, currentState, sameSession);
+			if (forceMirrorRefresh || mutation.rowsMutated || runningChanged) atomicWrite(p.mirrorTranscript, JSON.stringify(buildTranscriptDocument(sessionId, cached)));
+			if (forceMirrorRefresh || mutation.feedMutated || !fs.existsSync(p.feed)) atomicWrite(p.feed, formatFeedJsonl(cached.feed));
 			atomicWrite(p.mirrorLive, JSON.stringify(buildLiveDocument(effectiveBusy, cached.lastTurnStartMs, cached.turnOutputTokens)));
 			tryWriteTranscriptCache(p, cached);
 			updateSyncSeq(p, currentState, sameSession, prevSeq, cached.stepCount);

@@ -2528,4 +2528,181 @@ describe('Incremental transcript conversion under bridge.lock', () => {
     expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
     expect(transcriptBytesRead).toBe(0)
   })
+
+  it('restores mirror-transcript.json and feed.jsonl on cache-hit sync after another harness overwrites shared bridge files', () => {
+    // Value: protects=switching Antigravity -> Claude Code -> Antigravity restores Mirror WebView and feed without re-reading transcript_full.jsonl even when transcript-cache.json survived; fails_when=cache-hit sync skips rewriting foreign mirror-transcript.json or feed.jsonl, or opens transcriptPath; no_claim=Claude Code hook write atomicity
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    activateOwner(paths, 'conv-A', 'gen-a', now)
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-A', at: now })
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const convASteps: TranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:00:00.000Z',
+        content: '<USER_REQUEST>hello from conv-A</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-08T10:00:05.000Z',
+        content: 'reply from conv-A',
+      },
+    ]
+    fs.writeFileSync(transcriptPath, `${convASteps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-A', transcriptPath, false, now)).toBe(true)
+    expect(fs.existsSync(paths.transcriptCache)).toBe(true)
+
+    // Simulate Claude Code (claude-B) taking over and overwriting shared bridge files without touching transcript-cache.json.
+    // Include a decoy "sessionId":"conv-A" inside row text so header inspection cannot match inside rows.
+    fs.writeFileSync(
+      paths.mirrorTranscript,
+      JSON.stringify({
+        v: 1,
+        sessionId: 'claude-B',
+        dropped: 0,
+        rows: [{ kind: 'prompt', id: 'p-claude', text: 'decoy {"sessionId":"conv-A"}' }],
+      }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      paths.feed,
+      `${JSON.stringify({ role: 'you', text: 'from claude-B', ts: now + 50 })}\n`,
+      'utf8',
+    )
+
+    const openSpy = vi.spyOn(fs, 'openSync')
+    const readFileSpy = vi.spyOn(fs, 'readFileSync')
+
+    // Act — Cache-hit sync for conv-A with 0 new bytes appended to transcriptPath
+    const restored = syncTranscript(paths, 'conv-A', transcriptPath, false, now + 100)
+
+    // Assert — Restored both mirror-transcript.json and feed.jsonl from cache with zero reads of transcriptPath
+    expect(restored).toBe(true)
+    expect(openSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    const restoredDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(restoredDoc).toEqual({
+      v: 1,
+      sessionId: 'conv-A',
+      dropped: 0,
+      rows: [
+        { kind: 'prompt', id: 'prompt-0', text: 'hello from conv-A', origin: 'composer' },
+        { kind: 'reply', id: 'reply-1', text: 'reply from conv-A', isFirstOfReply: true },
+      ],
+    })
+    const expectedFeed =
+      `${JSON.stringify({ role: 'you', text: 'hello from conv-A', ts: Date.parse('2026-12-08T10:00:00.000Z') })}\n` +
+      `${JSON.stringify({ role: 'agent', text: 'reply from conv-A', ts: Date.parse('2026-12-08T10:00:05.000Z') })}\n`
+    expect(fs.readFileSync(paths.feed, 'utf8')).toBe(expectedFeed)
+
+    // Arrange (fresh state.json without syncSeq after dw start, even if mirror-transcript.json already names conv-A)
+    fs.writeFileSync(
+      paths.feed,
+      `${JSON.stringify({ role: 'you', text: 'stale feed before dw start', ts: now + 150 })}\n`,
+      'utf8',
+    )
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-A', at: now + 150 })
+    openSpy.mockClear()
+    readFileSpy.mockClear()
+    const renameSpy = vi.spyOn(fs, 'renameSync')
+
+    // Act 2 — First cache-hit sync against fresh state.json (syncSeq === undefined)
+    const refreshedOnFreshState = syncTranscript(paths, 'conv-A', transcriptPath, true, now + 200)
+
+    // Assert 2 — Forces refresh of both mirror-transcript.json and feed.jsonl and populates syncSeq without reading transcriptPath
+    expect(refreshedOnFreshState).toBe(true)
+    expect(openSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+    expect(renameSpy.mock.calls.map(([, dest]) => String(dest))).toContain(paths.mirrorTranscript)
+    expect(renameSpy.mock.calls.map(([, dest]) => String(dest))).toContain(paths.feed)
+    expect(fs.readFileSync(paths.feed, 'utf8')).toBe(expectedFeed)
+    expect(readBridgeState(paths)?.syncSeq).toBe(2)
+  })
+
+  it('restores both mirror-transcript.json and feed.jsonl when an incremental GENERIC tool result arrives after another harness overwrote shared bridge files', () => {
+    // Value: protects=incremental GENERIC tool results (rowsMutated=true, feedMutated=false) still restore feed.jsonl after a cross-harness overwrite instead of leaving foreign feed entries; fails_when=feed.jsonl stays overwritten by claude-B or transcriptPath is read via readFileSync; no_claim=concurrent non-locked writers
+    // Arrange
+    const now = 1_700_000_000_000
+    const { home, paths } = makeTempHome()
+    activateOwner(paths, 'conv-A', 'gen-a', now)
+    writeBridgeState(paths, { busy: true, stopped: false, sessionId: 'conv-A', at: now })
+    const transcriptPath = path.join(home, 'transcript_full.jsonl')
+    const initialSteps: TranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-08T10:00:00.000Z',
+        content: '<USER_REQUEST>inspect a.ts</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-08T10:00:02.000Z',
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/a.ts"' } }],
+      },
+    ]
+    fs.writeFileSync(transcriptPath, `${initialSteps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8')
+    expect(syncTranscript(paths, 'conv-A', transcriptPath, true, now)).toBe(true)
+
+    // Another harness (claude-B) overwrites mirror-transcript.json and feed.jsonl without deleting transcript-cache.json
+    fs.writeFileSync(
+      paths.mirrorTranscript,
+      JSON.stringify({ v: 1, sessionId: 'claude-B', dropped: 0, rows: [] }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      paths.feed,
+      `${JSON.stringify({ role: 'you', text: 'stale claude-B feed', ts: now + 50 })}\n`,
+      'utf8',
+    )
+
+    // Append only a GENERIC tool result -> rowsMutated=true, feedMutated=false
+    const genericStep: TranscriptStep = {
+      step_index: 2,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'file body from conv-A',
+    }
+    fs.appendFileSync(transcriptPath, `${JSON.stringify(genericStep)}\n`, 'utf8')
+
+    const readFileSpy = vi.spyOn(fs, 'readFileSync')
+
+    // Act
+    const synced = syncTranscript(paths, 'conv-A', transcriptPath, false, now + 100)
+
+    // Assert
+    expect(synced).toBe(true)
+    expect(readFileSpy.mock.calls.filter(([filePath]) => String(filePath) === transcriptPath)).toHaveLength(0)
+
+    const restoredDoc = transcriptDocumentSchema.parse(
+      JSON.parse(fs.readFileSync(paths.mirrorTranscript, 'utf8')),
+    )
+    expect(restoredDoc).toEqual({
+      v: 1,
+      sessionId: 'conv-A',
+      dropped: 0,
+      rows: [
+        { kind: 'prompt', id: 'prompt-0', text: 'inspect a.ts', origin: 'composer' },
+        {
+          kind: 'tool',
+          id: 'tool-1-0',
+          tool: 'read_file',
+          input: { Path: '/tmp/a.ts' },
+          isRunning: false,
+          isErrored: false,
+          isInterrupted: false,
+          output: 'file body from conv-A',
+        },
+      ],
+    })
+    const expectedFeed =
+      `${JSON.stringify({ role: 'you', text: 'inspect a.ts', ts: Date.parse('2026-12-08T10:00:00.000Z') })}\n` +
+      `${JSON.stringify({ role: 'tool', text: 'read_file: /tmp/a.ts', ts: Date.parse('2026-12-08T10:00:02.000Z') })}\n`
+    expect(fs.readFileSync(paths.feed, 'utf8')).toBe(expectedFeed)
+  })
 })
