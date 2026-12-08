@@ -236,3 +236,93 @@ test('re-pins when the reader scrolls back to the bottom in the same frame a new
   // Assert
   expect(box.scrollTop).toBe(560)
 })
+
+test('leaves an unpinned reader in place when reflow shifts scrollTop past the prior bottom', () => {
+  // Arrange: reader scrolled up from the bottom of a wide layout
+  const box = scrollBox(2300, 300)
+  const pin = createPin(box)
+  pin.follow()
+  box.scrollTop = 1000
+  pin.onScroll()
+
+  // Act: zoom-in or narrowing grows content and WebKit scroll-anchoring shifts scrollTop past prior max (2000)
+  box.scrollHeight = 3500
+  box.scrollTop = 2100
+  pin.follow()
+
+  // Assert
+  expect(box.scrollTop).toBe(2100)
+})
+
+test('stays pinned when a scroll event fires on reopen after collapsing to zero height', () => {
+  // Arrange: pinned at the bottom, then hidden/collapsed to zero height
+  const box = scrollBox(500, 100)
+  const pin = createPin(box)
+  pin.follow()
+  box.clientHeight = 0
+  box.scrollTop = 0
+  pin.follow()
+
+  // Act: container reopens with taller content and fires scroll at 0 before ResizeObserver follows
+  box.scrollHeight = 700
+  box.clientHeight = 100
+  box.scrollTop = 0
+  pin.onScroll()
+  pin.follow()
+
+  // Assert
+  expect(box.scrollTop).toBe(600)
+})
+
+test('does not pull the reader back down when follow runs after an upward scroll before scroll fires', () => {
+  // Arrange: pinned at the bottom
+  const box = scrollBox(500, 100)
+  const pin = createPin(box)
+  pin.follow()
+
+  // Act: reader scrolls up, then a commit triggers follow with unchanged geometry before the scroll event fires
+  box.scrollTop = 120
+  pin.follow()
+  box.scrollHeight = 560
+  pin.follow()
+
+  // Assert
+  expect(box.scrollTop).toBe(120)
+})
+
+test('leaves an unpinned reader in place when onResize runs with scrollTop shifted onto the prior bottom', () => {
+  // Arrange: reader scrolled up from the bottom (2000)
+  const box = scrollBox(2300, 300)
+  const pin = createPin(box)
+  pin.follow()
+  box.scrollTop = 1000
+  pin.onScroll()
+
+  // Act: viewport resize wraps content taller and scroll-anchoring lands directly on prior max (2000)
+  box.scrollHeight = 3500
+  box.scrollTop = 2000
+  pin.onResize()
+
+  // Assert
+  expect(box.scrollTop).toBe(2000)
+})
+
+test('stays pinned on reopen after onScroll sees zero height and clears stale ownTop', () => {
+  // Arrange: pinned at bottom, then collapsed and only onScroll observed zero height
+  const box = scrollBox(500, 100)
+  const pin = createPin(box)
+  pin.follow()
+  box.clientHeight = 0
+  box.scrollTop = 0
+  pin.onScroll()
+
+  // Act: container reopens and fires scroll at 0 before follow runs
+  box.scrollHeight = 700
+  box.clientHeight = 100
+  box.scrollTop = 0
+  pin.onScroll()
+  pin.follow()
+
+  // Assert
+  expect(box.scrollTop).toBe(600)
+})

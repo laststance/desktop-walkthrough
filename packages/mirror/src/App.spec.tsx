@@ -1,10 +1,10 @@
-import { turnInProgress } from '@dw/protocol/fixtures'
+import { liveWhileToolRuns, turnInProgress } from '@dw/protocol/fixtures'
 import type { TranscriptDocument } from '@dw/protocol'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
 import { App } from './App'
-import { receiveTranscript, resetStore } from './store'
+import { receiveLive, receiveTranscript, resetStore } from './store'
 
 /** Attach real clamping scroll geometry to `.mirror-scroll` under happy-dom (which has no layout engine). */
 function attachScrollGeometry(
@@ -271,4 +271,108 @@ test('window.dwMirror.scrollToBottom re-pins and scrolls to the latest Row after
 
   // Assert
   expect(scroll.element.scrollTop).toBe(1000)
+})
+
+test('leaves an unpinned reader in place when window resize reflow shifts scrollTop to the prior bottom', () => {
+  // Arrange: reader scrolled up from the bottom (800)
+  const { container } = render(<App />)
+  const scroll = attachScrollGeometry(container, { clientHeight: 200, scrollHeight: 1000 })
+  act(() => {
+    receiveTranscript(transcriptDoc('session-1', ['r1', 'r2']))
+  })
+  scroll.element.scrollTop = 150
+  fireEvent.scroll(scroll.element)
+
+  // Act: narrowing wraps text taller and scroll-anchoring moves scrollTop to the old max (800)
+  scroll.setGeometry({ scrollHeight: 1600 })
+  scroll.element.scrollTop = 800
+  fireEvent(window, new Event('resize'))
+
+  // Assert
+  expect(scroll.element.scrollTop).toBe(800)
+})
+
+test('re-pins and scrolls to the latest Row after the same Session clears to empty and receives new Rows', () => {
+  // Arrange: reader scrolled up in session-1
+  const { container } = render(<App />)
+  const scroll = attachScrollGeometry(container, { clientHeight: 200, scrollHeight: 1000 })
+  act(() => {
+    receiveTranscript(transcriptDoc('session-1', ['r1', 'r2']))
+  })
+  scroll.element.scrollTop = 150
+  fireEvent.scroll(scroll.element)
+
+  // Act: /clear empties rows, then new rows arrive in the same Session
+  act(() => {
+    scroll.setGeometry({ scrollHeight: 0 })
+    receiveTranscript(transcriptDoc('session-1', []))
+  })
+  act(() => {
+    scroll.setGeometry({ scrollHeight: 900 })
+    receiveTranscript(transcriptDoc('session-1', ['r3', 'r4']))
+  })
+
+  // Assert
+  expect(scroll.element.scrollTop).toBe(700)
+})
+
+test('re-pins and scrolls to the latest Row when dropped decreases in the same Session', () => {
+  // Arrange: reader scrolled up in a trimmed Transcript (`dropped: 5`)
+  const { container } = render(<App />)
+  const scroll = attachScrollGeometry(container, { clientHeight: 200, scrollHeight: 1000 })
+  act(() => {
+    receiveTranscript(transcriptDoc('session-1', ['r1', 'r2'], 5))
+  })
+  scroll.element.scrollTop = 150
+  fireEvent.scroll(scroll.element)
+
+  // Act: fresh Transcript resets dropped to 0 (even if a Row id matches)
+  act(() => {
+    scroll.setGeometry({ scrollHeight: 900 })
+    receiveTranscript(transcriptDoc('session-1', ['r1', 'r3'], 0))
+  })
+
+  // Assert
+  expect(scroll.element.scrollTop).toBe(700)
+})
+
+test('leaves the reader where they scrolled up when a live update commits before the scroll event fires', () => {
+  // Arrange
+  const { container } = render(<App />)
+  const scroll = attachScrollGeometry(container, { clientHeight: 200, scrollHeight: 1000 })
+  act(() => {
+    receiveTranscript(transcriptDoc('session-1', ['r1', 'r2']))
+  })
+
+  // Act: reader scrolls up and a live update commits with unchanged scroll geometry before scroll fires
+  scroll.element.scrollTop = 150
+  act(() => {
+    receiveLive(liveWhileToolRuns)
+  })
+
+  // Assert
+  expect(scroll.element.scrollTop).toBe(150)
+})
+
+test('window.dwMirror.scrollToBottom still scrolls a mounted Mirror after a second Mirror unmounts', async () => {
+  // Arrange: mount two App instances, then unmount the second
+  const first = render(<App />)
+  const second = render(<App />)
+  const scroll = attachScrollGeometry(first.container, { clientHeight: 200, scrollHeight: 1000 })
+  const { installHost } = await import('./host')
+  installHost()
+  act(() => {
+    receiveTranscript(transcriptDoc('session-1', ['r1', 'r2']))
+  })
+  second.unmount()
+  scroll.element.scrollTop = 150
+  fireEvent.scroll(scroll.element)
+
+  // Act
+  act(() => {
+    window.dwMirror?.scrollToBottom()
+  })
+
+  // Assert
+  expect(scroll.element.scrollTop).toBe(800)
 })

@@ -23,6 +23,14 @@ function isFreshTranscript(
 ): boolean {
   if (!next) return false
   if (!previous || previous.sessionId !== next.sessionId) return true
+  // Clearing rows (/clear), repopulating an empty Transcript, or resetting `dropped` starts a fresh Transcript
+  if (
+    (previous.rows.length > 0 && next.rows.length === 0) ||
+    (previous.rows.length === 0 && next.rows.length > 0) ||
+    next.dropped < previous.dropped
+  ) {
+    return true
+  }
   // Same Session without ring-buffer trimming: completely disjoint non-empty Rows signal a fresh Transcript
   if (next.dropped === 0 && previous.rows.length > 0 && next.rows.length > 0) {
     const previousIds = new Set(previous.rows.map((row) => row.id))

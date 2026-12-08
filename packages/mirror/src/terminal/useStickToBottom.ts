@@ -8,8 +8,10 @@ export type Scrollable = Pick<HTMLElement, 'scrollTop' | 'scrollHeight' | 'clien
 
 /** Controls that keep a scroll container pinned to its bottom edge until the reader scrolls up. */
 export type ScrollPin = {
-  /** Scroll to the bottom if currently pinned and laid out (`clientHeight > 0`). */
+  /** Scroll to the bottom if pinned, or if the reader just reached the prior bottom before `scroll` fired. */
   follow: () => void
+  /** Sync after a layout or viewport resize: follow while pinned, without re-pinning an unpinned reader. */
+  onResize: () => void
   /** Re-pin and scroll to the bottom (Session switch, fresh Transcript, or explicit reveal). */
   pin: () => void
   /** Handle a container scroll event: unpin only when the reader moves upward away from the bottom. */
@@ -42,7 +44,7 @@ export function isAtBottom(element: Scrollable): boolean {
  * {@link useStickToBottom}.
  *
  * @param container - The scroll container.
- * @returns `follow` for size/content changes, `pin` to re-pin on a new Session or reveal, `onScroll` for the scroll event.
+ * @returns `follow` for content commits, `onResize` for viewport/layout resizes, `pin` for a new Session or reveal, `onScroll` for the scroll event.
  */
 export function createPin(container: Scrollable): ScrollPin {
   let isPinned = true
@@ -53,37 +55,65 @@ export function createPin(container: Scrollable): ScrollPin {
   // Last maxScrollTop observed on a laid-out container, so reaching the bottom before a scroll event fires still re-pins
   let knownMax = -1
 
-  function follow() {
-    // Hidden or unlaid-out containers cannot be scrolled reliably; wait until clientHeight > 0
-    if (container.clientHeight <= 0) return
+  function sync(allowUnpinnedRepin: boolean) {
+    // Hidden or unlaid-out containers cannot be scrolled reliably; clear stale geometry so reopen stays pinned
+    if (container.clientHeight <= 0) {
+      ownTop = -1
+      knownMax = -1
+      return
+    }
     const top = container.scrollTop
     const max = maxScrollTop(container)
     if (!isPinned) {
-      // Reader scrolled down to the previous bottom in the same frame new content arrived, before scroll fired
-      if (knownMax >= 0 && top > unpinnedTop && knownMax - top <= BOTTOM_TOLERANCE_PX) {
+      // Only a content commit (not a resize/zoom reflow) may re-pin when the reader already reached the prior bottom
+      if (
+        allowUnpinnedRepin &&
+        knownMax >= 0 &&
+        top > unpinnedTop &&
+        Math.abs(knownMax - top) <= BOTTOM_TOLERANCE_PX
+      ) {
         isPinned = true
       } else {
         knownMax = max
+        unpinnedTop = top
         return
       }
+    } else if (ownTop >= 0 && max === knownMax && top < ownTop - BOTTOM_TOLERANCE_PX) {
+      // Unread upward user scroll happened before the async scroll event fired while geometry stayed unchanged
+      isPinned = false
+      unpinnedTop = top
+      return
     }
     container.scrollTop = container.scrollHeight
     ownTop = container.scrollTop
     knownMax = max
   }
 
+  function follow() {
+    sync(true)
+  }
+
+  function onResize() {
+    sync(false)
+  }
+
   return {
     follow,
+    onResize,
     pin() {
       isPinned = true
       // Clear any previous Session's scroll geometry before measuring the current container
       ownTop = -1
       knownMax = -1
-      follow()
+      sync(false)
     },
     onScroll() {
-      // A hidden or zero-height container cannot be scrolled by the reader
-      if (container.clientHeight <= 0) return
+      // A hidden or zero-height container cannot be scrolled by the reader; clear stale geometry for reopen
+      if (container.clientHeight <= 0) {
+        ownTop = -1
+        knownMax = -1
+        return
+      }
       const top = container.scrollTop
       const max = maxScrollTop(container)
       knownMax = max
@@ -113,8 +143,8 @@ export function createPin(container: Scrollable): ScrollPin {
   }
 }
 
-/** Active scroll handle registered by the mounted Mirror so `window.dwMirror.scrollToBottom()` can reach it. */
-let activePin: (() => void) | null = null
+/** Active scroll pin callbacks in mount order; the latest mounted Mirror handles `window.dwMirror.scrollToBottom()`. */
+const activePins = new Set<() => void>()
 
 /**
  * Re-pin the Mirror's transcript container and scroll to the newest Row.
@@ -123,7 +153,9 @@ let activePin: (() => void) | null = null
  * after unhiding the web view. Triggered by the HUD; registered by {@link useStickToBottom}.
  */
 export function scrollToBottom(): void {
-  activePin?.()
+  let latest: (() => void) | undefined
+  for (const pin of activePins) latest = pin
+  latest?.()
 }
 
 /** Return value of {@link useStickToBottom}: container ref plus imperative sync triggers for React commits. */
@@ -170,7 +202,7 @@ export function useStickToBottom(): StickToBottomHandle {
       if (rafId !== undefined) cancelAnimationFrame(rafId)
       rafId = requestAnimationFrame(() => {
         rafId = undefined
-        controller.follow()
+        controller.onResize()
       })
     }
 
@@ -181,27 +213,27 @@ export function useStickToBottom(): StickToBottomHandle {
 
     const handle = { follow: controller.follow, pin: pinNow }
     pinRef.current = handle
-    activePin = pinNow
+    activePins.add(pinNow)
 
     container.addEventListener('scroll', controller.onScroll, { passive: true })
-    // Window resize runs before the frame's scroll step, keeping scrollTop pinned before scroll fires
-    window.addEventListener('resize', controller.follow, { passive: true })
+    // Window resize runs before the frame's scroll step without re-pinning an unpinned reader on reflow
+    window.addEventListener('resize', controller.onResize, { passive: true })
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        controller.follow()
+        controller.onResize()
         scheduleFollow()
       }
     }
     document.addEventListener('visibilitychange', onVisibilityChange)
 
-    const observer = new ResizeObserver(controller.follow)
+    const observer = new ResizeObserver(controller.onResize)
     // The content element can be replaced (the empty notice gives way to the transcript, or a new Session): watch the new one
     const watch = () => {
       observer.disconnect()
       observer.observe(container)
       if (container.firstElementChild) observer.observe(container.firstElementChild)
-      controller.follow()
+      controller.onResize()
     }
     const replacement = new MutationObserver(watch)
     replacement.observe(container, { childList: true })
@@ -210,12 +242,12 @@ export function useStickToBottom(): StickToBottomHandle {
     cleanupRef.current = () => {
       if (rafId !== undefined) cancelAnimationFrame(rafId)
       container.removeEventListener('scroll', controller.onScroll)
-      window.removeEventListener('resize', controller.follow)
+      window.removeEventListener('resize', controller.onResize)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       observer.disconnect()
       replacement.disconnect()
       if (pinRef.current === handle) pinRef.current = null
-      if (activePin === pinNow) activePin = null
+      activePins.delete(pinNow)
     }
   }, [])
 
