@@ -391,6 +391,9 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     override init() {
         super.init()
+        // Before anything is placed (placing the bar rewrites hud-position): the first launch of a HUD with
+        // layouts keeps the frames an earlier version saved, as that version left them
+        let framesKept = settings.value("layout.applied") < 0.5 && keepFramesBeforeLayout()
         buildStatusBar()
         buildMirror()
         buildAskPanel()
@@ -458,7 +461,7 @@ final class HUD: NSObject, NSWindowDelegate, NSTextViewDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.reloadFeed(force: false) }
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.updateTypingFlag() }
         // Every surface is built: the first launch of a HUD with layouts puts them in Default Layout once
-        applyLayoutAtFirstLaunch()
+        applyLayoutAtFirstLaunch(framesKept: framesKept)
         try? FileManager.default.createDirectory(atPath: bridgeDir, withIntermediateDirectories: true)
         try? "\(ProcessInfo.processInfo.processIdentifier)".write(toFile: pidPath, atomically: true, encoding: .utf8)
         // Before the first heartbeat, which `dw start` waits for: a `dw stage` right after it reads this HUD's file
@@ -867,18 +870,19 @@ extension HUD {
     ///
     /// Why it exists: the owner's running setup moves to the layout at the first start of this version
     /// without a press, and a bar dragged away afterwards stays where it was put. What was there is
-    /// kept first: the saved frames are copied into `layout-before/` ({@link HUD.keepFramesBeforeLayout}),
-    /// and nothing is applied, nor `layout.applied` stored, when a copy fails (the next launch tries
-    /// again). After it VoiceOver hears `Default Layout を適用しました`, and the status line says
-    /// where to change it for 4 s ({@link HUD.layoutNoticeLine}). Called once by the HUD's init, after
-    /// every surface was built.
-    func applyLayoutAtFirstLaunch() {
+    /// kept first: the init copies the saved frames into `layout-before/` before it places anything
+    /// ({@link HUD.keepFramesBeforeLayout}), and nothing is applied, nor `layout.applied` stored, when a
+    /// copy failed (the next launch tries again). After it VoiceOver hears `Default Layout を適用しました`,
+    /// and the status line says where to change it for 4 s ({@link HUD.layoutNoticeLine}). Called once
+    /// by the HUD's init, after every surface was built.
+    ///
+    /// @param framesKept - True when the init copied the saved frames into `layout-before/`.
+    func applyLayoutAtFirstLaunch(framesKept: Bool) {
         // Applied once: a settings.json that says so was written by a HUD that applied it
-        guard settings.value("layout.applied") < 0.5 else { return }
-        guard keepFramesBeforeLayout() else { return }
+        guard settings.value("layout.applied") < 0.5, framesKept else { return }
         applyLayout(animated: false)
         settings.set("layout.applied", 1)
-        layoutNotice = (actingClock(), mtime(statusPath))
+        showLayoutNotice()
         // Said once the app runs: VoiceOver hears nothing of an app that has not started yet
         DispatchQueue.main.async { [weak self] in self?.announce("Default Layout を適用しました") }
     }
@@ -887,8 +891,8 @@ extension HUD {
     /// launch's Default Layout overwrites them.
     ///
     /// A copy left there by a launch whose apply failed is replaced, and the copy of a file that is gone
-    /// is removed, so the folder holds the frames of this moment. Called by
-    /// {@link HUD.applyLayoutAtFirstLaunch}.
+    /// is removed, so the folder holds the frames of this moment. Called by the HUD's init, first of
+    /// all, when `settings.json` has no `layout.applied`.
     ///
     /// @returns False when a copy failed: a line says why on standard error (`hud.log`).
     func keepFramesBeforeLayout() -> Bool {
@@ -908,6 +912,14 @@ extension HUD {
             FileHandle.standardError.write(line.data(using: .utf8)!)
             return false
         }
+    }
+
+    /// Have the status line say that Default Layout was applied, from now on the HUD's clock.
+    ///
+    /// Called by {@link HUD.applyLayoutAtFirstLaunch}; the acting check calls it to step the 4 s on
+    /// its own clock.
+    func showLayoutNotice() {
+        layoutNotice = (actingClock(), mtime(statusPath))
     }
 
     /// The status line's text while it says that Default Layout was applied at this first launch.

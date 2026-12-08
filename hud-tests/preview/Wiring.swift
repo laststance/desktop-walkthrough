@@ -124,6 +124,8 @@ final class PreviewCheck {
         endsADragWhoseReleaseIsLost()
         endsWebKitsAutoscrollWithALostRelease()
         copiesWithItsButton()
+        // Default Layout moves the bar to the top and back to the fixture's place (Layout.swift)
+        keepsClearOfTheBar()
         // Last: it clears the explainer's pages and writes them back
         closesWithTheClearedPages()
         return nil

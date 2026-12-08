@@ -59,6 +59,8 @@ final class ActingCheck {
         let notChecked = phasePixels()
         phaseGivingBack()
         phasePreparing()
+        // Last: it moves the bar to the top of the screen
+        phaseLayout()
         return notChecked
     }
 

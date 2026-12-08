@@ -1,0 +1,368 @@
+// Phase J of the acting check: the `Layout` menu and Default Layout (issue 14), W34 to W45, read from
+// the HUD's own objects and files. W41 to W43 and the second half of W39 start this program once more
+// as a first launch of the HUD on scratch folders of their own (FirstLaunch.swift). The phase moves
+// the bar to the top of the screen, so it runs last.
+import AppKit
+
+extension ActingCheck {
+    // MARK: J, layouts
+
+    /// The sentence the status line shows after the first launch applied Default Layout.
+    static let noticeLine = "Default Layout を適用しました（設定 → Layout）"
+
+    /// Default Layout's frame for the bar on the screen it is on, worked out by the check from that
+    /// screen's own numbers with the HUD's rule ({@link LayoutRule.defaultBarFrame}).
+    var layoutFrame: NSRect {
+        guard let screen = hud.panel.screen ?? NSScreen.main else { return .zero }
+        return LayoutRule.defaultBarFrame(frame: screen.frame, visible: screen.visibleFrame, safeTop: Double(screen.safeAreaInsets.top),
+                                          statusThickness: Double(NSStatusBar.system.thickness))
+    }
+
+    /// True when two frames are the same within half a point in each of their four numbers.
+    func same(_ one: NSRect, _ other: NSRect) -> Bool {
+        abs(one.minX - other.minX) <= 0.5 && abs(one.minY - other.minY) <= 0.5 && abs(one.width - other.width) <= 0.5 && abs(one.height - other.height) <= 0.5
+    }
+
+    /// The `Layout` row of the settings card.
+    var layoutRow: SettingRow? { hud.settingsCard.list?.row("layout.name") }
+
+    /// What the `Layout` row's pull-down shows: its title, and the options of its menu with their checkmarks.
+    var layoutChoice: (title: String, items: [String], checked: [Bool]) {
+        guard let choice = layoutRow?.choice else { return ("no pull-down", [], []) }
+        let items = Array(choice.itemArray.dropFirst())
+        return (choice.title, items.map(\.title), items.map { $0.state == .on })
+    }
+
+    /// `layout.json` as the HUD wrote it, or nil when it is missing or no JSON object.
+    var layoutFile: [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: layoutPath) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// Choose an option in the `Layout` row's menu, as a click on it does.
+    ///
+    /// @returns False when the row or its option is missing.
+    @discardableResult
+    func chooseLayout(_ name: String) -> Bool {
+        guard let choice = layoutRow?.choice, let index = choice.itemArray.firstIndex(where: { $0.title == name && $0 !== choice.itemArray.first }) else { return false }
+        choice.menu?.performActionForItem(at: index)
+        return true
+    }
+
+    /// Wait until the bar is in Default Layout and no layout moves the surfaces any more.
+    @discardableResult
+    func reachLayout() -> Bool {
+        reach { self.hud.isInDefaultLayout && !self.hud.isMovingSurfaces }
+    }
+
+    /// Press the bar at a point on screen, as the window server hands a press and its release to the
+    /// bar's window: the press goes to whatever view the window finds there, and the release waits in
+    /// the queue for that view's own tracking of the press.
+    ///
+    /// @param point - Where the press lands, in screen coordinates.
+    func pressBar(at point: NSPoint) {
+        let location = hud.panel.convertPoint(fromScreen: point)
+        func event(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: hud.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                               pressure: type == .leftMouseDown ? 1 : 0)
+        }
+        guard let down = event(.leftMouseDown), let up = event(.leftMouseUp) else { return }
+        NSApp.postEvent(up, atStart: false)
+        hud.panel.sendEvent(down)
+        // A release nobody tracked is handed on now, not to the next press
+        spin(0.05)
+    }
+
+    /// Phase J: W45, W44, W34 to W37, W40, W38, W39, then the first launches (W41 to W43).
+    func phaseLayout() {
+        symbolsExist()
+        noticeLasts()
+        choosingTheLayout()
+        mirrorResetUnderTheBar()
+        pressesAtTheEdges()
+        resetPutsTheBarInTheLayout()
+        firstLaunches()
+    }
+
+    // MARK: the menu
+
+    private func symbolsExist() {
+        // Value: protects=issue 14: the symbols of the Layout section and of its row exist on this system, so the
+        //   card shows them and not an empty space;
+        //   fails_when=a symbol name is misspelt or missing on the macOS the check runs on;
+        //   why_new=the section and the row are new;
+        //   seam=none;
+        //   no_claim=how the symbols look
+        report.test("W45", "the symbols of the Layout section and of its row, rectangle.3.group and rectangle.topthird.inset.filled, exist on this system") { expect in
+            // Arrange: the names the registry gives them
+            let section = SettingsStore.sections.first { $0.id == "layout" }?.symbol ?? ""
+            let row = SettingsStore.setting("layout.name")?.symbol ?? ""
+            // Act
+            let images = [section, row].map { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil }
+            // Assert
+            expect.equal([section, row], ["rectangle.3.group", "rectangle.topthird.inset.filled"], "the symbols' names")
+            expect.equal(images, [true, true], "an image for each")
+        }
+    }
+
+    private func noticeLasts() {
+        // Value: protects=issue 14: after the first launch applied Default Layout the status line says so, and where
+        //   to change it, for 4 s, unless a narration replaces it sooner;
+        //   fails_when=the sentence stays, goes before 4 s, or hides the agent's next narration;
+        //   why_new=the status line had no line of the HUD's own about its frames;
+        //   seam=the check's clock (HUD.actingClock) times the 4 s; HUD.showLayoutNotice starts the line as the
+        //   first launch does (W41 reads it at a real first launch);
+        //   no_claim=VoiceOver's own speech (the check holds the voice)
+        var w44 = Expectation()
+        // Arrange: the turn has ended and the status file holds the fixture's line
+        reach { self.hud.lastActivity == .waiting }
+        // Act
+        hud.showLayoutNotice()
+        let shown = reach { self.hud.label.stringValue == Self.noticeLine }
+        clock.now += 3.9
+        spin(0.3)
+        let atAlmostFour = hud.label.stringValue
+        clock.now += 0.2
+        let gone = reach { self.hud.label.stringValue == "The acting check is running" }
+        // Assert
+        w44.isTrue(shown, found: "the status line: \(hud.label.stringValue)", expected: Self.noticeLine)
+        w44.equal(atAlmostFour, Self.noticeLine, "the status line 3.9 s later")
+        w44.isTrue(gone, found: "the status line 4.1 s later: \(hud.label.stringValue)", expected: "the agent's line again, The acting check is running")
+        // Act: the sentence again, and a narration 0 s later
+        hud.showLayoutNotice()
+        reach { self.hud.label.stringValue == Self.noticeLine }
+        try? "A narration".write(toFile: statusPath, atomically: true, encoding: .utf8)
+        let narrated = reach { self.hud.label.stringValue == "A narration" }
+        // Assert
+        w44.isTrue(narrated, found: "the status line after a narration: \(hud.label.stringValue)", expected: "A narration, at once")
+        try? "The acting check is running".write(toFile: statusPath, atomically: true, encoding: .utf8)
+        reach { self.hud.label.stringValue == "The acting check is running" }
+        report.record("W44", "the status line says Default Layout を適用しました（設定 → Layout） for 4 seconds, or until the agent's next narration", w44)
+    }
+
+    private func choosingTheLayout() {
+        var w34 = Expectation(), w35 = Expectation(), w36 = Expectation(), w37 = Expectation()
+        // W34. Arrange: the bar at the fixture's place, low on the screen. Act: the settings button opens the card
+        let before = hud.panel.frame
+        hud.toggleSettings()
+        reach { self.hud.settingsCard.isOpen }
+        let list = hud.settingsCard.list
+        let heading = (list?.arrangedSubviews.first as? NSTextField)?.stringValue
+        let firstRow = list?.arrangedSubviews.dropFirst().first as? SettingRow
+        let titles = firstRow.map { views(NSTextField.self, in: $0).map(\.stringValue) } ?? []
+        let resetButton = hud.settingsCard.list?.row("bar.reset").flatMap { views(NSButton.self, in: $0).first }
+        // Assert
+        w34.equal(heading, "Layout", "the card's first section heading")
+        w34.equal(SettingsStore.registry.filter { $0.section == "layout" }.map(\.id), ["layout.name"], "the rows of the section")
+        w34.equal(firstRow?.setting.id, "layout.name", "the card's first row")
+        w34.isTrue(titles.contains("Layout を適用"), found: "the row's texts \(titles)", expected: "the title Layout を適用")
+        w34.equal(layoutRow?.choice?.pullsDown, true, "the row's control is a pull-down button")
+        w34.equal([layoutRow?.choice?.bezelStyle == resetButton?.bezelStyle, layoutRow?.choice?.controlSize == resetButton?.controlSize], [true, true],
+                  "the pull-down's bezel and size are those of the リセット button")
+        w34.equal(layoutRow?.choice?.accessibilityLabel(), "Layout", "the pull-down's name for assistive tools")
+        w34.isTrue(layoutChoice == ("選択…", ["Default Layout"], [false]), found: "\(layoutChoice)",
+                   expected: "選択… on the button, Default Layout alone in the menu, no checkmark, with the bar elsewhere")
+        w34.equal(layoutRow?.choice?.accessibilityValue() as? String, "選択…", "the pull-down's value for assistive tools")
+
+        // W35 and W36. Act: Default Layout is chosen; where the bar is is read every 10 ms for 0.3 s
+        let target = layoutFrame
+        let chose = chooseLayout("Default Layout")
+        let closedAtOnce = !hud.settingsCard.isOpen
+        let atOnce = hud.panel.frame
+        var seen: [NSRect] = []
+        let started = Date()
+        while Date().timeIntervalSince(started) < 0.3 {
+            seen.append(hud.panel.frame)
+            spin(0.01)
+        }
+        let arrived = reachLayout()
+        hud.box.layoutSubtreeIfNeeded()
+        let bar = hud.panel.frame
+        let screen = hud.panel.screen ?? NSScreen.main
+        // Assert (W35): the rule's frame, and what the rule cannot fake: the top edge on the menu bar's lower edge
+        w35.isTrue(chose, found: "no option Default Layout in the row's menu", expected: "the option")
+        w35.isTrue(arrived && same(bar, target), found: "the bar at \(bar)", expected: "Default Layout's frame \(target)")
+        if let screen, screen.frame.maxY - screen.visibleFrame.maxY > 0 {
+            w35.near(Double(bar.maxY), Double(screen.visibleFrame.maxY), within: 0.5, "the bar's top edge against the menu bar's lower edge")
+            w35.near(Double(bar.height), min(44, max(24, Double(screen.frame.maxY - screen.visibleFrame.maxY))), within: 0.5,
+                     "the bar's height against the menu bar's (24 to 44)")
+        }
+        w35.equal([bar.minX, bar.width], [screen?.frame.minX ?? -1, screen?.frame.width ?? -1], "the bar's left edge and width against the screen's")
+        w35.equal(hud.stopButton.frame.height, CGFloat(barControlHeight(Double(bar.height))), "the controls laid out for the bar's height (the stop button)")
+        report.record("W35", "choosing Default Layout puts the Status bar directly under the menu bar, across the screen, as high as the menu bar", w35)
+        // Assert (W36): the card closed with the choice; the bar was seen between its two places, or there at once
+        w36.equal(closedAtOnce, true, "the settings card closed when the option was chosen")
+        if reduceMotion {
+            w36.isTrue(same(atOnce, target), found: "the bar at \(atOnce) right after the choice", expected: "at \(target) at once with Reduce motion")
+        } else {
+            let between = seen.filter { !same($0, before) && !same($0, target) && $0.minY > min(before.minY, target.minY) && $0.minY < max(before.minY, target.minY) }
+            w36.isTrue(!between.isEmpty, found: "frames seen in 0.3 s: \(Set(seen.map { "\($0)" }).count) different, none between \(before) and \(target)",
+                       expected: "one or more frames between the old and the new place (Reduce motion is off)")
+        }
+        report.record("W36", "choosing a layout closes the settings card and moves the bar through places between the old and the new one in 0.25 s (at once with Reduce motion)", w36)
+
+        // W37. Act: the file the HUD keeps for dw, once the bar is in the layout
+        reach { (self.layoutFile?["top"] as? Int) != nil }
+        let file = layoutFile ?? [:]
+        let screenFrame = screen?.frame ?? .zero
+        // Assert
+        w37.equal(file["name"] as? String, "Default Layout", "name")
+        w37.equal(file["pid"] as? Int, Int(ProcessInfo.processInfo.processIdentifier), "pid (this process, which runs the HUD)")
+        w37.equal((file["screen"] as? [Double]) ?? [], [screenFrame.minX, screenFrame.minY, screenFrame.width, screenFrame.height].map { Double($0) }, "screen")
+        w37.equal((file["bar"] as? [Double]) ?? [], [bar.minX, bar.minY, bar.width, bar.height].map { Double($0) }, "bar")
+        w37.equal(file["top"] as? Int, Int((screenFrame.maxY - bar.minY).rounded(.up)), "top (the bar's lower edge under the screen's top)")
+        w37.equal(file["primary"] as? Bool, screen == NSScreen.screens.first, "primary")
+
+        // W34, second half. Act: the card again, with the bar in the layout
+        hud.toggleSettings()
+        reach { self.hud.settingsCard.isOpen }
+        // Assert
+        w34.isTrue(layoutChoice == ("Default Layout", ["Default Layout"], [true]), found: "\(layoutChoice)",
+                   expected: "Default Layout on the button and a checkmark at Default Layout, with the bar in the layout")
+        w34.equal(layoutRow?.choice?.accessibilityValue() as? String, "Default Layout", "the pull-down's value for assistive tools")
+        // Act: the bar dragged 100 pt down, as a drag by its grip moves the window
+        hud.panel.setFrameOrigin(NSPoint(x: bar.minX, y: bar.minY - 100))
+        let untopped = reach { self.layoutFile != nil && self.layoutFile?["top"] == nil }
+        let reads = reach { self.layoutChoice.title == "選択…" }
+        // Assert
+        w37.isTrue(untopped, found: "layout.json \(layoutFile ?? [:])", expected: "no top once the bar was dragged 100 pt down")
+        w37.equal((layoutFile?["bar"] as? [Double]) ?? [], [bar.minX, bar.minY - 100, bar.width, bar.height].map { Double($0) }, "bar after the drag")
+        report.record("W37", "layout.json names the layout, this HUD's pid, the screen, the bar and top while the bar is in Default Layout; dragged 100 pt down, it has no top", w37)
+        w34.isTrue(reads && layoutChoice == ("選択…", ["Default Layout"], [false]), found: "\(layoutChoice)",
+                   expected: "選択… and no checkmark once the bar was dragged 100 pt down")
+        // Act: Default Layout chosen again
+        chooseLayout("Default Layout")
+        let back = reachLayout()
+        hud.toggleSettings()
+        reach { self.hud.settingsCard.isOpen }
+        // Assert
+        w34.isTrue(back && layoutChoice == ("Default Layout", ["Default Layout"], [true]), found: "the bar at \(hud.panel.frame), \(layoutChoice)",
+                   expected: "the bar in the layout again, Default Layout on the button with its checkmark")
+        hud.toggleSettings()
+        reach { !self.hud.settingsCard.isOpen }
+        report.record("W34", "the settings card opens on Layout: its one row, Layout を適用, reads 選択… or Default Layout with a checkmark, as the bar is out of or in the layout", w34)
+    }
+
+    // MARK: the surfaces
+
+    private func mirrorResetUnderTheBar() {
+        // Value: protects=issue 14, criterion 17: with the bar in Default Layout a reset Mirror starts at the bar's lower
+        //   edge, not under the bar (its top was a fixed 33 pt under the screen's top);
+        //   fails_when=defaultMirrorFrame stops asking HUD.usableFrame, and the Mirror's header lies under the bar;
+        //   why_new=the Mirror's default frame never knew where the bar was;
+        //   seam=settings.perform, as the card's リセット button calls it;
+        //   no_claim=a screen with a menu bar of 38 pt (the VM's is 24)
+        report.test("W40", "with the bar in Default Layout, ミラー → 位置とサイズ → リセット puts the Mirror's upper edge at the bar's lower edge") { expect in
+            // Arrange: the bar in the layout
+            let inLayout = reachLayout()
+            // Act
+            settings.perform("mirror.reset")
+            let mirror = hud.mirror.frame, bar = hud.panel.frame
+            // Assert
+            expect.equal(inLayout, true, "the bar in the layout")
+            expect.isTrue(mirror.maxY <= bar.minY + 0.5, found: "the Mirror's upper edge at \(mirror.maxY), the bar's lower edge at \(bar.minY)",
+                          expected: "the Mirror's upper edge at or under the bar's lower edge")
+            expect.near(Double(mirror.maxY), Double(bar.minY), within: 0.5, "the Mirror's upper edge against the bar's lower edge (directly under it)")
+        }
+    }
+
+    private func pressesAtTheEdges() {
+        // Value: protects=issue 14, criterion 8: on a bar of 24 pt every button is 20 pt high or more and the status line
+        //   13 pt or more; on one of 38 pt the buttons are 30 pt high; at both heights a press 1 pt inside the top or the
+        //   bottom edge of 停止 and of the settings button presses the button and leaves the bar's height as it was,
+        //   while the top edge beside them still takes the pointer for the height handle;
+        //   fails_when=the controls shrink below 20 pt again, or a height handle lies over a button's edge and takes the
+        //   press (the bar's height changes, the button does nothing);
+        //   why_new=W21 reads the heights on a bar of 22 pt only, and nothing pressed near a button's edge;
+        //   seam=the press is a mouse-down handed to the bar's window and its release posted to the queue, which the
+        //   button's own tracking takes; the window's own hit test chooses the view;
+        //   no_claim=the window server's delivery of a real pointer's press (the bar's window lets clicks through until
+        //   the pointer rests on a control: HUD.barTakesPointer is asserted for each point); a display with a 38 pt
+        //   menu bar (the VM has none: the bar is set to 38 pt here)
+        var w38 = Expectation()
+        // Arrange: the agent acts, so 停止 shows
+        Session.busy(true)
+        Session.act()
+        reach { self.hud.lastActivity == .performing && !self.hud.stopButton.isHidden }
+        for height in [CGFloat(24), CGFloat(38)] {
+            // Act: the bar's height, as its bottom handle sets it (the top edge stays)
+            let frame = hud.panel.frame
+            hud.resizeBarHeight(to: NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height))
+            hud.box.layoutSubtreeIfNeeded()
+            let buttons: [(String, NSView)] = [("解説", hud.explainButton), ("ミラー", hud.mirrorButton), ("設定", hud.settingsButton),
+                                               ("停止", hud.stopButton), ("plate", hud.actingLabel), ("badge", hud.stateBadge)]
+            // Assert: the heights
+            w38.equal(hud.panel.frame.height, height, "bar height")
+            for (name, view) in buttons {
+                if height == 24 {
+                    w38.isTrue(view.frame.height >= 20, found: "\(name) \(view.frame.height) pt high on a bar of 24 pt", expected: "20 pt or more")
+                } else {
+                    w38.equal(view.frame.height, 30, "\(name)'s height on a bar of 38 pt")
+                }
+            }
+            w38.isTrue(hud.label.font.pointSize >= 13, found: "the status line's type \(hud.label.font.pointSize) pt on a bar of \(height) pt", expected: "13 pt or more")
+            // Act and assert: a press 1 pt inside each edge of 停止 and of the settings button
+            for (name, button) in [("停止", hud.stopButton as NSView), ("設定", hud.settingsButton as NSView)] {
+                for edge in ["top", "bottom"] {
+                    let face = hud.screenRect(of: button)
+                    let point = NSPoint(x: face.midX, y: edge == "top" ? face.maxY - 1 : face.minY + 1)
+                    let hit = hud.panel.contentView?.hitTest(hud.panel.convertPoint(fromScreen: point))
+                    let stoppedBefore = isStopOn(), openBefore = hud.settingsCard.isOpen
+                    w38.equal(hud.barHeightHandle(at: point) == nil, true, "no height handle 1 pt inside the \(edge) edge of \(name) on a bar of \(height) pt")
+                    w38.equal(hud.barTakesPointer(at: point), true, "the bar takes the pointer 1 pt inside the \(edge) edge of \(name)")
+                    w38.isTrue(hit.map { $0 === button || $0.isDescendant(of: button) } ?? false,
+                               found: "the view there: \(hit.map { String(describing: type(of: $0)) } ?? "none")", expected: "\(name) 1 pt inside its \(edge) edge on a bar of \(height) pt")
+                    pressBar(at: point)
+                    let pressed = name == "停止" ? isStopOn() != stoppedBefore : hud.settingsCard.isOpen != openBefore
+                    w38.isTrue(pressed, found: "\(name) did nothing for a press 1 pt inside its \(edge) edge on a bar of \(height) pt", expected: "the button pressed")
+                    w38.equal(hud.panel.frame.height, height, "the bar's height after the press inside the \(edge) edge of \(name)")
+                }
+            }
+            // Assert: the top edge over the status line still takes the pointer for the height handle
+            let status = hud.screenRect(of: hud.label)
+            w38.equal(hud.barHeightHandle(at: NSPoint(x: status.midX, y: hud.panel.frame.maxY - 1)) === hud.barTopHandle, true,
+                      "the top handle 1 pt under the bar's top edge over the status line")
+        }
+        report.record("W38", "on a bar of 24 pt every button is 20 pt high or more, on one of 38 pt 30 pt, and a press 1 pt inside the edge of 停止 or the settings button presses it and keeps the height", w38)
+        // The run's own state again: no stop, the Mirror hidden, the turn over
+        if isStopOn() { Session.stop(false) }
+        settings.set("mirror.visible", 0)
+        Session.busy(false)
+        reach { self.hud.lastActivity == .waiting }
+    }
+
+    private func resetPutsTheBarInTheLayout() {
+        // Value: protects=issue 14, criterion 7: ステータスバー → 位置と幅 → リセット puts the bar in Default Layout (it
+        //   went to the bottom centre), and a HUD with no saved frame at all starts there;
+        //   fails_when=resetBarFrame or placeStatusBar keeps the bottom centre, or a reset leaves the saved files;
+        //   why_new=the reset and the first place were the bottom centre;
+        //   seam=settings.perform, as the card's リセット button calls it; a first launch of this program on a folder of
+        //   its own (FirstLaunch.swift) for the HUD with no saved frame, its settings saying the layout was applied;
+        //   no_claim=a screen other than the main one
+        report.test("W39", "位置と幅 → リセット puts the bar in Default Layout, and a HUD with no saved frame starts there") { expect in
+            // Arrange: the bar where the last case left it (38 pt high)
+            // Act
+            settings.perform("bar.reset")
+            let reset = hud.panel.frame
+            // Assert
+            expect.isTrue(same(reset, layoutFrame), found: "the bar at \(reset) after the reset", expected: "Default Layout's frame \(layoutFrame)")
+            expect.equal([exists(widthPath), exists(heightPath)], [false, false], "hud-width and hud-height after the reset")
+            // Act: a first launch with no saved frame
+            let folder = firstLaunchFolder("no-saved-frame", appliedBefore: true, frames: [:])
+            let launched = firstLaunch(in: folder)
+            // Assert
+            expect.isTrue(launched != nil, found: "no report from the first launch (see \(folder))", expected: "its report")
+            if let launched {
+                expect.isTrue(same(launched.bar, launched.layoutBar), found: "the bar at \(launched.bar)",
+                              expected: "Default Layout's frame \(launched.layoutBar) on a launch with no saved frame")
+            }
+        }
+    }
+}
+
+/// Every view of a type under a view, depth first.
+func views<View: NSView>(_ type: View.Type, in view: NSView?) -> [View] {
+    guard let view else { return [] }
+    return view.subviews.flatMap { subview in ((subview as? View).map { [$0] } ?? []) + views(type, in: subview) }
+}
