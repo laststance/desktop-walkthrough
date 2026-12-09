@@ -62,6 +62,27 @@ The skill is used on one machine by one person, so what was learned about that m
 3. Set the message with `set-value` on the text field `Commit Message` and read it back.
 4. Click the button `Commit` by ref, then check `git log -1`.
 
+## Debuggers an agent can call (`dw debug`)
+
+Checked on 2026-12-09. `dw doctor` says what answers right now.
+
+| IDE | Version | What `dw debug` talks to | Seen |
+| --- | --- | --- | --- |
+| PhpStorm | 2026.3.1 | Its built-in MCP server (Streamable HTTP at `http://127.0.0.1:64442/stream`, no token) with the bundled Debugger MCP Toolset: 16 `xdebug_*` tools among 90 | Called live: `initialize`, `tools/list`, sessions for JavaScript and PHP |
+| WebStorm | 2026.3.1 | Built-in MCP server, but no Debugger MCP Toolset | The app's `plugins/` folder |
+| Cursor | 3.34.3 | Extension `laststance.vscode-debug-mcp-bridge` 0.1.3: HTTP on `127.0.0.1:7779` once "Debug MCP Bridge: Start Server" ran | Its source; not called live |
+| VS Code | 1.149.1 | The same bridge, not installed | Extension folder absent |
+| Zed | 1.31.0 | None | |
+
+PhpStorm 2026.3.1, as it behaved:
+
+- Its MCP port is 64342 plus an offset per IDE (PhpStorm 100, WebStorm 200) unless `mcpServerPort` is set in `~/Library/Application Support/JetBrains/PhpStorm2026.3/options/mcpServer.xml`. A second listener (64542) is a restricted server that answers 401.
+- Starting a run configuration for an MCP client opens a dialog, "Confirm Command Execution", on every start, unless brave mode is on (Settings | Tools | MCP Server).
+- A page's JavaScript pauses only with a "JavaScript Debug" run configuration: the IDE opens a Chrome of its own (profile under `~/Library/Caches/JetBrains/PhpStorm2026.3/JavaScriptDebugger/chrome-profiles/`). "Attach to Node.js/Chrome" attaches and never pauses.
+- A run configuration file written to disk is listed only after "Reload All from Disk"; one written with the IDE's `create_new_file` at once.
+- `xdebug_get_frame_values` is empty for a JavaScript frame (values come from `xdebug_evaluate_expression`) and a text tree for a PHP frame.
+- Requests to other ports of the IDE can break it: a POST to its embedded browser's port ended that browser until the IDE was restarted.
+
 ## Obsidian (1.15) and Grok Bot (1.2.3)
 
 - Obsidian CLI is registered as `/usr/local/bin/obsidian -> /Applications/Obsidian.app/Contents/MacOS/obsidian-cli` (2026-11-22). The toggle is Settings → General → Advanced → `Command line interface`; turning it on shows `Set up CLI to work in the terminal` → `Register`, then a macOS administrator password dialog that the user answers. `obsidian vault` is a read-only check that the running app answers.

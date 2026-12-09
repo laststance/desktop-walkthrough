@@ -69,6 +69,22 @@ _Avoid_: spinner, shimmer (that is how it is drawn)
 The Acting label's plate with the words `<Agent> preparing` (`Claude preparing` or `Antigravity preparing`), between two stretches of a walkthrough: the agent prepares its next step, and the Mac is the user's (no border, no stop button).
 _Avoid_: spinner, loading
 
+### Debugging
+
+**Debug session**:
+One debugger session of an IDE that `dw debug attach` started, on one program (a page's JavaScript, a PHP listener). The agent names it (`fe`, `be`).
+
+**Pause**:
+One halt of a Debug session at a breakpoint, shown at once on three surfaces: the IDE at the paused line, the browser as it looks at that moment, and a Note that says what the line does with the values it holds.
+_Avoid_: stop (that is the stop button), scene, tour stop
+
+**Debug browser**:
+The Chrome window the debugged page is in: the one `dw debug browser` opens with a profile of its own and a debugging port, for Cursor or VS Code to attach to, or the one PhpStorm opens itself for its session.
+_Avoid_: the user's browser (it is never theirs)
+
+**Hold limit**:
+The longest a Debug session may stay paused before something upstream gives up (a reverse proxy's read timeout). The agent states it at `dw debug attach`.
+
 ### Layouts
 
 **Layout**:
