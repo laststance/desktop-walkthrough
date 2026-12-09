@@ -6842,6 +6842,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug attach refused by the IDE" "dw debug attach with a headers file" "dw debug attach @chrome" "dw debug attach @chrome never listed" \
     "dw debug break with a bad point" "dw debug break on the user's breakpoint" "dw debug wait while running" "dw debug wait at a Pause" \
     "dw debug show" "dw debug show while running" "dw debug show and the Note's place" "dw debug layout" "dw debug resume" \
+    "dw debug resume beside another session's Note" \
     "dw debug resume over the Hold limit" "dw debug end" "dw end with a Debug session" "dw debug with the bridge" "dw debug wait after stop" \
     "dw debug browser" "dw debug cookie" "dw doctor's debugger lines" "dw debug break after a removal in the IDE" \
     "dw debug attach on PhpStorm beside dw's Debug browser" "dw debug show ended by the gate" "dw debug end with an IDE that is gone" \
@@ -7912,6 +7913,33 @@ if [ "$code" = 0 ] && [ "$kept" = "0:kept:running:1" ] && [ ! -e "$debug_home/ex
   pass "dw debug resume sends RESUME with timeout 0 and removes the Note, or keeps it with --keep-note"
 else
   fail "dw debug resume (exit $code): $out | kept: $kept | $(debug_calls xdebug_control_session)"
+fi
+
+# Value: protects=with two sessions paused, dw debug resume of one leaves the Note that shows the other one's Pause,
+#   and the Note goes when its own session runs on;
+#   fails_when=the user reads the Note of session t's Pause and it disappears because session s was resumed;
+#   seam=the stand-in IDE with two paused sessions, the second record made from the first; no HUD (dw debug show
+#   writes the Note and says that no popup confirmed it);
+#   no_claim=a Note dw note showed after the Pause (it goes with the next resume, as before)
+# Arrange
+debug_attached
+jq '.t = (.s | .sessionId = "sess-2")' "$debug_home/debug/sessions.json" > "$debug_home/debug/sessions.part" \
+  && mv "$debug_home/debug/sessions.part" "$debug_home/debug/sessions.json"
+debug_pauses
+debug_scene_change ide '.sessions["sess-2"] = .sessions["sess-1"]'
+debug_dw wait s
+debug_dw wait t
+debug_dw show t --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
+shown=$(cut -d' ' -f1 "$debug_home/debug/note-pause" 2>/dev/null)
+# Act
+debug_dw resume s
+after_other="$code:$([ -f "$debug_home/explain/note.json" ] && echo stays)"
+debug_dw resume t
+# Assert
+if [ "$shown" = t ] && [ "$after_other" = "0:stays" ] && [ "$code" = 0 ] && [ ! -e "$debug_home/explain/note.json" ]; then
+  pass "dw debug resume leaves the Note of another session's Pause, and removes it when that session runs on"
+else
+  fail "dw debug resume beside another session's Note: shown by '$shown' | resume s $after_other | resume t $code:$out | $(ls "$debug_home/explain/note.json" 2>&1)"
 fi
 
 # Value: protects=issue 50, criterion 13: a session paused longer than its Hold limit is resumed all the same, with a

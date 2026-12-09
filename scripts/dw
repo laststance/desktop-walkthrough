@@ -3505,7 +3505,7 @@ debug_drop_picture() {
 # nothing is written
 debug_show() {
   local name="" title="" meaning="" values="" shot="" no_shot="" no_page="" no_note="" scratch shown made
-  local n file line picture="" anchor="" width="" left until status=0 part
+  local n file line picture="" anchor="" width="" left until status=0 part note_before note_now
   while [ $# -gt 0 ]; do
     case "$1" in
       --title)   title="${2:?--title needs a value}"; shift 2 ;;
@@ -3566,8 +3566,14 @@ debug_show() {
     fi
     ( yield_to_user ); part=$?
     case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
+    note_before=$(jq -r '.id // empty' "$EXPLAIN/note.json" 2>/dev/null)
     ( cmd_note "$scratch/note.md" --title "$title" ${anchor:+--anchor "$anchor"} ${width:+--width "$width"} ); part=$?
     case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
+    # Whose Pause the new Note shows: dw debug resume of another session leaves that Note
+    note_now=$(jq -r '.id // empty' "$EXPLAIN/note.json" 2>/dev/null)
+    if [ -n "$note_now" ] && [ "$note_now" != "$note_before" ]; then
+      ( umask 077; printf '%s %s\n' "$name" "$note_now" > "$DEBUG_HOME/note-pause" )
+    fi
     [ "$part" = 0 ] || [ "$status" != 0 ] || status=$part
   fi
   rm -rf "$scratch"
@@ -3628,7 +3634,19 @@ debug_wait_sliced() {
   done
 }
 
-# Let a paused session run on. The Note belonged to the Pause that is over: it goes unless --keep-note.
+# Whether the Note on screen shows the Pause of a session other than NAME: dw debug show left the name of
+# the session and the id of the Note it wrote (note-pause). Asked by dw debug resume NAME, which leaves
+# such a Note; a Note nobody recorded, or one written since, is not another session's
+debug_note_of_another_session() {
+  local shown_by="" note_id=""
+  [ -f "$DEBUG_HOME/note-pause" ] || return 1
+  read -r shown_by note_id < "$DEBUG_HOME/note-pause" || true
+  [ -n "$shown_by" ] && [ "$shown_by" != "$1" ] && [ -n "$note_id" ] \
+    && [ "$(jq -r '.id // empty' "$EXPLAIN/note.json" 2>/dev/null)" = "$note_id" ]
+}
+
+# Let a paused session run on. The Note belonged to the Pause that is over: it goes unless --keep-note, or
+# unless it shows the Pause of another session that is still paused there.
 # With --wait, then wait for the next Pause of any session, and end with that wait's status
 debug_resume() {
   local name="" wait_seconds="" keep=""
@@ -3645,7 +3663,7 @@ debug_resume() {
   [ "${#wait_seconds}" -le 5 ] || die "dw debug resume: --wait is $DEBUG_WAIT_MAX s at most"
   gate; note_owner
   debug_run resume "$name" || return 1
-  [ -n "$keep" ] || cmd_note --clear >/dev/null
+  [ -n "$keep" ] || debug_note_of_another_session "$name" || cmd_note --clear >/dev/null
   [ -n "$wait_seconds" ] || return 0
   # A stop pressed while the IDE was told to resume ends the command here: no wait is started after it
   ( yield_to_user ) || return $?
@@ -3698,7 +3716,7 @@ debug_end() {
     [ -z "$pid" ] || echo "debug end: the Debug browser stays open (a session was not ended)" >&2
     return "$status"
   fi
-  rm -f "$DEBUG_HOME/browser-window"
+  rm -f "$DEBUG_HOME/browser-window" "$DEBUG_HOME/note-pause"
   # The Debug browser was checked above, while its record was there, to be the Chrome dw opened; ending
   # the sessions took a while, so the process is looked at once more right before the signal
   if [ -n "$pid" ] && debug_process_on_profile "$pid" "$(jq -r '.profile // empty' <<< "$record")"; then
