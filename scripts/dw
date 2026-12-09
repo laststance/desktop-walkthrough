@@ -3307,7 +3307,7 @@ debug_browser() {
       return 1
     fi
     # Unrecorded, the Chrome would run on with nothing that names its pid: dw debug end could not quit it
-    if ! debug_run browser-record --pid "$pid" --port "$port" --url "$url" --app "$app"; then
+    if ! debug_run browser-record --pid "$pid" --port "$port" --url "$url"; then
       debug_quit_unrecorded "$profile"
       return 1
     fi

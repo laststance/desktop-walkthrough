@@ -217,6 +217,32 @@ test('a command on a session without a debugger session is refused and told to r
   expect(String(failure)).toContain('run dw debug end fe')
 })
 
+// Value: protects=#53 row 6: the Debug browser's record holds what dw reads of it (its process, its debugging port, its
+//   profile, its address and who opened it), and such a record is read back as the Debug browser;
+//   fails_when=the record needs the Chrome app it was opened with again, a field nothing reads: a record without it is
+//   taken for no Debug browser at all;
+//   no_claim=none beyond protects
+test('the Debug browser is read back from a record without the Chrome app it was opened with', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  fs.writeFileSync(
+    path.join(dir, 'browser.json'),
+    '{"pid":4242,"port":9222,"profile":"/state/debug/chrome-profile","url":"http://localhost:3457/","owner":"dw"}',
+  )
+
+  // Act
+  const browser = state.browser()
+
+  // Assert
+  expect(browser).toEqual({
+    pid: 4242,
+    port: 9222,
+    profile: '/state/debug/chrome-profile',
+    url: 'http://localhost:3457/',
+    owner: 'dw',
+  })
+})
+
 // Value: protects=an attach that claimed its name and then failed leaves nothing behind: with its record dropped and no
 //   other session, sessions.json goes (dw end then has no Debug session to end);
 //   fails_when=an empty sessions file stays, and the next dw end runs dw debug end for nothing;

@@ -28,7 +28,6 @@ export type BrowserRecord = {
   port: number
   profile: string
   url: string
-  app: string
   /** Who opened it: `dw debug browser`, or an IDE for its own debug session (dw never quits that one). */
   owner: 'dw' | 'ide'
 }
@@ -138,17 +137,8 @@ export class DebugState {
     const port = readNumber(stored, 'port')
     const profile = readString(stored, 'profile')
     const url = readString(stored, 'url')
-    const app = readString(stored, 'app')
-    if (
-      pid === undefined ||
-      port === undefined ||
-      profile === undefined ||
-      url === undefined ||
-      app === undefined
-    ) {
-      return null
-    }
-    return { pid, port, profile, url, app, owner: readString(stored, 'owner') === 'ide' ? 'ide' : 'dw' }
+    if (pid === undefined || port === undefined || profile === undefined || url === undefined) return null
+    return { pid, port, profile, url, owner: readString(stored, 'owner') === 'ide' ? 'ide' : 'dw' }
   }
 
   saveBrowser(browser: BrowserRecord): void {

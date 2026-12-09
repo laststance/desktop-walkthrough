@@ -263,7 +263,6 @@ async function browserRecord(context: Context, args: string[]): Promise<number> 
     pid: { type: 'string' },
     port: { type: 'string' },
     url: { type: 'string' },
-    app: { type: 'string' },
     owner: { type: 'string' },
     profile: { type: 'string' },
   })
@@ -273,7 +272,6 @@ async function browserRecord(context: Context, args: string[]): Promise<number> 
     // A Chrome an IDE opened has a profile of the IDE's; the one dw opens has dw's
     profile: textOption(values, 'profile') ?? context.state.profileDir,
     url: requiredOption('browser', values, 'url'),
-    app: textOption(values, 'app') ?? '',
     owner: textOption(values, 'owner') === 'ide' ? 'ide' : 'dw',
   })
   return EXIT_DONE
