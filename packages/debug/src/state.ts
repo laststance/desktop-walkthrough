@@ -43,6 +43,8 @@ export type SessionRecord = {
   wroteConfig: string | null
   /** For a session whose IDE opened a Chrome of its own: the last folder of that Chrome's profile. */
   ideBrowserProfile: string | null
+  /** For a session on a page (`--config @chrome`): the page's address. */
+  pageUrl: string | null
   /** The longest this session may stay paused, in seconds. */
   holdLimit: number | null
   breakpoints: OwnBreakpoint[]
@@ -195,6 +197,7 @@ function sessionRecord(entry: Record<string, unknown>): SessionRecord | null {
     config,
     wroteConfig: readString(entry, 'wroteConfig') ?? null,
     ideBrowserProfile: readString(entry, 'ideBrowserProfile') ?? null,
+    pageUrl: readString(entry, 'pageUrl') ?? null,
     holdLimit: readNumber(entry, 'holdLimit') ?? null,
     breakpoints: readRecords(entry, 'breakpoints').flatMap((breakpoint) => {
       const id = readString(breakpoint, 'id')

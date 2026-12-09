@@ -376,6 +376,7 @@ async function attach(context: Context, args: string[]): Promise<number> {
     config: started.config,
     wroteConfig: started.wroteConfig,
     ideBrowserProfile: started.ideBrowserProfile,
+    pageUrl: page?.url ?? null,
     holdLimit,
     breakpoints: [],
     pause: null,
@@ -639,7 +640,9 @@ async function show(context: Context, args: string[]): Promise<number> {
     label: top?.label ?? '',
     valueLines: chosen.map(valueLine),
     holdLimit: session.holdLimit,
-    holdLeft: session.holdLimit === null ? null : session.holdLimit - (nowSeconds() - pause.since),
+    // What is left of the Hold limit, never less than nothing
+    holdLeft:
+      session.holdLimit === null ? null : Math.max(0, session.holdLimit - (nowSeconds() - pause.since)),
   }
   fs.writeFileSync(path.join(scratch, 'pause.json'), JSON.stringify(shown))
   context.print(JSON.stringify(shown))

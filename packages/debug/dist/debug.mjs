@@ -258,6 +258,20 @@ var SECRET_MASK = "•••";
 var UNREADABLE_VALUE = "(not readable here)";
 /** A `--meaning` file longer than this gets a warning: a Note is a few sentences. */
 var NOTE_MEANING_MAX_BYTES = 1200;
+// src/utils/escapeHtml.ts
+/**
+* Escapes a text for HTML or XML, in an attribute or between tags; the Pause page uses it for a title
+* in an `alt` and for a frame's label (`<anonymous>` would otherwise be read as a tag), the run
+* configuration for a page's address.
+*
+* @param text - Any text.
+* @returns The text with `&`, `<`, `>` and `"` as entities.
+* @example
+* escapeHtml('<anonymous> & "x"') // => '&lt;anonymous&gt; &amp; &quot;x&quot;'
+*/
+function escapeHtml(text) {
+	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
 // src/utils/isRecord.ts
 /**
 * Tells a JSON object from every other JSON value; the backends and the state files call it before
@@ -432,10 +446,9 @@ function pageRunConfigFile(project) {
 * // contains 'type="JavascriptDebugType"' and 'uri="http://localhost:3000/cart"'
 */
 function pageRunConfigXml(configName, url) {
-	const attribute = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 	return [
 		"<component name=\"ProjectRunConfigurationManager\">",
-		`  <configuration default="false" name="${attribute(configName)}" type="JavascriptDebugType" uri="${attribute(url)}">`,
+		`  <configuration default="false" name="${escapeHtml(configName)}" type="JavascriptDebugType" uri="${escapeHtml(url)}">`,
 		"    <method v=\"2\" />",
 		"  </configuration>",
 		"</component>",
@@ -1687,19 +1700,6 @@ function debugLayout(screen) {
 		}
 	};
 }
-// src/utils/escapeHtml.ts
-/**
-* Escapes a text for HTML, in an attribute or between tags; the Pause page uses it for a title in
-* an `alt` and for a frame's label (`<anonymous>` would otherwise be read as a tag).
-*
-* @param text - Any text.
-* @returns The text with `&`, `<`, `>` and `"` as entities.
-* @example
-* escapeHtml('<anonymous> & "x"') // => '&lt;anonymous&gt; &amp; &quot;x&quot;'
-*/
-function escapeHtml(text) {
-	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
 // src/utils/inlineCode.ts
 /**
 * Wraps a text as Markdown inline code, whatever backticks it holds; the Note and the page use it
@@ -1985,6 +1985,7 @@ function sessionRecord(entry) {
 		config,
 		wroteConfig: readString(entry, "wroteConfig") ?? null,
 		ideBrowserProfile: readString(entry, "ideBrowserProfile") ?? null,
+		pageUrl: readString(entry, "pageUrl") ?? null,
 		holdLimit: readNumber(entry, "holdLimit") ?? null,
 		breakpoints: readRecords(entry, "breakpoints").flatMap((breakpoint) => {
 			const id = readString(breakpoint, "id");
@@ -2450,6 +2451,7 @@ async function attach(context, args) {
 		config: started.config,
 		wroteConfig: started.wroteConfig,
 		ideBrowserProfile: started.ideBrowserProfile,
+		pageUrl: page?.url ?? null,
 		holdLimit,
 		breakpoints: [],
 		pause: null
@@ -2656,7 +2658,7 @@ async function show(context, args) {
 		label: top?.label ?? "",
 		valueLines: chosen.map(valueLine),
 		holdLimit: session.holdLimit,
-		holdLeft: session.holdLimit === null ? null : session.holdLimit - (nowSeconds() - pause.since)
+		holdLeft: session.holdLimit === null ? null : Math.max(0, session.holdLimit - (nowSeconds() - pause.since))
 	};
 	fs.writeFileSync(path.join(scratch, "pause.json"), JSON.stringify(shown));
 	context.print(JSON.stringify(shown));

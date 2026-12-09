@@ -56,6 +56,31 @@
 #   click-xy <X,Y> --in <w-ID|App> physical click only if focused; hides the mirror and the explainer for the click
 #   layout <left w-ID> <right w-ID>  tile two windows side by side
 #   stage <w-ID> [PERCENT]         app window left, explainer right (PERCENT of the screen, default 42), bar under the app
+#   debug browser <url> [--port N] [--chrome <path to .app>]
+#                                  open the Debug browser: a Chrome window with a profile of its own and a debugging
+#                                  port, for Cursor or VS Code to attach to (prints its w-ID, pid and port)
+#   debug cookie <name>=<value> --url <url>
+#                                  set one cookie in the Debug browser (Xdebug's trigger cookie)
+#   debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]
+#                                  Debug browser left, IDE right, a free strip under the browser for the Note
+#   debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--hold-limit SECONDS]
+#                                  start a Debug session of the IDE's own debugger. @chrome debugs a page: PhpStorm
+#                                  opens a Chrome of its own on --url; Cursor and VS Code attach to the Debug browser
+#   debug break <name> <file>:<line> [<file>:<line>...]
+#                                  set breakpoints; one that is there already stays the user's
+#   debug break <name> --clear
+#                                  remove the breakpoints dw set
+#   debug wait [<name>...] [--timeout SECONDS]
+#                                  wait for a Pause: paused (exit 0) / still running (75) / the session ended (1)
+#   debug show <name> --title "<title>" --meaning <file.md> [--values a,b.c,expr] [--shot <w-ID>|--no-shot] [--no-page] [--no-note]
+#                                  show the Pause: an explainer page behind the windows (the line's meaning, the code
+#                                  with its run-time values, a picture of the browser) and a Note under the browser
+#   debug resume <name> [--wait SECONDS] [--keep-note]
+#                                  let the session run on (--wait: then wait for the next Pause of any session)
+#   debug status
+#                                  the Debug browser and every Debug session
+#   debug end [<name>] [--forget-browser]
+#                                  end one session, or all of them and the Debug browser (dw end does that too)
 #   term open [-n NAME] [DIR]      dedicated Terminal window with an exit-status hook
 #   term run  [-n NAME] "<cmd>"    start a command and return at once
 #   term check [-n NAME] [SECONDS] [LINES]   RUNNING (exit 2) / OK (0) / FAILED (1) + output tail
@@ -1584,6 +1609,16 @@ cmd_layout() {
   echo "layout: $left | $right (${half}pt each)"
 }
 
+# The room, in points, a Dock that stays on screen at the bottom takes from the windows dw places: its
+# tile size and 20 pt, or 0 for a Dock that hides itself or sits at a side. Called by cmd_stage and debug_layout.
+dock_room() {
+  if [ "$(defaults read com.apple.dock autohide 2>/dev/null)" != 1 ] && [ "$(defaults read com.apple.dock orientation 2>/dev/null || echo bottom)" = bottom ]; then
+    echo $(( $(defaults read com.apple.dock tilesize 2>/dev/null || echo 64) + 20 ))
+  else
+    echo 0
+  fi
+}
+
 # Arrange the stage for a walkthrough that explains as it goes: the app window on the left, the
 # explainer on the right, the status bar in a strip under the app, so nothing covers anything. While
 # the Status bar is in Default Layout on the primary display (layout_top), the app and the explainer
@@ -1604,9 +1639,7 @@ cmd_stage() {
     top=33; strip=0; keep_bar=1; bar_note="status bar on another display"
   fi
   # A Dock that stays on screen at the bottom takes the strip the bar would use: sit above it
-  if [ "$(defaults read com.apple.dock autohide 2>/dev/null)" != 1 ] && [ "$(defaults read com.apple.dock orientation 2>/dev/null || echo bottom)" = bottom ]; then
-    dock=$(( $(defaults read com.apple.dock tilesize 2>/dev/null || echo 64) + 20 ))
-  fi
+  dock=$(dock_room)
   ew=$((w * pct / 100)); aw=$((w - ew))
   yield_to_user
   mark_action
@@ -3136,6 +3169,358 @@ cmd_note() {
   echo "note: shown (${title:-untitled}) at $(jq -r '.frame | map(floor) | "x=\(.[0]) y=\(.[1]) \(.[2])x\(.[3])"' "$EXPLAIN/note-shown.json") (bottom-left origin)"
 }
 
+# ---- dw debug: the IDE's own debugger, one Pause at a time ----------------------------------------
+#
+# Why it exists: a Walkthrough could put code beside an app and explain it, but not stop the running
+# program at a line. dw debug pauses the debugger an IDE already has and shows each Pause on three
+# surfaces at once: the IDE at the paused line, the browser as it looks at that moment, and a Note with
+# the values the line really holds. packages/debug (Node, committed as dist/debug.mjs) talks to the IDE,
+# keeps the state under $DW_HOME/debug and builds the Markdown; here are the gate, the screen (windows,
+# screencapture, Chrome's launch) and the HUD (dw explain, dw note, the journal).
+
+DEBUG_DIST="$SKILL_DIR/packages/debug/dist/debug.mjs"
+DEBUG_HOME="$DW_HOME/debug"
+
+# Node 22 or newer, which dw debug runs on: prints its path; status 1 when there is none
+debug_node() {
+  local node major
+  node=$(find_node) || return 1
+  major=$("$node" -p 'process.versions.node.split(".")[0]' 2>/dev/null) || return 1
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$major" -ge 22 ] || return 1
+  printf '%s' "$node"
+}
+
+# Run one subcommand of packages/debug with the state folder it keeps. Its lines (or its JSON) are on
+# standard output, a failure as "dw: DEBUG_<CODE> …" on standard error; the status is its own
+debug_run() {
+  local node
+  node=$(debug_node) || { echo "dw: DEBUG_NODE dw debug needs Node 22 or newer on PATH (node --version says which one runs)" >&2; return 1; }
+  [ -f "$DEBUG_DIST" ] || { echo "dw: DEBUG_NODE $DEBUG_DIST is missing: run pnpm build in the skill folder" >&2; return 1; }
+  DW_DEBUG_STATE_DIR="$DEBUG_HOME" "$node" "$DEBUG_DIST" "$@"
+}
+
+# The subcommands, as the usage header of this file lists them
+debug_usage() {
+  awk '/^#   debug / { sub(/^#   /, "dw "); print }' "$SKILL_DIR/scripts/dw"
+}
+
+# The window agent-desktop lists for process PID ("" when it has none yet)
+debug_window_of() {
+  ad list-windows 2>/dev/null | jq -r --arg pid "$1" '[.data[]? | select((.pid | tostring) == $pid and .bounds.height > 100)][0].id // empty'
+}
+
+# The process that listens on TCP port PORT ("" when none does)
+debug_listener() {
+  lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -n 1
+}
+
+# Open the Debug browser: a Chrome of its own (its own profile, a debugging port) beside the user's
+# Chrome, for an IDE to attach to. One that still runs is named again and nothing is started
+debug_browser() {
+  local url="" port="" chrome="" plan app profile pid wid="" i
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port)   port="${2:?--port needs a number}"; shift 2 ;;
+      --chrome) chrome="${2:?--chrome needs the path of a Chrome .app}"; shift 2 ;;
+      *)        url="$1"; shift ;;
+    esac
+  done
+  [ -n "$url" ] || die 'usage: dw debug browser <url> [--port N] [--chrome <path to .app>]'
+  gate; note_owner
+  plan=$(debug_run browser-plan --url "$url" ${port:+--port "$port"} ${chrome:+--chrome "$chrome"}) || return 1
+  port=$(jq -r '.port' <<< "$plan")
+  if [ "$(jq -r '.reuse' <<< "$plan")" = true ]; then
+    pid=$(jq -r '.pid' <<< "$plan")
+  else
+    app=$(jq -r '.app' <<< "$plan"); profile=$(jq -r '.profile' <<< "$plan")
+    yield_to_user
+    mark_action
+    # -g: Chrome opens behind what the user is looking at; -n: a Chrome of its own, not a tab of theirs
+    open -g -n -a "$app" --args --user-data-dir="$profile" --remote-debugging-port="$port" \
+      --no-first-run --no-default-browser-check --new-window "$url" \
+      || { echo "dw: DEBUG_BROWSER could not open $app" >&2; return 1; }
+    debug_run browser-wait --port "$port" || return 1
+    # The Debug browser's pid is the listener of its debugging port
+    pid=$(debug_listener "$port")
+    [ -n "$pid" ] || { echo "dw: DEBUG_BROWSER nothing listens on port $port although Chrome answered there" >&2; return 1; }
+    debug_run browser-record --pid "$pid" --port "$port" --url "$url" --app "$app" || return 1
+  fi
+  # A Chrome that was just started takes a moment to draw its window
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    wid=$(debug_window_of "$pid")
+    [ -n "$wid" ] && break
+    sleep 0.5
+  done
+  echo "debug browser: ${wid:-w-?} pid $pid port $port"
+}
+
+# Start a Debug session. PhpStorm debugs a page in a Chrome it opens itself (packages/debug leaves the
+# last folder of that Chrome's profile in the session's record): that Chrome is then found among the
+# processes and recorded as the Debug browser, owned by the IDE, so dw debug layout, show and cookie
+# use it and dw debug end never quits it
+debug_attach() {
+  local name="${1:-}" profile found="" pid dir port url i
+  gate; note_owner
+  debug_run attach "$@" || return 1
+  profile=$(jq -r --arg name "$name" '.[$name].ideBrowserProfile // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
+  [ -n "$profile" ] || return 0
+  # The IDE's Chrome takes a moment to start and to write its debugging port into its profile
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    found=$(debug_ide_browser "$profile")
+    [ -n "$found" ] && break
+    sleep 0.5
+  done
+  if [ -z "$found" ]; then
+    echo "debug attach: the Chrome the IDE opened for this session was not found: dw debug show takes no picture of it and dw debug cookie cannot reach it" >&2
+    return 0
+  fi
+  pid=${found%%$'\t'*}; dir=${found#*$'\t'}
+  port=$(head -n 1 "$dir/DevToolsActivePort" 2>/dev/null)
+  url=$(jq -r --arg name "$name" '.[$name].pageUrl // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
+  debug_run browser-record --pid "$pid" --port "$port" --url "${url:-about:blank}" --owner ide --profile "$dir" || return 1
+  echo "debug browser: $(debug_window_of "$pid" | grep . || echo 'w-?') pid $pid port $port (opened by the IDE)"
+}
+
+# The Chrome an IDE opened for a debug session: the browser process (not one of its helpers) whose
+# --user-data-dir ends with the folder PROFILE and that has written its debugging port there. Prints
+# "<pid><TAB><profile folder>", or nothing. Only that one flag of a process is read, and no argument
+# of any process is printed
+debug_ide_browser() {
+  local profile="$1"
+  ps -axww -o pid=,command= 2>/dev/null | awk -v profile="$profile" '
+    index($0, " --type=") { next }
+    {
+      at = index($0, "--user-data-dir=")
+      if (!at) next
+      dir = substr($0, at + length("--user-data-dir="))
+      end = index(dir, "/" profile)
+      if (!end) next
+      rest = substr(dir, end + length(profile) + 1)
+      # The folder is the last one of the flag: the flag ends there, or another argument follows
+      if (rest != "" && substr(rest, 1, 1) != " ") next
+      print $1 "\t" substr(dir, 1, end + length(profile))
+    }' | while IFS=$'\t' read -r pid dir; do
+      [ -s "$dir/DevToolsActivePort" ] && { printf '%s\t%s\n' "$pid" "$dir"; break; }
+    done
+}
+
+# Set one cookie in the Debug browser. The journal names the cookie, never its value
+debug_cookie() {
+  local pair="${1:-}"
+  case "$pair" in ?*=*) ;; *) die 'usage: dw debug cookie <name>=<value> --url <url>' ;; esac
+  gate; note_owner
+  debug_run cookie "$@" || return 1
+  journal "🍪 デバッグブラウザに cookie「${pair%%=*}」を設定"
+}
+
+# Move window ID to FRAME ("x y width height", screen points from the top-left corner)
+debug_place() {
+  local id="$1" x y width height
+  read -r x y width height <<< "$2"
+  yield_to_user
+  ad move-window --window-id "$id" --x "$x" --y "$y" >/dev/null 2>&1 || die "cannot move $id (on another desktop? run: dw front $id)"
+  yield_to_user
+  ad resize-window --window-id "$id" --width "$width" --height "$height" >/dev/null 2>&1
+}
+
+# The Debug browser on the left, the IDE's windows on the right, and under the browser a free strip
+# where dw debug show puts the Note. Like dw stage: under the Status bar in Default Layout, above the Dock
+debug_layout() {
+  local browser="" ides="" browser_pct="" note_pct="" displays w h top dock frames id
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --browser) browser_pct="${2:?--browser needs a percent}"; shift 2 ;;
+      --note)    note_pct="${2:?--note needs a percent}"; shift 2 ;;
+      *)         if [ -z "$browser" ]; then browser="$1"; else ides="$ides $1"; fi; shift ;;
+    esac
+  done
+  [ -n "$browser" ] && [ -n "$ides" ] || die 'usage: dw debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]'
+  gate
+  displays=$(ad list-displays 2>/dev/null)
+  w=$(printf '%s' "$displays" | jq -r '[.data[] | select(.is_primary)][0].bounds.width | floor')
+  h=$(printf '%s' "$displays" | jq -r '[.data[] | select(.is_primary)][0].bounds.height | floor')
+  [ -n "$w" ] && [ "$w" != null ] && [ -n "$h" ] && [ "$h" != null ] || die "could not read the display size"
+  top=$(layout_top "$h") || true
+  dock=$(dock_room)
+  frames=$(debug_run layout --width "$w" --height "$h" --top "$top" --dock "$dock" \
+    ${browser_pct:+--browser "$browser_pct"} ${note_pct:+--note "$note_pct"}) || return 1
+  yield_to_user
+  mark_action
+  debug_place "$browser" "$(jq -r '.browser | map(tostring) | join(" ")' <<< "$frames")"
+  # The window ids are single words: the list is split on purpose
+  for id in $ides; do
+    debug_place "$id" "$(jq -r '.ide | map(tostring) | join(" ")' <<< "$frames")"
+  done
+  jq -r '.line' <<< "$frames"
+}
+
+# Picture window WID (none given: the Debug browser's window) as it looks right now, for Pause N, into
+# the record's images/ and the Explainer's. Prints the picture's file name; prints nothing, and says
+# why on standard error, when there is no picture
+debug_picture() {
+  local n="$1" wid="$2" pid="" bounds name dir target
+  if [ -z "$wid" ]; then
+    pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+    [ -n "$pid" ] && wid=$(debug_window_of "$pid")
+  fi
+  [ -n "$wid" ] || { echo "debug show: no picture (no Debug browser window: name a window with --shot <w-ID>)" >&2; return 0; }
+  bounds=$(ad list-windows 2>/dev/null | jq -r --arg id "$wid" \
+    '[.data[]? | select(.id == $id)][0].bounds | select(. != null) | "\(.x | floor),\(.y | floor),\(.width | floor),\(.height | floor)"')
+  [ -n "$bounds" ] || { echo "debug show: no picture (there is no window $wid)" >&2; return 0; }
+  name="pause-$(date +%Y%m%d-%H%M%S)-$n.png"
+  mkdir -p "$EXPLAIN/images"
+  # Kept in the record, and copied to where the HUD reads pictures; without a record, only there
+  dir=$(record_dir)
+  if [ -n "$dir" ] && mkdir -p "$dir/images" 2>/dev/null; then target="$dir/images/$name"; else target="$EXPLAIN/images/$name"; fi
+  if ! screencapture -x -R "$bounds" "$target" 2>/dev/null || [ ! -s "$target" ]; then
+    rm -f "$target"
+    echo "debug show: no picture (screencapture failed: allow Screen Recording for the terminal)" >&2
+    return 0
+  fi
+  if [ "$target" != "$EXPLAIN/images/$name" ]; then cp "$target" "$EXPLAIN/images/$name" || return 0; fi
+  printf '%s' "$name"
+}
+
+# Show the Pause a session is at: an explainer page behind the windows (the meaning, the code around
+# the line with its run-time values, a picture of the browser), then a Note with the meaning and the
+# values. The page comes first because a new page removes a Note. Needs a paused session: otherwise
+# nothing is written
+debug_show() {
+  local name="" title="" meaning="" values="" shot="" no_shot="" no_page="" no_note="" scratch shown made
+  local n file line picture="" anchor="" width="" left status=0 part
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title)   title="${2:?--title needs a value}"; shift 2 ;;
+      --meaning) meaning="${2:?--meaning needs a file}"; shift 2 ;;
+      --values)  values="${2:?--values needs a list}"; shift 2 ;;
+      --shot)    shot="${2:?--shot needs a w-ID}"; shift 2 ;;
+      --no-shot) no_shot=1; shift ;;
+      --no-page) no_page=1; shift ;;
+      --no-note) no_note=1; shift ;;
+      *)         name="$1"; shift ;;
+    esac
+  done
+  [ -n "$name" ] && [ -n "$title" ] && [ -n "$meaning" ] || die 'usage: dw debug show <name> --title "<title>" --meaning <file.md> [--values a,b.c,expr] [--shot <w-ID>|--no-shot] [--no-page] [--no-note]'
+  [ -f "$meaning" ] || die "no such file: $meaning"
+  gate; note_owner; ensure_hud
+  scratch=$(mktemp -d) || die "no scratch folder could be made (mktemp failed: is the disk full?): nothing changed"
+  # The position, the stack and the values of frame 0, chosen, masked and cut (DEBUG_STATE unless paused)
+  if ! shown=$(debug_run show "$name" --scratch "$scratch" ${values:+--values "$values"}); then
+    rm -rf "$scratch"; return 1
+  fi
+  n=$(jq -r '.n' <<< "$shown"); file=$(jq -r '.shownFile' <<< "$shown"); line=$(jq -r '.line' <<< "$shown")
+  [ -n "$no_shot" ] || picture=$(debug_picture "$n" "$shot")
+  if ! made=$(debug_run show-markdown --scratch "$scratch" --title "$title" --meaning "$meaning" ${picture:+--picture "$picture"}); then
+    rm -rf "$scratch"; return 1
+  fi
+  # Each in a shell of its own: dw explain sets an exit trap and ends the shell it runs in when it fails
+  if [ -z "$no_page" ]; then
+    ( cmd_explain "$scratch/page.md" --title "$title" --back ); part=$?
+    [ "$part" = 0 ] || status=$part
+  fi
+  if [ -z "$no_note" ]; then
+    [ "$(jq -r '.noteIsLong' <<< "$made")" != true ] \
+      || echo "debug show: the Note is long ($(jq -r '.meaningBytes' <<< "$made") bytes): a Note is a few sentences" >&2
+    # dw debug layout left the place of the Note: the strip under the browser
+    if [ -f "$DEBUG_HOME/layout.json" ]; then
+      anchor=$(jq -r '.note.anchor | map(tostring) | join(",")' "$DEBUG_HOME/layout.json" 2>/dev/null)
+      width=$(jq -r '.note.width' "$DEBUG_HOME/layout.json" 2>/dev/null)
+    fi
+    ( cmd_note "$scratch/note.md" --title "$title" ${anchor:+--anchor "$anchor"} ${width:+--width "$width"} ); part=$?
+    [ "$part" = 0 ] || [ "$status" != 0 ] || status=$part
+  fi
+  rm -rf "$scratch"
+  journal "⏸ 停止 ${n}「${title}」 ${file}:${line}（${name}）"
+  echo "debug show: pause $n $file:$line"
+  left=$(jq -r '.holdLeft // empty' <<< "$shown")
+  [ -z "$left" ] || echo "hold: resume $name within $left s"
+  return "$status"
+}
+
+# Let a paused session run on. The Note belonged to the Pause that is over: it goes unless --keep-note.
+# With --wait, then wait for the next Pause of any session, and end with that wait's status
+debug_resume() {
+  local name="" wait_seconds="" keep=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wait)      wait_seconds="${2:?--wait needs a number of seconds}"; shift 2 ;;
+      --keep-note) keep=1; shift ;;
+      *)           name="$1"; shift ;;
+    esac
+  done
+  [ -n "$name" ] || die 'usage: dw debug resume <name> [--wait SECONDS] [--keep-note]'
+  gate; note_owner
+  debug_run resume "$name" || return 1
+  [ -n "$keep" ] || cmd_note --clear >/dev/null
+  [ -n "$wait_seconds" ] || return 0
+  debug_run wait --timeout "$wait_seconds"
+}
+
+# The Debug browser's line, then one line per session
+debug_status() {
+  local pid port wid
+  if [ -f "$DEBUG_HOME/browser.json" ]; then
+    pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      wid=$(debug_window_of "$pid")
+      echo "debug browser: ${wid:-w-?} pid $pid port $port"
+    else
+      echo "debug browser: not running (opened on port ${port:-?}; dw debug browser <url> opens it again)"
+    fi
+  fi
+  debug_run status
+}
+
+# End one session (its own breakpoints removed, the session stopped, the run configuration dw wrote
+# deleted), or with no name every session, the Debug browser dw opened and the state files. That
+# browser's profile holds the app's login and stays unless --forget-browser. No gate: ending always works
+debug_end() {
+  local name="" forget="" pid="" port="" status=0 i
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --forget-browser) forget=1; shift ;;
+      *)                name="$1"; shift ;;
+    esac
+  done
+  # Only a browser dw opened is dw's to quit: a Chrome an IDE opened closes with the IDE's session
+  if [ -z "$name" ] && [ "$(jq -r '.owner // "dw"' "$DEBUG_HOME/browser.json" 2>/dev/null)" = dw ]; then
+    pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+  fi
+  # The sessions end before the browser: an IDE that loses its browser first would try to attach again
+  debug_run end ${name:+"$name"} || status=1
+  [ -z "$name" ] || return "$status"
+  # Quit the Debug browser only while its pid still owns its debugging port (a pid is used again)
+  if [ -n "$pid" ] && [ -n "$port" ] && [ "$(debug_listener "$port")" = "$pid" ]; then
+    kill "$pid" 2>/dev/null
+    for i in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    echo "debug end: Debug browser closed"
+  fi
+  if [ -n "$forget" ]; then
+    rm -rf "$DEBUG_HOME/chrome-profile"
+    echo "debug end: the Debug browser's profile removed (the app's login with it)"
+  fi
+  return "$status"
+}
+
+cmd_debug() {
+  local sub="${1:-}"
+  [ $# -eq 0 ] || shift
+  case "$sub" in
+    browser) debug_browser "$@" ;;
+    cookie)  debug_cookie "$@" ;;
+    layout)  debug_layout "$@" ;;
+    attach)  debug_attach "$@" ;;
+    break)   gate; debug_run break "$@" ;;
+    wait)    gate; debug_run wait "$@" ;;
+    show)    debug_show "$@" ;;
+    resume)  debug_resume "$@" ;;
+    status)  debug_status ;;
+    end)     debug_end "$@" ;;
+    *)       debug_usage; return 2 ;;
+  esac
+}
+
 # ---- lifecycle -------------------------------------------------------------------------------------
 
 # The agent CLI process this run belongs to: an ancestor named like an agent CLI, else the ancestor
@@ -3456,6 +3841,11 @@ cmd_resume() {
 
 cmd_end() {
   local i
+  # A program left paused would hang its page or its request after the walkthrough: the Debug sessions
+  # and the Debug browser end first. What could not be ended is said, and the walkthrough ends all the same
+  if [ -f "$DEBUG_HOME/sessions.json" ] || [ -f "$DEBUG_HOME/browser.json" ]; then
+    debug_end || echo "dw: dw debug end could not end everything (see above): the walkthrough ends all the same" >&2
+  fi
   # Acquire bridge.lock (fd 6) before dismantling the HUD or removing ownership files so a concurrent
   # cmd_start cannot have its new harness/watch.gen deleted out from under it.
   mkdir -p "$BRIDGE"
@@ -3987,7 +4377,7 @@ doctor_cleared() {
 
 cmd_doctor() {
   need jq
-  local bin real ok=0
+  local bin real ok=0 node_bin=""
   bin=$(command -v agent-desktop) || die "agent-desktop is not installed (npm i -g agent-desktop)"
   real=$(readlink -f "$bin" 2>/dev/null || echo "$bin")
   # The npm launcher (a script) spawns a platform-named binary: the cursor overlay then draws
@@ -4010,6 +4400,15 @@ cmd_doctor() {
     echo "✓ agy CLI ($(agy --version 2>/dev/null | head -n 1))"
   else
     echo "• agy CLI not installed (only required for Antigravity plugin validation)"
+  fi
+  # dw debug: Node and the committed build; then whether an IDE's debugger answers right now
+  if node_bin=$(debug_node); then echo "✓ node $("$node_bin" --version 2>/dev/null | sed 's/^v//') (dw debug)"; else echo "• node 22 or newer missing: dw debug is unavailable"; fi
+  if [ -f "$DEBUG_DIST" ]; then echo "✓ debug build (packages/debug/dist)"; else echo "✗ debug build missing: run pnpm build in the skill folder"; ok=1; fi
+  if [ -n "$node_bin" ] && [ -f "$DEBUG_DIST" ]; then
+    debug_run doctor
+  else
+    echo "• PhpStorm debugger: not checked (it takes node and the debug build)"
+    echo "• Debug MCP Bridge (Cursor, VS Code): not checked (it takes node and the debug build)"
   fi
   doctor_cleared
   return $ok
@@ -4045,6 +4444,7 @@ case "${1:-}" in
   click-xy) shift; cmd_click_xy "$@" ;;
   layout)   shift; cmd_layout "$@" ;;
   stage)    shift; cmd_stage "$@" ;;
+  debug)    shift; cmd_debug "$@" ;;
   term)   shift; cmd_term "$@" ;;
   *)        awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;
 esac

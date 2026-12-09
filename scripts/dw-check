@@ -6650,6 +6650,637 @@ else
   fail "dw start cleanup (exit $code): $(ls -la "$ack_home/explain" 2>&1 | tr '\n' ' ')"
 fi
 
+echo "== dw debug: the IDE's own debugger, one Pause at a time"
+# Every case runs dw's own cmd_debug (and packages/debug's committed build under it) against stand-in
+# servers of fixtures/debug: a stand-in IDE (the MCP server of PhpStorm with its Debugger MCP Toolset), a
+# stand-in bridge (the Debug MCP Bridge of Cursor and VS Code) and a stand-in Chrome (a debugging port).
+# Each is driven by a scene file and logs what it receives. The screen's calls (agent-desktop,
+# screencapture, open, lsof, ps, kill) are stand-ins too; no IDE, no browser and no HUD runs.
+debug_dir="$scratch/debug"
+debug_home="$debug_dir/state"
+debug_web="$debug_dir/web"
+debug_record="$RECORDS/debug-check"
+debug_pids=""
+mkdir -p "$debug_home" "$debug_web" "$debug_dir/ide" "$debug_dir/bridge" "$debug_dir/chrome"
+# The stand-ins end with the suite, however it ends (the trap above, and them)
+trap 'kill $debug_pids 2>/dev/null; chflags -R nouchg "$scratch" 2>/dev/null; chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
+# A source file of 10 lines; line 3 names count and apiKey
+printf '%s\n' 'export function submit(cart: Cart) {' '  const count = cart.items.length' '  send(count, apiKey)' \
+  '  return count' '}' '' 'function send(count: number, key: string) {' '  post({ count, key })' '}' '// end' > "$debug_web/a.ts"
+printf 'カートの中身をサーバーに送る行。\n' > "$debug_dir/m.md"
+# A text shaped like a GitHub token, put together here so that no file holds one
+debug_token="ghp_$(printf '%s' a1B2c3D4e5F6 a1B2c3D4e5F6 a1B2c3D4e5F6)"
+
+# Start the stand-in KIND (ide, bridge or chrome) of fixtures/debug, driven by $debug_dir/KIND/scene.json and
+# logging to its requests.jsonl; its port is in $stand_in_port once it listens. Further arguments go to it
+debug_stand_in() {
+  local kind="$1" waited=0
+  shift
+  rm -f "$debug_dir/$kind/port"
+  [ -f "$debug_dir/$kind/scene.json" ] || printf '{}' > "$debug_dir/$kind/scene.json"
+  : > "$debug_dir/$kind/requests.jsonl"
+  node "fixtures/debug/stand-in-$kind.mjs" --scene "$debug_dir/$kind/scene.json" --requests "$debug_dir/$kind/requests.jsonl" \
+    --port-file "$debug_dir/$kind/port" "$@" > /dev/null 2>&1 &
+  debug_pids="$debug_pids $!"
+  # Not a job of this shell's to report: its end is no line in the suite's output
+  disown "$!"
+  until [ -s "$debug_dir/$kind/port" ] || [ "$waited" -ge 200 ]; do sleep 0.05; waited=$((waited + 1)); done
+  stand_in_port=$(tr -d '\n' < "$debug_dir/$kind/port" 2>/dev/null)
+}
+
+# A new scene for the stand-in KIND, and an empty log of what it received
+debug_scene() { printf '%s' "$2" > "$debug_dir/$1/scene.json"; : > "$debug_dir/$1/requests.jsonl"; }
+# Change the scene of the stand-in KIND in place (jq arguments, the filter last), as an IDE's state changes under a session
+debug_scene_change() {
+  local kind="$1"
+  shift
+  jq "$@" "$debug_dir/$kind/scene.json" > "$debug_dir/$kind/scene.part" && mv "$debug_dir/$kind/scene.part" "$debug_dir/$kind/scene.json"
+}
+# The arguments of every call of TOOL the stand-in IDE received, one compact line each
+debug_calls() { jq -c --arg tool "$1" 'select(.tool == $tool) | .arguments' "$debug_dir/ide/requests.jsonl"; }
+# What the stand-in bridge received: "METHOD /route <body>", one line each
+debug_routes() { jq -r '"\(.method) \(.url) \(.body | tojson)"' "$debug_dir/bridge/requests.jsonl"; }
+# dw debug's state, the explainer's and the screen's log gone: the next case starts from nothing
+debug_fresh() {
+  rm -rf "$debug_home/debug" "$debug_home/explain" "$debug_home/bridge/stop" "$debug_web/.idea"
+  rm -f "$debug_dir/moves" "$debug_dir/captures" "$debug_dir/opens" "$debug_dir/kills" "$debug_dir/processes"
+}
+
+# dw debug with the screen's calls replaced: agent-desktop lists the Debug browser's window (w-7, the process
+# $$) and an IDE window (w-9) on a display of 1728 × 1117 pt and logs each move and resize to $debug_dir/moves;
+# the Dock hides itself; screencapture writes a file and logs its call; lsof names $$ as the listener of any
+# port; ps lists $debug_dir/processes; kill logs its call and ends nothing (kill -0: the process is gone)
+debug_stand_ins() {
+  ad() {
+    case "$1" in
+      list-windows) printf '{"data":[{"id":"w-7","pid":%s,"app_name":"Google Chrome","bounds":{"x":0,"y":33,"width":725,"height":694}},{"id":"w-9","pid":555,"app_name":"PhpStorm","bounds":{"x":725,"y":33,"width":1003,"height":1084}}]}\n' "$$" ;;
+      list-displays) echo '{"data":[{"is_primary":true,"bounds":{"width":1728,"height":1117}}]}' ;;
+      move-window|resize-window) printf '%s\n' "$*" >> "$debug_dir/moves" ;;
+    esac
+  }
+  defaults() { if [ "${3:-}" = autohide ]; then echo 1; fi; }
+  screencapture() { printf 'png' > "${*: -1}"; printf '%s\n' "$*" >> "$debug_dir/captures"; }
+  lsof() { echo "$$"; }
+  ps() { cat "$debug_dir/processes" 2>/dev/null; }
+  kill() { printf '%s\n' "$*" >> "$debug_dir/kills"; [ "${1:-}" != -0 ]; }
+  "$@"
+}
+
+# Run `dw debug ARGS` under the debug state folder, against the stand-in IDE and the stand-in bridge
+debug_dw() {
+  DW_DEBUG_MCP_URL="$debug_ide_url" VSCODE_DEBUG_PORT="$debug_bridge_port" DW_HOME="$debug_home" in_dw debug_stand_ins cmd_debug "$@"
+}
+
+# The session `s` of run configuration X attached in the stand-in IDE (session sess-1, running)
+debug_attached() {
+  debug_fresh
+  debug_scene ide '{"runConfigurations":["X"]}'
+  debug_dw attach s --ide phpstorm --project "$debug_web" --config X "$@"
+  : > "$debug_dir/ide/requests.jsonl"
+}
+
+# The stand-in IDE's session sess-1 pauses at a.ts:3, in a frame that holds count and apiKey (a token-shaped text)
+debug_pauses() {
+  debug_scene_change ide --arg file "file://$debug_web/a.ts" --arg token "$debug_token" \
+    '.sessions["sess-1"] += {state: "paused", position: {filePath: $file, line: 3}}
+     | .frames = [{presentation: "submit(), a.ts:3", index: 0, file: $file, line: 3, isCurrent: true}]
+     | .frameValues = "├─ count = 3 {number}\n└─ apiKey = \"\($token)\""'
+}
+
+if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
+  for case_name in "dw debug prints its subcommands" "dw debug attach" "dw debug attach's hint" "dw debug attach without a needed tool" \
+    "dw debug attach refused by the IDE" "dw debug attach with a headers file" "dw debug attach @chrome" "dw debug attach @chrome never listed" \
+    "dw debug break with a bad point" "dw debug break on the user's breakpoint" "dw debug wait while running" "dw debug wait at a Pause" \
+    "dw debug show" "dw debug show while running" "dw debug show and the Note's place" "dw debug layout" "dw debug resume" \
+    "dw debug resume over the Hold limit" "dw debug end" "dw end with a Debug session" "dw debug with the bridge" "dw debug wait after stop" \
+    "dw debug browser" "dw debug cookie" "dw doctor's debugger lines"; do
+    unchecked "$case_name (Node 22 or newer is not installed)"
+  done
+else
+debug_stand_in ide --tools fixtures/debug/tools-list.json
+debug_ide_url="http://127.0.0.1:$stand_in_port/stream"
+debug_stand_in bridge
+debug_bridge_port="$stand_in_port"
+DW_HOME="$debug_home" in_dw record_init "$debug_record"
+printf '%s' "$debug_record" > "$debug_home/record_dir"
+
+# Value: protects=issue 50, criterion 1: `dw debug` alone prints its eleven subcommands, read from dw's own usage header, and exits 2;
+#   fails_when=a subcommand is missing from the list, a description line slips in, or the status is 0;
+#   seam=none (the function reads scripts/dw);
+#   no_claim=none beyond protects
+# Act
+debug_dw
+# Assert
+expected='dw debug browser <url> [--port N] [--chrome <path to .app>]
+dw debug cookie <name>=<value> --url <url>
+dw debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]
+dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--hold-limit SECONDS]
+dw debug break <name> <file>:<line> [<file>:<line>...]
+dw debug break <name> --clear
+dw debug wait [<name>...] [--timeout SECONDS]
+dw debug show <name> --title "<title>" --meaning <file.md> [--values a,b.c,expr] [--shot <w-ID>|--no-shot] [--no-page] [--no-note]
+dw debug resume <name> [--wait SECONDS] [--keep-note]
+dw debug status
+dw debug end [<name>] [--forget-browser]'
+if [ "$code" = 2 ] && [ "$out" = "$expected" ]; then
+  pass "dw debug alone prints its eleven subcommands and exits 2"
+else
+  fail "dw debug alone (exit $code): $out"
+fi
+
+# Value: protects=issue 50, criterion 2: attach starts the run configuration in the IDE, in the project it was given, inside
+#   the MCP session it opened, records the session and says its state;
+#   fails_when=another tool or property name is sent, projectPath is left out, a request after initialize lacks its
+#   mcp-session-id, or the session is not recorded;
+#   seam=the stand-in IDE (fixtures/debug/stand-in-ide.mjs, its tools/list recorded from PhpStorm 2026.3.1) stands in for the IDE;
+#   no_claim=that PhpStorm starts the configuration without its "Confirm Command Execution" dialog: live checks L2 and L5
+# Arrange
+debug_fresh
+debug_scene ide '{"runConfigurations":["X"]}'
+# Act
+debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+# Assert
+in_session=$(jq -s '(.[0].sessionHeader == null) and ([.[1:][] | .sessionHeader // "" | startswith("stand-in-")] | all)' "$debug_dir/ide/requests.jsonl")
+if [ "$code" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "debug attach: s running (phpstorm, X)" ] \
+  && [ "$(debug_calls xdebug_start_debugger_session)" = "{\"configurationName\":\"X\",\"timeout\":60000,\"projectPath\":\"$debug_web\"}" ] \
+  && [ "$in_session" = true ] \
+  && [ "$(jq -c '.s | [.ide, .backend, .sessionId, .config, .project]' "$debug_home/debug/sessions.json")" = "[\"phpstorm\",\"jetbrains\",\"sess-1\",\"X\",\"$debug_web\"]" ]; then
+  pass "dw debug attach starts the run configuration in its project, inside one MCP session, and records the session"
+else
+  fail "dw debug attach (exit $code): $out | $(debug_calls xdebug_start_debugger_session) | in session: $in_session"
+fi
+# Value: protects=the agent is told, before the start waits, that the IDE may ask a person to allow the run configuration
+#   (PhpStorm asks on every start unless brave mode is on, and the call waits for the answer);
+#   fails_when=the hint is dropped: an attach that hangs for a minute then gives the agent nothing to tell the user;
+#   seam=the stand-in IDE; no_claim=the dialog itself: live check L2
+if printf '%s\n' "$out" | grep -q '^debug attach: the IDE may ask in a dialog ("Confirm Command Execution")'; then
+  pass "dw debug attach says that the IDE may ask to allow the run configuration"
+else
+  fail "dw debug attach's hint about the IDE's dialog: $out"
+fi
+
+# Value: protects=issue 50, criterion 3: an IDE without a tool dw debug needs is refused by that tool's name (WebStorm has
+#   no Debugger MCP Toolset);
+#   fails_when=the attach goes on and fails later, without saying what is missing;
+#   seam=the stand-in IDE, its tools/list without xdebug_set_breakpoints; no_claim=none beyond protects
+# Arrange
+debug_fresh
+debug_scene ide '{"runConfigurations":["X"],"withoutTools":["xdebug_set_breakpoints"]}'
+# Act
+debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+# Assert
+case "$code:$out" in
+  1:"dw: DEBUG_IDE "*xdebug_set_breakpoints*) pass "dw debug attach on an IDE without xdebug_set_breakpoints fails with DEBUG_IDE and names the tool" ;;
+  *) fail "dw debug attach without a needed tool (exit $code): $out" ;;
+esac
+
+# Value: protects=issue 50, criterion 4: an IDE that answers 401 ends the attach with DEBUG_AUTH; with a headers file of
+#   mode 0600 the header reaches the IDE, and its value is in no output, no journal and no state file;
+#   fails_when=a 401 is reported as an unreachable IDE, the header is not sent, or the credential is written anywhere;
+#   seam=the stand-in IDE asks for the header x-test; no_claim=the token a real IDE's restricted listener asks for
+# Arrange
+debug_fresh
+debug_scene ide '{"runConfigurations":["X"],"auth":{"header":"x-test","value":"h-123"}}'
+( umask 077; printf '{"X-Test":"h-123"}' > "$debug_dir/headers.json" )
+# Act
+debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+refused="$code:$out"
+: > "$debug_dir/ide/requests.jsonl"
+DW_DEBUG_MCP_HEADERS_FILE="$debug_dir/headers.json" debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+# Assert
+case "$refused" in
+  1:"dw: DEBUG_AUTH "*) pass "dw debug attach refused by the IDE (401) fails with DEBUG_AUTH" ;;
+  *) fail "dw debug attach against a 401: $refused" ;;
+esac
+if [ "$code" = 0 ] && [ "$(jq -s '[.[] | .headers["x-test"]] | all(. == "h-123")' "$debug_dir/ide/requests.jsonl")" = true ] \
+  && ! printf '%s' "$out" | grep -q 'h-123' && ! grep -rq 'h-123' "$debug_home" "$debug_record"; then
+  pass "dw debug attach sends the headers of a 0600 file, and their value is in no output, journal or state file"
+else
+  fail "dw debug attach with a headers file (exit $code): $out"
+fi
+
+# Value: protects=issue 50, criterion 5 as PhpStorm 2026.3.1 needs it: --config @chrome has the IDE write a JavaScript Debug
+#   run configuration for the page (the IDE then opens a Chrome of its own), starts it, and records that Chrome, found
+#   among the processes by its profile folder, as the Debug browser owned by the IDE;
+#   fails_when=the attach-by-port type is written (it never paused a page), the file is written past the IDE, a helper
+#   process of Chrome or a path with a space breaks the lookup, or the browser is recorded as dw's (dw debug end would quit it);
+#   seam=the stand-in IDE writes the file as create_new_file does; ps lists a Chrome and one of its helpers;
+#   no_claim=that the IDE opens that Chrome and pauses in it: live checks L2 and L3
+# Arrange
+debug_fresh
+debug_scene ide '{}'
+ide_profile="$debug_dir/ide caches/chrome-profiles/1/JavascriptDebugType_dw_debug__http___localhost_3457"
+mkdir -p "$ide_profile"
+printf '41234\n/devtools/browser/abc\n' > "$ide_profile/DevToolsActivePort"
+printf '%s\n' " 6001 /Applications/Google Chrome.app/Contents/Frameworks/Helper --type=renderer --user-data-dir=$ide_profile --lang=en" \
+  " $$ /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$ide_profile --remote-debugging-port=0 http://localhost:3457/cart" > "$debug_dir/processes"
+# Act
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/cart
+# Assert
+written="$debug_web/.idea/runConfigurations/dw_debug_page.xml"
+if [ "$code" = 0 ] && grep -q 'type="JavascriptDebugType"' "$written" && grep -q 'uri="http://localhost:3457/cart"' "$written" \
+  && [ "$(debug_calls create_new_file | jq -r '.pathInProject')" = ".idea/runConfigurations/dw_debug_page.xml" ] \
+  && [ "$(debug_calls xdebug_start_debugger_session | jq -r '.configurationName')" = "dw debug: http://localhost:3457" ] \
+  && [ "$(jq -c '[.pid, .port, .owner, .url, .profile]' "$debug_home/debug/browser.json")" = "[$$,41234,\"ide\",\"http://localhost:3457/cart\",\"$ide_profile\"]" ] \
+  && [ "$(printf '%s\n' "$out" | tail -n 1)" = "debug browser: w-7 pid $$ port 41234 (opened by the IDE)" ]; then
+  pass "dw debug attach --config @chrome has PhpStorm write and start a JavaScript Debug configuration, and records the Chrome the IDE opens"
+else
+  fail "dw debug attach @chrome (exit $code): $out | $(cat "$written" 2>&1) | $(cat "$debug_home/debug/browser.json" 2>&1)"
+fi
+
+# Value: protects=issue 50, criterion 5: when the IDE never lists the configuration it was asked to write, the attach
+#   ends with DEBUG_CONFIG within 12 s, and the file is gone again;
+#   fails_when=the attach waits without end, starts a configuration the IDE does not know, or leaves its file in the project;
+#   seam=the stand-in IDE with readsProjectFiles false; no_claim=how long PhpStorm really takes (2 s were seen)
+# Arrange
+debug_fresh
+debug_scene ide '{"readsProjectFiles":false}'
+started_at=$(date +%s)
+# Act
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+# Assert
+took=$(( $(date +%s) - started_at ))
+if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q '^dw: DEBUG_CONFIG ' && [ "$took" -le 12 ] && [ ! -e "$debug_web/.idea/runConfigurations/dw_debug_page.xml" ] \
+  && [ -z "$(debug_calls xdebug_start_debugger_session)" ]; then
+  pass "dw debug attach --config @chrome fails with DEBUG_CONFIG within 12 s when the IDE never lists the configuration"
+else
+  fail "dw debug attach @chrome never listed (exit $code, ${took}s): $out"
+fi
+
+# Value: protects=issue 50, criterion 6: one bad point (a line past the end of its file) fails the whole command by its
+#   name and no breakpoint is sent; a point that already has a breakpoint stays the user's: it is not sent, not recorded;
+#   fails_when=a breakpoint is set although another point of the call is bad, or the user's own breakpoint is recorded as
+#   dw's (dw debug end would then remove it);
+#   seam=the stand-in IDE; no_claim=which lines a real IDE refuses
+# Arrange
+debug_attached
+# Act
+debug_dw break s a.ts:3 a.ts:99
+past_end="$code:$out"
+past_end_calls=$(debug_calls xdebug_set_breakpoints)
+debug_scene_change ide --arg file "file://$debug_web/a.ts" '.breakpoints = [{id: "user-1", file: $file, line: 3, owner: "user"}]'
+debug_dw break s a.ts:3
+# Assert
+case "$past_end" in
+  1:"dw: DEBUG_BREAKPOINT a.ts:99:"*)
+    if [ -z "$past_end_calls" ]; then
+      pass "dw debug break with a line past the end of its file fails with DEBUG_BREAKPOINT, names it, and sets none"
+    else
+      fail "dw debug break sent breakpoints although a point was bad: $past_end_calls"
+    fi ;;
+  *) fail "dw debug break with a bad point: $past_end" ;;
+esac
+if [ "$code" = 0 ] && [ "$out" = "break: a.ts:3 exists (kept, not dw's)" ] && [ -z "$(debug_calls xdebug_set_breakpoints)" ] \
+  && [ "$(jq -c '.s.breakpoints' "$debug_home/debug/sessions.json")" = "[]" ]; then
+  pass "dw debug break leaves a breakpoint that is there already to the user: not sent, not recorded"
+else
+  fail "dw debug break on the user's breakpoint (exit $code): $out"
+fi
+
+# Value: protects=issue 50, criterion 7: wait says `running` (exit 75) while the session runs; once it pauses it prints
+#   `paused <name> <file>:<line> <frame>` (exit 0) and counts one Pause; a second wait on the same Pause prints the same
+#   line and counts nothing; after a resume the next Pause is number 2;
+#   fails_when=a wait that ran out exits 0 or 1, the file is not relative to the project, or one Pause is counted twice;
+#   seam=the stand-in IDE's session state is changed in its scene; no_claim=how long a real IDE's WAIT_FOR_PAUSE holds
+# Arrange
+debug_attached
+# Act
+debug_dw wait --timeout 2
+still_running="$code:$out"
+debug_pauses
+debug_dw wait
+first="$code:$out:$(jq -c '.pauses' "$debug_home/debug/counter.json")"
+debug_dw wait
+again="$code:$out:$(jq -c '.pauses' "$debug_home/debug/counter.json")"
+debug_dw resume s
+debug_pauses
+debug_dw wait s
+# Assert
+if [ "$still_running" = "75:running s" ]; then
+  pass "dw debug wait says running and exits 75 while no session has paused"
+else
+  fail "dw debug wait on a running session: $still_running"
+fi
+if [ "$first" = "0:paused s a.ts:3 submit(), a.ts:3:1" ] && [ "$again" = "$first" ] \
+  && [ "$code:$out:$(jq -c '[.s.pause.n, .s.pause.line]' "$debug_home/debug/sessions.json")" = "0:paused s a.ts:3 submit(), a.ts:3:[2,3]" ]; then
+  pass "dw debug wait prints the Pause and numbers it once: 1, the same again, and 2 after a resume"
+else
+  fail "dw debug wait at a Pause: first $first | again $again | after resume $code:$out"
+fi
+
+# Value: protects=issue 50, criterion 8: show writes a page into the record with the paused line's values on its row of
+#   the code (source: run) and a picture of the browser, a Note with the same values, and a journal line; a secret
+#   never reaches any of them, nor the command's output;
+#   fails_when=the values sit on another row, the fence lacks `source: run`, or the token under the name apiKey is
+#   written to the page, the handbook, a note, the journal or the output;
+#   seam=the stand-in IDE's frame values; screencapture writes a file; no HUD (dw says so: exit 3);
+#   no_claim=that the HUD draws the page and the Note, and that the picture shows the browser: live check L3
+# Arrange: a paused session, and the Debug browser whose window is pictured
+debug_attached
+debug_pauses
+debug_dw wait
+printf '{"pid":%s,"port":9222,"profile":"%s","url":"http://localhost:3457/","app":"x","owner":"dw"}' "$$" "$debug_home/debug/chrome-profile" > "$debug_home/debug/browser.json"
+# Act
+debug_dw show s --title "送信" --meaning "$debug_dir/m.md"
+# Assert
+page=$(find "$debug_record/pages" -name '*.md' 2>/dev/null | head -n 1)
+picture=$(find "$debug_record/images" -name '*.png' -exec basename {} \; 2>/dev/null | head -n 1)
+if [ "$code" = 3 ] && grep -qx 'source: run' "$page" && grep -qx '3: count = 3' "$page" && grep -qx '3: apiKey = •••' "$page" \
+  && grep -q "<img src=\"../images/$picture\"" "$page" && [ -s "$debug_home/explain/images/$picture" ] \
+  && [ "$(sed 's/ [^ ]*$//' "$debug_dir/captures")" = "-x -R 0,33,725,694" ] \
+  && grep -qF '`count = 3`' "$debug_home/explain/note.md" \
+  && grep -q '⏸ 停止 1「送信」 a.ts:3（s）' "$debug_record/journal.md" \
+  && printf '%s\n' "$out" | grep -qx 'debug show: pause 1 a.ts:3' \
+  && ! grep -rq 'ghp_' "$debug_record" "$debug_home/explain/note.md" "$debug_home/explain/pages" && ! printf '%s' "$out" | grep -q 'ghp_'; then
+  pass "dw debug show writes the Pause's page, picture, Note and journal line, and no secret reaches any of them"
+else
+  fail "dw debug show (exit $code): $out | page: $(cat "$page" 2>&1)"
+fi
+
+# Value: protects=issue 50, criterion 9: show needs a paused session: on a running one it fails with DEBUG_STATE and the
+#   record gains no page and no note;
+#   fails_when=a page or a Note is written for a session that is not paused (its values would be made up);
+#   seam=the stand-in IDE; no_claim=none beyond protects
+# Arrange
+debug_dw resume s
+pages_before=$(find "$debug_record/pages" -type f | wc -l | tr -d ' ')
+notes_before=$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ')
+# Act
+debug_dw show s --title "送信" --meaning "$debug_dir/m.md"
+# Assert
+if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q '^dw: DEBUG_STATE s is running, not paused' \
+  && [ "$(find "$debug_record/pages" -type f | wc -l | tr -d ' ')" = "$pages_before" ] \
+  && [ "$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ')" = "$notes_before" ]; then
+  pass "dw debug show on a running session fails with DEBUG_STATE and writes no page and no note"
+else
+  fail "dw debug show on a running session (exit $code): $out"
+fi
+
+# Value: protects=issue 50, criterion 10: the Note goes into the strip dw debug layout left under the browser (its anchor
+#   and width); without a layout it has no anchor;
+#   fails_when=the Note covers the browser or the IDE although a layout was made, or a stale anchor is used without one;
+#   seam=layout.json holds the example of the issue's section 11; no HUD;
+#   no_claim=where the HUD puts a Note beside that anchor: live check L3
+# Arrange
+debug_attached
+debug_pauses
+debug_dw wait
+printf '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' > "$debug_home/debug/layout.json"
+# Act
+debug_dw show s --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
+with_layout=$(jq -c '[.anchor, .width]' "$debug_home/explain/note.json")
+rm -f "$debug_home/debug/layout.json"
+debug_dw show s --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
+# Assert
+if [ "$with_layout" = "[[0,735,1,1],703]" ] && [ "$(jq -c '.anchor' "$debug_home/explain/note.json")" = null ]; then
+  pass "dw debug show puts the Note at the place dw debug layout left for it, and nowhere in particular without a layout"
+else
+  fail "dw debug show's Note place: with a layout $with_layout, without $(jq -c '[.anchor, .width]' "$debug_home/explain/note.json")"
+fi
+
+# Value: protects=issue 50, criterion 11: on a display of 1728 × 1117 pt (bar not in Default Layout: 33 pt, a Dock that
+#   hides itself) dw debug layout puts the browser at 0,33 725×694 and each IDE window at 725,33 1003×1084, keeps the
+#   Note's place, and says so;
+#   fails_when=a window overlaps another or the strip under the browser, or layout.json differs from what was placed;
+#   seam=agent-desktop and defaults are stand-ins: no window moves;
+#   no_claim=that the windows take the frames they are given (an app may refuse a size)
+# Arrange
+debug_fresh
+# Act
+debug_dw layout w-7 w-9
+# Assert
+if [ "$code" = 0 ] && [ "$out" = "debug layout: browser 725x694 | note under it | ide 1003x1084" ] \
+  && [ "$(tr '\n' ';' < "$debug_dir/moves")" = "move-window --window-id w-7 --x 0 --y 33;resize-window --window-id w-7 --width 725 --height 694;move-window --window-id w-9 --x 725 --y 33;resize-window --window-id w-9 --width 1003 --height 1084;" ] \
+  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ]; then
+  pass "dw debug layout places the Debug browser and the IDE side by side and keeps the Note's place under the browser"
+else
+  fail "dw debug layout (exit $code): $out | $(tr '\n' ';' < "$debug_dir/moves" 2>&1) | $(jq -c . "$debug_home/debug/layout.json" 2>&1)"
+fi
+
+# Value: protects=issue 50, criterion 12: resume lets the session run on without waiting for its next pause (RESUME,
+#   timeout 0) and takes the Note of the Pause that is over off the screen; --keep-note leaves it;
+#   fails_when=the command hangs until the next breakpoint, or the Note of an old Pause stays beside a running program;
+#   seam=the stand-in IDE; a note.json as dw note leaves it; no_claim=the HUD removing the popup: live check L4
+# Arrange
+debug_attached
+debug_pauses
+debug_dw wait
+mkdir -p "$debug_home/explain"
+printf '{"id":"1"}' > "$debug_home/explain/note.json"
+# Act
+debug_dw resume s --keep-note
+kept=$([ -f "$debug_home/explain/note.json" ] && echo kept)
+debug_pauses
+debug_dw resume s
+# Assert
+if [ "$code" = 0 ] && [ "$kept" = kept ] && [ ! -e "$debug_home/explain/note.json" ] \
+  && [ "$(debug_calls xdebug_control_session | jq -c 'select(.action == "RESUME") | [.sessionId, .timeout]' | sort -u)" = '["sess-1",0]' ]; then
+  pass "dw debug resume sends RESUME with timeout 0 and removes the Note, or keeps it with --keep-note"
+else
+  fail "dw debug resume (exit $code): $out | kept: $kept | $(debug_calls xdebug_control_session)"
+fi
+
+# Value: protects=issue 50, criterion 13: a session paused longer than its Hold limit is resumed all the same, with a
+#   DEBUG_HOLD warning (the request it held may have timed out) and exit status 0;
+#   fails_when=the warning is missing, or it turns the resume into a failure;
+#   seam=the stand-in IDE; two real seconds pass; no_claim=what the held request really did: live check L4
+# Arrange
+debug_attached --hold-limit 1
+debug_pauses
+debug_dw wait
+sleep 2
+# Act
+debug_dw resume s
+# Assert
+if [ "$code" = 0 ] && printf '%s\n' "$out" | grep -q '^dw: DEBUG_HOLD s was paused [0-9]* s, over its hold limit of 1 s' \
+  && [ "$(jq -c '.sessions["sess-1"].state' "$debug_dir/ide/scene.json")" = '"running"' ]; then
+  pass "dw debug resume warns with DEBUG_HOLD when the Pause outlasted its Hold limit, and still resumes with exit 0"
+else
+  fail "dw debug resume over the Hold limit (exit $code): $out"
+fi
+
+# Value: protects=issue 50, criterion 14: dw debug end removes exactly the breakpoints dw set (the user's stays), stops
+#   each session, deletes the run configuration it had the IDE write, quits the Debug browser it opened and removes
+#   its four state files;
+#   fails_when=a breakpoint of the user's is removed, a session is left paused, the configuration file or a state file
+#   stays, or the browser dw opened keeps running;
+#   seam=the stand-in IDE; kill and lsof are stand-ins: no process ends;
+#   no_claim=that the IDE forgets the configuration at once (it reloads from disk: seen live on 2026-12-09)
+# Arrange: a session on a page (the IDE wrote its configuration) with one breakpoint of dw's beside one of the user's
+debug_fresh
+debug_scene ide '{}'
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+debug_scene_change ide --arg file "file://$debug_web/a.ts" '.breakpoints = [{id: "user-1", file: $file, line: 3, owner: "user"}]'
+debug_dw break fe a.ts:3 a.ts:4
+printf '{"pid":%s,"port":9222,"profile":"%s","url":"http://localhost:3457/","app":"x","owner":"dw"}' "$$" "$debug_home/debug/chrome-profile" > "$debug_home/debug/browser.json"
+printf '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' > "$debug_home/debug/layout.json"
+printf '{"pauses":1}' > "$debug_home/debug/counter.json"
+: > "$debug_dir/ide/requests.jsonl"
+# Act
+debug_dw end
+# Assert
+left=$(find "$debug_home/debug" -mindepth 1 -maxdepth 1 ! -name chrome-profile 2>/dev/null | tr '\n' ' ')
+if [ "$code" = 0 ] && [ "$(debug_calls xdebug_remove_breakpoints | jq -c '.breakpoints')" = '[{"breakpointId":"bp-1","owner":"agent"}]' ] \
+  && [ "$(jq -c '[.breakpoints[].id]' "$debug_dir/ide/scene.json")" = '["user-1"]' ] \
+  && [ "$(debug_calls xdebug_control_session | jq -c '[.sessionId, .action]')" = '["sess-1","STOP"]' ] \
+  && [ ! -e "$debug_web/.idea/runConfigurations/dw_debug_page.xml" ] && [ -z "$left" ] && grep -qx "$$" "$debug_dir/kills"; then
+  pass "dw debug end removes dw's own breakpoints, stops the session, deletes its run configuration, quits its browser and clears its state"
+else
+  fail "dw debug end (exit $code): $out | removed $(debug_calls xdebug_remove_breakpoints) | left: $left | kills: $(cat "$debug_dir/kills" 2>&1)"
+fi
+
+# Value: protects=issue 50, criterion 14: dw end ends the Debug sessions before the walkthrough ends (no program is left
+#   paused), and a Chrome an IDE opened is never quit by dw (it closes with the IDE's own session);
+#   fails_when=dw end leaves a session attached, or sends a signal to the IDE's Chrome;
+#   seam=the stand-in IDE; kill is a stand-in; no HUD runs;
+#   no_claim=that the IDE closes its Chrome at STOP (seen live on 2026-12-09)
+# Arrange: a session open, and the Debug browser is a Chrome the IDE opened
+debug_attached
+printf '{"pid":%s,"port":41234,"profile":"/caches/JavascriptDebugType_x","url":"http://localhost:3457/","app":"","owner":"ide"}' "$$" > "$debug_home/debug/browser.json"
+# Act
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins cmd_end
+# Assert
+if [ "$code" = 0 ] && [ "$(debug_calls xdebug_control_session | jq -c '[.sessionId, .action]')" = '["sess-1","STOP"]' ] \
+  && [ ! -e "$debug_home/debug/sessions.json" ] && [ ! -e "$debug_home/debug/browser.json" ] && ! grep -qx "$$" "$debug_dir/kills" 2>/dev/null; then
+  pass "dw end ends the Debug sessions first, and never quits a Chrome the IDE opened"
+else
+  fail "dw end with a Debug session open (exit $code): $out | kills: $(cat "$debug_dir/kills" 2>&1)"
+fi
+printf '%s' "$debug_record" > "$debug_home/record_dir"
+
+# Value: protects=issue 50, criterion 15: with --ide cursor every step goes through the Debug MCP Bridge's own routes:
+#   attach to the Debug browser (/debug/launch, a chrome attach with its port), /breakpoint, a wait that returns once
+#   /state says stopped, the Pause read from /debug/callstack and /debug/variables, /debug/continue, and at the end
+#   DELETE /breakpoint and /debug/stop;
+#   fails_when=a wrong route or verb is used, `stopped` is read as ended, or the breakpoint dw set is left in the editor;
+#   seam=the stand-in bridge (fixtures/debug/stand-in-bridge.mjs, written from the extension's 0.1.3 source);
+#   no_claim=that js-debug pauses a Turbopack page this way: live check L6
+# Arrange: the Debug browser dw opened is recorded, on port 9222
+debug_fresh
+debug_scene bridge '{"state":"inactive"}'
+mkdir -p "$debug_home/debug"
+printf '{"pid":%s,"port":9222,"profile":"%s","url":"http://localhost:3457/","app":"x","owner":"dw"}' "$$" "$debug_home/debug/chrome-profile" > "$debug_home/debug/browser.json"
+# Act
+debug_dw attach b --ide cursor --project "$debug_web" --config @chrome
+attached="$code:$out"
+debug_dw break b a.ts:3
+debug_scene_change bridge --arg file "$debug_web/a.ts" \
+  '.state = "stopped" | .frames = [{id: 7, name: "submit", source: $file, line: 3, column: 3}]
+   | .variables = {local: [{name: "count", value: "3", type: "number", variablesReference: 0}]}'
+debug_dw wait
+paused="$code:$out"
+debug_dw show b --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
+shown=$(cat "$debug_home/explain/note.md" 2>/dev/null)
+debug_dw resume b
+debug_dw end b
+# Assert
+routes=$(debug_routes)
+if [ "$attached" = "0:debug attach: b running (cursor, dw debug: Chrome 9222)" ] && [ "$paused" = "0:paused b a.ts:3 submit" ] \
+  && printf '%s\n' "$shown" | grep -qF '`count = 3`' \
+  && printf '%s\n' "$routes" | grep -qF "POST /debug/launch {\"config\":{\"type\":\"chrome\",\"request\":\"attach\",\"name\":\"dw debug: Chrome 9222\",\"port\":9222,\"webRoot\":\"$debug_web\",\"urlFilter\":\"http://localhost:3457/*\"}}" \
+  && printf '%s\n' "$routes" | grep -qF "POST /breakpoint {\"file\":\"$debug_web/a.ts\",\"line\":3}" \
+  && printf '%s\n' "$routes" | grep -q '^GET /debug/callstack ' && printf '%s\n' "$routes" | grep -qF 'POST /debug/variables {"frameId":7,"scope":"local"}' \
+  && printf '%s\n' "$routes" | grep -q '^POST /debug/continue ' \
+  && printf '%s\n' "$routes" | grep -qF "DELETE /breakpoint {\"file\":\"$debug_web/a.ts\",\"line\":3}" && printf '%s\n' "$routes" | grep -q '^POST /debug/stop '; then
+  pass "dw debug with --ide cursor attaches, breaks, waits, shows, resumes and ends through the Debug MCP Bridge's routes"
+else
+  fail "dw debug with the bridge: attached $attached | paused $paused | note: $shown | routes: $(printf '%s' "$routes" | tr '\n' ';')"
+fi
+
+# Value: protects=issue 50, criterion 16: with the stop button pressed, dw debug wait ends at dw's gate with exit 130
+#   and the IDE hears nothing;
+#   fails_when=a wait goes on, or anything is sent to the IDE, after the user pressed stop;
+#   seam=dw's own gate in place of in_dw's (the stop flag is a file); the stand-in IDE;
+#   no_claim=a stop pressed while a wait is already under way (the wait returns within its timeout)
+# Arrange
+debug_attached
+printf 'on' > "$debug_home/bridge/stop"
+debug_gate=$(sed -n '/^gate() {$/,/^}$/p' "$scratch/dwlib")
+with_dws_own_gate() { eval "$debug_gate"; "$@"; }
+# Act
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw with_dws_own_gate debug_stand_ins cmd_debug wait
+# Assert
+if [ "$code" = 130 ] && [ ! -s "$debug_dir/ide/requests.jsonl" ]; then
+  pass "dw debug wait after the user pressed stop exits 130 and sends the IDE nothing"
+else
+  fail "dw debug wait with the stop flag set (exit $code): $out | $(cat "$debug_dir/ide/requests.jsonl")"
+fi
+rm -f "$debug_home/bridge/stop"
+
+# Value: protects=dw debug browser opens a Chrome of its own behind the user's windows (open -g -n, its own profile, a
+#   debugging port, the address), records it as dw's with the pid that listens on that port, and names its window;
+#   a second call finds it running and starts nothing;
+#   fails_when=the user's own Chrome gets a tab, Chrome comes to the front, a second Chrome is started, or the record
+#   names another process (dw debug end would quit that one);
+#   seam=open starts the stand-in Chrome on the port it is given; lsof names $$; agent-desktop lists its window;
+#   no_claim=that Chrome opens its debugging port with these flags (a headless Chrome did, by hand, on 2026-12-09)
+# Arrange
+debug_fresh
+mkdir -p "$debug_dir/Fake Chrome.app"
+open_starts_the_stand_in_chrome() {
+  open() {
+    printf '%s\n' "$*" >> "$debug_dir/opens"
+    node fixtures/debug/stand-in-chrome.mjs --scene "$debug_dir/chrome/scene.json" --requests "$debug_dir/chrome/requests.jsonl" \
+      --port-file "$debug_dir/chrome/port" --port "$(printf '%s\n' "$*" | sed -n 's/.*--remote-debugging-port=\([0-9]*\).*/\1/p')" > /dev/null 2>&1 &
+    printf '%s' "$!" > "$debug_dir/chrome/pid"
+  }
+  "$@"
+}
+printf '{}' > "$debug_dir/chrome/scene.json"; : > "$debug_dir/chrome/requests.jsonl"
+# Act
+DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
+debug_pids="$debug_pids $(cat "$debug_dir/chrome/pid" 2>/dev/null)"
+opened="$code:$out"
+chrome_port=$(jq -r '.port' "$debug_home/debug/browser.json" 2>/dev/null)
+DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
+# Assert
+if [ "$opened" = "0:debug browser: w-7 pid $$ port $chrome_port" ] && [ "$code:$out" = "$opened" ] \
+  && [ "$(cat "$debug_dir/opens")" = "-g -n -a $debug_dir/Fake Chrome.app --args --user-data-dir=$debug_home/debug/chrome-profile --remote-debugging-port=$chrome_port --no-first-run --no-default-browser-check --new-window http://localhost:3457/" ] \
+  && [ "$(jq -c '[.pid, .owner, .url]' "$debug_home/debug/browser.json")" = "[$$,\"dw\",\"http://localhost:3457/\"]" ]; then
+  pass "dw debug browser opens one Chrome of its own behind the user's windows, records it, and uses it again"
+else
+  fail "dw debug browser: first $opened | second $code:$out | opens: $(cat "$debug_dir/opens" 2>&1)"
+fi
+
+# Value: protects=dw debug cookie sets the cookie in the Debug browser through its debugging port, and the journal
+#   names the cookie but never its value (a cookie can hold a session: its value must not leak into a record);
+#   fails_when=the cookie is not sent, or its value is written to the journal or the output;
+#   seam=the stand-in Chrome (it speaks the WebSocket framing and logs the request);
+#   no_claim=that Chrome stores the cookie (a headless Chrome did, by hand, on 2026-12-09): live check L5
+# Act
+DW_HOME="$debug_home" in_dw debug_stand_ins cmd_debug cookie XDEBUG_SESSION=value-9f3 --url http://localhost:8080
+# Assert
+if [ "$code" = 0 ] && [ "$out" = "debug cookie: XDEBUG_SESSION set for http://localhost:8080" ] \
+  && [ "$(jq -c '[.method, .params.cookies[0]]' "$debug_dir/chrome/requests.jsonl")" = '["Storage.setCookies",{"name":"XDEBUG_SESSION","value":"value-9f3","url":"http://localhost:8080"}]' ] \
+  && grep -q 'cookie「XDEBUG_SESSION」' "$debug_record/journal.md" && ! grep -rq 'value-9f3' "$debug_record" "$debug_home/debug/browser.json"; then
+  pass "dw debug cookie sets the cookie in the Debug browser and journals its name, never its value"
+else
+  fail "dw debug cookie (exit $code): $out | $(cat "$debug_dir/chrome/requests.jsonl" 2>&1)"
+fi
+
+# Value: protects=dw doctor's two debugger lines: an IDE whose MCP server has the Debugger MCP Toolset is named with
+#   its tool count and address, a bridge that answers with its version; one that does not answer is said, not an error;
+#   fails_when=dw doctor fails because no IDE runs, or says a debugger is there when none answers;
+#   seam=the stand-in IDE and bridge, then a port nothing listens on; no_claim=the real IDE: live check L1 (passed 2026-12-09)
+# Act
+DW_DEBUG_MCP_URL="$debug_ide_url" VSCODE_DEBUG_PORT="$debug_bridge_port" DW_HOME="$debug_home" in_dw debug_run doctor
+reachable="$code:$out"
+DW_DEBUG_MCP_URL="http://127.0.0.1:9/stream" VSCODE_DEBUG_PORT=9 DW_HOME="$debug_home" in_dw debug_run doctor
+# Assert
+if [ "$reachable" = "0:• PhpStorm debugger: 16 xdebug tools at $debug_ide_url
+• Debug MCP Bridge (Cursor, VS Code): ok 0.1.3" ] && [ "$code:$out" = "0:• PhpStorm debugger: not reachable (start PhpStorm; Settings | Tools | MCP Server)
+• Debug MCP Bridge (Cursor, VS Code): no answer on 127.0.0.1:9" ]; then
+  pass "dw doctor names a debugger that answers (tool count, address, version) and one that does not, without failing"
+else
+  fail "dw doctor's debugger lines: reachable $reachable | unreachable $code:$out"
+fi
+
+# The stand-ins end here: what follows needs none
+# shellcheck disable=SC2086
+kill $debug_pids 2>/dev/null
+debug_pids=""
+fi
+
 # == summary
 echo
 finish_dw_check

@@ -9,6 +9,7 @@ import path from 'node:path'
 
 import { DebugError } from './backend'
 import { BRIDGE_DEFAULT_PORT, JETBRAINS_DEFAULT_MCP_PORTS, STATE_FILE_MODE } from './constants'
+import { escapeHtml } from './utils/escapeHtml'
 import { isRecord } from './utils/isRecord'
 
 export const IDE_BACKENDS = {
@@ -193,11 +194,9 @@ export function pageRunConfigFile(project: string): string {
  * // contains 'type="JavascriptDebugType"' and 'uri="http://localhost:3000/cart"'
  */
 export function pageRunConfigXml(configName: string, url: string): string {
-  const attribute = (text: string): string =>
-    text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
   return [
     '<component name="ProjectRunConfigurationManager">',
-    `  <configuration default="false" name="${attribute(configName)}" type="JavascriptDebugType" uri="${attribute(url)}">`,
+    `  <configuration default="false" name="${escapeHtml(configName)}" type="JavascriptDebugType" uri="${escapeHtml(url)}">`,
     '    <method v="2" />',
     '  </configuration>',
     '</component>',
