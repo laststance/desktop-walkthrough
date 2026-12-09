@@ -87,4 +87,6 @@ export interface DebuggerBackend {
   stop(sessionId: string): Promise<void>
   /** Delete the configuration file dw had written for a session, and have the IDE forget the configuration. */
   removeConfig(file: string): Promise<void>
+  /** Let go of what `connect` opened at the IDE (an MCP session), when the command is done. Never throws. */
+  close(): Promise<void>
 }

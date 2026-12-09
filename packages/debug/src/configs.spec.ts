@@ -138,6 +138,26 @@ test("the endpoint falls back to the IDE's own default port, and the environment
   expect(bridgeOnOtherPort).toBe('http://127.0.0.1:7800')
 })
 
+// Value: protects=a header fetch would refuse to send (a line break in its value, a space in its name) is refused when the file is read, with a message that quotes nothing;
+//   fails_when=such a value reaches fetch, whose own error quotes it: the credential is printed on stderr;
+//   no_claim=every value a server may refuse (only what HTTP itself does not carry)
+test('a header that cannot be sent is refused without quoting it', () => {
+  // Arrange
+  const brokenValue = path.join(folder, 'value.json')
+  fs.writeFileSync(brokenValue, JSON.stringify({ Authorization: 'Bearer h-123\nh-456' }), { mode: 0o600 })
+  const brokenName = path.join(folder, 'name.json')
+  fs.writeFileSync(brokenName, JSON.stringify({ 'X Test': 'h-123' }), { mode: 0o600 })
+
+  // Act
+  const refusedForItsValue = failureOf(() => mcpHeaders({ DW_DEBUG_MCP_HEADERS_FILE: brokenValue }))
+  const refusedForItsName = failureOf(() => mcpHeaders({ DW_DEBUG_MCP_HEADERS_FILE: brokenName }))
+
+  // Assert
+  expect(refusedForItsValue).toMatchObject({ code: 'DEBUG_AUTH' })
+  expect(refusedForItsName).toMatchObject({ code: 'DEBUG_AUTH' })
+  expect(`${String(refusedForItsValue)}${String(refusedForItsName)}`).not.toMatch(/h-123|h-456|X Test/)
+})
+
 // Value: protects=the headers file is read only when it is readable by its owner alone, and nothing of its content is ever in a message;
 //   fails_when=a headers file readable by others is accepted, or a failure quotes the credential;
 //   no_claim=other ways a credential could leak (the process list, the IDE's own log)

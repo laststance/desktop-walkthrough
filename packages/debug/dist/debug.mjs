@@ -229,6 +229,8 @@ var DebugError = class extends Error {
 var MCP_PROTOCOL_VERSION = "2025-06-18";
 /** How long one call to an IDE's API may take before it is given up. */
 var IDE_CALL_TIMEOUT_MS = 3e4;
+/** How long the request that ends an MCP session may take: the command is over, and nothing waits on it. */
+var MCP_CLOSE_TIMEOUT_MS = 1e3;
 /** How much longer than its own `timeout` a waiting tool call may take before the HTTP request is given up. */
 var IDE_WAIT_GRACE_MS = 15e3;
 /** How long `xdebug_start_debugger_session` may wait for the session. */
@@ -369,6 +371,10 @@ function configuredMcpPort(ide, settingsRoot) {
 		return null;
 	}
 }
+/** A header name HTTP allows (RFC 9110 token). */
+var HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+/** A header value HTTP allows: visible ASCII, spaces and tabs (no line break, no NUL, nothing a request cannot carry). */
+var HEADER_VALUE = /^[\t\x20-\x7e]*$/;
 /**
 * Reads the extra request headers for an IDE's MCP server from the file `DW_DEBUG_MCP_HEADERS_FILE`
 * names; called once per command that talks to a JetBrains IDE. The file's content is never printed.
@@ -403,7 +409,8 @@ function mcpHeaders(env) {
 	if (isRecord(parsed)) {
 		for (const [headerName, headerValue] of Object.entries(parsed)) if (typeof headerValue === "string") headers[headerName] = headerValue;
 	}
-	if (!isRecord(parsed) || Object.keys(headers).length !== Object.keys(parsed).length) throw new DebugError("DEBUG_AUTH", `DW_DEBUG_MCP_HEADERS_FILE must hold one JSON object of header names and text values: ${file}`);
+	const isSendable = Object.entries(headers).every(([headerName, headerValue]) => HEADER_NAME.test(headerName) && HEADER_VALUE.test(headerValue));
+	if (!isRecord(parsed) || Object.keys(headers).length !== Object.keys(parsed).length || !isSendable) throw new DebugError("DEBUG_AUTH", `DW_DEBUG_MCP_HEADERS_FILE must hold one JSON object of header names and text values: ${file}`);
 	return headers;
 }
 /**
@@ -656,13 +663,18 @@ var BridgeBackend = class {
 	}
 	async setBreakpoints(points) {
 		const set = [];
-		for (const point of points) if ((await this.http("POST", "/breakpoint", {
-			file: point.filePath,
-			line: point.line
-		}))["success"] === true) set.push({
-			id: breakpointId(point.filePath, point.line),
-			position: point
-		});
+		try {
+			for (const point of points) if ((await this.http("POST", "/breakpoint", {
+				file: point.filePath,
+				line: point.line
+			}))["success"] === true) set.push({
+				id: breakpointId(point.filePath, point.line),
+				position: point
+			});
+		} catch (error) {
+			await this.removeBreakpoints(set).catch(() => void 0);
+			throw error;
+		}
 		return set;
 	}
 	async removeBreakpoints(breakpoints) {
@@ -733,6 +745,9 @@ var BridgeBackend = class {
 		await this.http("POST", "/debug/stop");
 	}
 	removeConfig(_file) {
+		return Promise.resolve();
+	}
+	close() {
 		return Promise.resolve();
 	}
 	async launch(body) {
@@ -1165,6 +1180,17 @@ var McpToolError = class extends Error {
 		this.name = "McpToolError";
 	}
 };
+/**
+* `DEBUG_IDE` for a request the server took and did not answer in time, as opposed to a server that
+* refused it or is not there. A caller that knows why an answer can be late (the IDE asks its user
+* in a dialog first) looks at the IDE again instead of giving up.
+*/
+var McpNoAnswerError = class extends DebugError {
+	constructor(message) {
+		super("DEBUG_IDE", message);
+		this.name = "McpNoAnswerError";
+	}
+};
 /** What the IDE's settings page offers when the server wants a header this client does not send. */
 var MCP_AUTH_HELP = "the IDE's MCP server refused the connection: in the IDE, Settings | Tools | MCP Server, copy the HTTP Stream config, put its url in DW_DEBUG_MCP_URL and its headers as JSON in a 0600 file named by DW_DEBUG_MCP_HEADERS_FILE";
 /**
@@ -1214,6 +1240,27 @@ var McpClient = class {
 			jsonrpc: "2.0",
 			method: "notifications/initialized"
 		}, this.callTimeoutMs);
+	}
+	/**
+	* Ends the session on the server; each `dw debug` command calls it when it is done, so the IDE
+	* keeps no session per command until it expires. Never throws: a server that has no such request,
+	* or is gone, changes nothing for a command that is over.
+	*
+	* @example
+	* await client.close()
+	*/
+	async close() {
+		if (this.sessionId === null) return;
+		const sessionId = this.sessionId;
+		this.sessionId = null;
+		await fetch(this.url, {
+			method: "DELETE",
+			headers: {
+				...this.extraHeaders,
+				"mcp-session-id": sessionId
+			},
+			signal: AbortSignal.timeout(MCP_CLOSE_TIMEOUT_MS)
+		}).then((response) => response.body?.cancel()).catch(() => void 0);
 	}
 	/**
 	* Lists the server's tools, every page of them.
@@ -1282,7 +1329,7 @@ var McpClient = class {
 			method,
 			params
 		}, timeoutMs, id);
-		if (message === null) throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} gave no answer to ${method}`);
+		if (message === null) throw new McpNoAnswerError(`the IDE's MCP server at ${this.url} gave no answer to ${method}`);
 		const error = message["error"];
 		if (isRecord(error)) throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} refused ${method}: ${readString(error, "message") ?? "no reason given"}`);
 		return message["result"];
@@ -1307,8 +1354,8 @@ var McpClient = class {
 				signal: AbortSignal.timeout(timeoutMs)
 			});
 		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
-			throw new DebugError("DEBUG_IDE", `the IDE's MCP server does not answer at ${this.url} (${reason}): start the IDE and enable Settings | Tools | MCP Server`);
+			if (isTimeout(error)) throw this.noAnswerWithin(timeoutMs);
+			throw new DebugError("DEBUG_IDE", `the IDE's MCP server does not answer at ${this.url} (${sendFailureReason(error)}): start the IDE and enable Settings | Tools | MCP Server`);
 		}
 		if (response.status === 401 || response.status === 403) {
 			await response.body?.cancel();
@@ -1324,11 +1371,34 @@ var McpClient = class {
 			await response.body?.cancel();
 			return null;
 		}
-		if ((response.headers.get("content-type") ?? "").includes("text/event-stream")) return readEventStream(response, expectedId);
-		const parsed = await response.json().catch(() => null);
-		return isRecord(parsed) ? parsed : null;
+		if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+			const parsed = await response.json().catch(() => null);
+			return isRecord(parsed) ? parsed : null;
+		}
+		try {
+			return await readEventStream(response, expectedId);
+		} catch (error) {
+			if (isTimeout(error)) throw this.noAnswerWithin(timeoutMs);
+			throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} closed the connection before it answered: is the IDE still running?`);
+		}
+	}
+	noAnswerWithin(timeoutMs) {
+		return new McpNoAnswerError(`the IDE's MCP server at ${this.url} gave no answer within ${Math.round(timeoutMs / 1e3)} s`);
 	}
 };
+/** Whether a request ended because its time ran out (`AbortSignal.timeout`). */
+function isTimeout(error) {
+	return error instanceof Error && error.name === "TimeoutError";
+}
+/**
+* Why a request could not be sent, in the system's own word (`ECONNREFUSED`). fetch's text for a
+* request it never sent is not passed on: for a header it will not send it quotes the header's value,
+* and that value is a credential.
+*/
+function sendFailureReason(error) {
+	const cause = error instanceof Error ? error.cause : void 0;
+	return (isRecord(cause) ? readString(cause, "code") : void 0) ?? "the request could not be sent";
+}
 /**
 * Reads an event stream until the JSON-RPC response with `expectedId` arrives, then lets the stream go.
 * Notifications the server sends first (progress, logging) are passed over.
@@ -1466,7 +1536,7 @@ var JetBrainsBackend = class {
 			if (isRecord(result)) answer = result;
 		} catch (error) {
 			if (error instanceof McpToolError) throw toolFailure(error, "DEBUG_CONFIG");
-			if (!(error instanceof DebugError) || error.code !== "DEBUG_IDE") throw error;
+			if (!(error instanceof McpNoAnswerError)) throw error;
 		}
 		const sessionId = readString(answer, "sessionId");
 		const output = readString(answer, "output");
@@ -1486,6 +1556,7 @@ var JetBrainsBackend = class {
 		const xml = pageRunConfigXml(config, target.url);
 		const isListed = (await this.runConfigurationNames()).includes(config);
 		const isWritten = fs.existsSync(file) && fs.readFileSync(file, "utf8") === xml;
+		let wroteNow = false;
 		if (!isListed || fs.existsSync(file) && !isWritten) {
 			const missing = missingFromToolset(this.tools, PAGE_CONFIG_PROPERTIES);
 			if (missing !== null) throw new DebugError("DEBUG_IDE", `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`);
@@ -1494,13 +1565,17 @@ var JetBrainsBackend = class {
 				text: xml,
 				overwrite: true
 			});
+			wroteNow = true;
 			if (!await this.listsRunConfiguration(config)) {
-				await this.removeConfig(file);
+				await this.removeConfig(file).catch(() => void 0);
 				throw new DebugError("DEBUG_CONFIG", `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`);
 			}
 		}
 		return {
-			...await this.start(config),
+			...await this.start(config).catch(async (error) => {
+				if (wroteNow) await this.removeConfig(file).catch(() => void 0);
+				throw error;
+			}),
 			config,
 			wroteConfig: fs.existsSync(file) ? file : null,
 			ideBrowserProfile: ideBrowserProfileName(config)
@@ -1640,6 +1715,9 @@ var JetBrainsBackend = class {
 			if (!(error instanceof McpToolError)) throw error;
 			if ((await this.status(sessionId)).state !== "stopped") throw toolFailure(error, "DEBUG_IDE");
 		}
+	}
+	close() {
+		return this.client.close();
 	}
 	async removeConfig(file) {
 		fs.rmSync(file, { force: true });
@@ -2427,8 +2505,11 @@ async function connectedBackend(target, env) {
 		headers: mcpHeaders(env)
 	}) : new BridgeBackend(target);
 	await backend.connect();
+	openedAtIde.push(backend);
 	return backend;
 }
+/** What this command opened at an IDE (an MCP session per backend or client): `main` lets go of it at the end. */
+var openedAtIde = [];
 function endpointOf(ide, env) {
 	return ide === "phpstorm" || ide === "webstorm" ? jetbrainsEndpoint(ide, env) : bridgeEndpoint(env);
 }
@@ -2676,7 +2757,7 @@ function pageOf(context, url, opensOwnBrowser) {
 		url: address,
 		...browser === null ? {} : { port: browser.port }
 	};
-	if (browser?.owner === "dw") context.warn(`debug attach: the IDE debugs a Chrome it opens itself: the Debug browser on port ${browser.port} is not used by this session`);
+	if (browser?.owner === "dw") throw new DebugError("DEBUG_BROWSER", `the Debug browser dw opened runs on port ${browser.port}, and this IDE debugs a page in a Chrome it opens itself: dw debug end first (dw debug browser is for Cursor and VS Code)`);
 	return { url: address };
 }
 /** `<file>:<line>` as a place in a project, checked against the local file. */
@@ -2720,7 +2801,7 @@ async function breakpoints(context, args) {
 	const placed = await placeBreakpoints(await connectedBackend(session, context.env), session.breakpoints, points);
 	context.state.updateSession(name, (stored) => stored === void 0 ? null : {
 		...stored,
-		breakpoints: [...stored.breakpoints, ...placed.set.map(asOwnBreakpoint)]
+		breakpoints: [...stored.breakpoints.filter((ownOne) => !placed.stale.some((gone) => gone.file === ownOne.file && gone.line === ownOne.line)), ...placed.set.map(asOwnBreakpoint)]
 	});
 	printPlaced(context, points, placed.users);
 	return EXIT_DONE;
@@ -2728,27 +2809,35 @@ async function breakpoints(context, args) {
 /**
 * Sets breakpoints at the points that have none yet, all or none; `attach --break` and `break` call it.
 * A point where dw has one already is left as it is. A point where a breakpoint of the user's sits is
-* not sent and not recorded: it stays the user's.
+* not sent and not recorded: it stays the user's. A point dw has on record while the IDE lists no
+* breakpoint there (the user removed it in the IDE) is set again.
 *
 * @param backend - The session's IDE.
 * @param own - The breakpoints dw set for the session so far.
 * @param points - The points asked for.
-* @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints.
+* @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints;
+*   `stale`: dw's records of breakpoints that are gone from the IDE, for the caller to drop.
 * @throws {@link DebugError} `DEBUG_BREAKPOINT` when the IDE set none at one of the points it was
 *   sent: what this call did set is removed again.
 */
 async function placeBreakpoints(backend, own, points) {
 	if (points.length === 0) return {
 		set: [],
-		users: []
+		users: [],
+		stale: []
 	};
 	const inIde = await backend.listBreakpoints();
-	const isOwn = (point) => own.some((ownOne) => isSamePlace({
+	const isInIde = (point) => inIde.some((existing) => isSamePlace(existing.position, point.position));
+	const recordedAt = (point) => own.find((ownOne) => isSamePlace({
 		filePath: ownOne.file,
 		line: ownOne.line
 	}, point.position));
-	const users = points.filter((point) => !isOwn(point) && inIde.some((existing) => isSamePlace(existing.position, point.position)));
-	const toSend = points.filter((point) => !isOwn(point) && !users.includes(point));
+	const stale = points.flatMap((point) => {
+		const recorded = recordedAt(point);
+		return recorded !== void 0 && !isInIde(point) ? [recorded] : [];
+	});
+	const users = points.filter((point) => recordedAt(point) === void 0 && isInIde(point));
+	const toSend = points.filter((point) => !isInIde(point));
 	const set = await backend.setBreakpoints(toSend.map((point) => point.position));
 	const refused = toSend.filter((point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)));
 	if (refused.length > 0) {
@@ -2757,7 +2846,8 @@ async function placeBreakpoints(backend, own, points) {
 	}
 	return {
 		set,
-		users
+		users,
+		stale
 	};
 }
 function asOwnBreakpoint({ id, position }) {
@@ -2821,7 +2911,8 @@ async function wait(context, args) {
 	}));
 	if (targets.length === 0) throw new DebugError("DEBUG_STATE", "no sessions: dw debug attach <name> … starts one");
 	const watched = [];
-	for (const { name, session } of targets) {
+	let unreachable;
+	for (const { name, session } of targets) try {
 		const backend = await connectedBackend(session, context.env);
 		watched.push({
 			name,
@@ -2829,7 +2920,12 @@ async function wait(context, args) {
 			backend,
 			status: await backend.status(session.sessionId)
 		});
+	} catch (error) {
+		if (named || !(error instanceof DebugError) || error.code !== "DEBUG_IDE") throw error;
+		unreachable ??= error;
+		context.warn(`debug wait: ${name} is not waited on: its IDE does not answer`);
 	}
+	if (watched.length === 0) throw unreachable;
 	const pausedNow = watched.find((session) => session.status.state === "paused");
 	if (pausedNow !== void 0) return reportPause(context, pausedNow);
 	const running = watched.filter((session) => session.status.state === "running");
@@ -3014,10 +3110,15 @@ async function end(context, args) {
 			return null;
 		};
 		const backend = await connectedBackend(session, context.env).catch(noteFailure);
+		let areBreakpointsRemoved = false;
 		if (backend !== null) {
-			await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure);
+			areBreakpointsRemoved = await backend.removeBreakpoints(ownBreakpoints(session)).then(() => true, (error) => {
+				noteFailure(error);
+				return false;
+			});
 			await backend.stop(session.sessionId).catch(noteFailure);
 		}
+		if (!areBreakpointsRemoved && session.breakpoints.length > 0) failures.push(`DEBUG_BREAKPOINT ${name}: the breakpoints dw set stay in the IDE, remove them there: ${session.breakpoints.map((own) => `${shownFile(session.project, own.file)}:${own.line}`).join(", ")}`);
 		if (session.ideBrowserProfile !== null) {
 			if (await closeLeftoverIdeBrowser(session.ideBrowserProfile, {
 				graceMs: 3e3,
@@ -3052,6 +3153,7 @@ async function doctor(context, args) {
 			headers: mcpHeaders(context.env),
 			callTimeoutMs: DOCTOR_TIMEOUT_MS
 		});
+		openedAtIde.push(client);
 		await client.initialize();
 		const tools = await client.listTools();
 		const debuggerTools = tools.filter((tool) => tool.name.startsWith("xdebug_")).length;
@@ -3083,6 +3185,7 @@ async function listIdeTools(context, args) {
 		url: endpoint,
 		headers: mcpHeaders(context.env)
 	});
+	openedAtIde.push(client);
 	await client.initialize();
 	const listed = await client.listTools();
 	context.print(values["raw"] === true ? JSON.stringify({
@@ -3108,6 +3211,8 @@ var COMMANDS = {
 	doctor,
 	tools: listIdeTools
 };
+/** The subcommands that read and write no state file: they run without a state folder (`tools` records the fixture). */
+var STATELESS_COMMANDS = /* @__PURE__ */ new Set(["doctor", "tools"]);
 async function main() {
 	const [commandName = "", ...args] = process.argv.slice(2);
 	const context = {
@@ -3119,12 +3224,14 @@ async function main() {
 	try {
 		const command = COMMANDS[commandName];
 		if (command === void 0) throw new UsageError(`debug: no such subcommand: ${commandName}`);
-		if (context.state.dir === "") throw new UsageError("debug: DW_DEBUG_STATE_DIR is not set (run this through scripts/dw)");
+		if (context.state.dir === "" && !STATELESS_COMMANDS.has(commandName)) throw new UsageError("debug: DW_DEBUG_STATE_DIR is not set (run this through scripts/dw)");
 		return await command(context, args);
 	} catch (error) {
 		if (error instanceof DebugError) context.warn(`dw: ${error.code} ${error.message}`);
 		else context.warn(`dw: ${error instanceof Error ? error.message : String(error)}`);
 		return EXIT_FAILED;
+	} finally {
+		await Promise.all(openedAtIde.map((opened) => opened.close()));
 	}
 }
 var exitStatus = await main();

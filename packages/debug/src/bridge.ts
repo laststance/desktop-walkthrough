@@ -115,11 +115,18 @@ export class BridgeBackend implements DebuggerBackend {
 
   async setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]> {
     const set: Breakpoint[] = []
-    for (const point of points) {
-      const answer = await this.http('POST', '/breakpoint', { file: point.filePath, line: point.line })
-      // A point the bridge refused is left out: the caller sees it is missing
-      if (answer['success'] === true)
-        set.push({ id: breakpointId(point.filePath, point.line), position: point })
+    try {
+      for (const point of points) {
+        const answer = await this.http('POST', '/breakpoint', { file: point.filePath, line: point.line })
+        // A point the bridge refused is left out: the caller sees it is missing
+        if (answer['success'] === true)
+          set.push({ id: breakpointId(point.filePath, point.line), position: point })
+      }
+    } catch (error) {
+      // One request per point: when one fails midway, the caller never learns what the earlier ones
+      // set, so they are taken back here (its rule is all or none)
+      await this.removeBreakpoints(set).catch(() => undefined)
+      throw error
     }
     return set
   }
@@ -204,6 +211,11 @@ export class BridgeBackend implements DebuggerBackend {
 
   removeConfig(_file: string): Promise<void> {
     // The bridge is sent its configuration with each launch: dw writes no file for it
+    return Promise.resolve()
+  }
+
+  close(): Promise<void> {
+    // Each request to the bridge stands alone: nothing stays open
     return Promise.resolve()
   }
 

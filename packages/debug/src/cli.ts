@@ -155,8 +155,12 @@ async function connectedBackend(
       ? new JetBrainsBackend({ ...target, headers: mcpHeaders(env) })
       : new BridgeBackend(target)
   await backend.connect()
+  openedAtIde.push(backend)
   return backend
 }
+
+/** What this command opened at an IDE (an MCP session per backend or client): `main` lets go of it at the end. */
+const openedAtIde: { close(): Promise<void> }[] = []
 
 function endpointOf(ide: IdeName, env: Context['env']): string {
   return ide === 'phpstorm' || ide === 'webstorm' ? jetbrainsEndpoint(ide, env) : bridgeEndpoint(env)
@@ -438,8 +442,11 @@ function pageOf(context: Context, url: string | undefined, opensOwnBrowser: bool
   if (!URL.canParse(address)) throw new UsageError(`debug attach: --url is no address: ${address}`)
   if (!opensOwnBrowser) return { url: address, ...(browser === null ? {} : { port: browser.port }) }
   if (browser?.owner === 'dw') {
-    context.warn(
-      `debug attach: the IDE debugs a Chrome it opens itself: the Debug browser on port ${browser.port} is not used by this session`,
+    // The IDE's Chrome becomes the Debug browser, and dw's record of the one it opened would go with
+    // that: it would run on, its debugging port open, with nothing left that quits it
+    throw new DebugError(
+      'DEBUG_BROWSER',
+      `the Debug browser dw opened runs on port ${browser.port}, and this IDE debugs a page in a Chrome it opens itself: dw debug end first (dw debug browser is for Cursor and VS Code)`,
     )
   }
   return { url: address }
@@ -499,7 +506,16 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
   context.state.updateSession(name, (stored) =>
     stored === undefined
       ? null
-      : { ...stored, breakpoints: [...stored.breakpoints, ...placed.set.map(asOwnBreakpoint)] },
+      : {
+          ...stored,
+          breakpoints: [
+            ...stored.breakpoints.filter(
+              (ownOne) =>
+                !placed.stale.some((gone) => gone.file === ownOne.file && gone.line === ownOne.line),
+            ),
+            ...placed.set.map(asOwnBreakpoint),
+          ],
+        },
   )
   printPlaced(context, points, placed.users)
   return EXIT_DONE
@@ -508,12 +524,14 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
 /**
  * Sets breakpoints at the points that have none yet, all or none; `attach --break` and `break` call it.
  * A point where dw has one already is left as it is. A point where a breakpoint of the user's sits is
- * not sent and not recorded: it stays the user's.
+ * not sent and not recorded: it stays the user's. A point dw has on record while the IDE lists no
+ * breakpoint there (the user removed it in the IDE) is set again.
  *
  * @param backend - The session's IDE.
  * @param own - The breakpoints dw set for the session so far.
  * @param points - The points asked for.
- * @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints.
+ * @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints;
+ *   `stale`: dw's records of breakpoints that are gone from the IDE, for the caller to drop.
  * @throws {@link DebugError} `DEBUG_BREAKPOINT` when the IDE set none at one of the points it was
  *   sent: what this call did set is removed again.
  */
@@ -521,15 +539,20 @@ async function placeBreakpoints(
   backend: DebuggerBackend,
   own: OwnBreakpoint[],
   points: Point[],
-): Promise<{ set: Breakpoint[]; users: Point[] }> {
-  if (points.length === 0) return { set: [], users: [] }
+): Promise<{ set: Breakpoint[]; users: Point[]; stale: OwnBreakpoint[] }> {
+  if (points.length === 0) return { set: [], users: [], stale: [] }
   const inIde = await backend.listBreakpoints()
-  const isOwn = (point: Point): boolean =>
-    own.some((ownOne) => isSamePlace({ filePath: ownOne.file, line: ownOne.line }, point.position))
-  const users = points.filter(
-    (point) => !isOwn(point) && inIde.some((existing) => isSamePlace(existing.position, point.position)),
-  )
-  const toSend = points.filter((point) => !isOwn(point) && !users.includes(point))
+  const isInIde = (point: Point): boolean =>
+    inIde.some((existing) => isSamePlace(existing.position, point.position))
+  const recordedAt = (point: Point): OwnBreakpoint | undefined =>
+    own.find((ownOne) => isSamePlace({ filePath: ownOne.file, line: ownOne.line }, point.position))
+  // dw's record alone does not say a breakpoint is there: the user can have removed it in the IDE
+  const stale = points.flatMap((point) => {
+    const recorded = recordedAt(point)
+    return recorded !== undefined && !isInIde(point) ? [recorded] : []
+  })
+  const users = points.filter((point) => recordedAt(point) === undefined && isInIde(point))
+  const toSend = points.filter((point) => !isInIde(point))
   const set = await backend.setBreakpoints(toSend.map((point) => point.position))
   const refused = toSend.filter(
     (point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)),
@@ -542,7 +565,7 @@ async function placeBreakpoints(
       `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(', ')} (is code on that line?): no breakpoint of this call was kept`,
     )
   }
-  return { set, users }
+  return { set, users, stale }
 }
 
 function asOwnBreakpoint({ id, position }: Breakpoint): OwnBreakpoint {
@@ -611,10 +634,19 @@ async function wait(context: Context, args: string[]): Promise<number> {
     throw new DebugError('DEBUG_STATE', 'no sessions: dw debug attach <name> … starts one')
   }
   const watched: Watched[] = []
+  let unreachable: unknown
   for (const { name, session } of targets) {
-    const backend = await connectedBackend(session, context.env)
-    watched.push({ name, session, backend, status: await backend.status(session.sessionId) })
+    try {
+      const backend = await connectedBackend(session, context.env)
+      watched.push({ name, session, backend, status: await backend.status(session.sessionId) })
+    } catch (error) {
+      // Without names every session is watched: one whose IDE is closed does not end the wait on the others
+      if (named || !(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
+      unreachable ??= error
+      context.warn(`debug wait: ${name} is not waited on: its IDE does not answer`)
+    }
   }
+  if (watched.length === 0) throw unreachable
   // A session that is paused already answers at once
   const pausedNow = watched.find((session) => session.status.state === 'paused')
   if (pausedNow !== undefined) return reportPause(context, pausedNow)
@@ -848,9 +880,25 @@ async function end(context: Context, args: string[]): Promise<number> {
       return null
     }
     const backend = await connectedBackend(session, context.env).catch(noteFailure)
+    let areBreakpointsRemoved = false
     if (backend !== null) {
-      await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure)
+      areBreakpointsRemoved = await backend.removeBreakpoints(ownBreakpoints(session)).then(
+        () => true,
+        (error: unknown) => {
+          noteFailure(error)
+          return false
+        },
+      )
       await backend.stop(session.sessionId).catch(noteFailure)
+    }
+    if (!areBreakpointsRemoved && session.breakpoints.length > 0) {
+      // dw forgets the session below, and with it which breakpoints were its own: they are named
+      // here, the last time dw can, for the user to remove in the IDE
+      failures.push(
+        `DEBUG_BREAKPOINT ${name}: the breakpoints dw set stay in the IDE, remove them there: ${session.breakpoints
+          .map((own) => `${shownFile(session.project, own.file)}:${own.line}`)
+          .join(', ')}`,
+      )
     }
     if (session.ideBrowserProfile !== null) {
       // The IDE closes the Chrome it opened most of the time, not always: one left open stops the
@@ -906,6 +954,7 @@ async function doctor(context: Context, args: string[]): Promise<number> {
       headers: mcpHeaders(context.env),
       callTimeoutMs: DOCTOR_TIMEOUT_MS,
     })
+    openedAtIde.push(client)
     await client.initialize()
     const tools = await client.listTools()
     const debuggerTools = tools.filter((tool) => tool.name.startsWith('xdebug_')).length
@@ -944,6 +993,7 @@ async function listIdeTools(context: Context, args: string[]): Promise<number> {
     throw new UsageError('usage: debug.mjs tools --ide phpstorm|webstorm [--raw]')
   const endpoint = jetbrainsEndpoint(ide, context.env)
   const client = new McpClient({ url: endpoint, headers: mcpHeaders(context.env) })
+  openedAtIde.push(client)
   await client.initialize()
   const listed = await client.listTools()
   context.print(
@@ -981,6 +1031,9 @@ const COMMANDS: Record<string, (context: Context, args: string[]) => Promise<num
   tools: listIdeTools,
 }
 
+/** The subcommands that read and write no state file: they run without a state folder (`tools` records the fixture). */
+const STATELESS_COMMANDS = new Set(['doctor', 'tools'])
+
 async function main(): Promise<number> {
   const [commandName = '', ...args] = process.argv.slice(2)
   const context: Context = {
@@ -992,13 +1045,15 @@ async function main(): Promise<number> {
   try {
     const command = COMMANDS[commandName]
     if (command === undefined) throw new UsageError(`debug: no such subcommand: ${commandName}`)
-    if (context.state.dir === '')
+    if (context.state.dir === '' && !STATELESS_COMMANDS.has(commandName))
       throw new UsageError('debug: DW_DEBUG_STATE_DIR is not set (run this through scripts/dw)')
     return await command(context, args)
   } catch (error) {
     if (error instanceof DebugError) context.warn(`dw: ${error.code} ${error.message}`)
     else context.warn(`dw: ${error instanceof Error ? error.message : String(error)}`)
     return EXIT_FAILED
+  } finally {
+    await Promise.all(openedAtIde.map((opened) => opened.close()))
   }
 }
 

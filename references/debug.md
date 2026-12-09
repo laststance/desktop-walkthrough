@@ -94,16 +94,18 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 | Code | Cause |
 | --- | --- |
 | `DEBUG_NODE` | no Node 22 or newer, or `packages/debug/dist/debug.mjs` is missing |
-| `DEBUG_IDE` | the IDE's API does not answer, or lacks a tool or a property the command sends (the message names it) |
-| `DEBUG_AUTH` | the IDE's API answered 401 or 403, or the headers file is not mode 0600 |
+| `DEBUG_IDE` | the IDE's API does not answer (not running, no answer within the time, or it closed the connection), refused the request, or lacks a tool or a property the command sends (the message names it) |
+| `DEBUG_AUTH` | the IDE's API answered 401 or 403, or the headers file is not mode 0600 or holds a header HTTP cannot carry |
 | `DEBUG_CONFIG` | the run configuration does not exist, the IDE started no session (its dialog was not answered), or the session failed to start |
-| `DEBUG_BREAKPOINT` | a file is missing, a line is past the end of its file, or the IDE refused the breakpoint |
+| `DEBUG_BREAKPOINT` | a file is missing, a line is past the end of its file, or the IDE refused the breakpoint; at `dw debug end`: the IDE could not be told to remove dw's breakpoints (they are named: remove them in the IDE) |
 | `DEBUG_STATE` | the command needs a paused session and it is not paused, or the session name is unknown or taken |
-| `DEBUG_BROWSER` | Chrome did not open its debugging port within 15 s, or the command needs a Debug browser (or `--url`) and has none |
+| `DEBUG_BROWSER` | Chrome did not open its debugging port within 15 s, the command needs a Debug browser (or `--url`) and has none, or a PhpStorm page session was asked for while the Debug browser dw opened still runs (`dw debug end` first: PhpStorm opens its own) |
 | `DEBUG_HOLD` | a warning, not a failure: the session stayed paused longer than its Hold limit |
 
 ## What it leaves behind
 
 - `~/.local/state/desktop-walkthrough/debug/`: the state of the sessions (removed by `dw debug end`) and `chrome-profile/`, the profile of the Debug browser dw opens (kept for its login; `dw debug end --forget-browser` removes it).
-- A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, and only while each still sits where dw set it.
+- A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, and only while each still sits where dw set it. One of dw's that the user removed in the IDE is set again when it is asked for again.
+- Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start.
+- Nothing in the IDE's MCP server: each command ends the MCP session it opened.
 - In a project where `dw debug end` did not run: `.idea/runConfigurations/dw_debug_page.xml` (delete the file).

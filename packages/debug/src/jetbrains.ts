@@ -32,7 +32,7 @@ import {
   RUN_CONFIG_WAIT_MS,
   SESSION_START_TIMEOUT_MS,
 } from './constants'
-import { McpClient, McpToolError, type McpTool } from './mcp'
+import { McpClient, McpNoAnswerError, McpToolError, type McpTool } from './mcp'
 import { isRecord } from './utils/isRecord'
 import { plainPath } from './utils/plainPath'
 import { readNumber } from './utils/readNumber'
@@ -133,8 +133,8 @@ export class JetBrainsBackend implements DebuggerBackend {
     } catch (error) {
       if (error instanceof McpToolError) throw toolFailure(error, 'DEBUG_CONFIG')
       // No answer in time is no verdict yet: the IDE asks its user in a dialog before it runs a
-      // configuration for an MCP client, and the call waits for that answer
-      if (!(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
+      // configuration for an MCP client, and the call waits for that answer. A refusal is a verdict
+      if (!(error instanceof McpNoAnswerError)) throw error
     }
     const sessionId = readString(answer, 'sessionId')
     const output = readString(answer, 'output')
@@ -162,6 +162,7 @@ export class JetBrainsBackend implements DebuggerBackend {
     const xml = pageRunConfigXml(config, target.url)
     const isListed = (await this.runConfigurationNames()).includes(config)
     const isWritten = fs.existsSync(file) && fs.readFileSync(file, 'utf8') === xml
+    let wroteNow = false
     // A configuration of that name the user made elsewhere (listed, no file of dw's) is used as it is
     if (!isListed || (fs.existsSync(file) && !isWritten)) {
       const missing = missingFromToolset(this.tools, PAGE_CONFIG_PROPERTIES)
@@ -178,16 +179,24 @@ export class JetBrainsBackend implements DebuggerBackend {
         text: xml,
         overwrite: true,
       })
+      wroteNow = true
       if (!(await this.listsRunConfiguration(config))) {
-        await this.removeConfig(file)
+        // Whatever the IDE says to that, the message below is the one the user needs
+        await this.removeConfig(file).catch(() => undefined)
         throw new DebugError(
           'DEBUG_CONFIG',
           `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`,
         )
       }
     }
+    const started = await this.start(config).catch(async (error: unknown) => {
+      // No session came of it (nobody pressed Allow, the IDE refused): the file this call wrote does
+      // not stay in the user's project
+      if (wroteNow) await this.removeConfig(file).catch(() => undefined)
+      throw error
+    })
     return {
-      ...(await this.start(config)),
+      ...started,
       config,
       wroteConfig: fs.existsSync(file) ? file : null,
       ideBrowserProfile: ideBrowserProfileName(config),
@@ -339,6 +348,10 @@ export class JetBrainsBackend implements DebuggerBackend {
       // A session that has ended already is what STOP was for; any other refusal is said
       if ((await this.status(sessionId)).state !== 'stopped') throw toolFailure(error, 'DEBUG_IDE')
     }
+  }
+
+  close(): Promise<void> {
+    return this.client.close()
   }
 
   async removeConfig(file: string): Promise<void> {

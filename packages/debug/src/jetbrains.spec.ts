@@ -301,6 +301,47 @@ test('a start that is answered with nothing and started no session fails with DE
   expect(String(failure)).toContain('brave mode')
 })
 
+// Value: protects=a page session nobody allowed in the IDE leaves no run configuration file of dw's in the user's project;
+//   fails_when=the file dw wrote for a session that never started stays in .idea/runConfigurations (often tracked by git), with no session record that would ever remove it;
+//   no_claim=that the real IDE stops listing the configuration at once (it reloads from disk on Synchronize)
+test('a page session that started nothing leaves no configuration file in the project', async () => {
+  // Arrange
+  scratch.arrange({ runConfigurations: ['X'], startsNothing: true })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const failure: unknown = await backend
+    .startBrowserDebug({ url: 'http://localhost:3000/cart' }, project)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
+  expect(String(failure)).toContain('"Confirm Command Execution"')
+  expect(callsOf('create_new_file')).toHaveLength(1)
+  expect(fs.existsSync(path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml'))).toBe(false)
+  expect(callsOf('invoke_ide_action')).toEqual([{ actionId: 'Synchronize', projectPath: project }])
+})
+
+// Value: protects=a start the IDE's server refuses outright is reported with the server's reason;
+//   fails_when=a refusal is taken for a late answer: the user is told to press Allow at a dialog that never appeared, and the reason is lost;
+//   no_claim=which refusals a real IDE sends (the stand-in refuses a tool it does not list)
+test('a start the server refuses is reported as it is, not as a dialog nobody answered', async () => {
+  // Arrange: the tool is there at connect and gone at the call
+  const backend = backendFor()
+  await backend.connect()
+  scratch.arrange({ runConfigurations: ['X'], withoutTools: ['xdebug_start_debugger_session'] })
+
+  // Act
+  const failure: unknown = await backend.start('X').catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('refused tools/call: Unknown tool: xdebug_start_debugger_session')
+  expect(String(failure)).not.toContain('Confirm Command Execution')
+  expect(callsOf('xdebug_get_debugger_status')).toEqual([])
+})
+
 // Value: protects=setting breakpoints returns the IDE's id for each point; listing reads every breakpoint that has a place, with a plain path; removing names each id with the owner `agent`, never an owner alone;
 //   fails_when=an id is lost, a file:// URL of the IDE is kept as it is (dw would not recognise the user's breakpoint), the IDE's breakpoint without a place breaks the list, or a removal without an id removes every breakpoint of its owner;
 //   no_claim=the ids PhpStorm gives (bp#1, bp#2 were seen; the stand-in's are bp-1, bp-2)

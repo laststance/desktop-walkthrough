@@ -96,6 +96,11 @@ function configuredMcpPort(ide: JetBrainsIde, settingsRoot: string): number | nu
   }
 }
 
+/** A header name HTTP allows (RFC 9110 token). */
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+/** A header value HTTP allows: visible ASCII, spaces and tabs (no line break, no NUL, nothing a request cannot carry). */
+const HEADER_VALUE = /^[\t\x20-\x7e]*$/
+
 /**
  * Reads the extra request headers for an IDE's MCP server from the file `DW_DEBUG_MCP_HEADERS_FILE`
  * names; called once per command that talks to a JetBrains IDE. The file's content is never printed.
@@ -137,7 +142,11 @@ export function mcpHeaders(env: Environment): Record<string, string> {
       if (typeof headerValue === 'string') headers[headerName] = headerValue
     }
   }
-  if (!isRecord(parsed) || Object.keys(headers).length !== Object.keys(parsed).length) {
+  // What fetch would not send is refused here, where nothing is quoted: fetch's own error quotes the value
+  const isSendable = Object.entries(headers).every(
+    ([headerName, headerValue]) => HEADER_NAME.test(headerName) && HEADER_VALUE.test(headerValue),
+  )
+  if (!isRecord(parsed) || Object.keys(headers).length !== Object.keys(parsed).length || !isSendable) {
     // Nothing of the file is quoted: it holds a credential
     throw new DebugError(
       'DEBUG_AUTH',

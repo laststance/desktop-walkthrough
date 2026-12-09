@@ -6,7 +6,7 @@
  * stream that holds it; both are read.
  */
 import { DebugError } from './backend'
-import { IDE_CALL_TIMEOUT_MS, MCP_PROTOCOL_VERSION } from './constants'
+import { IDE_CALL_TIMEOUT_MS, MCP_CLOSE_TIMEOUT_MS, MCP_PROTOCOL_VERSION } from './constants'
 import { isRecord } from './utils/isRecord'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
@@ -34,6 +34,18 @@ export class McpToolError extends Error {
   ) {
     super(`${tool}: ${text}`)
     this.name = 'McpToolError'
+  }
+}
+
+/**
+ * `DEBUG_IDE` for a request the server took and did not answer in time, as opposed to a server that
+ * refused it or is not there. A caller that knows why an answer can be late (the IDE asks its user
+ * in a dialog first) looks at the IDE again instead of giving up.
+ */
+export class McpNoAnswerError extends DebugError {
+  constructor(message: string) {
+    super('DEBUG_IDE', message)
+    this.name = 'McpNoAnswerError'
   }
 }
 
@@ -84,6 +96,27 @@ export class McpClient {
     })
     this.protocolVersion = (isRecord(result) && readString(result, 'protocolVersion')) || MCP_PROTOCOL_VERSION
     await this.post({ jsonrpc: '2.0', method: 'notifications/initialized' }, this.callTimeoutMs)
+  }
+
+  /**
+   * Ends the session on the server; each `dw debug` command calls it when it is done, so the IDE
+   * keeps no session per command until it expires. Never throws: a server that has no such request,
+   * or is gone, changes nothing for a command that is over.
+   *
+   * @example
+   * await client.close()
+   */
+  async close(): Promise<void> {
+    if (this.sessionId === null) return
+    const sessionId = this.sessionId
+    this.sessionId = null
+    await fetch(this.url, {
+      method: 'DELETE',
+      headers: { ...this.extraHeaders, 'mcp-session-id': sessionId },
+      signal: AbortSignal.timeout(MCP_CLOSE_TIMEOUT_MS),
+    })
+      .then((response) => response.body?.cancel())
+      .catch(() => undefined)
   }
 
   /**
@@ -159,7 +192,7 @@ export class McpClient {
     const id = this.nextRequestId++
     const message = await this.post({ jsonrpc: '2.0', id, method, params }, timeoutMs, id)
     if (message === null) {
-      throw new DebugError('DEBUG_IDE', `the IDE's MCP server at ${this.url} gave no answer to ${method}`)
+      throw new McpNoAnswerError(`the IDE's MCP server at ${this.url} gave no answer to ${method}`)
     }
     const error = message['error']
     if (isRecord(error)) {
@@ -195,11 +228,10 @@ export class McpClient {
         signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (error) {
-      // The reason (refused, timed out) is the system's own text: it holds no header and no body
-      const reason = error instanceof Error ? error.message : String(error)
+      if (isTimeout(error)) throw this.noAnswerWithin(timeoutMs)
       throw new DebugError(
         'DEBUG_IDE',
-        `the IDE's MCP server does not answer at ${this.url} (${reason}): start the IDE and enable Settings | Tools | MCP Server`,
+        `the IDE's MCP server does not answer at ${this.url} (${sendFailureReason(error)}): start the IDE and enable Settings | Tools | MCP Server`,
       )
     }
     if (response.status === 401 || response.status === 403) {
@@ -220,10 +252,42 @@ export class McpClient {
       return null
     }
     const contentType = response.headers.get('content-type') ?? ''
-    if (contentType.includes('text/event-stream')) return readEventStream(response, expectedId)
-    const parsed: unknown = await response.json().catch(() => null)
-    return isRecord(parsed) ? parsed : null
+    if (!contentType.includes('text/event-stream')) {
+      const parsed: unknown = await response.json().catch(() => null)
+      return isRecord(parsed) ? parsed : null
+    }
+    try {
+      return await readEventStream(response, expectedId)
+    } catch (error) {
+      // The headers came and the answer did not: the time ran out, or the IDE let go of the connection
+      if (isTimeout(error)) throw this.noAnswerWithin(timeoutMs)
+      throw new DebugError(
+        'DEBUG_IDE',
+        `the IDE's MCP server at ${this.url} closed the connection before it answered: is the IDE still running?`,
+      )
+    }
   }
+
+  private noAnswerWithin(timeoutMs: number): McpNoAnswerError {
+    return new McpNoAnswerError(
+      `the IDE's MCP server at ${this.url} gave no answer within ${Math.round(timeoutMs / 1000)} s`,
+    )
+  }
+}
+
+/** Whether a request ended because its time ran out (`AbortSignal.timeout`). */
+function isTimeout(error: unknown): boolean {
+  return error instanceof Error && error.name === 'TimeoutError'
+}
+
+/**
+ * Why a request could not be sent, in the system's own word (`ECONNREFUSED`). fetch's text for a
+ * request it never sent is not passed on: for a header it will not send it quotes the header's value,
+ * and that value is a credential.
+ */
+function sendFailureReason(error: unknown): string {
+  const cause: unknown = error instanceof Error ? error.cause : undefined
+  return (isRecord(cause) ? readString(cause, 'code') : undefined) ?? 'the request could not be sent'
 }
 
 /**

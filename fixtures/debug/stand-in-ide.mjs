@@ -36,6 +36,8 @@
  *
  * Every JSON-RPC message it receives is one line of the requests file:
  *   { method, tool, arguments, sessionHeader, headers }
+ * A DELETE (the client ends its MCP session) is a line with method "DELETE" and no tool, and is answered
+ * 200 with no body, as PhpStorm 2026.3.1 does.
  *
  * Usage: node stand-in-ide.mjs --scene <scene.json> --requests <requests.jsonl> --tools <tools-list.json> --port-file <file>
  *        (the port it listens on is written to <file>; it runs until it is killed)
@@ -282,6 +284,8 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
   const server = http.createServer(async (request, response) => {
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
+    // The client ends its MCP session: no JSON-RPC message, logged under the name of its HTTP method
+    const endsSession = request.method === 'DELETE'
     let message = {}
     try {
       message = JSON.parse(Buffer.concat(chunks).toString('utf8'))
@@ -292,7 +296,7 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
     fs.appendFileSync(
       requestsFile,
       `${JSON.stringify({
-        method: message.method,
+        method: endsSession ? 'DELETE' : message.method,
         tool: message.params?.name,
         arguments: message.params?.arguments,
         sessionHeader: request.headers['mcp-session-id'] ?? null,
@@ -301,6 +305,10 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
     )
     if (scene.auth && request.headers[scene.auth.header.toLowerCase()] !== scene.auth.value) {
       response.writeHead(401).end()
+      return
+    }
+    if (endsSession) {
+      response.writeHead(200).end()
       return
     }
     const sessionHeaders = {}

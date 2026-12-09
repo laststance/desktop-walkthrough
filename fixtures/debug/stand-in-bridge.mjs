@@ -12,6 +12,7 @@
  *   state            "inactive" | "running" | "stopped" (the bridge says "stopped" for a paused session)
  *   launchFails      true: /debug/launch answers { success: false }
  *   breakpoints      [{ file, line, enabled }]
+ *   failsBreakpointAtLine  a line: POST /breakpoint for it is answered HTTP 500 (a request that fails midway)
  *   frames           the paused session's stack: [{ id, name, source, line, column }]
  *   variables        { local: [...], all: [...] }: what /debug/variables answers with and without a scope
  *   children         { "<variablesReference>": [...] } for /debug/expand
@@ -57,6 +58,7 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
           sessionName: 'stand-in',
         }
       case 'POST /breakpoint':
+        if (scene.failsBreakpointAtLine === body.line) return { httpStatus: 500 }
         scene.breakpoints = [
           ...(scene.breakpoints ?? []),
           { file: body.file, line: body.line, enabled: true },
@@ -119,6 +121,10 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
       response
         .writeHead(404)
         .end(JSON.stringify({ error: `Unknown route: ${request.method} ${request.url}` }))
+      return
+    }
+    if (answer.httpStatus !== undefined) {
+      response.writeHead(answer.httpStatus).end(JSON.stringify({ error: 'Internal error' }))
       return
     }
     response.writeHead(200).end(JSON.stringify(answer))

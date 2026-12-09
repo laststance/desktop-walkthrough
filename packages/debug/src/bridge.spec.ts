@@ -159,6 +159,32 @@ test('breakpoints are set, listed and removed one request per point', async () =
   expect(scratch.scene()['breakpoints']).toEqual([{ file: '/web/src/b.ts', line: 2, enabled: true }])
 })
 
+// Value: protects=breakpoints are set all or none even when a request fails midway: what the earlier requests set is taken back before the failure is passed on;
+//   fails_when=a failure at the second point leaves the first in the editor with no record of it (dw would later take it for the user's and never remove it);
+//   no_claim=that the real bridge answers a failing request with HTTP 500 (the stand-in does)
+test('a breakpoint request that fails midway takes back the breakpoints set before it', async () => {
+  // Arrange
+  scratch.arrange({ state: 'inactive', failsBreakpointAtLine: 9 })
+  const backend = backendFor()
+
+  // Act
+  const failure: unknown = await backend
+    .setBreakpoints([
+      { filePath: '/web/a.ts', line: 3 },
+      { filePath: '/web/a.ts', line: 9 },
+    ])
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(await backend.listBreakpoints()).toEqual([])
+  expect(received().filter(([route]) => route.endsWith('/breakpoint'))).toEqual([
+    ['POST /breakpoint', { file: '/web/a.ts', line: 3 }],
+    ['POST /breakpoint', { file: '/web/a.ts', line: 9 }],
+    ['DELETE /breakpoint', { file: '/web/a.ts', line: 3 }],
+  ])
+})
+
 // Value: protects=the bridge's states are read in this issue's words: `stopped` is a pause (with the top frame's place), `inactive` an ended session;
 //   fails_when=`stopped` is reported as ended (dw would never show a Pause), or the pause comes without its place;
 //   no_claim=that the real extension answers this way: live check L6
