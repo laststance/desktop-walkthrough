@@ -15,7 +15,7 @@ It needs Node 22 or newer (`dw doctor` says whether it is there, and whether an 
 5. `dw say` where to look, then `dw wait-user "<what to read>" --ok "次へ"`.
 6. `dw debug resume <name>`, then step 2.
 
-`dw debug end` (or `dw end`) ends every session, so no program stays paused.
+`dw debug end` (or `dw end`) ends every session, so no program stays paused. A session whose IDE did not answer is not forgotten: its record stays and the command fails, so run `dw debug end <name>` again once the IDE answers (the program may still sit paused there). `dw debug end <name> --forget` drops the record as it is and names the breakpoints that may be left in the IDE.
 
 ## Preparing a session
 
@@ -24,7 +24,7 @@ Every IDE needs its project open. A session has a name you choose (`fe`, `be`).
 ### PhpStorm: JavaScript in the browser
 
 ```bash
-$DW front <ide w-ID>                            # the IDE's dialog can only be pressed while the IDE is on screen
+$DW front <ide w-ID>                            # the IDE asks the user in a dialog: it should be in front
 $DW debug attach fe --ide phpstorm --project <dir> --config @chrome --url http://localhost:3000/ \
   --break src/CartForm.tsx:31 --break src/CartForm.tsx:40
 $DW debug layout <browser w-ID> <ide w-ID>      # the browser's w-ID is in attach's last line
@@ -32,9 +32,9 @@ $DW debug layout <browser w-ID> <ide w-ID>      # the browser's w-ID is in attac
 
 - **Name a page's breakpoints at `attach`**, one `--break <file>:<line>` each: they are set before the session starts, and PhpStorm binds those for certain. A breakpoint added later with `dw debug break` pauses in code the page loads afterwards (another page, a part loaded on demand), but in code that is loaded already it was seen not to pause (the first lines of a click handler, PhpStorm 2026.3.1). When a Pause does not come, `dw debug end <name>` and attach again with the point as `--break`.
 
-- PhpStorm debugs a Chrome **it opens itself**. `attach` has the IDE write a "JavaScript Debug" run configuration (`.idea/runConfigurations/dw_debug_page.xml`, named `dw debug: <origin>`) and starts it; `dw debug end` deletes the file. Do not run `dw debug browser` for PhpStorm: its Chrome is not used. (PhpStorm's "Attach to Node.js/Chrome" type attaches to a port but never pauses a page.)
-- That Chrome keeps its profile per origin, so a login survives from one session to the next.
-- **The IDE asks before it starts**: a dialog "Confirm Command Execution" with Deny / Allow, on every start. `attach` waits for the answer (up to 75 s) and says so first. Tell the user to press Allow, or to switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server. To press Allow yourself, run `attach` as a background command and press the button by its ref (`$DW ad snapshot`, `$DW ad click`): the dialog is in the accessibility tree only while the IDE is on the current desktop, hence `$DW front` first.
+- PhpStorm debugs a Chrome **it opens itself**. `attach` has the IDE write a "JavaScript Debug" run configuration (`.idea/runConfigurations/dw_debug_page.xml`, named `dw debug: <origin>`) and starts it; `dw debug end` deletes the file, unless the user changed the configuration in the IDE since (then it is theirs: it stays, and the next `attach` changes its address alone). Do not run `dw debug browser` for PhpStorm: while that browser runs, `attach` is refused (`DEBUG_BROWSER`). (PhpStorm's "Attach to Node.js/Chrome" type attaches to a port but never pauses a page.)
+- That Chrome keeps its profile per origin, so a login survives from one session to the next. One session per origin: a second `attach` on an origin a session already debugs is refused (`DEBUG_STATE`), and so is a second session of one run configuration.
+- **The IDE asks before it starts, and the user answers**: a dialog "Confirm Command Execution" with Deny / Allow, on every start. It is the IDE asking a person whether an agent may run this configuration, so the agent does not press it: `dw say` that PhpStorm asks, and let the user press Allow (`attach` waits up to 75 s and says so first). A user who does not want the question switches on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server; that is theirs to decide. Bring the IDE to the front before `attach` (`$DW front`), so the dialog is where the user looks.
 - A Chrome the IDE left open from an earlier session of the same address is closed by `attach` before it starts, and by `dw debug end` after it stopped the session (PhpStorm does not always close it, and then stops the next start at a dialog "Another Browser Process Is Already Running" and answers nothing until it is closed). Lock files a killed Chrome left in that profile are removed the same way.
 - Open a project in an IDE that runs already with the IDE's launcher (`phpstorm <dir>`); `open -a PhpStorm --args <dir>` reaches only an IDE that is not running yet.
 - The IDE's MCP server must be on: Settings | Tools | MCP Server. dw looks for it at `DW_DEBUG_MCP_URL`, else at the port `mcpServerPort` of the IDE's settings, else at the IDE's default (PhpStorm 64442). It never probes other ports.
@@ -66,15 +66,15 @@ $DW debug attach fe --ide cursor --project <dir> --config @chrome --break src/Ca
 
 ## Values
 
-`show` puts at most six values on the Note and the page: first each `--values` entry (a name, a dotted path like `cart.items`, or an expression), then the names on the paused line.
+`show` puts at most six values on the Note and the page: first each `--values` entry (a name, a dotted path like `cart.items`, or an expression; entries are separated by commas, and a comma inside brackets or quotes belongs to its expression), then the names on the paused line.
 
 - PhpStorm lists no values for a JavaScript frame, so dw evaluates the names on the line; a name that is no value there is passed over. Name what matters with `--values`.
-- A value whose name sounds like a secret (`token`, `secret`, `passw`, `authorization`, `cookie`, `api_key`, `session`) is shown as `•••`, and so is every secret-shaped text. PHP's superglobals are never picked unasked; `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION` are masked even when asked for.
-- **The picture is not masked.** It shows what the browser shows: look at each one before a Handout is shared.
+- A value whose name sounds like a secret (`token`, `secret`, `passw`, `authorization`, `cookie`, `api_key`, `session`) is shown as `•••`, and so are a field of that kind inside a value's preview (`body = Object {password: •••}`) and every secret-shaped text, in the values and in the code around the paused line. PHP's superglobals are never picked unasked; `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION` are masked even when asked for.
+- **The picture is not masked.** It is the browser's window itself (nothing that lies over it), and it shows what the page shows: look at each one before a Handout is shared. A browser window that is not on screen gets no picture.
 
 ## The Hold limit
 
-A paused server holds its request, and something in front of it gives up after a while: a reverse proxy's read timeout is the usual one (nginx: 60 s by default). Tell `attach` with `--hold-limit SECONDS`. `show` then prints how long is left, and a `resume` that comes too late warns with `DEBUG_HOLD` (the request may have timed out; the session runs on all the same). Two ways around it:
+A paused server holds its request, and something in front of it gives up after a while: a reverse proxy's read timeout is the usual one (nginx: 60 s by default). Tell `attach` with `--hold-limit SECONDS`. `show` then prints how long is left when it is done, and a `resume` that comes too late warns with `DEBUG_HOLD` (the request may have timed out; the session runs on all the same). Two ways around it:
 
 - raise the timeout for the Walkthrough, or
 - `dw debug resume <name> --keep-note` within the limit, and let the user read the Note and the page afterwards.
@@ -96,16 +96,16 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 | `DEBUG_NODE` | no Node 22 or newer, or `packages/debug/dist/debug.mjs` is missing |
 | `DEBUG_IDE` | the IDE's API does not answer (not running, no answer within the time, or it closed the connection), refused the request, or lacks a tool or a property the command sends (the message names it) |
 | `DEBUG_AUTH` | the IDE's API answered 401 or 403, or the headers file is not mode 0600 or holds a header HTTP cannot carry |
-| `DEBUG_CONFIG` | the run configuration does not exist, the IDE started no session (its dialog was not answered), or the session failed to start |
-| `DEBUG_BREAKPOINT` | a file is missing, a line is past the end of its file, or the IDE refused the breakpoint; at `dw debug end`: the IDE could not be told to remove dw's breakpoints (they are named: remove them in the IDE) |
-| `DEBUG_STATE` | the command needs a paused session and it is not paused, or the session name is unknown or taken |
-| `DEBUG_BROWSER` | Chrome did not open its debugging port within 15 s, the command needs a Debug browser (or `--url`) and has none, or a PhpStorm page session was asked for while the Debug browser dw opened still runs (`dw debug end` first: PhpStorm opens its own) |
+| `DEBUG_CONFIG` | the run configuration does not exist, the IDE started no session (its dialog was not answered), the session failed to start, or `.idea/runConfigurations/dw_debug_page.xml` holds a configuration that is not as dw wrote it |
+| `DEBUG_BREAKPOINT` | a file is missing, a line is past the end of its file, or the IDE refused to set or remove a breakpoint; at `dw debug end <name> --forget`: the breakpoints that may be left in the IDE (remove them there) |
+| `DEBUG_STATE` | the command needs a paused session and it is not paused; the session name is unknown or taken; a session already debugs that page origin or runs that configuration; or `dw debug end` could not end a session and kept its record |
+| `DEBUG_BROWSER` | Chrome did not open its debugging port within 15 s, the command needs a Debug browser (or `--url`) and has none, a PhpStorm page session was asked for while the Debug browser dw opened still runs (`dw debug end` first: PhpStorm opens its own), the Debug browser no longer owns its debugging port, or it did not quit |
 | `DEBUG_HOLD` | a warning, not a failure: the session stayed paused longer than its Hold limit |
 
 ## What it leaves behind
 
 - `~/.local/state/desktop-walkthrough/debug/`: the state of the sessions (removed by `dw debug end`) and `chrome-profile/`, the profile of the Debug browser dw opens (kept for its login; `dw debug end --forget-browser` removes it).
 - A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, and only while each still sits where dw set it. One of dw's that the user removed in the IDE is set again when it is asked for again.
-- Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start.
+- Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start. A file the user changed in the IDE is theirs and stays.
 - Nothing in the IDE's MCP server: each command ends the MCP session it opened.
 - In a project where `dw debug end` did not run: `.idea/runConfigurations/dw_debug_page.xml` (delete the file).
