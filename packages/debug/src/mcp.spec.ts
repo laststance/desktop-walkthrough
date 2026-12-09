@@ -264,3 +264,44 @@ test('a tool that reports an error of its own is no result', async () => {
   expect(failure).toBeInstanceOf(McpToolError)
   expect(failure).toMatchObject({ tool: 'xdebug_evaluate_expression', text: 'Cannot evaluate nope' })
 })
+
+// Value: protects=in an event stream, a request of the server's own that carries the same id as the client's call is passed over: the call's result is the answer that follows;
+//   fails_when=the first message with that id is taken for the answer: the call returns nothing and the real answer is lost;
+//   no_claim=that an IDE's server sends requests to dw (none was seen to)
+test("a server's own request with the call's id is not taken for the answer", async () => {
+  // Arrange: every call is answered by a stream that first asks something under the call's id, then answers it
+  const server = http.createServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk: Buffer) => {
+      body += chunk.toString()
+    })
+    request.on('end', () => {
+      const asked = JSON.parse(body) as { id?: number; method: string }
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': 's-1' })
+      if (asked.id === undefined) {
+        response.end()
+        return
+      }
+      const result =
+        asked.method === 'tools/call'
+          ? { content: [{ type: 'text', text: '{"state":"paused"}' }] }
+          : { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'raw', version: '1' } }
+      response.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: asked.id, method: 'roots/list' })}\n\n`)
+      response.end(`data: ${JSON.stringify({ jsonrpc: '2.0', id: asked.id, result })}\n\n`)
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  const client = new McpClient({ url: `http://127.0.0.1:${port}/stream` })
+  await client.initialize()
+
+  // Act
+  const result = await client.callTool('xdebug_get_debugger_status', {})
+  await new Promise<void>((resolve) => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })
+
+  // Assert
+  expect(result).toEqual({ state: 'paused' })
+})

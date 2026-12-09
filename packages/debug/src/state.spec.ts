@@ -109,3 +109,26 @@ test('the state folder and its files are readable by their owner alone', () => {
   expect(fs.statSync(stateDir).mode & 0o777).toBe(0o700)
   expect(fs.statSync(path.join(stateDir, 'sessions.json')).mode & 0o777).toBe(0o600)
 })
+
+// Value: protects=a sessions file that holds something other than sessions by their names (a list) fails the command and stays as it is;
+//   fails_when=it reads as "no sessions": `dw debug end` then says so and removes the file, and with it the last record of the sessions it listed;
+//   no_claim=how the file would come to hold a list (an older dw, an edit by hand)
+test('a sessions file that holds a list fails the command and is left alone', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  const stored = JSON.stringify([{ ide: 'phpstorm', sessionId: 'sess-1' }])
+  fs.writeFileSync(path.join(dir, 'sessions.json'), stored)
+
+  // Act
+  let failure: unknown
+  try {
+    state.sessions()
+  } catch (error) {
+    failure = error
+  }
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
+  expect(String(failure)).toContain('does not hold sessions by their names')
+  expect(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8')).toBe(stored)
+})

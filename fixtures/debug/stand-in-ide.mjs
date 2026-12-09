@@ -137,7 +137,10 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
             value: { name: args.configurationName, state: 'failed_to_start', output: start.output ?? '' },
           }
         }
-        const sessionId = `sess-${Object.keys(scene.sessions ?? {}).length + 1}`
+        // The first number no session of the scene has: a scene may begin with `sess-2` alone
+        let sessionNumber = 1
+        while (`sess-${sessionNumber}` in (scene.sessions ?? {})) sessionNumber++
+        const sessionId = `sess-${sessionNumber}`
         scene.sessions = {
           ...scene.sessions,
           [sessionId]: { state: start.state, position: null, config: args.configurationName },
@@ -258,7 +261,7 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
           }
         })
         writeScene(scene)
-        return { value: { results, totalBreakpoints: scene.breakpoints.length } }
+        return { value: { results, totalBreakpoints: (scene.breakpoints ?? []).length } }
       }
       default:
         return { error: `The stand-in IDE has no tool ${name}` }

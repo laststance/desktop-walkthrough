@@ -68,9 +68,10 @@ export function excerpt(source: string, line: number): { code: string; row: numb
     // A key on the line above and its value here (`"token":` then `"…"`): read together, as the
     // masker would see them on one line
     const above = lines[index - 1]
-    // Only for a line the masker left as it is: what it masked alone stays masked
-    if (!isInPrivateKey && above !== undefined && masked === text) {
-      const together = maskSecrets(`${above}\n${text}`).split('\n')
+    // The line goes in as it is masked by now: what the masker hid in it alone stays hidden, and a
+    // second credential on the line does not keep the one below its key from being found
+    if (!isInPrivateKey && above !== undefined) {
+      const together = maskSecrets(`${above}\n${masked}`).split('\n')
       if (together.length === 2 && together[1] !== undefined) masked = together[1]
     }
     return masked
@@ -87,7 +88,8 @@ export function excerpt(source: string, line: number): { code: string; row: numb
  * @param page.source - The paused file's text, or `null` when the local file could not be read.
  * @param page.picture - The picture's file name under `images/`, or `null` when there is none.
  * @returns
- * - The meaning, the paused position, the code around the line, a `values` fence on the line's row, the picture
+ * - The meaning (a secret-shaped text in it masked), the paused position, the code around the line, a
+ *   `values` fence on the line's row, the picture
  * - Without values: no `values` fence. Without a picture: no image line
  * - Without the file (or with a line it does not have): no code and no fence, the values as a list
  * @example
@@ -102,7 +104,9 @@ export function pageMarkdown(page: {
 }): string {
   const { snapshot } = page
   const blocks = [
-    page.meaning.trim(),
+    // The meaning is written at the Pause, with the run-time values in view: one quoted in it is
+    // masked like the values themselves
+    maskSecrets(page.meaning).trim(),
     // The frame's label is code too: as plain text, PHP's `__invoke` or `{closure}` would be read as Markdown
     `**止まった位置** ${inlineCode(maskSecrets(`${snapshot.shownFile}:${snapshot.line}`))}（${snapshot.label === '' ? '' : `${inlineCode(maskSecrets(snapshot.label))}・`}${escapeHtml(snapshot.session)}）`,
   ]
@@ -132,13 +136,14 @@ export function pageMarkdown(page: {
  *
  * @param note.meaning - The content of the `--meaning` file.
  * @param note.valueLines - One `name = value` line per chosen value.
- * @returns The meaning, then `**値**` and the values as a list of inline code; the meaning alone when there are none.
+ * @returns The meaning (a secret-shaped text in it masked), then `**値**` and the values as a list of
+ *   inline code; the meaning alone when there are none.
  * @example
  * noteMarkdown({ meaning: 'カートを送る。', valueLines: ['count = 3'] })
  * // => 'カートを送る。\n\n**値**\n\n- `count = 3`\n'
  */
 export function noteMarkdown(note: { meaning: string; valueLines: string[] }): string {
-  const blocks = [note.meaning.trim()]
+  const blocks = [maskSecrets(note.meaning).trim()]
   if (note.valueLines.length > 0) blocks.push('**値**', valueList(note.valueLines))
   return `${blocks.filter((block) => block !== '').join('\n\n')}\n`
 }
@@ -155,6 +160,8 @@ function languageOf(file: string): string {
 
 /** A code fence longer than any run of backticks in the code, three at least. */
 function fenceFor(code: string): string {
-  const longestRun = Math.max(0, ...(code.match(/`+/g) ?? []).map((run) => run.length))
+  let longestRun = 0
+  // Counted one run at a time: a generated line can hold more runs than one call takes arguments
+  for (const run of code.matchAll(/`+/g)) longestRun = Math.max(longestRun, run[0].length)
   return '`'.repeat(Math.max(3, longestRun + 1))
 }

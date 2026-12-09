@@ -1,5 +1,7 @@
+import crypto from 'node:crypto'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { Duplex } from 'node:stream'
 
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
@@ -133,4 +135,48 @@ test('a debugging port whose answer points elsewhere is no browser', async () =>
   // Assert
   expect(socket).toBeNull()
   expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
+})
+
+// Value: protects=a Debug browser that closes the socket before it answers ends `dw debug cookie` at once with DEBUG_BROWSER;
+//   fails_when=only the socket's error is listened for: a clean close leaves the command waiting out its 30 s for an answer that cannot come (this test runs into its time limit);
+//   no_claim=when a real Chrome closes that socket (it does as it quits)
+test('a browser that closes the socket before it answers fails the cookie at once', async () => {
+  // Arrange: a debugging port that takes the WebSocket and closes it without an answer
+  const server = http.createServer((_request, response) => {
+    const { port: ownPort } = server.address() as AddressInfo
+    response.setHeader('content-type', 'application/json')
+    response.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${ownPort}/devtools/browser/x` }))
+  })
+  const taken: Duplex[] = []
+  server.on('upgrade', (request, socket) => {
+    taken.push(socket)
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${request.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64')
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+    // A close frame with no body, then the end of the connection
+    socket.end(Buffer.from([0x88, 0x00]))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+
+  // Act
+  const failure: unknown = await setCookie(port, {
+    name: 'XDEBUG_SESSION',
+    value: 'PHPSTORM',
+    url: 'http://localhost:8080',
+  }).catch((error: unknown) => error)
+  // A socket the server took over is its own to end: the server waits for it otherwise
+  for (const socket of taken) socket.destroy()
+  await new Promise<void>((resolve) => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
+  expect(String(failure)).toContain('closed the connection')
 })

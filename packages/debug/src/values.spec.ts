@@ -352,3 +352,62 @@ test('a value is written on one line of 80 characters at most', () => {
   expect(longLine).toBe(`html = "${'x'.repeat(71)}…`)
   expect([...longLine]).toHaveLength(80)
 })
+
+// Value: protects=`pass` and `auth` standing as a name of their own are secret in any case: a value named `Auth`, `Pass`, `AUTH` or `user_Auth` is never shown;
+//   fails_when=a credential under a variable named `Auth` reaches the Note, the page and a Handout as it is, or a name that only begins or ends like them (`Author`, `Passed`, `compass`) is hidden;
+//   no_claim=every name a team may give a secret
+test('a value named Auth or Pass is masked in any case', () => {
+  // Act
+  const lines = ['Auth', 'Pass', 'AUTH', '$Auth', 'user_Auth', 'Author', 'Passed', 'compass'].map((name) =>
+    valueLine({ name, value: '"plain-looking-text"' }),
+  )
+
+  // Assert
+  expect(lines).toEqual([
+    'Auth = •••',
+    'Pass = •••',
+    'AUTH = •••',
+    '$Auth = •••',
+    'user_Auth = •••',
+    'Author = "plain-looking-text"',
+    'Passed = "plain-looking-text"',
+    'compass = "plain-looking-text"',
+  ])
+})
+
+// Value: protects=a value that is one long word with no field in it (an encoded file) is written in time that grows with its length;
+//   fails_when=the search for field keys reads the rest of the word again from each of its characters: 220,000 characters then take minutes and `dw debug show` hangs at the Pause (this test runs into its time limit);
+//   no_claim=a time in milliseconds
+test('a long value with no field in it is written without reading it again from every character', () => {
+  // Arrange
+  const encoded = 'QUJDREVGR0g'.repeat(20_000)
+
+  // Act
+  const line = valueLine({ name: 'file', value: encoded })
+
+  // Assert
+  expect(line).toBe('file = QUJDREVGR0gQUJDREVGR0gQUJDREVGR0gQUJDREVGR0gQUJDREVGR0gQUJDREVGR0gQUJDRE…')
+})
+
+// Value: protects=six asked-for values fill a Pause: nothing else is read from the debugger;
+//   fails_when=the names on the paused line are still evaluated one by one and then dropped: each is a call to the IDE that the Pause waits for;
+//   no_claim=none beyond protects
+test('with six asked-for values, the names on the paused line are not read', async () => {
+  // Arrange: a frame that lists nothing, so every read is an evaluation
+  const evaluated: string[] = []
+  const frame: ValueReaders = {
+    topLevel: [],
+    valueAt: () => Promise.reject(new Error('no such path')),
+    evaluate: (expression) => {
+      evaluated.push(expression)
+      return Promise.resolve({ name: expression, value: '1', hasChildren: false })
+    },
+  }
+
+  // Act
+  const chosen = await chooseValues(['a', 'b', 'c', 'd', 'e', 'f'], 'const total = sum(cart, coupon)', frame)
+
+  // Assert
+  expect(chosen.map((value) => value.name)).toEqual(['a', 'b', 'c', 'd', 'e', 'f'])
+  expect(evaluated).toEqual(['a', 'b', 'c', 'd', 'e', 'f'])
+})

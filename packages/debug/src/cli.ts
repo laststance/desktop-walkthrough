@@ -398,6 +398,21 @@ async function attach(context: Context, args: string[]): Promise<number> {
         `session "${sharing[0]}" already runs "${runs}": use it, or dw debug end ${sharing[0]} first`,
       )
     }
+    // dw keeps one page run configuration file per project: a second page session there would write
+    // over the first one's, whatever IDE has the project open
+    const onProjectPage =
+      page === null
+        ? undefined
+        : Object.entries(sessions).find(
+            ([, other]) =>
+              other.backend === 'jetbrains' && other.pageUrl !== null && other.project === project,
+          )
+    if (onProjectPage !== undefined) {
+      throw new DebugError(
+        'DEBUG_STATE',
+        `session "${onProjectPage[0]}" already debugs a page of this project, and dw keeps one page run configuration per project: dw debug end ${onProjectPage[0]} first`,
+      )
+    }
   }
   const target = { ide, project, endpoint: endpointOf(ide, context.env) }
   const backend = await connectedBackend(target, context.env)
@@ -911,7 +926,9 @@ function codeOf(context: Context, paused: { session: string; file: string }): st
 function isInside(root: string, file: string): boolean {
   try {
     const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file))
-    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
+    // `..` or `../…` leaves the folder; a file named `..draft.ts` lies in it
+    const leavesRoot = relative === '..' || relative.startsWith(`..${path.sep}`)
+    return relative !== '' && !leavesRoot && !path.isAbsolute(relative)
   } catch {
     return false
   }

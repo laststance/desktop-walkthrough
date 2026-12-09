@@ -309,7 +309,8 @@ function sendFailureReason(error: unknown): string {
 
 /**
  * Reads an event stream until the JSON-RPC response with `expectedId` arrives, then lets the stream go.
- * Notifications the server sends first (progress, logging) are passed over.
+ * Notifications the server sends first (progress, logging) are passed over, and so is a request of
+ * the server's own, whose id may be the same number.
  */
 async function readEventStream(
   response: Response,
@@ -327,7 +328,9 @@ async function readEventStream(
       buffered = done ? '' : (events.pop() ?? '')
       for (const event of events) {
         const message = eventMessage(event)
-        if (message !== null && message['id'] === expectedId) return message
+        // A message with a method is the server asking, not answering
+        if (message !== null && message['id'] === expectedId && message['method'] === undefined)
+          return message
       }
       if (done) return null
     }

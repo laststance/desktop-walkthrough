@@ -40,15 +40,21 @@ const QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g
 /** A name that says its value is a secret. */
 const SECRET_NAME =
   /token|secret|passw|passphrase|credential|pwd|authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|session/i
-/** `pass` and `auth` as a word of their own inside a name (`pass`, `dbPass`, `db_pass`, `basicAuth`), not `passed` or `author`. */
-const SECRET_SHORT_NAME = /(?:^|[^A-Za-z])(?:pass|auth|PASS|AUTH)(?![A-Za-z])|[a-z](?:Pass|Auth)(?![a-z])/
+/** `pass` and `auth` as a word of their own in a name, in any case (`pass`, `Auth`, `db_pass`, `AUTH`), not `passed` or `author`. */
+const SECRET_SHORT_WORD = /(?:^|[^A-Za-z])(?:pass|auth)(?![A-Za-z])/i
+/** The same two as a word inside a camel-case name (`dbPass`, `basicAuth`), not `compass`. */
+const SECRET_SHORT_CAMEL_WORD = /[a-z](?:Pass|Auth)(?![a-z])/
 
 /** Whether a value's or a field's name sounds like a secret. */
 function soundsSecret(name: string): boolean {
-  return SECRET_NAME.test(name) || SECRET_SHORT_NAME.test(name)
+  return SECRET_NAME.test(name) || SECRET_SHORT_WORD.test(name) || SECRET_SHORT_CAMEL_WORD.test(name)
 }
-/** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
-const FIELD_KEY = /((?:\\?["'])?)([\w$.-]+)\1\s*(?:=>|[:=])\s*/g
+/**
+ * A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`.
+ * A key begins where a word does: a long word with no field in it (an encoded file) is then read
+ * once, not again from each of its characters.
+ */
+const FIELD_KEY = /((?:\\?["'])?)(?<![\w$.-])([\w$.-]+)\1\s*(?:=>|[:=])\s*/g
 
 /**
  * Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
@@ -168,6 +174,8 @@ export async function chooseValues(
   for (const entry of requested.slice(0, MAX_SHOWN_VALUES)) {
     chosen.push(await readRequested(entry, readers, listsValues))
   }
+  // The asked-for values fill every place: what the paused line names would be read and then dropped
+  if (chosen.length >= MAX_SHOWN_VALUES) return chosen
   const candidates = listsValues
     ? listedCandidates(readers.topLevel, pausedLine, chosen.length > 0)
     : await evaluatedCandidates(pausedLine, readers)

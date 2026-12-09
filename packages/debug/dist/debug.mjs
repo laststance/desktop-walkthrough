@@ -1004,7 +1004,10 @@ async function setCookie(port, cookie) {
 	const requestId = 1;
 	await new Promise((resolve, reject) => {
 		const socket = new WebSocket(socketAddress);
+		let isFinished = false;
 		const finish = (failure) => {
+			if (isFinished) return;
+			isFinished = true;
 			clearTimeout(timer);
 			socket.close();
 			if (failure === null) resolve();
@@ -1030,6 +1033,7 @@ async function setCookie(port, cookie) {
 			finish(isRecord(refusal) ? `the Debug browser refused the cookie: ${readString(refusal, "message") ?? "no reason given"}` : null);
 		});
 		socket.addEventListener("error", () => finish(`the Debug browser closed the connection on port ${port}`));
+		socket.addEventListener("close", () => finish(`the Debug browser closed the connection on port ${port} before it answered`));
 	});
 }
 /**
@@ -1481,7 +1485,8 @@ function sendFailureReason(error) {
 }
 /**
 * Reads an event stream until the JSON-RPC response with `expectedId` arrives, then lets the stream go.
-* Notifications the server sends first (progress, logging) are passed over.
+* Notifications the server sends first (progress, logging) are passed over, and so is a request of
+* the server's own, whose id may be the same number.
 */
 async function readEventStream(response, expectedId) {
 	if (response.body === null) return null;
@@ -1495,7 +1500,7 @@ async function readEventStream(response, expectedId) {
 			buffered = done ? "" : events.pop() ?? "";
 			for (const event of events) {
 				const message = eventMessage(event);
-				if (message !== null && message["id"] === expectedId) return message;
+				if (message !== null && message["id"] === expectedId && message["method"] === void 0) return message;
 			}
 			if (done) return null;
 		}
@@ -2188,8 +2193,8 @@ function excerpt(source, line) {
 			let masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text);
 			if (PRIVATE_KEY_END.test(text)) isInPrivateKey = false;
 			const above = lines[index - 1];
-			if (!isInPrivateKey && above !== void 0 && masked === text) {
-				const together = maskSecrets(`${above}\n${text}`).split("\n");
+			if (!isInPrivateKey && above !== void 0) {
+				const together = maskSecrets(`${above}\n${masked}`).split("\n");
 				if (together.length === 2 && together[1] !== void 0) masked = together[1];
 			}
 			return masked;
@@ -2206,7 +2211,8 @@ function excerpt(source, line) {
 * @param page.source - The paused file's text, or `null` when the local file could not be read.
 * @param page.picture - The picture's file name under `images/`, or `null` when there is none.
 * @returns
-* - The meaning, the paused position, the code around the line, a `values` fence on the line's row, the picture
+* - The meaning (a secret-shaped text in it masked), the paused position, the code around the line, a
+*   `values` fence on the line's row, the picture
 * - Without values: no `values` fence. Without a picture: no image line
 * - Without the file (or with a line it does not have): no code and no fence, the values as a list
 * @example
@@ -2214,7 +2220,7 @@ function excerpt(source, line) {
 */
 function pageMarkdown(page) {
 	const { snapshot } = page;
-	const blocks = [page.meaning.trim(), `**止まった位置** ${inlineCode(maskSecrets(`${snapshot.shownFile}:${snapshot.line}`))}（${snapshot.label === "" ? "" : `${inlineCode(maskSecrets(snapshot.label))}・`}${escapeHtml(snapshot.session)}）`];
+	const blocks = [maskSecrets(page.meaning).trim(), `**止まった位置** ${inlineCode(maskSecrets(`${snapshot.shownFile}:${snapshot.line}`))}（${snapshot.label === "" ? "" : `${inlineCode(maskSecrets(snapshot.label))}・`}${escapeHtml(snapshot.session)}）`];
 	const around = page.source === null ? null : excerpt(page.source, snapshot.line);
 	if (around === null) {
 		if (snapshot.valueLines.length > 0) blocks.push(valueList(snapshot.valueLines));
@@ -2240,13 +2246,14 @@ function pageMarkdown(page) {
 *
 * @param note.meaning - The content of the `--meaning` file.
 * @param note.valueLines - One `name = value` line per chosen value.
-* @returns The meaning, then `**値**` and the values as a list of inline code; the meaning alone when there are none.
+* @returns The meaning (a secret-shaped text in it masked), then `**値**` and the values as a list of
+*   inline code; the meaning alone when there are none.
 * @example
 * noteMarkdown({ meaning: 'カートを送る。', valueLines: ['count = 3'] })
 * // => 'カートを送る。\n\n**値**\n\n- `count = 3`\n'
 */
 function noteMarkdown(note) {
-	const blocks = [note.meaning.trim()];
+	const blocks = [maskSecrets(note.meaning).trim()];
 	if (note.valueLines.length > 0) blocks.push("**値**", valueList(note.valueLines));
 	return `${blocks.filter((block) => block !== "").join("\n\n")}\n`;
 }
@@ -2260,7 +2267,8 @@ function languageOf(file) {
 }
 /** A code fence longer than any run of backticks in the code, three at least. */
 function fenceFor(code) {
-	const longestRun = Math.max(0, ...(code.match(/`+/g) ?? []).map((run) => run.length));
+	let longestRun = 0;
+	for (const run of code.matchAll(/`+/g)) longestRun = Math.max(longestRun, run[0].length);
 	return "`".repeat(Math.max(3, longestRun + 1));
 }
 // src/state.ts
@@ -2326,7 +2334,8 @@ var DebugState = class {
 	sessions() {
 		const stored = this.read("sessions.json");
 		const sessions = Object.create(null);
-		if (!isRecord(stored)) return sessions;
+		if (stored === null) return sessions;
+		if (!isRecord(stored)) throw new DebugError("DEBUG_STATE", `${path.join(this.dir, "sessions.json")} does not hold sessions by their names: look at the file, then move it away (the sessions it names are then ended in the IDE by hand)`);
 		for (const [name, entry] of Object.entries(stored)) {
 			const session = isRecord(entry) ? sessionRecord(entry) : null;
 			if (session === null) throw new DebugError("DEBUG_STATE", `the record of session "${name}" in ${path.join(this.dir, "sessions.json")} cannot be read: look at the file, then move it away (its sessions are then ended in the IDE by hand)`);
@@ -2481,14 +2490,20 @@ var NAME_ON_A_LINE = /(?<![A-Za-z0-9_$.])[$A-Za-z_][A-Za-z0-9_$]*/g;
 var QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g;
 /** A name that says its value is a secret. */
 var SECRET_NAME = /token|secret|passw|passphrase|credential|pwd|authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|session/i;
-/** `pass` and `auth` as a word of their own inside a name (`pass`, `dbPass`, `db_pass`, `basicAuth`), not `passed` or `author`. */
-var SECRET_SHORT_NAME = /(?:^|[^A-Za-z])(?:pass|auth|PASS|AUTH)(?![A-Za-z])|[a-z](?:Pass|Auth)(?![a-z])/;
+/** `pass` and `auth` as a word of their own in a name, in any case (`pass`, `Auth`, `db_pass`, `AUTH`), not `passed` or `author`. */
+var SECRET_SHORT_WORD = /(?:^|[^A-Za-z])(?:pass|auth)(?![A-Za-z])/i;
+/** The same two as a word inside a camel-case name (`dbPass`, `basicAuth`), not `compass`. */
+var SECRET_SHORT_CAMEL_WORD = /[a-z](?:Pass|Auth)(?![a-z])/;
 /** Whether a value's or a field's name sounds like a secret. */
 function soundsSecret(name) {
-	return SECRET_NAME.test(name) || SECRET_SHORT_NAME.test(name);
+	return SECRET_NAME.test(name) || SECRET_SHORT_WORD.test(name) || SECRET_SHORT_CAMEL_WORD.test(name);
 }
-/** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
-var FIELD_KEY = /((?:\\?["'])?)([\w$.-]+)\1\s*(?:=>|[:=])\s*/g;
+/**
+* A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`.
+* A key begins where a word does: a long word with no field in it (an encoded file) is then read
+* once, not again from each of its characters.
+*/
+var FIELD_KEY = /((?:\\?["'])?)(?<![\w$.-])([\w$.-]+)\1\s*(?:=>|[:=])\s*/g;
 /**
 * Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
 * quoted text, a bare word, or a whole `{…}` / `[…]` however deep. A value the debugger cut off
@@ -2586,6 +2601,7 @@ async function chooseValues(requested, pausedLine, readers) {
 	const listsValues = readers.topLevel.length > 0;
 	const chosen = [];
 	for (const entry of requested.slice(0, 6)) chosen.push(await readRequested(entry, readers, listsValues));
+	if (chosen.length >= 6) return chosen;
 	const candidates = listsValues ? listedCandidates(readers.topLevel, pausedLine, chosen.length > 0) : await evaluatedCandidates(pausedLine, readers);
 	for (const value of candidates) {
 		if (chosen.length >= 6) break;
@@ -2981,6 +2997,8 @@ async function attach(context, args) {
 		const runs = page === null ? config : pageConfigName(new URL(page.url).origin);
 		const sharing = Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && (page === null ? other.ide === ide && other.project === project && other.config === runs : other.ideBrowserProfile === ideBrowserProfileName(runs)));
 		if (sharing !== void 0) throw new DebugError("DEBUG_STATE", `session "${sharing[0]}" already runs "${runs}": use it, or dw debug end ${sharing[0]} first`);
+		const onProjectPage = page === null ? void 0 : Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && other.pageUrl !== null && other.project === project);
+		if (onProjectPage !== void 0) throw new DebugError("DEBUG_STATE", `session "${onProjectPage[0]}" already debugs a page of this project, and dw keeps one page run configuration per project: dw debug end ${onProjectPage[0]} first`);
 	}
 	const target = {
 		ide,
@@ -3385,7 +3403,8 @@ function codeOf(context, paused) {
 function isInside(root, file) {
 	try {
 		const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file));
-		return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+		const leavesRoot = relative === ".." || relative.startsWith(`..${path.sep}`);
+		return relative !== "" && !leavesRoot && !path.isAbsolute(relative);
 	} catch {
 		return false;
 	}

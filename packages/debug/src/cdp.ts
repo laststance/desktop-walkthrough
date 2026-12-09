@@ -121,7 +121,11 @@ export async function setCookie(
   const requestId = 1
   await new Promise<void>((resolve, reject) => {
     const socket = new WebSocket(socketAddress)
+    let isFinished = false
     const finish = (failure: string | null): void => {
+      // The socket's own close, which follows an answer, an error or the timer, changes nothing
+      if (isFinished) return
+      isFinished = true
       clearTimeout(timer)
       socket.close()
       if (failure === null) resolve()
@@ -153,6 +157,10 @@ export async function setCookie(
       )
     })
     socket.addEventListener('error', () => finish(`the Debug browser closed the connection on port ${port}`))
+    // A Chrome that goes away cleanly closes the socket without an error: no answer can come after that
+    socket.addEventListener('close', () =>
+      finish(`the Debug browser closed the connection on port ${port} before it answered`),
+    )
   })
 }
 

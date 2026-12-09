@@ -113,4 +113,4 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 - Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start. A file the user changed in the IDE is theirs and stays.
 - Nothing in the IDE's MCP server: each command ends the MCP sessions it opened (one that was still being opened when the command ended is left to expire).
 - The Pauses' pictures: in the record's `images/`; the Explainer's own copies go at `dw end`.
-- In a project where `dw debug end` did not run: `.idea/runConfigurations/dw_debug_page.xml` (delete the file).
+- In a project where `dw debug end` did not run: `.idea/runConfigurations/dw_debug_page.xml`. Run `dw debug end`: it removes the file as dw wrote it and keeps one changed in the IDE. Delete the file by hand only when the session's record is gone and the file holds nothing of yours.

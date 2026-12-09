@@ -107,7 +107,15 @@ export class DebugState {
     const stored = this.read('sessions.json')
     // No prototype: a session may be named `constructor` or `toString` like any other
     const sessions = Object.create(null) as Sessions
-    if (!isRecord(stored)) return sessions
+    // No file yet: no sessions
+    if (stored === null) return sessions
+    if (!isRecord(stored)) {
+      // Read as empty, the file would be deleted at the next `dw debug end`, and with it every handle on its sessions
+      throw new DebugError(
+        'DEBUG_STATE',
+        `${path.join(this.dir, 'sessions.json')} does not hold sessions by their names: look at the file, then move it away (the sessions it names are then ended in the IDE by hand)`,
+      )
+    }
     for (const [name, entry] of Object.entries(stored)) {
       const session = isRecord(entry) ? sessionRecord(entry) : null
       if (session === null) {

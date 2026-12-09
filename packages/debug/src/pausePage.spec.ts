@@ -328,3 +328,79 @@ test('a credential on the line below its key is masked', () => {
   expect(page).not.toContain(credential)
   expect(page).toContain('"retries": 3,')
 })
+
+// Value: protects=a credential on the line below its key is masked also when that line holds a second credential the masker finds by itself;
+//   fails_when=the two lines are read together only when the value's line was left as it was: the second credential is masked and the first one reaches the record's page;
+//   no_claim=a value more than one line below its key
+test('a credential below its key is masked beside a second credential on its line', () => {
+  // Arrange: built here so that no credential-shaped text stands in this file
+  const first = 'a1B2c3D4'.repeat(2)
+  const second = 'x9Y8z7W6'.repeat(2)
+  const source = [
+    'const config = {',
+    '  "token":',
+    `    "${first}", "apiKey": "${second}",`,
+    '}',
+    'send(config)',
+  ].join('\n')
+
+  // Act
+  const page = pageMarkdown({
+    meaning: '送る。',
+    title: '送信',
+    snapshot: { ...snapshot, line: 5, valueLines: [] },
+    source,
+    picture: null,
+  })
+
+  // Assert
+  expect(page).not.toContain(first)
+  expect(page).not.toContain(second)
+  expect(page).toContain('    "•••", "apiKey": "•••",')
+  expect(page).toContain('send(config)')
+})
+
+// Value: protects=a secret-shaped text quoted in the Pause's explanation is masked on the page and on the Note, like the values;
+//   fails_when=the `--meaning` text is copied as it is: a token quoted from the paused program reaches the record, the Note and a Handout;
+//   no_claim=a secret with no shape the masker knows
+test('a credential quoted in the meaning is masked on the page and on the Note', () => {
+  // Arrange: built here so that no credential-shaped text stands in this file
+  const credential = `ghp_${'a1B2c3D4'.repeat(3)}`
+  const meaning = `ここで \`${credential}\` を送る。`
+
+  // Act
+  const page = pageMarkdown({
+    meaning,
+    title: '送信',
+    snapshot: { ...snapshot, valueLines: [] },
+    source: null,
+    picture: null,
+  })
+  const note = noteMarkdown({ meaning, valueLines: [] })
+
+  // Assert
+  expect(page).not.toContain(credential)
+  expect(page).toContain('ここで `ghp_•••` を送る。')
+  expect(note).toBe('ここで `ghp_•••` を送る。\n')
+})
+
+// Value: protects=a Pause page is built for code that holds one very long line of backtick runs (generated code);
+//   fails_when=the runs are spread into the arguments of one call: beyond what a call takes, building the page throws RangeError and neither the page nor the Note is written;
+//   no_claim=how the Explainer draws such a line
+test('code with hundreds of thousands of backtick runs still gets its page', () => {
+  // Arrange
+  const source = `${'` '.repeat(600_000)}\nsend()\n`
+
+  // Act
+  const page = pageMarkdown({
+    meaning: '送る。',
+    title: '送信',
+    snapshot: { ...snapshot, line: 2, valueLines: [] },
+    source,
+    picture: null,
+  })
+
+  // Assert
+  expect(page).toContain('\n```tsx\n` ` ')
+  expect(page).toContain('\nsend()\n```\n')
+})

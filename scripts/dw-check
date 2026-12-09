@@ -6818,6 +6818,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug browser" "dw debug cookie" "dw doctor's debugger lines" "dw debug break after a removal in the IDE" \
     "dw debug attach on PhpStorm beside dw's Debug browser" "dw debug show ended by the gate" "dw debug end with an IDE that is gone" \
     "dw doctor without the debug build or Node" "dw debug attach of a second session on one origin" "dw debug break --clear" \
+    "dw debug attach of a second page session in one project" "dw debug browser that cannot be recorded" \
     "dw debug wait after a Resume in the IDE" "dw debug wait with one IDE gone" "dw debug status" "dw debug resume --wait" \
     "dw debug browser with an address without its scheme" "dw debug end and the Debug browser's profile" \
     "dw debug cookie with another listener on the port" "a page session beside another one" "dw debug with the bridge, resume and end" \
@@ -7153,6 +7154,30 @@ case "$code:$out" in
       fail "dw debug attach of a second session on one origin reached the IDE or a process: $(debug_calls xdebug_start_debugger_session) | kills $(cat "$debug_dir/kills" 2>&1)"
     fi ;;
   *) fail "dw debug attach of a second session on one origin (exit $code): $out" ;;
+esac
+
+# Value: protects=a second PhpStorm page session in a project where a session of dw's debugs a page already is refused
+#   before the IDE hears of it, also for a page of another origin: dw keeps one page run configuration file per project;
+#   fails_when=the second attach writes its configuration over the first session's file: the first session's record
+#   then names a file that holds another page's configuration, and a start that is refused deletes it;
+#   seam=the stand-in IDE; no_claim=two page sessions in two projects (each has its own file)
+# Arrange
+debug_fresh
+debug_scene ide '{}'
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/a
+: > "$debug_dir/ide/requests.jsonl"
+# Act
+debug_dw attach fe2 --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:4000/
+# Assert
+case "$code:$out" in
+  1:'dw: DEBUG_STATE session "fe" already debugs a page of this project, and dw keeps one page run configuration per project: dw debug end fe first')
+    if [ -z "$(debug_calls create_new_file)" ] && [ -z "$(debug_calls xdebug_start_debugger_session)" ] \
+      && [ "$(jq -c 'keys' "$debug_home/debug/sessions.json")" = '["fe"]' ]; then
+      pass "dw debug attach refuses a second page session in a project where one of dw's sessions debugs a page"
+    else
+      fail "dw debug attach of a second page session in one project reached the IDE: $(jq -c '.tool' "$debug_dir/ide/requests.jsonl" | tr '\n' ' ')"
+    fi ;;
+  *) fail "dw debug attach of a second page session in one project (exit $code): $out" ;;
 esac
 
 # Value: protects=dw debug break --clear removes every breakpoint dw set for the session and takes no point: with one it
@@ -8247,6 +8272,30 @@ if [ "$code" = 0 ] && [ "$out" = "debug cookie: XDEBUG_SESSION set for http://lo
 else
   fail "dw debug cookie (exit $code): $out | $(cat "$debug_dir/chrome/requests.jsonl" 2>&1)"
 fi
+
+# Value: protects=a Chrome dw started and then could not record is quit again: nothing would name its pid afterwards;
+#   fails_when=the record's write fails (a full disk, a state folder that cannot be written) and the Chrome runs on with
+#   its debugging port open and its profile locked: dw debug end finds no record and quits nothing;
+#   seam=open starts the stand-in Chrome; ps lists a Chrome (pid 4242) on dw's profile; kill is a stand-in; the state
+#   folder is read-only; no_claim=that a real Chrome ends on that signal
+# Arrange
+debug_fresh
+mkdir -p "$debug_home/debug/chrome-profile"
+printf '{}' > "$debug_dir/chrome/scene.json"; : > "$debug_dir/chrome/requests.jsonl"
+printf '4242 Google Chrome --user-data-dir=%s --remote-debugging-port=9222\n' "$debug_home/debug/chrome-profile" > "$debug_dir/processes"
+chmod 500 "$debug_home/debug"
+# Act
+DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
+chmod 700 "$debug_home/debug"
+debug_pids="$debug_pids $(cat "$debug_dir/chrome/pid" 2>/dev/null)"
+# Assert
+if [ "$code" = 1 ] && [ ! -e "$debug_home/debug/browser.json" ] && grep -qx '4242' "$debug_dir/kills" 2>/dev/null \
+  && printf '%s' "$out" | grep -q 'the Chrome that was started is quit again'; then
+  pass "dw debug browser quits the Chrome it started when it cannot record it"
+else
+  fail "dw debug browser that cannot be recorded (exit $code): $out | kills: $(cat "$debug_dir/kills" 2>&1)"
+fi
+rm -f "$debug_dir/processes"
 
 # Value: protects=dw doctor's two debugger lines: an IDE whose MCP server has the Debugger MCP Toolset is named with
 #   its tool count and address, a bridge that answers with its version; one that does not answer is said, not an error;
