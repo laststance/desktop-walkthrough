@@ -73,8 +73,9 @@
 #   debug wait [<name>...] [--timeout SECONDS]
 #                                  wait for a Pause: paused (exit 0) / still running (75) / the session ended (1)
 #   debug show <name> --title "<title>" --meaning <file.md> [--values a,b.c,expr] [--shot <w-ID>|--no-shot] [--no-page] [--no-note]
-#                                  show the Pause: an explainer page behind the windows (the line's meaning, the code
-#                                  with its run-time values, a picture of the browser) and a Note under the browser
+#                                  show the Pause: a Note under the browser, and an explainer page (the line's meaning,
+#                                  the code with its run-time values, a picture of the browser) in the closed panel:
+#                                  the book button opens it
 #   debug resume <name> [--wait SECONDS] [--keep-note]
 #                                  let the session run on (--wait: then wait for the next Pause of any session)
 #   debug status
@@ -3205,9 +3206,14 @@ debug_usage() {
   awk '/^#   debug / { sub(/^#   /, "dw "); print }' "$SKILL_DIR/scripts/dw"
 }
 
-# The window agent-desktop lists for process PID ("" when it has none yet)
+# The window agent-desktop lists for process PID ("" when it has none yet). An app also lists windows that
+# are not on screen (a 500 x 500 pt one was seen first in the list, for Chrome and for PhpStorm): the largest
+# window that is on screen is the one meant; while none is, the largest of them all
 debug_window_of() {
-  ad list-windows 2>/dev/null | jq -r --arg pid "$1" '[.data[]? | select((.pid | tostring) == $pid and .bounds.height > 100)][0].id // empty'
+  ad list-windows 2>/dev/null | jq -r --arg pid "$1" '
+    [.data[]? | select((.pid | tostring) == $pid and .bounds.height > 100)]
+    | sort_by(-(.bounds.width * .bounds.height))
+    | (map(select(.visible != false))[0] // .[0]).id // empty'
 }
 
 # The process that listens on TCP port PORT ("" when none does)
@@ -3319,12 +3325,24 @@ debug_cookie() {
 
 # Move window ID to FRAME ("x y width height", screen points from the top-left corner)
 debug_place() {
-  local id="$1" x y width height
+  local id="$1" x y width height attempt size=""
   read -r x y width height <<< "$2"
-  yield_to_user
-  ad move-window --window-id "$id" --x "$x" --y "$y" >/dev/null 2>&1 || die "cannot move $id (on another desktop? run: dw front $id)"
-  yield_to_user
-  ad resize-window --window-id "$id" --width "$width" --height "$height" >/dev/null 2>&1
+  # A window that has just been moved can drop the resize that follows (seen with PhpStorm): the size is
+  # read back, and the window is placed again while it is not the one asked for
+  for attempt in 1 2 3; do
+    yield_to_user
+    ad move-window --window-id "$id" --x "$x" --y "$y" >/dev/null 2>&1 || die "cannot move $id (on another desktop? run: dw front $id)"
+    yield_to_user
+    ad resize-window --window-id "$id" --width "$width" --height "$height" >/dev/null 2>&1
+    size=$(ad list-windows 2>/dev/null | jq -r --arg id "$id" --argjson w "$width" --argjson h "$height" \
+      '[.data[]? | select(.id == $id)][0].bounds
+       | if . == null then "gone"
+         elif ((.width - $w) | fabs) <= 2 and ((.height - $h) | fabs) <= 2 then "ok"
+         else "\(.width | floor)x\(.height | floor)" end')
+    [ "$size" = ok ] && return 0
+    [ "$attempt" = 3 ] || sleep 0.3
+  done
+  echo "debug layout: $id is $size, not ${width}x${height}: the app did not take that size" >&2
 }
 
 # The Debug browser on the left, the IDE's windows on the right, and under the browser a free strip
@@ -3385,8 +3403,8 @@ debug_picture() {
   printf '%s' "$name"
 }
 
-# Show the Pause a session is at: an explainer page behind the windows (the meaning, the code around
-# the line with its run-time values, a picture of the browser), then a Note with the meaning and the
+# Show the Pause a session is at: an explainer page (the meaning, the code around the line with its
+# run-time values, a picture of the browser) with the panel closed, then a Note with the meaning and the
 # values. The page comes first because a new page removes a Note. Needs a paused session: otherwise
 # nothing is written
 debug_show() {
@@ -3421,6 +3439,10 @@ debug_show() {
   if [ -z "$no_page" ]; then
     ( cmd_explain "$scratch/page.md" --title "$title" --back ); part=$?
     [ "$part" = 0 ] || status=$part
+    # Behind the frontmost window the panel would still lie over the other one (the browser and the IDE sit
+    # side by side): it is closed, and the book button on the bar opens the page. After the page was
+    # acknowledged, so the HUD does not take the request for the page's own
+    [ "$part" != 0 ] || ( cmd_explain --hide ) >/dev/null
   fi
   if [ -z "$no_note" ]; then
     [ "$(jq -r '.noteIsLong' <<< "$made")" != true ] \

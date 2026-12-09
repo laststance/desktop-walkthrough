@@ -6747,7 +6747,8 @@ debug_fresh() {
 debug_stand_ins() {
   ad() {
     case "$1" in
-      list-windows) printf '{"data":[{"id":"w-7","pid":%s,"app_name":"Google Chrome","bounds":{"x":0,"y":33,"width":725,"height":694}},{"id":"w-9","pid":555,"app_name":"PhpStorm","bounds":{"x":725,"y":33,"width":1003,"height":1084}}]}\n' "$$" ;;
+      # w-6: a window of the same Chrome that is not on screen, listed first, as agent-desktop lists one for a real Chrome
+      list-windows) printf '{"data":[{"id":"w-6","pid":%s,"app_name":"Google Chrome","visible":false,"bounds":{"x":0,"y":617,"width":500,"height":500}},{"id":"w-7","pid":%s,"app_name":"Google Chrome","visible":true,"bounds":{"x":0,"y":33,"width":725,"height":694}},{"id":"w-9","pid":555,"app_name":"PhpStorm","visible":true,"bounds":{"x":725,"y":33,"width":1003,"height":1084}}]}\n' "$$" "$$" ;;
       list-displays) echo '{"data":[{"is_primary":true,"bounds":{"width":1728,"height":1117}}]}' ;;
       move-window|resize-window) printf '%s\n' "$*" >> "$debug_dir/moves" ;;
     esac
