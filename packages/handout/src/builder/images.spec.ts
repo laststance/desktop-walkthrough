@@ -478,25 +478,31 @@ test('a key in UTF-16 metadata of a JPEG (as Windows writes comments) stops the 
   expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['HANDOUT_SECRET'])
 })
 
-test('an image written into the page as data larger than 20 MB stops the export before it is decoded', async () => {
-  // Arrange
-  const source = `data:image/png;base64,${'A'.repeat(28 * 1024 * 1024)}`
-  const host = hostWithFiles({})
-  const html = `<p><img src="${source}"></p>`
+// 28 MiB go through the page parser and the masker: about 0.4 s on a developer's Mac, and 2 to 5 s
+// on a CI runner that tests the other packages at the same time, which is past Vitest's 5 s
+test(
+  'an image written into the page as data larger than 20 MB stops the export before it is decoded',
+  { timeout: 30_000 },
+  async () => {
+    // Arrange
+    const source = `data:image/png;base64,${'A'.repeat(28 * 1024 * 1024)}`
+    const host = hostWithFiles({})
+    const html = `<p><img src="${source}"></p>`
 
-  // Act
-  const result = await embedImages(
-    page('<img src="data:image/png;base64,…">\n'),
-    html,
-    '/r',
-    host,
-    createImageLedger(),
-  )
+    // Act
+    const result = await embedImages(
+      page('<img src="data:image/png;base64,…">\n'),
+      html,
+      '/r',
+      host,
+      createImageLedger(),
+    )
 
-  // Assert
-  expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['HANDOUT_IMAGE'])
-  expect(result.diagnostics[0]?.message).toContain('is larger than 20 MB, the most a Handout embeds')
-})
+    // Assert
+    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(['HANDOUT_IMAGE'])
+    expect(result.diagnostics[0]?.message).toContain('is larger than 20 MB, the most a Handout embeds')
+  },
+)
 
 test('a picture shown on two pages is read once for the whole export', async () => {
   // Arrange
@@ -690,32 +696,37 @@ test('compressed metadata that cannot be inflated stops the export: its text cou
   ])
 })
 
-test('compressed metadata whose chunks inflate past 20 MB together stops the export, however small each one is', async () => {
-  // Arrange
-  const chunk = new Uint8Array([
-    ...new TextEncoder().encode('Comment'),
-    0,
-    0,
-    ...deflateSync(new Uint8Array(12 * 1024 * 1024)),
-  ])
-  const host = hostWithFiles({
-    '/r/pages/shot.png': bytesToBase64(
-      pngWith([
-        ['zTXt', chunk],
-        ['zTXt', chunk],
-      ]),
-    ),
-  })
-  const html = '<p><img src="shot.png"></p>'
+// Two chunks of 12 MiB inflate here: up to 2.3 s on a slow CI runner, near half of Vitest's 5 s
+test(
+  'compressed metadata whose chunks inflate past 20 MB together stops the export, however small each one is',
+  { timeout: 30_000 },
+  async () => {
+    // Arrange
+    const chunk = new Uint8Array([
+      ...new TextEncoder().encode('Comment'),
+      0,
+      0,
+      ...deflateSync(new Uint8Array(12 * 1024 * 1024)),
+    ])
+    const host = hostWithFiles({
+      '/r/pages/shot.png': bytesToBase64(
+        pngWith([
+          ['zTXt', chunk],
+          ['zTXt', chunk],
+        ]),
+      ),
+    })
+    const html = '<p><img src="shot.png"></p>'
 
-  // Act
-  const result = await embedImages(page('![画面](shot.png)\n'), html, '/r', host, createImageLedger())
+    // Act
+    const result = await embedImages(page('![画面](shot.png)\n'), html, '/r', host, createImageLedger())
 
-  // Assert
-  expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
-    'page 3:1: the image shot.png carries compressed text that cannot be checked for secrets (too-large); save the picture again without its metadata',
-  ])
-})
+    // Assert
+    expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
+      'page 3:1: the image shot.png carries compressed text that cannot be checked for secrets (too-large); save the picture again without its metadata',
+    ])
+  },
+)
 
 test('a key in a PNG’s compressed color profile stops the export: the profile is text a reader can recover', async () => {
   // Arrange
