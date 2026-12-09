@@ -21,8 +21,8 @@ export const IDE_BACKENDS = {
 export type IdeName = keyof typeof IDE_BACKENDS
 export type BackendName = (typeof IDE_BACKENDS)[IdeName]
 
-/** The settings folder's product name of each JetBrains IDE (`PhpStorm2026.3`). */
-const JETBRAINS_PRODUCT_FOLDERS = { phpstorm: 'PhpStorm', webstorm: 'WebStorm' } as const
+/** The product name of each JetBrains IDE's settings and caches folders (`PhpStorm2026.3`). */
+export const JETBRAINS_PRODUCT_FOLDERS = { phpstorm: 'PhpStorm', webstorm: 'WebStorm' } as const
 type JetBrainsIde = keyof typeof JETBRAINS_PRODUCT_FOLDERS
 
 type Environment = Record<string, string | undefined>

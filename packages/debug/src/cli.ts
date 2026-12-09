@@ -54,7 +54,7 @@ import {
   WAIT_DEFAULT_SECONDS,
   WAIT_MAX_SECONDS,
 } from './constants'
-import { closeLeftoverIdeBrowser, realHost, type IdeBrowserHost } from './ideBrowser'
+import { closeLeftoverIdeBrowser, realHost, type IdeBrowserHost, type IdeBrowserProfile } from './ideBrowser'
 import { JetBrainsBackend, missingFromToolset } from './jetbrains'
 import { debugLayout } from './layout'
 import { McpClient } from './mcp'
@@ -529,10 +529,12 @@ async function attach(context: Context, args: string[]): Promise<number> {
           `"${pageRuns}" runs in the IDE already: stop it there, then run this command again (dw ends what it started, so it starts its own)`,
         )
       }
-      // A Chrome an earlier session left on this configuration's profile stops the IDE at a dialog
-      const leftover = await closeLeftoverIdeBrowser(ideBrowserProfileName(pageRuns), {
-        host: ideBrowserHost(context.env),
-      })
+      // A Chrome an earlier session left on this configuration's profile stops the IDE at a dialog: looked
+      // for among the caches of this IDE alone (another IDE's Chrome on that name may be one the user debugs in)
+      const leftover = await closeLeftoverIdeBrowser(
+        { name: ideBrowserProfileName(pageRuns), ide },
+        { host: ideBrowserHost(context.env) },
+      )
       if (leftover === 'closed') {
         context.warn(
           'debug attach: a Chrome of an earlier debug session was still open on this configuration: closed',
@@ -1406,14 +1408,21 @@ async function endSession(
     )
   }
   let isChromeLeft = false
+  // The Chrome by the profile folder recorded with the session; by its name among the session's IDE's
+  // caches when none was recorded (an attach that did not get as far as finding it)
+  const ideProfile: IdeBrowserProfile | null =
+    session.ideBrowser !== null
+      ? { dir: session.ideBrowser.profile }
+      : session.ideBrowserProfile !== null
+        ? { name: session.ideBrowserProfile, ide: session.ide }
+        : null
   // A Chrome of a configuration that runs is in use, not left: it stays
-  if (session.ideBrowserProfile !== null && !runsInIde) {
-    const profile = session.ideBrowserProfile
+  if (ideProfile !== null && !runsInIde) {
     // The IDE closes the Chrome it opened most of the time, not always: one left open stops the
     // next session of this configuration at a dialog
     const leftover = await withinBudget(
       () =>
-        closeLeftoverIdeBrowser(profile, {
+        closeLeftoverIdeBrowser(ideProfile, {
           graceMs: IDE_BROWSER_OWN_CLOSE_WAIT_MS,
           host: ideBrowserHost(context.env),
         }),

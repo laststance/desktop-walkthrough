@@ -6833,7 +6833,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start" \
     "dw debug end with a run configuration file that cannot be deleted" "dw debug end with an IDE that hangs after it connected" \
     "dw debug attach refused after the page's address was changed by hand" \
-    "a cookie with page sessions on two origins"; do
+    "a cookie with page sessions on two origins" "a profile of another IDE beside a page session"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -8557,6 +8557,40 @@ else
   fail "a cookie with page sessions on two origins: attach $attached | to the first $to_first | named $to_named | Chrome a: $(cat "$debug_dir/chrome-a/requests.jsonl" 2>&1) | Chrome b: $(cat "$debug_dir/chrome-b/requests.jsonl" 2>&1) | after end fe2 $after_one | after end fe $after_both"
 fi
 rm -rf "$debug_web2" "$debug_dir/listeners"
+
+# Value: protects=#55 row 6: one origin gives the same profile folder name under PhpStorm's and WebStorm's caches. A
+#   PhpStorm attach looks for a Chrome left on that profile among PhpStorm's caches alone, and dw debug end closes the
+#   session's Chrome by the profile folder recorded with the session: the profile of that name under WebStorm's caches
+#   keeps its lock files both times, and the session's own profile is the one cleaned at the end;
+#   fails_when=an attach or an end of one IDE's session touches a profile of another IDE (it would close the Chrome of a
+#   page the user debugs there), or the end looks the session's Chrome up by its folder's name again;
+#   seam=the stand-in IDE; the other IDE's profile lies in the scratch caches folder with a lock that names a pid no process
+#   has; ps lists the session's Chrome on a profile outside that folder;
+#   no_claim=that a Chrome which runs is closed (packages/debug/src/ideBrowser.spec.ts)
+# Arrange
+debug_fresh
+debug_scene ide '{}'
+other_ide_profile="$debug_dir/caches/WebStorm2026.3/JavaScriptDebugger/chrome-profiles/5e1f/JavascriptDebugType_dw_debug__http___localhost_3457"
+mkdir -p "$other_ide_profile"
+ln -s "my-mac.local-999999" "$other_ide_profile/SingletonLock"
+printf '59582\n/devtools/browser/abc\n' > "$other_ide_profile/DevToolsActivePort"
+own_profile="$debug_dir/ide caches/chrome-profiles/1/JavascriptDebugType_dw_debug__http___localhost_3457"
+mkdir -p "$own_profile"
+printf '41234\n/devtools/browser/abc\n' > "$own_profile/DevToolsActivePort"
+printf '%s\n' " $$ /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$own_profile --remote-debugging-port=0 http://localhost:3457/" > "$debug_dir/processes"
+# Act
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+after_attach="$code:$([ -L "$other_ide_profile/SingletonLock" ] && [ -e "$other_ide_profile/DevToolsActivePort" ] && echo kept)"
+recorded=$(jq -r '.fe.ideBrowser.profile' "$debug_home/debug/sessions.json" 2>&1)
+debug_dw end fe
+after_end="$code:$([ -L "$other_ide_profile/SingletonLock" ] && [ -e "$other_ide_profile/DevToolsActivePort" ] && echo kept):$([ -e "$own_profile/DevToolsActivePort" ] && echo own-left)"
+# Assert
+if [ "$after_attach" = 0:kept ] && [ "$recorded" = "$own_profile" ] && [ "$after_end" = 0:kept: ]; then
+  pass "a PhpStorm attach and its end leave a profile of the same name under WebStorm's caches alone, and the end cleans the profile recorded with the session"
+else
+  fail "a profile of another IDE beside a page session: after attach $after_attach | recorded $recorded | after end $after_end ($out)"
+fi
+rm -f "$debug_dir/processes"
 
 # Value: protects=a Chrome dw started and then could not record is quit again: nothing would name its pid afterwards;
 #   fails_when=the record's write fails (a full disk, a state folder that cannot be written) and the Chrome runs on with
