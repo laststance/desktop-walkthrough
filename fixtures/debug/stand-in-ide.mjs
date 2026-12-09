@@ -38,6 +38,7 @@
  *   evaluations          { "<expression>": text } for xdebug_evaluate_expression
  *   serverName           the name it gives itself at initialize (default "PhpStorm MCP Server")
  *   waitTimeoutIsError   true: a WAIT_FOR_PAUSE that runs out is a tool error, not a `running` result
+ *   hangs                JSON-RPC methods and tool names it takes and never answers (an IDE that stops answering)
  *
  * Every JSON-RPC message it receives is one line of the requests file:
  *   { method, tool, arguments, sessionHeader, headers }
@@ -352,6 +353,8 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       )
       return
     }
+    // A request it takes and never answers: the connection stays open until the client gives up
+    if ((scene.hangs ?? []).some((hung) => hung === message.method || hung === message.params?.name)) return
     // A notification has no answer
     if (message.id === undefined) {
       response.writeHead(202, sessionHeaders).end()

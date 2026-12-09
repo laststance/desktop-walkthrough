@@ -6810,7 +6810,7 @@ debug_pauses() {
 
 if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
   for case_name in "dw debug prints its subcommands" "dw debug attach" "dw debug attach's hint" "dw debug attach --break" \
-    "dw debug break with a take-back that fails" \
+    "dw debug break with a take-back that fails" "dw debug wait with an IDE that stops answering" \
     "dw debug attach with a bad --break point" "dw debug attach @chrome over stale lock files" "dw debug attach without a needed tool" \
     "dw debug attach refused by the IDE" "dw debug attach with a headers file" "dw debug attach @chrome" "dw debug attach @chrome never listed" \
     "dw debug break with a bad point" "dw debug break on the user's breakpoint" "dw debug wait while running" "dw debug wait at a Pause" \
@@ -8248,6 +8248,43 @@ if [ "$code:$out" = "1:dw: DEBUG_IDE the Debug MCP Bridge at http://127.0.0.1:$d
   pass "dw debug break names the breakpoint it set and could not take back after a request failed midway"
 else
   fail "dw debug break with a take-back that fails (exit $code): $out"
+fi
+
+# Value: protects=issue 55 rows 7 and 14: dw debug wait keeps its budget when the IDE stops answering: a wait of 2 s
+#   whose WAIT_FOR_PAUSE gets no answer says `running` about 2 s after its time, one whose first look gets no answer
+#   fails with DEBUG_IDE as soon, and in slices of 2 s a stop pressed while the IDE does not answer ends the wait
+#   with 130 after the slice under way;
+#   fails_when=a slice lasts its time and 15 s more (the wait's request) or 30 s (the first look's): a stop pressed
+#   meanwhile is read only then;
+#   seam=the stand-in IDE takes the hung requests and never answers; dw's own debug_wait_sliced and stop check, with
+#   slices of 2 s; no_claim=how late a real IDE answers
+# Arrange
+debug_attached
+debug_scene_change ide '.sessions["sess-1"] = {state: "running", position: null, config: "X"} | .hangs = ["xdebug_control_session"]'
+debug_wait_in_slices_of_two() { DEBUG_WAIT_SLICE=2; debug_stand_ins cmd_debug wait s --timeout 30; }
+mkdir -p "$debug_home/bridge"
+# Act
+started=$(date +%s)
+debug_dw wait s --timeout 2
+hung_wait="$code:$out"
+hung_wait_seconds=$(( $(date +%s) - started ))
+( command sleep 1; printf 'on' > "$debug_home/bridge/stop" ) &
+started=$(date +%s)
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_wait_in_slices_of_two
+stopped="$code"
+stopped_seconds=$(( $(date +%s) - started ))
+rm -f "$debug_home/bridge/stop"
+debug_scene_change ide '.hangs = ["xdebug_get_debugger_status"]'
+started=$(date +%s)
+debug_dw wait s --timeout 2
+hung_look_seconds=$(( $(date +%s) - started ))
+# Assert
+if [ "$hung_wait" = "75:running s" ] && [ "$hung_wait_seconds" -le 6 ] && [ "$stopped" = 130 ] && [ "$stopped_seconds" -le 7 ] \
+  && [ "$code:$out" = "1:dw: DEBUG_IDE the IDE of s gave no answer within the time of this wait: is it still running?" ] \
+  && [ "$hung_look_seconds" -le 6 ]; then
+  pass "dw debug wait keeps its time when the IDE stops answering, and reads a stop between its slices"
+else
+  fail "dw debug wait with an IDE that stops answering: wait $hung_wait in ${hung_wait_seconds}s | stop $stopped in ${stopped_seconds}s | first look $code:$out in ${hung_look_seconds}s"
 fi
 
 # Value: protects=issue 50, criterion 16: with the stop button pressed, dw debug wait ends at dw's gate with exit 130

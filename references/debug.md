@@ -9,7 +9,7 @@ It needs Node 22 or newer (`dw doctor` says whether it is there, and whether an 
 ## The rhythm of one Pause
 
 1. `dw say` what you are about to do in the browser, then do it (a click, a key).
-2. `dw debug wait` (60 s unless `--timeout`, 90 s at most). On exit 75 with a `running <names>` line, say so and wait again. It waits in slices of 10 s and gives way between them: a stop of the user ends it with 130, and a message of theirs with 75 and no `running` line (read the message first, as after any command the gate ends).
+2. `dw debug wait` (60 s unless `--timeout`, 90 s at most). On exit 75 with a `running <names>` line, say so and wait again. It waits in slices of 10 s and gives way between them: a stop of the user ends it with 130, and a message of theirs with 75 and no `running` line (read the message first, as after any command the gate ends). A slice keeps its time when the IDE stops answering, give or take 2 s: an IDE that does not answer its wait counts as `running`, one that does not answer the look before it fails the wait with `DEBUG_IDE`.
 3. `dw front <the IDE window of the paused session>`.
 4. `dw debug show <name> --title "<n/total: what runs here>" --meaning <file.md>`. The meaning says what this line is for, why it runs now, and what will change on the screen next. A few sentences: it is a Note.
 5. `dw say` where to look, then `dw wait-user "<what to read>" --ok "次へ"`.

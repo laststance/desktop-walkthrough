@@ -316,6 +316,22 @@ test('waiting for a pause asks /state until the session pauses, or until the tim
   expect(paused).toEqual({ state: 'paused', position: { filePath: '/web/src/a.ts', line: 3 } })
 })
 
+// Value: protects=a wait keeps its budget when the bridge stops answering: each look at /state is given up once the wait's time and a margin of 2 s are over, and the wait says `running`;
+//   fails_when=a look outlasts the wait by the bridge's 30 s per request: a 10 s slice of dw debug wait lasts about 40 s, and a stop pressed meanwhile is not read;
+//   no_claim=that the real bridge ever stops answering /state (the stand-in does)
+test('a wait the bridge does not answer ends once its time and a margin are over, as still running', async () => {
+  // Arrange
+  scratch.arrange({ state: 'running', hangs: ['GET /state'] })
+  const startedAt = Date.now()
+
+  // Act
+  const waited = await backendFor().waitForPause('active', 200)
+
+  // Assert
+  expect(waited).toEqual({ state: 'running' })
+  expect(Date.now() - startedAt).toBeLessThan(4_000)
+})
+
 // Value: protects=the paused frame's values come from /debug/callstack and /debug/variables (its local scope); a value below one is read one /debug/expand per path part; an expression by /debug/evaluate;
 //   fails_when=the frame's id is not sent, a nested value is looked up at the top level, or a failed evaluation is shown as a value;
 //   no_claim=the scope names of js-debug and the PHP adapter ("local" is matched by the real bridge, not by the stand-in): live check L6

@@ -14,6 +14,12 @@ export const SOURCE_MAX_BYTES = 4 * 1024 * 1024
 export const MCP_CLOSE_TIMEOUT_MS = 1000
 /** How much longer than its own `timeout` a waiting tool call may take before the HTTP request is given up. */
 export const IDE_WAIT_GRACE_MS = 15_000
+/**
+ * How much longer than the time left of a wait one request of it may take, so that the IDE's own
+ * answer to a wait that ran out still arrives: a 10 s slice of `dw debug wait` returns within about
+ * 12 s even when the IDE stops answering.
+ */
+export const WAIT_ANSWER_MARGIN_MS = 2_000
 /** How long `xdebug_start_debugger_session` may wait for the session. */
 export const SESSION_START_TIMEOUT_MS = 60_000
 /**

@@ -29,6 +29,7 @@ import { plainPath } from './utils/plainPath'
 import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
+import { waitRequestTimeout } from './utils/waitRequestTimeout'
 
 /** The bridge's `/state` in this package's words. */
 const BRIDGE_STATES: Record<string, SessionState> = {
@@ -149,21 +150,21 @@ export class BridgeBackend implements DebuggerBackend {
     }
   }
 
-  async status(_sessionId: string): Promise<SessionStatus> {
-    const answer = await this.http('GET', '/state')
-    const state = BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
-    if (state !== 'paused') return { state }
-    // /state names no place: the top frame of the call stack is where the session is paused
-    const top = (await this.stack(BRIDGE_SESSION_ID))[0]
-    return top?.file === undefined || top.line === undefined
-      ? { state }
-      : { state, position: { filePath: top.file, line: top.line } }
+  status(_sessionId: string): Promise<SessionStatus> {
+    return this.statusWithin(this.callTimeoutMs)
   }
 
-  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+  async waitForPause(_sessionId: string, timeoutMs: number): Promise<SessionStatus> {
     const deadline = this.now() + timeoutMs
     for (;;) {
-      const status = await this.status(sessionId)
+      let status: SessionStatus
+      try {
+        status = await this.statusWithin(waitRequestTimeout(deadline, this.now()))
+      } catch (error) {
+        // No answer within the wait's time: as far as dw can tell it neither paused nor ended in time
+        if (error instanceof BridgeNoAnswerError) return { state: 'running' }
+        throw error
+      }
       if (status.state !== 'running' || this.now() >= deadline) return status
       await this.sleep(BRIDGE_POLL_INTERVAL_MS)
     }
@@ -171,6 +172,18 @@ export class BridgeBackend implements DebuggerBackend {
 
   async stack(_sessionId: string): Promise<Frame[]> {
     return (await this.frames()).map(({ frame }) => frame)
+  }
+
+  /** The session's state, each request to the bridge taking `timeoutMs` at most. */
+  private async statusWithin(timeoutMs: number): Promise<SessionStatus> {
+    const answer = await this.http('GET', '/state', undefined, timeoutMs)
+    const state = BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
+    if (state !== 'paused') return { state }
+    // /state names no place: the top frame of the call stack is where the session is paused
+    const top = (await this.frames(timeoutMs))[0]?.frame
+    return top?.file === undefined || top.line === undefined
+      ? { state }
+      : { state, position: { filePath: top.file, line: top.line } }
   }
 
   async frameValues(_sessionId: string, frameIndex: number): Promise<Value[]> {
@@ -260,8 +273,10 @@ export class BridgeBackend implements DebuggerBackend {
   }
 
   /** The call stack with the bridge's own frame ids, which its other routes take. */
-  private async frames(): Promise<{ frame: Frame; id: number | undefined }[]> {
-    const answer = await this.http('GET', '/debug/callstack')
+  private async frames(
+    timeoutMs: number = this.callTimeoutMs,
+  ): Promise<{ frame: Frame; id: number | undefined }[]> {
+    const answer = await this.http('GET', '/debug/callstack', undefined, timeoutMs)
     return readRecords(answer, 'frames').map((entry) => {
       const source = readString(entry, 'source')
       const line = readNumber(entry, 'line')
@@ -296,11 +311,12 @@ export class BridgeBackend implements DebuggerBackend {
     )
   }
 
-  /** One request to the bridge and its JSON answer. */
+  /** One request to the bridge and its JSON answer, `timeoutMs` at most. */
   private async http(
     method: string,
     route: string,
     body?: Record<string, unknown>,
+    timeoutMs: number = this.callTimeoutMs,
   ): Promise<Record<string, unknown>> {
     let response: Response
     try {
@@ -309,14 +325,14 @@ export class BridgeBackend implements DebuggerBackend {
         ...(body === undefined
           ? {}
           : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(this.callTimeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (error) {
       // A bridge that took the request and never answered does run: its editor waits for something
       // (seen with Cursor 3.34.3: /debug/launch for an attach gave no answer for 40 s)
       if (error instanceof Error && error.name === 'TimeoutError') {
         throw new BridgeNoAnswerError(
-          `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(this.callTimeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
+          `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(timeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
         )
       }
       throw new DebugError('DEBUG_IDE', BRIDGE_START_HELP)
@@ -347,7 +363,7 @@ export class BridgeBackend implements DebuggerBackend {
 /**
  * `DEBUG_IDE` for a request the bridge took and did not answer in time, as opposed to a bridge that
  * refused it or is not there. `launch` looks at the bridge's state after one, since the editor may
- * have started the session all the same.
+ * have started the session all the same; `waitForPause` reads one as a wait that ran out.
  */
 class BridgeNoAnswerError extends DebugError {
   constructor(message: string) {

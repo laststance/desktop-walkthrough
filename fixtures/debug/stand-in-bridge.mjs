@@ -15,6 +15,7 @@
  *                    "nothing": it never answers and starts nothing
  *   stopFails        true: /debug/stop answers { success: false } and the session stays as it is
  *   stateFails       true: GET /state is answered HTTP 500 (a bridge that took a launch and then fails)
+ *   hangs            routes ("GET /state") it takes and never answers (an editor that stops answering)
  *   breakpoints      [{ file, line, enabled }]
  *   failsBreakpointAtLine  a line: POST /breakpoint for it is answered HTTP 500 (a request that fails midway)
  *   failsRemovalAtLine     a line: DELETE /breakpoint for it is answered HTTP 500 and removes nothing
@@ -53,6 +54,7 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
   function route(method, url, body) {
     const scene = readScene()
     const isSamePlace = (breakpoint) => breakpoint.file === body.file && breakpoint.line === body.line
+    if ((scene.hangs ?? []).includes(`${method} ${url}`)) return { hangs: true }
     switch (`${method} ${url}`) {
       case 'GET /health':
         return { status: 'ok', version: '0.1.3' }

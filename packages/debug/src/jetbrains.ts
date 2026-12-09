@@ -50,6 +50,7 @@ import { plainPath } from './utils/plainPath'
 import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
+import { waitRequestTimeout } from './utils/waitRequestTimeout'
 
 /**
  * Every tool this backend calls, with the properties it sends to it. `a[].b` is property `b` of the
@@ -89,6 +90,8 @@ export type JetBrainsOptions = {
   headers?: Record<string, string>
   /** The wait between two looks for a new run configuration: the tests pass one that returns at once. */
   sleep?: (milliseconds: number) => Promise<void>
+  /** The clock a wait is measured with: the tests pass their own. */
+  now?: () => number
 }
 
 /**
@@ -107,6 +110,7 @@ export type JetBrainsOptions = {
 export class JetBrainsBackend implements DebuggerBackend {
   private readonly client: McpClient
   private readonly sleep: (milliseconds: number) => Promise<void>
+  private readonly now: () => number
   private tools: McpTool[] = []
   private schemas = new Map<string, Record<string, unknown>>()
 
@@ -117,6 +121,7 @@ export class JetBrainsBackend implements DebuggerBackend {
     })
     this.sleep =
       options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
+    this.now = options.now ?? Date.now
   }
 
   async connect(): Promise<void> {
@@ -343,10 +348,41 @@ export class JetBrainsBackend implements DebuggerBackend {
     }
   }
 
-  async status(sessionId: string): Promise<SessionStatus> {
+  status(sessionId: string): Promise<SessionStatus> {
+    return this.statusWithin(sessionId, IDE_CALL_TIMEOUT_MS)
+  }
+
+  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+    const deadline = this.now() + timeoutMs
     let result: unknown
     try {
-      result = await this.callTool('xdebug_get_debugger_status', { sessionId })
+      result = await this.callTool(
+        'xdebug_control_session',
+        { sessionId, action: 'WAIT_FOR_PAUSE', timeout: timeoutMs },
+        waitRequestTimeout(deadline, this.now()),
+      )
+    } catch (error) {
+      // No answer within the wait's time: as far as dw can tell it neither paused nor ended in time
+      // (the next look at its status finds out more)
+      if (error instanceof McpNoAnswerError) return { state: 'running' }
+      // The wait ran out, or the session ended meanwhile: the session's own state says which
+      if (error instanceof McpToolError)
+        return this.statusWithin(sessionId, waitRequestTimeout(deadline, this.now()))
+      throw error
+    }
+    const answer = isRecord(result) ? result : {}
+    const waited = this.statusOf(readString(answer, 'status'), answer['newPosition'])
+    // A pause reported without its place: the status call has it
+    return waited.state === 'paused' && waited.position === undefined
+      ? this.statusWithin(sessionId, waitRequestTimeout(deadline, this.now()))
+      : waited
+  }
+
+  /** {@link JetBrainsBackend.status} with a request that may take `timeoutMs` at most. */
+  private async statusWithin(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+    let result: unknown
+    try {
+      result = await this.callTool('xdebug_get_debugger_status', { sessionId }, timeoutMs)
     } catch (error) {
       // A session the IDE no longer knows has ended
       if (error instanceof McpToolError) return { state: 'stopped' }
@@ -356,25 +392,6 @@ export class JetBrainsBackend implements DebuggerBackend {
     const session = sessions.find((entry) => readString(entry, 'sessionId') === sessionId)
     if (session === undefined) return { state: 'stopped' }
     return this.statusOf(readString(session, 'state'), session['currentPosition'])
-  }
-
-  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
-    let result: unknown
-    try {
-      result = await this.callTool(
-        'xdebug_control_session',
-        { sessionId, action: 'WAIT_FOR_PAUSE', timeout: timeoutMs },
-        timeoutMs + IDE_WAIT_GRACE_MS,
-      )
-    } catch (error) {
-      // The wait ran out, or the session ended meanwhile: the session's own state says which
-      if (error instanceof McpToolError) return this.status(sessionId)
-      throw error
-    }
-    const answer = isRecord(result) ? result : {}
-    const waited = this.statusOf(readString(answer, 'status'), answer['newPosition'])
-    // A pause reported without its place: the status call has it
-    return waited.state === 'paused' && waited.position === undefined ? this.status(sessionId) : waited
   }
 
   async stack(sessionId: string): Promise<Frame[]> {

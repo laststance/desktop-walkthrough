@@ -70,6 +70,7 @@ import { isRecord } from './utils/isRecord'
 import { isSameFile } from './utils/isSameFile'
 import { readNumber } from './utils/readNumber'
 import { readString } from './utils/readString'
+import { waitRequestTimeout } from './utils/waitRequestTimeout'
 import { chooseValues, splitValues, valueLine } from './values'
 
 /** A command called the wrong way: printed as `dw: <message>`, without a `DEBUG_` code. */
@@ -769,6 +770,7 @@ async function wait(context: Context, args: string[]): Promise<number> {
     context.warn(`debug wait: --timeout is ${WAIT_MAX_SECONDS} s at most: waiting ${WAIT_MAX_SECONDS} s`)
   }
   const timeoutMs = Math.min(asked, WAIT_MAX_SECONDS) * 1000
+  const deadline = Date.now() + timeoutMs
   const named = positionals.length > 0
   const targets = named
     ? positionals.map((name) => requireSession(context, name))
@@ -781,8 +783,15 @@ async function wait(context: Context, args: string[]): Promise<number> {
   const chains = targets.map(async ({ name, session }): Promise<ChainEnd> => {
     let watched: Watched
     try {
-      const backend = await connectedBackend(session, context.env)
-      watched = { name, session, backend, status: await backend.status(session.sessionId) }
+      // Connecting and the first look keep the wait's time too, whatever the IDE's own limits are
+      watched = await withinWait(
+        (async () => {
+          const backend = await connectedBackend(session, context.env)
+          return { name, session, backend, status: await backend.status(session.sessionId) }
+        })(),
+        deadline,
+        name,
+      )
     } catch (error) {
       // Without names every session is watched: one whose IDE is closed does not end the wait on the others
       if (named || !(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
@@ -794,11 +803,13 @@ async function wait(context: Context, args: string[]): Promise<number> {
     // Seen running: the Pause dw recorded is over, in the file and for the rest of this wait
     forgetPause(context, name, session)
     watched = { ...watched, session: { ...session, pause: null } }
-    // No time to wait is a look, not a wait: the IDE is not asked to wait "0 ms" (it may read that as no limit)
-    if (timeoutMs === 0) return { kind: 'running', watched }
+    // No time to wait is a look, not a wait: the IDE is not asked to wait "0 ms" (it may read that as no
+    // limit), also when the look took the whole time
+    const left = deadline - Date.now()
+    if (left <= 0) return { kind: 'running', watched }
     let status: SessionStatus
     try {
-      status = await watched.backend.waitForPause(session.sessionId, timeoutMs)
+      status = await watched.backend.waitForPause(session.sessionId, left)
     } catch (error) {
       if (named) throw error
       return { kind: 'unreachable', error }
@@ -817,6 +828,34 @@ async function wait(context: Context, args: string[]): Promise<number> {
     .filter((name) => outcome.stillRunning.includes(name))
   context.print(`running ${stillRunning.join(' ')}`)
   return EXIT_NOT_YET
+}
+
+/**
+ * Settles as `promise` does, or fails with `DEBUG_IDE` once the wait's time and a margin are over:
+ * `wait` gives it a session's connect and first look, so it keeps its budget when an IDE stops
+ * answering (the backends' `waitForPause` keep it on their own). The request is left open: the
+ * command ends the process when it is done.
+ *
+ * @param deadline - When the wait's time is over, in milliseconds since 1970.
+ * @param name - The session's name, for the failure.
+ * @example
+ * const status = await withinWait(backend.status(session.sessionId), Date.now() + 10_000, 'fe')
+ */
+function withinWait<T>(promise: Promise<T>, deadline: number, name: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          new DebugError(
+            'DEBUG_IDE',
+            `the IDE of ${name} gave no answer within the time of this wait: is it still running?`,
+          ),
+        ),
+      waitRequestTimeout(deadline, Date.now()),
+    )
+  })
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer))
 }
 
 /** How one session's chain of a wait ended. */

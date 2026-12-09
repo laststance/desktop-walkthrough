@@ -724,6 +724,27 @@ test('waiting for a pause returns the pause, and `running` when the wait runs ou
   })
 })
 
+// Value: protects=a wait keeps its budget when the IDE stops answering: the request is given up once the wait's time and a margin of 2 s are over, and the wait says `running` (the next look finds out more);
+//   fails_when=the request outlasts the wait by the old 15 s of grace: a 10 s slice of dw debug wait lasts about 25 s, and a stop pressed meanwhile is not read;
+//   no_claim=how late PhpStorm answers a WAIT_FOR_PAUSE that ran out (it was never seen to be late)
+test('a wait the IDE does not answer ends once its time and a margin are over, as still running', async () => {
+  // Arrange
+  scratch.arrange({
+    hangs: ['xdebug_control_session'],
+    sessions: { 'sess-1': { state: 'running', position: null } },
+  })
+  const backend = backendFor()
+  await backend.connect()
+  const startedAt = Date.now()
+
+  // Act
+  const waited = await backend.waitForPause('sess-1', 200)
+
+  // Assert
+  expect(waited).toEqual({ state: 'running' })
+  expect(Date.now() - startedAt).toBeLessThan(4_000)
+})
+
 // Value: protects=the stack and the values of a paused PHP frame are read from the toolset's answers as PhpStorm 2026.3.1 gave them: frames with plain paths, values from its text tree (`+ ` before a value with children, a type in braces, a value that is only its type), a nested value and an expression by their own tools;
 //   fails_when=a frame's file stays a URL, the `+ ` mark becomes part of a name, a type is kept in the value, or frameIndex, path or expression is sent under another name;
 //   no_claim=a leaf value of a PHP frame (none was seen live; `├─ $name = value {type}` is expected)
