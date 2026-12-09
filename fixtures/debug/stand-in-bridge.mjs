@@ -12,6 +12,7 @@
  *   state            "inactive" | "running" | "stopped" (the bridge says "stopped" for a paused session)
  *   launchFails      true: /debug/launch answers { success: false }
  *   stopFails        true: /debug/stop answers { success: false } and the session stays as it is
+ *   stateFails       true: GET /state is answered HTTP 500 (a bridge that took a launch and then fails)
  *   breakpoints      [{ file, line, enabled }]
  *   failsBreakpointAtLine  a line: POST /breakpoint for it is answered HTTP 500 (a request that fails midway)
  *   frames           the paused session's stack: [{ id, name, source, line, column }]
@@ -53,6 +54,7 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
       case 'GET /health':
         return { status: 'ok', version: '0.1.3' }
       case 'GET /state':
+        if (scene.stateFails) return { httpStatus: 500 }
         return {
           state: scene.state ?? 'inactive',
           threadId: scene.state === 'stopped' ? 1 : null,

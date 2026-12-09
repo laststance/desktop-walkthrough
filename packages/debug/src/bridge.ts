@@ -233,7 +233,13 @@ export class BridgeBackend implements DebuggerBackend {
         output: readString(answer, 'error') ?? 'the editor did not start the debug session',
       }
     }
-    return { sessionId: BRIDGE_SESSION_ID, state: (await this.status(BRIDGE_SESSION_ID)).state }
+    // The editor took the launch: a session started, whatever a look at its state says. One that fails is
+    // left to the next wait, which finds out what the session does
+    const state = await this.status(BRIDGE_SESSION_ID).then(
+      (status) => status.state,
+      (): SessionState => 'running',
+    )
+    return { sessionId: BRIDGE_SESSION_ID, state }
   }
 
   /** The call stack with the bridge's own frame ids, which its other routes take. */

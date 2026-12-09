@@ -136,6 +136,22 @@ test('a session is started by name, or as an attach to the Debug browser', async
   ])
 })
 
+// Value: protects=a launch the bridge took is a started session even when the look at /state after it fails: attach records it (and keeps its breakpoints), and the next wait finds out what it does;
+//   fails_when=the failed look is passed on as a refused launch: attach removes the breakpoints and records no session while the debugger may run in the editor;
+//   no_claim=why a real bridge would fail /state right after a launch (the CodeRabbit review of #54 found the gap in the code)
+test('a launch the bridge took is a started session even when its state cannot be read after it', async () => {
+  // Arrange
+  scratch.arrange({ state: 'inactive', stateFails: true })
+  const backend = backendFor()
+
+  // Act
+  const started = await backend.start('Listen for Xdebug')
+
+  // Assert
+  expect(started).toEqual({ sessionId: 'active', state: 'running' })
+  expect(received().map(([route]) => route)).toEqual(['POST /debug/launch', 'GET /state'])
+})
+
 // Value: protects=breakpoints are set one POST /breakpoint per point and get the id <file>:<line>; they are listed from /breakpoints; removing sends one DELETE /breakpoint per breakpoint, with its file and line;
 //   fails_when=a wrong path or verb, or a removal that names another place than the breakpoint's;
 //   no_claim=that the real extension answers this way: live check L6
