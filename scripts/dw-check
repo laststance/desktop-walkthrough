@@ -6790,7 +6790,9 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug break with a bad point" "dw debug break on the user's breakpoint" "dw debug wait while running" "dw debug wait at a Pause" \
     "dw debug show" "dw debug show while running" "dw debug show and the Note's place" "dw debug layout" "dw debug resume" \
     "dw debug resume over the Hold limit" "dw debug end" "dw end with a Debug session" "dw debug with the bridge" "dw debug wait after stop" \
-    "dw debug browser" "dw debug cookie" "dw doctor's debugger lines"; do
+    "dw debug browser" "dw debug cookie" "dw doctor's debugger lines" "dw debug break after a removal in the IDE" \
+    "dw debug attach on PhpStorm beside dw's Debug browser" "dw debug show ended by the gate" "dw debug end with an IDE that is gone" \
+    "dw doctor without the debug build or Node"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -7117,6 +7119,34 @@ else
   fail "dw debug show on a running session (exit $code): $out"
 fi
 
+# Value: protects=a dw debug show the gate ends (the user sent a message while the page was made: exit 75) stops there:
+#   no Note is shown after it, no Pause is journaled, and the command ends with the gate's status;
+#   fails_when=the Note's own gate, entered after the message arrived, lets the Note through: dw acts after the user
+#   wrote, and the record gets a Note and a journal line for a Pause whose page was never made;
+#   seam=dw explain is replaced by a function that ends its shell with 75, as the gate does; no_claim=the gate itself
+# Arrange: paused again, with what the earlier Pauses left counted
+debug_pauses
+debug_dw wait
+notes_before=$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ')
+journal_before=$(grep -c '⏸' "$debug_record/journal.md" 2>/dev/null)
+rm -f "$debug_home/explain/note.md"
+debug_show_ended_by_the_gate() {
+  cmd_explain() { echo "✍️ the user sent a message" >&2; exit 75; }
+  debug_stand_ins cmd_debug show s --title "送信" --meaning "$debug_dir/m.md" --no-shot
+}
+# Act
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_show_ended_by_the_gate
+# Assert
+if [ "$code" = 75 ] && [ ! -e "$debug_home/explain/note.md" ] \
+  && [ "$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ')" = "$notes_before" ] \
+  && [ "$(grep -c '⏸' "$debug_record/journal.md" 2>/dev/null)" = "$journal_before" ] \
+  && ! printf '%s\n' "$out" | grep -q '^debug show: pause'; then
+  pass "dw debug show ended by the gate shows no Note, journals no Pause and ends with the gate's status"
+else
+  fail "dw debug show ended by the gate (exit $code): $out | notes $(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ') (before $notes_before)"
+fi
+debug_dw resume s
+
 # Value: protects=issue 50, criterion 10: the Note goes into the strip dw debug layout left under the browser (its anchor
 #   and width); without a layout it has no anchor;
 #   fails_when=the Note covers the browser or the IDE although a layout was made, or a stale anchor is used without one;
@@ -7377,6 +7407,30 @@ if [ "$reachable" = "0:• PhpStorm debugger: 16 xdebug tools at $debug_ide_url
   pass "dw doctor names a debugger that answers (tool count, address, version) and one that does not, without failing"
 else
   fail "dw doctor's debugger lines: reachable $reachable | unreachable $code:$out"
+fi
+
+# Value: protects=dw doctor's own lines for dw debug: a missing build fails the doctor (issue 50, section 12) and the
+#   debuggers are then not asked; a missing Node is said and fails nothing;
+#   fails_when=dw doctor passes although the committed build is gone, or fails for every user without Node 22;
+#   seam=DEBUG_DIST names a file that is not there; debug_node finds nothing; no_claim=the other lines of dw doctor
+# Act
+# Read by dw's doctor_debug, sourced by in_dw
+# shellcheck disable=SC2034
+doctor_debug_without_build() { DEBUG_DIST="$debug_dir/no-such-build.mjs"; doctor_debug; }
+doctor_debug_without_node() { debug_node() { return 1; }; doctor_debug; }
+in_dw doctor_debug_without_build
+without_build="$code:$(printf '%s\n' "$out" | tail -n 3)"
+in_dw doctor_debug_without_node
+# Assert
+if [ "$without_build" = "1:✗ debug build missing: run pnpm build in the skill folder
+• PhpStorm debugger: not checked (it takes node and the debug build)
+• Debug MCP Bridge (Cursor, VS Code): not checked (it takes node and the debug build)" ] && [ "$code:$out" = "0:• node 22 or newer missing: dw debug is unavailable
+✓ debug build (packages/debug/dist)
+• PhpStorm debugger: not checked (it takes node and the debug build)
+• Debug MCP Bridge (Cursor, VS Code): not checked (it takes node and the debug build)" ]; then
+  pass "dw doctor fails for a missing debug build and not for a missing Node, and asks no debugger without both"
+else
+  fail "dw doctor without the debug build or Node: without the build $without_build | without Node $code:$out"
 fi
 
 # The stand-ins end here: what follows needs none

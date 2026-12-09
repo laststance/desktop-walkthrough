@@ -3439,6 +3439,9 @@ debug_show() {
   # Each in a shell of its own: dw explain sets an exit trap and ends the shell it runs in when it fails
   if [ -z "$no_page" ]; then
     ( cmd_explain "$scratch/page.md" --title "$title" --back ); part=$?
+    # The gate ended it (the user sent a message or is still typing, 75; the stop button, 130): nothing more
+    # is shown and no Pause is journaled, as for any command the gate ends
+    case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
     [ "$part" = 0 ] || status=$part
     # Behind the frontmost window the panel would still lie over the other one (the browser and the IDE sit
     # side by side): it is closed, and the book button on the bar opens the page. After the page was
@@ -3454,6 +3457,7 @@ debug_show() {
       width=$(jq -r '.note.width' "$DEBUG_HOME/layout.json" 2>/dev/null)
     fi
     ( cmd_note "$scratch/note.md" --title "$title" ${anchor:+--anchor "$anchor"} ${width:+--width "$width"} ); part=$?
+    case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
     [ "$part" = 0 ] || [ "$status" != 0 ] || status=$part
   fi
   rm -rf "$scratch"
@@ -4405,7 +4409,7 @@ doctor_cleared() {
 
 cmd_doctor() {
   need jq
-  local bin real ok=0 node_bin=""
+  local bin real ok=0
   bin=$(command -v agent-desktop) || die "agent-desktop is not installed (npm i -g agent-desktop)"
   real=$(readlink -f "$bin" 2>/dev/null || echo "$bin")
   # The npm launcher (a script) spawns a platform-named binary: the cursor overlay then draws
@@ -4429,17 +4433,25 @@ cmd_doctor() {
   else
     echo "• agy CLI not installed (only required for Antigravity plugin validation)"
   fi
-  # dw debug: Node and the committed build; then whether an IDE's debugger answers right now
+  doctor_debug || ok=1
+  doctor_cleared
+  return $ok
+}
+
+# dw doctor's lines for dw debug: Node and the committed build, then whether an IDE's debugger answers
+# right now. Status 1 only when the build is missing (the skill's own fault): no Node, and no IDE that
+# answers, are said and fail nothing, because a walkthrough without dw debug needs neither
+doctor_debug() {
+  local node_bin="" status=0
   if node_bin=$(debug_node); then echo "✓ node $("$node_bin" --version 2>/dev/null | sed 's/^v//') (dw debug)"; else echo "• node 22 or newer missing: dw debug is unavailable"; fi
-  if [ -f "$DEBUG_DIST" ]; then echo "✓ debug build (packages/debug/dist)"; else echo "✗ debug build missing: run pnpm build in the skill folder"; ok=1; fi
+  if [ -f "$DEBUG_DIST" ]; then echo "✓ debug build (packages/debug/dist)"; else echo "✗ debug build missing: run pnpm build in the skill folder"; status=1; fi
   if [ -n "$node_bin" ] && [ -f "$DEBUG_DIST" ]; then
     debug_run doctor
   else
     echo "• PhpStorm debugger: not checked (it takes node and the debug build)"
     echo "• Debug MCP Bridge (Cursor, VS Code): not checked (it takes node and the debug build)"
   fi
-  doctor_cleared
-  return $ok
+  return "$status"
 }
 
 case "${1:-}" in
