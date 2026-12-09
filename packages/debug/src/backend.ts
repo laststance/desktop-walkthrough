@@ -40,10 +40,17 @@ export type Value = { name: string; value: string; type?: string; hasChildren: b
 export type Breakpoint = { id: string; position: SourcePosition }
 export type SessionStatus = { state: SessionState; position?: SourcePosition }
 export type Started = { sessionId: string; state: SessionState; output?: string }
-/** The Debug browser an attach configuration points at. */
-export type BrowserTarget = { port: number; url: string }
-/** A started attach to the Debug browser: the configuration's name, and the file dw wrote for it (if any). */
-export type ChromeAttach = Started & { config: string; wroteConfig: string | null }
+/** The page a browser session debugs: its address, and the debugging port of the Debug browser dw opened for it (if it opened one). */
+export type BrowserTarget = { url: string; port?: number }
+/**
+ * A started session on a page: the configuration's name, the file dw had written for it (if any), and
+ * for an IDE that opens a Chrome of its own the last folder of that Chrome's profile.
+ */
+export type BrowserDebug = Started & {
+  config: string
+  wroteConfig: string | null
+  ideBrowserProfile: string | null
+}
 
 /**
  * What `dw debug` needs from an IDE's debugger, whichever IDE it is.
@@ -56,12 +63,16 @@ export interface DebuggerBackend {
   connect(): Promise<{ ide: string; tools: string[] }>
   /** Start the run configuration (JetBrains) or launch configuration (bridge) named `config`. */
   start(config: string): Promise<Started>
-  /** Start a debugger session attached to the Debug browser, creating its configuration when none exists. */
-  startChromeAttach(browser: BrowserTarget, project: string): Promise<ChromeAttach>
+  /**
+   * Start a debugger session on a page in a browser, creating its configuration when none exists:
+   * attached to the Debug browser dw opened (the bridge), or in a Chrome the IDE opens itself (PhpStorm).
+   */
+  startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug>
   listBreakpoints(): Promise<Breakpoint[]>
   /** One breakpoint per point, in the order given. A point the IDE gave no id for is left out. */
   setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]>
-  removeBreakpoints(ids: string[]): Promise<void>
+  /** Remove these breakpoints, each only while it still sits at its place: one that moved or is gone is passed over. */
+  removeBreakpoints(breakpoints: Breakpoint[]): Promise<void>
   status(sessionId: string): Promise<SessionStatus>
   /** Wait until the session pauses or ends, `timeoutMs` at most: `running` when it did neither in time. */
   waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus>
@@ -74,4 +85,6 @@ export interface DebuggerBackend {
   /** Let the session run on, without waiting for its next pause. */
   resume(sessionId: string): Promise<void>
   stop(sessionId: string): Promise<void>
+  /** Delete the configuration file dw had written for a session, and have the IDE forget the configuration. */
+  removeConfig(file: string): Promise<void>
 }

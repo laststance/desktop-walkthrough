@@ -6,14 +6,23 @@
  */
 import { maskSecrets } from '../../../hooks/secrets'
 import type { Value } from './backend'
-import { MAX_SHOWN_VALUES, SECRET_MASK, UNREADABLE_VALUE, VALUE_LINE_MAX_CHARS } from './constants'
+import {
+  MAX_EVALUATED_NAMES,
+  MAX_SHOWN_VALUES,
+  SECRET_MASK,
+  UNREADABLE_VALUE,
+  VALUE_LINE_MAX_CHARS,
+} from './constants'
 
 /** A value picked for a Pause: the name it is shown under and its text as the debugger gave it. */
 export type ChosenValue = Pick<Value, 'name' | 'value'>
 
 /** How the values of the paused frame are read. */
 export type ValueReaders = {
-  /** The frame's top-level values, in the debugger's order. */
+  /**
+   * The frame's top-level values, in the debugger's order. Empty where a debugger lists none for a
+   * frame (PhpStorm's JavaScript debugger): values are then read by evaluating names.
+   */
   topLevel: Value[]
   /** The value below a top-level one: `['cart', 'items']`. */
   valueAt: (path: string[]) => Promise<Value>
@@ -24,8 +33,24 @@ export type ValueReaders = {
 const NAME_OR_PATH = /^[A-Za-z0-9_$.]+$/
 /** A character that can be part of a variable's name: a name on a line stands as a whole word between two that are not. */
 const NAME_CHARACTER = /[A-Za-z0-9_$]/
+/** A name on a line of code: not part of a longer one, and no property behind a dot. */
+const NAME_ON_A_LINE = /(?<![A-Za-z0-9_$.])[$A-Za-z_][A-Za-z0-9_$]*/g
+/** Texts in quotes and a comment at the end of a line: the names inside them are no variables. */
+const QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g
 /** A name that says its value is a secret. */
 const SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session/i
+/** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
+const SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/
+/** PHP's superglobals: request data and the environment, never picked unasked. */
+const SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/
+/** Words of JavaScript, TypeScript and PHP that are no variables. */
+const KEYWORDS = new Set(
+  `abstract array as async await break case catch class clone const continue declare default delete do echo
+  else elseif empty enum export extends false final finally fn for foreach from function get global if
+  implements import in instanceof interface isset keyof let list match namespace new null of print private
+  protected public readonly require return satisfies self set static super switch this throw true try type
+  typeof undefined unset use var void while yield`.split(/\s+/),
+)
 
 /**
  * Picks the values a Pause shows; `dw debug show` calls it once per Pause.
@@ -35,9 +60,10 @@ const SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session
  * @param pausedLine - The text of the paused line, or `null` when the local file could not be read.
  * @param readers - How the frame's values are read.
  * @returns
- * - First each requested entry, then the top-level values the paused line names as a whole word
- * - With neither: the first top-level values
- * - Six at most; an entry the debugger could not read is kept and says so
+ * - First each requested entry, then the values the paused line names as a whole word
+ * - With neither: the frame's first values
+ * - Six at most; an entry the debugger could not read is kept and says so; PHP's superglobals are
+ *   never picked unasked
  * @example
  * await chooseValues(['cart.items'], 'const total = sum(cart, coupon)', readers)
  * // => [{ name: 'cart.items', value: 'Array(3)' }, { name: 'total', … }, { name: 'cart', … }, { name: 'coupon', … }]
@@ -47,15 +73,15 @@ export async function chooseValues(
   pausedLine: string | null,
   readers: ValueReaders,
 ): Promise<ChosenValue[]> {
+  const listsValues = readers.topLevel.length > 0
   const chosen: ChosenValue[] = []
   for (const entry of requested.slice(0, MAX_SHOWN_VALUES)) {
-    chosen.push(await readRequested(entry, readers))
+    chosen.push(await readRequested(entry, readers, listsValues))
   }
-  const named =
-    pausedLine === null ? [] : readers.topLevel.filter((value) => standsAsWord(value.name, pausedLine))
-  // The line's own names follow what was asked for; with neither, the frame's first values stand in
-  const fallback = chosen.length === 0 && named.length === 0 ? readers.topLevel : named
-  for (const value of fallback) {
+  const candidates = listsValues
+    ? listedCandidates(readers.topLevel, pausedLine, chosen.length > 0)
+    : await evaluatedCandidates(pausedLine, readers)
+  for (const value of candidates) {
     if (chosen.length >= MAX_SHOWN_VALUES) break
     if (!chosen.some((earlier) => earlier.name === value.name))
       chosen.push({ name: value.name, value: value.value })
@@ -64,9 +90,15 @@ export async function chooseValues(
 }
 
 /** One `--values` entry read the way its spelling asks for; a read that fails is shown as not readable. */
-async function readRequested(entry: string, readers: ValueReaders): Promise<ChosenValue> {
+async function readRequested(
+  entry: string,
+  readers: ValueReaders,
+  listsValues: boolean,
+): Promise<ChosenValue> {
   try {
-    if (!NAME_OR_PATH.test(entry)) return { name: entry, value: (await readers.evaluate(entry)).value }
+    // A debugger that lists no values has nothing to look a name or a path up in: everything is evaluated
+    if (!listsValues || !NAME_OR_PATH.test(entry))
+      return { name: entry, value: (await readers.evaluate(entry)).value }
     if (entry.includes('.')) return { name: entry, value: (await readers.valueAt(entry.split('.'))).value }
     const ownValue = readers.topLevel.find((value) => value.name === entry)
     // A name the frame does not list itself (a closure's variable) is asked of the evaluator
@@ -74,6 +106,50 @@ async function readRequested(entry: string, readers: ValueReaders): Promise<Chos
   } catch {
     return { name: entry, value: UNREADABLE_VALUE }
   }
+}
+
+/**
+ * What a frame's own list offers beside the asked-for values: the values the paused line names; when
+ * it names none and nothing was asked for, the frame's first values.
+ */
+function listedCandidates(topLevel: Value[], pausedLine: string | null, wasAsked: boolean): ChosenValue[] {
+  const offered = topLevel.filter((value) => !SUPERGLOBAL.test(value.name))
+  const named = pausedLine === null ? [] : offered.filter((value) => standsAsWord(value.name, pausedLine))
+  return named.length === 0 && !wasAsked ? offered : named
+}
+
+/**
+ * Where a debugger lists no values for the frame: the names on the paused line, each asked of the
+ * evaluator. A name that is no value here (a type, a tag, a `const` not yet initialised) is passed over.
+ */
+async function evaluatedCandidates(pausedLine: string | null, readers: ValueReaders): Promise<ChosenValue[]> {
+  if (pausedLine === null) return []
+  const values: ChosenValue[] = []
+  for (const name of namesOn(pausedLine).slice(0, MAX_EVALUATED_NAMES)) {
+    if (values.length >= MAX_SHOWN_VALUES) break
+    try {
+      values.push({ name, value: (await readers.evaluate(name)).value })
+    } catch {
+      // Not a value at this line
+    }
+  }
+  return values
+}
+
+/**
+ * The names a line of code holds that can be variables, in the order they appear, each once: no
+ * keyword, no property behind a dot, no name that is called, nothing inside quotes or a comment.
+ */
+function namesOn(line: string): string[] {
+  const code = line.replace(QUOTED_OR_COMMENT, ' ')
+  const names: string[] = []
+  for (const found of code.matchAll(NAME_ON_A_LINE)) {
+    const name = found[0]
+    const isCalled = /^\s*\(/.test(code.slice(found.index + name.length))
+    if (isCalled || KEYWORDS.has(name) || SUPERGLOBAL.test(name) || names.includes(name)) continue
+    names.push(name)
+  }
+  return names
 }
 
 /** Whether `name` appears on `line` with no name character right before or after it. */
@@ -91,15 +167,18 @@ function standsAsWord(name: string, line: string): boolean {
  * Writes one value as a Note and a page show it; `dw debug show` calls it on each chosen value.
  *
  * @param chosen - The value's name and text.
- * @returns `name = value` on one line: white space collapsed, the value of a secret-named name and
- *   every secret-shaped text replaced with `•••`, cut to 80 characters (79 and `…`).
+ * @returns `name = value` on one line: white space collapsed, the value of a secret-named name, of
+ *   PHP's `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION`, and every secret-shaped text replaced with
+ *   `•••`, cut to 80 characters (79 and `…`).
  * @example
  * valueLine({ name: 'count', value: '3' })          // => 'count = 3'
  * valueLine({ name: 'apiKey', value: '"ghp_…"' })   // => 'apiKey = •••'
  */
 export function valueLine(chosen: ChosenValue): string {
-  const shownValue = SECRET_NAME.test(chosen.name) ? SECRET_MASK : chosen.value
-  const line = maskSecrets(`${chosen.name} = ${shownValue}`.replace(/\s+/g, ' ').trim())
+  const isSecret = SECRET_NAME.test(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name)
+  const line = maskSecrets(
+    `${chosen.name} = ${isSecret ? SECRET_MASK : chosen.value}`.replace(/\s+/g, ' ').trim(),
+  )
   const characters = [...line]
   if (characters.length <= VALUE_LINE_MAX_CHARS) return line
   return `${characters.slice(0, VALUE_LINE_MAX_CHARS - 1).join('')}…`

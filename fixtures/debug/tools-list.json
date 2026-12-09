@@ -1,5 +1,5 @@
 {
-  "_source": "recorded from PhpStorm 2026.3.1 on 2026-12-09 (live check L1: node packages/debug/dist/debug.mjs tools --ide phpstorm --raw), cut down to the tools dw debug calls or names, of the 90 it lists: the 16 xdebug_* tools, get_run_configurations and create_new_file",
+  "_source": "recorded from PhpStorm 2026.3.1 on 2026-12-09 (live check L1: node packages/debug/dist/debug.mjs tools --ide phpstorm --raw), cut down to the tools dw debug calls, of the 90 it lists: the 16 xdebug_* tools, get_run_configurations, create_new_file and invoke_ide_action",
   "tools": [
     {
       "name": "get_run_configurations",
@@ -43,6 +43,33 @@
         },
         "required": [
           "pathInProject"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "invoke_ide_action",
+      "description": "Invokes an IDE action by its action ID.\nUse this to trigger any IDE action programmatically (e.g., open a tool window, toggle a setting)\n\nOptionally provide file/folder context via filePaths so that actions requiring\na selected file, folder, or module work correctly (e.g., MarkExcludeRoot, ReformatCode, NewFile).",
+      "inputSchema": {
+        "properties": {
+          "actionId": {
+            "type": "string",
+            "description": "The action ID to invoke (e.g., 'ActivateTerminalToolWindow', 'TogglePresentationMode')"
+          },
+          "filePaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional file/folder paths (relative to project root) to provide as context for the action"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": " The project path. Pass this value ALWAYS if you are aware of it. It reduces numbers of ambiguous calls. \n In the case you know only the current working directory you can use it as the project path.\n If you're not aware about the project path you can ask user about it."
+          }
+        },
+        "required": [
+          "actionId"
         ],
         "type": "object"
       }

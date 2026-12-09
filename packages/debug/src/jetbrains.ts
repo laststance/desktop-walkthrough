@@ -13,8 +13,8 @@ import { maskSecrets } from '../../../hooks/secrets'
 import {
   DebugError,
   type Breakpoint,
+  type BrowserDebug,
   type BrowserTarget,
-  type ChromeAttach,
   type DebugCode,
   type DebuggerBackend,
   type Frame,
@@ -24,7 +24,7 @@ import {
   type Started,
   type Value,
 } from './backend'
-import { chromeConfigName, chromeRunConfigFile, chromeRunConfigXml } from './configs'
+import { ideBrowserProfileName, pageConfigName, pageRunConfigFile, pageRunConfigXml } from './configs'
 import {
   IDE_CALL_TIMEOUT_MS,
   IDE_WAIT_GRACE_MS,
@@ -52,15 +52,17 @@ export const SENT_PROPERTIES = {
   xdebug_get_value_by_path: ['sessionId', 'frameIndex', 'path'],
   xdebug_evaluate_expression: ['sessionId', 'frameIndex', 'expression'],
   xdebug_set_breakpoints: ['breakpoints', 'breakpoints[].filePath', 'breakpoints[].line'],
-  xdebug_remove_breakpoints: ['breakpoints', 'breakpoints[].breakpointId'],
+  xdebug_remove_breakpoints: ['breakpoints', 'breakpoints[].breakpointId', 'breakpoints[].owner'],
   xdebug_list_breakpoints: [],
   get_run_configurations: [],
 } as const satisfies Record<string, readonly string[]>
-/** What an attach to the Debug browser sends besides: the run configuration is written through the IDE. */
-export const CHROME_ATTACH_PROPERTIES = {
+/** What a session on a page sends besides: its run configuration is written through the IDE. */
+export const PAGE_CONFIG_PROPERTIES = {
   create_new_file: ['pathInProject', 'text', 'overwrite'],
 } as const satisfies Record<string, readonly string[]>
-type ToolName = keyof typeof SENT_PROPERTIES | keyof typeof CHROME_ATTACH_PROPERTIES
+/** The IDE's "Reload All from Disk", called when the IDE has it: it then forgets a configuration whose file dw deleted. */
+type OptionalTool = 'invoke_ide_action'
+type ToolName = keyof typeof SENT_PROPERTIES | keyof typeof PAGE_CONFIG_PROPERTIES | OptionalTool
 
 /** How long the IDE gets to end a session before `STOP` returns. */
 const STOP_TIMEOUT_MS = 5_000
@@ -153,34 +155,43 @@ export class JetBrainsBackend implements DebuggerBackend {
     )
   }
 
-  async startChromeAttach(browser: BrowserTarget, project: string): Promise<ChromeAttach> {
-    const config = chromeConfigName(browser.port)
-    let wroteConfig: string | null = null
-    if (!(await this.runConfigurationNames()).includes(config)) {
-      const missing = missingFromToolset(this.tools, CHROME_ATTACH_PROPERTIES)
+  async startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug> {
+    // One name per origin: the IDE keeps the profile of the Chrome it opens under it, and with it a login
+    const config = pageConfigName(new URL(target.url).origin)
+    const file = pageRunConfigFile(project)
+    const xml = pageRunConfigXml(config, target.url)
+    const isListed = (await this.runConfigurationNames()).includes(config)
+    const isWritten = fs.existsSync(file) && fs.readFileSync(file, 'utf8') === xml
+    // A configuration of that name the user made elsewhere (listed, no file of dw's) is used as it is
+    if (!isListed || (fs.existsSync(file) && !isWritten)) {
+      const missing = missingFromToolset(this.tools, PAGE_CONFIG_PROPERTIES)
       if (missing !== null) {
         throw new DebugError(
           'DEBUG_IDE',
           `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`,
         )
       }
-      wroteConfig = chromeRunConfigFile(project, browser.port)
       // Written through the IDE: it lists a file of its own making within seconds, and one that only
       // appeared on disk not for a long while (seen on PhpStorm 2026.3.1)
       await this.call('create_new_file', {
-        pathInProject: path.relative(project, wroteConfig),
-        text: chromeRunConfigXml(browser.port),
+        pathInProject: path.relative(project, file),
+        text: xml,
         overwrite: true,
       })
       if (!(await this.listsRunConfiguration(config))) {
-        fs.rmSync(wroteConfig, { force: true })
+        await this.removeConfig(file)
         throw new DebugError(
           'DEBUG_CONFIG',
-          `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | Attach to Node.js/Chrome, port ${browser.port}) and run this command again`,
+          `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`,
         )
       }
     }
-    return { ...(await this.start(config)), config, wroteConfig }
+    return {
+      ...(await this.start(config)),
+      config,
+      wroteConfig: fs.existsSync(file) ? file : null,
+      ideBrowserProfile: ideBrowserProfileName(config),
+    }
   }
 
   async listBreakpoints(): Promise<Breakpoint[]> {
@@ -213,13 +224,42 @@ export class JetBrainsBackend implements DebuggerBackend {
     })
   }
 
-  async removeBreakpoints(ids: string[]): Promise<void> {
-    if (ids.length === 0) return
-    await this.call(
-      'xdebug_remove_breakpoints',
-      { breakpoints: ids.map((breakpointId) => ({ breakpointId })) },
-      'DEBUG_BREAKPOINT',
+  async removeBreakpoints(breakpoints: Breakpoint[]): Promise<void> {
+    if (breakpoints.length === 0) return
+    // Always by id: an item with an owner alone would remove every breakpoint of that owner
+    const removal = (owner: 'agent' | 'user', ids: string[]): Promise<unknown> =>
+      this.call(
+        'xdebug_remove_breakpoints',
+        { breakpoints: ids.map((breakpointId) => ({ breakpointId, owner })) },
+        'DEBUG_BREAKPOINT',
+      )
+    const answer = await removal(
+      'agent',
+      breakpoints.map((breakpoint) => breakpoint.id),
     )
+    const notRemoved = (isRecord(answer) ? readRecords(answer, 'results') : [])
+      .filter((result) => result['removed'] === false)
+      .flatMap((result) => readString(result, 'breakpointId') ?? [])
+    if (notRemoved.length === 0) return
+    // After a restart the IDE says dw's breakpoints are the user's. One is still dw's only while a
+    // breakpoint of that id sits where dw set it: an id the IDE gave to another place is left alone
+    const inIde = await this.listBreakpoints()
+    const stillOwn = breakpoints.filter(
+      (own) =>
+        notRemoved.includes(own.id) &&
+        inIde.some(
+          (listed) =>
+            listed.id === own.id &&
+            listed.position.line === own.position.line &&
+            listed.position.filePath === own.position.filePath,
+        ),
+    )
+    if (stillOwn.length > 0) {
+      await removal(
+        'user',
+        stillOwn.map((breakpoint) => breakpoint.id),
+      )
+    }
   }
 
   async status(sessionId: string): Promise<SessionStatus> {
@@ -279,12 +319,12 @@ export class JetBrainsBackend implements DebuggerBackend {
     const text = textOf(
       await this.call('xdebug_get_value_by_path', { sessionId, frameIndex, path: valuePath }),
     )
-    return { ...presentedValue(text), name: valuePath.join('.') }
+    return { ...presentedValue(text, valuePath.at(-1)), name: valuePath.join('.') }
   }
 
   async evaluate(sessionId: string, frameIndex: number, expression: string): Promise<Value> {
     const text = textOf(await this.call('xdebug_evaluate_expression', { sessionId, frameIndex, expression }))
-    return { ...presentedValue(text), name: expression }
+    return { ...presentedValue(text, expression), name: expression }
   }
 
   async resume(sessionId: string): Promise<void> {
@@ -299,6 +339,13 @@ export class JetBrainsBackend implements DebuggerBackend {
       // A session that has ended already is what STOP was for; any other refusal is said
       if ((await this.status(sessionId)).state !== 'stopped') throw toolFailure(error, 'DEBUG_IDE')
     }
+  }
+
+  async removeConfig(file: string): Promise<void> {
+    fs.rmSync(file, { force: true })
+    // The IDE goes on listing a configuration whose file is gone until it reloads from disk
+    if (!this.schemas.has('invoke_ide_action')) return
+    await this.callTool('invoke_ide_action', { actionId: 'Synchronize' })
   }
 
   /** The live session of run configuration `config`, or `null` when the IDE runs none. */
@@ -483,20 +530,29 @@ const TYPE_SUFFIX = /(?:^| )\{([^{}:,="\s]+)\}$/
  * and `xdebug_evaluate_expression`.
  *
  * @param presentation - One line of the toolset's text (the first line of a longer answer is used).
+ * @param knownName - The name the text starts with, when the caller knows it: an expression can
+ *   hold ` = ` itself.
  * @returns The value: its name (`''` when the text has none), its text, its type when one is given.
+ *   The comment mark the JavaScript debugger puts before an object's preview is left out.
  * @example
- * presentedValue('count = 3 {int}')   // => { name: 'count', value: '3', type: 'int', hasChildren: false }
- * presentedValue('"WELCOME10"')       // => { name: '', value: '"WELCOME10"', hasChildren: false }
+ * presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3', type: 'int', hasChildren: false }
+ * presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}', hasChildren: false }
+ * presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"', hasChildren: false }
  */
-export function presentedValue(presentation: string): Value {
+export function presentedValue(presentation: string, knownName?: string): Value {
   const firstLine = presentation.trim().split(/\r?\n/)[0] ?? ''
-  const separator = firstLine.indexOf(' = ')
+  const separator =
+    knownName !== undefined && firstLine.startsWith(`${knownName} = `)
+      ? knownName.length
+      : firstLine.indexOf(' = ')
   const name = separator === -1 ? '' : firstLine.slice(0, separator)
-  const shown = separator === -1 ? firstLine : firstLine.slice(separator + ' = '.length)
+  const shown = (separator === -1 ? firstLine : firstLine.slice(separator + ' = '.length))
+    .trim()
+    .replace(/^\/\/\s*/, '')
   const type = TYPE_SUFFIX.exec(shown)
   if (type === null) return { name, value: shown, hasChildren: false }
   const withoutType = shown.slice(0, type.index).trim()
-  // A value that is nothing but its type (`$cart = {array}`) keeps the braces as its text
+  // A value that is nothing but its type (`$cart =  {array}`) keeps the braces as its text
   return {
     name,
     value: withoutType === '' ? `{${type[1]}}` : withoutType,

@@ -53,8 +53,8 @@ test('connecting asks /health, and a bridge that does not answer says how to sta
   expect(failure).toMatchObject({ code: 'DEBUG_IDE', message: BRIDGE_START_HELP })
 })
 
-// Value: protects=a launch configuration is started by its name (configName); the Debug browser is attached with a chrome attach configuration naming its port, the project and its origin;
-//   fails_when=a wrong path, verb or key is sent, or a launch the editor refused is reported as a running session;
+// Value: protects=a launch configuration is started by its name (configName); a page is debugged by attaching to the Debug browser dw opened, with a chrome attach configuration naming its port, the project and its origin; without that browser there is nothing to attach to;
+//   fails_when=a wrong path, verb or key is sent, a launch the editor refused is reported as a running session, or an attach is posted without a port;
 //   no_claim=that js-debug binds breakpoints of a Turbopack page with this configuration: live check L6
 test('a session is started by name, or as an attach to the Debug browser', async () => {
   // Arrange
@@ -62,10 +62,13 @@ test('a session is started by name, or as an attach to the Debug browser', async
 
   // Act
   const byName = await backend.start('Listen for Xdebug')
-  const attached = await backend.startChromeAttach(
+  const attached = await backend.startBrowserDebug(
     { port: 9222, url: 'http://localhost:3000/cart?x=1' },
     '/web',
   )
+  const withoutBrowser = await backend
+    .startBrowserDebug({ url: 'http://localhost:3000/cart' }, '/web')
+    .catch((error: unknown) => error)
   scratch.arrange({ state: 'inactive', launchFails: true })
   const refused = await backend.start('Nope')
 
@@ -76,7 +79,9 @@ test('a session is started by name, or as an attach to the Debug browser', async
     state: 'running',
     config: 'dw debug: Chrome 9222',
     wroteConfig: null,
+    ideBrowserProfile: null,
   })
+  expect(withoutBrowser).toMatchObject({ code: 'DEBUG_BROWSER' })
   expect(refused).toEqual({
     sessionId: 'active',
     state: 'failed_to_start',
@@ -101,8 +106,8 @@ test('a session is started by name, or as an attach to the Debug browser', async
   ])
 })
 
-// Value: protects=breakpoints are set one POST /breakpoint per point and get the id <file>:<line>; they are listed from /breakpoints; removing sends one DELETE /breakpoint per id, with its file and line;
-//   fails_when=a wrong path or verb, or an id that cannot be turned back into its file and line (a path with a colon);
+// Value: protects=breakpoints are set one POST /breakpoint per point and get the id <file>:<line>; they are listed from /breakpoints; removing sends one DELETE /breakpoint per breakpoint, with its file and line;
+//   fails_when=a wrong path or verb, or a removal that names another place than the breakpoint's;
 //   no_claim=that the real extension answers this way: live check L6
 test('breakpoints are set, listed and removed one request per point', async () => {
   // Arrange: the user's own breakpoint is there already
@@ -112,7 +117,7 @@ test('breakpoints are set, listed and removed one request per point', async () =
   // Act
   const set = await backend.setBreakpoints([{ filePath: '/web/src/a:1.ts', line: 3 }])
   const listed = await backend.listBreakpoints()
-  await backend.removeBreakpoints(['/web/src/a:1.ts:3'])
+  await backend.removeBreakpoints(set)
 
   // Assert
   expect(set).toEqual([{ id: '/web/src/a:1.ts:3', position: { filePath: '/web/src/a:1.ts', line: 3 } }])

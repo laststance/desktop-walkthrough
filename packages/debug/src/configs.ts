@@ -3,19 +3,12 @@
  * the endpoint of the built-in MCP server (PhpStorm, WebStorm), its extra headers, the run
  * configuration dw writes for PhpStorm, and the launch configuration it posts to the bridge.
  */
-import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { DebugError, type BrowserTarget } from './backend'
-import {
-  BRIDGE_DEFAULT_PORT,
-  ENDPOINT_PROBE_TIMEOUT_MS,
-  JETBRAINS_DEFAULT_MCP_PORTS,
-  STATE_FILE_MODE,
-} from './constants'
-import { McpClient } from './mcp'
+import { DebugError } from './backend'
+import { BRIDGE_DEFAULT_PORT, JETBRAINS_DEFAULT_MCP_PORTS, STATE_FILE_MODE } from './constants'
 import { isRecord } from './utils/isRecord'
 
 export const IDE_BACKENDS = {
@@ -48,22 +41,10 @@ export function isIdeName(name: string): name is IdeName {
   return Object.hasOwn(IDE_BACKENDS, name)
 }
 
-/** The name each IDE's MCP server gives itself at `initialize`, and its process's name as `lsof` lists it. */
-const JETBRAINS_SERVER_NAMES = { phpstorm: 'PhpStorm MCP Server', webstorm: 'WebStorm MCP Server' } as const
-const JETBRAINS_PROCESS_NAMES = { phpstorm: 'phpstorm', webstorm: 'webstorm' } as const
-
-const DEFAULT_SETTINGS_ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'JetBrains')
-
-/** How {@link findJetbrainsEndpoint} looks at this Mac: the tests pass their own. */
-export type EndpointProbes = {
-  /** The name the MCP server at `url` gives itself, or `null` when none answers there. */
-  serverNameAt: (url: string) => Promise<string | null>
-  /** The TCP ports the processes named `processName` listen on. */
-  listeningPorts: (processName: string) => Promise<number[]>
-}
-
 /**
- * Names the Streamable HTTP endpoint a JetBrains IDE's MCP server should be at, without looking for it.
+ * Names the Streamable HTTP endpoint of a JetBrains IDE's built-in MCP server; `dw debug attach` and
+ * `dw doctor` call it before they connect. Nothing is probed: a request to another port of the IDE
+ * can break it (a POST to PhpStorm's embedded browser's port ended that browser on 2026-12-09).
  *
  * @param ide - `phpstorm` or `webstorm`.
  * @param env - The environment (`DW_DEBUG_MCP_URL` overrides everything).
@@ -78,92 +59,11 @@ export type EndpointProbes = {
 export function jetbrainsEndpoint(
   ide: JetBrainsIde,
   env: Environment,
-  settingsRoot: string = DEFAULT_SETTINGS_ROOT,
+  settingsRoot: string = path.join(os.homedir(), 'Library', 'Application Support', 'JetBrains'),
 ): string {
-  return pinnedEndpoint(ide, env, settingsRoot) ?? streamUrl(JETBRAINS_DEFAULT_MCP_PORTS[ide])
-}
-
-/**
- * Finds the Streamable HTTP endpoint of a running JetBrains IDE's MCP server; `dw debug attach` and
- * `dw doctor` call it before they connect, so no port has to be told.
- *
- * @param ide - `phpstorm` or `webstorm`.
- * @param env - The environment.
- * @param probes - How this Mac is looked at.
- * @param settingsRoot - Where JetBrains IDEs keep their settings folders.
- * @returns
- * - The endpoint `DW_DEBUG_MCP_URL` or the IDE's settings name, when one does
- * - Else the IDE's default port when that IDE's MCP server answers there
- * - Else the port of the IDE's process that answers as that IDE's MCP server
- * - Else the default port's endpoint (nothing answers: the connect then says so)
- * @example
- * await findJetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64442/stream'
- */
-export async function findJetbrainsEndpoint(
-  ide: JetBrainsIde,
-  env: Environment,
-  probes: EndpointProbes = MAC_PROBES,
-  settingsRoot: string = DEFAULT_SETTINGS_ROOT,
-): Promise<string> {
-  const pinned = pinnedEndpoint(ide, env, settingsRoot)
-  if (pinned !== null) return pinned
-  const byDefault = streamUrl(JETBRAINS_DEFAULT_MCP_PORTS[ide])
-  if ((await probes.serverNameAt(byDefault)) === JETBRAINS_SERVER_NAMES[ide]) return byDefault
-  // The default port was taken when the IDE started, or this version counts differently: ask its process
-  for (const port of await probes.listeningPorts(JETBRAINS_PROCESS_NAMES[ide])) {
-    const candidate = streamUrl(port)
-    if (candidate !== byDefault && (await probes.serverNameAt(candidate)) === JETBRAINS_SERVER_NAMES[ide]) {
-      return candidate
-    }
-  }
-  return byDefault
-}
-
-function streamUrl(port: number): `http://127.0.0.1:${number}/stream` {
-  return `http://127.0.0.1:${port}/stream`
-}
-
-/** The endpoint the environment or the IDE's settings name, or `null` when neither does. */
-function pinnedEndpoint(ide: JetBrainsIde, env: Environment, settingsRoot: string): string | null {
   const override = env['DW_DEBUG_MCP_URL']
   if (override !== undefined && override !== '') return override
-  const configured = configuredMcpPort(ide, settingsRoot)
-  return configured === null ? null : streamUrl(configured)
-}
-
-/** The real probes: an MCP `initialize`, and `lsof` for the ports a process listens on. */
-const MAC_PROBES: EndpointProbes = {
-  serverNameAt: async (url) => {
-    const client = new McpClient({ url, callTimeoutMs: ENDPOINT_PROBE_TIMEOUT_MS })
-    try {
-      await client.initialize()
-      return client.server
-    } catch {
-      // Nothing there, or a listener that is no open MCP server (the IDE's restricted one answers 401)
-      return null
-    }
-  },
-  listeningPorts: (processName) =>
-    new Promise((resolve) => {
-      execFile(
-        'lsof',
-        ['-nP', '-iTCP', '-sTCP:LISTEN'],
-        { timeout: ENDPOINT_PROBE_TIMEOUT_MS * 3 },
-        (error, stdout) => {
-          if (error !== null) {
-            resolve([])
-            return
-          }
-          const ports = stdout.split('\n').flatMap((line) => {
-            const port = /:(\d+) \(LISTEN\)$/.exec(line)
-            return line.split(/\s+/)[0]?.toLowerCase() === processName && port !== null
-              ? [Number(port[1])]
-              : []
-          })
-          resolve([...new Set(ports)].toSorted((left, right) => left - right))
-        },
-      )
-    }),
+  return `http://127.0.0.1:${configuredMcpPort(ide, settingsRoot) ?? JETBRAINS_DEFAULT_MCP_PORTS[ide]}/stream`
 }
 
 /** The `mcpServerPort` of the newest settings folder of `ide`, or `null` when none names one. */
@@ -260,42 +160,72 @@ export function bridgeEndpoint(env: Environment): string {
 }
 
 /**
- * The name of the configuration that attaches an IDE to the Debug browser on `port`.
+ * The name of the run configuration PhpStorm debugs the pages of `origin` with. One name per origin:
+ * the IDE keeps the profile of the Chrome it opens under that name, and with it the app's login.
+ *
+ * @example
+ * pageConfigName('http://localhost:3000') // => 'dw debug: http://localhost:3000'
+ */
+export function pageConfigName(origin: string): `dw debug: ${string}` {
+  return `dw debug: ${origin}`
+}
+
+/**
+ * Where dw has PhpStorm write its run configuration for a page: one file per project, whatever the page.
+ *
+ * @example
+ * pageRunConfigFile('/abs/web') // => '/abs/web/.idea/runConfigurations/dw_debug_page.xml'
+ */
+export function pageRunConfigFile(project: string): string {
+  return path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml')
+}
+
+/**
+ * PhpStorm's "JavaScript Debug" run configuration for a page, as a project file. Started, the IDE
+ * opens a Chrome of its own on that address and debugs it (its "Attach to Node.js/Chrome" type
+ * attaches to a port but never pauses a page: seen on PhpStorm 2026.3.1).
+ *
+ * @param configName - The run configuration's name ({@link pageConfigName}).
+ * @param url - The page's address.
+ * @returns The XML of `.idea/runConfigurations/dw_debug_page.xml`.
+ * @example
+ * pageRunConfigXml('dw debug: http://localhost:3000', 'http://localhost:3000/cart')
+ * // contains 'type="JavascriptDebugType"' and 'uri="http://localhost:3000/cart"'
+ */
+export function pageRunConfigXml(configName: string, url: string): string {
+  const attribute = (text: string): string =>
+    text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  return [
+    '<component name="ProjectRunConfigurationManager">',
+    `  <configuration default="false" name="${attribute(configName)}" type="JavascriptDebugType" uri="${attribute(url)}">`,
+    '    <method v="2" />',
+    '  </configuration>',
+    '</component>',
+    '',
+  ].join('\n')
+}
+
+/**
+ * The last folder of the profile PhpStorm gives the Chrome it opens for a JavaScript Debug run
+ * configuration; `scripts/dw` finds that Chrome's process by it.
+ *
+ * @param configName - The run configuration's name.
+ * @returns `JavascriptDebugType_` and the name with every character that is no letter or digit as `_`.
+ * @example
+ * ideBrowserProfileName('dw debug: http://localhost:3457') // => 'JavascriptDebugType_dw_debug__http___localhost_3457'
+ */
+export function ideBrowserProfileName(configName: string): `JavascriptDebugType_${string}` {
+  return `JavascriptDebugType_${configName.replace(/[^A-Za-z0-9]/g, '_')}`
+}
+
+/**
+ * The name of the launch configuration that attaches the bridge's editor to the Debug browser on `port`.
  *
  * @example
  * chromeConfigName(9222) // => 'dw debug: Chrome 9222'
  */
 export function chromeConfigName(port: number): `dw debug: Chrome ${number}` {
   return `dw debug: Chrome ${port}`
-}
-
-/**
- * Where dw writes PhpStorm's run configuration for the Debug browser on `port`.
- *
- * @example
- * chromeRunConfigFile('/abs/web', 9222) // => '/abs/web/.idea/runConfigurations/dw_debug_chrome_9222.xml'
- */
-export function chromeRunConfigFile(project: string, port: number): string {
-  return path.join(project, '.idea', 'runConfigurations', `dw_debug_chrome_${port}.xml`)
-}
-
-/**
- * PhpStorm's "Attach to Node.js/Chrome" run configuration for the Debug browser, as a project file.
- *
- * @param port - The Debug browser's debugging port.
- * @returns The XML of `.idea/runConfigurations/dw_debug_chrome_<port>.xml`.
- * @example
- * chromeRunConfigXml(9222) // contains 'type="ChromiumRemoteDebugType"' and 'port="9222"'
- */
-export function chromeRunConfigXml(port: number): string {
-  return [
-    '<component name="ProjectRunConfigurationManager">',
-    `  <configuration default="false" name="${chromeConfigName(port)}" type="ChromiumRemoteDebugType" factoryName="Chromium Remote" port="${port}" restartOnDisconnect="true">`,
-    '    <method v="2" />',
-    '  </configuration>',
-    '</component>',
-    '',
-  ].join('\n')
 }
 
 /**
@@ -309,7 +239,10 @@ export function chromeRunConfigXml(port: number): string {
  * // => { type: 'chrome', request: 'attach', name: 'dw debug: Chrome 9222', port: 9222,
  * //      webRoot: '/abs/web', urlFilter: 'http://localhost:3000/*' }
  */
-export function bridgeChromeAttachConfig(browser: BrowserTarget, project: string): Record<string, unknown> {
+export function bridgeChromeAttachConfig(
+  browser: { port: number; url: string },
+  project: string,
+): Record<string, unknown> {
   return {
     type: 'chrome',
     request: 'attach',

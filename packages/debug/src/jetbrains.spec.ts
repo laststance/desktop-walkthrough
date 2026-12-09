@@ -55,7 +55,7 @@ test('connecting to an IDE with the Debugger MCP Toolset succeeds', async () => 
 
   // Assert
   expect(connected.ide).toBe('phpstorm')
-  expect(connected.tools).toHaveLength(18)
+  expect(connected.tools).toHaveLength(19)
 })
 
 // Value: protects=an IDE without a tool dw debug needs is refused at connect, by the tool's name (WebStorm has no Debugger MCP Toolset);
@@ -140,39 +140,75 @@ test('starting a run configuration the IDE does not have fails with DEBUG_CONFIG
   expect(String(failure)).toContain("Run configuration 'Nope' not found")
 })
 
-// Value: protects=attaching to the Debug browser writes the run configuration as a project file through the IDE's own create_new_file when the IDE lists none, then starts it by name;
-//   fails_when=the file is written past the IDE (PhpStorm 2026.3.1 did not list such a file within 10 s), names another port, or the session is started under another name;
-//   no_claim=how long a real IDE takes to list the file it wrote (2 s were seen on 2026-12-09): live check L2
-test('attaching to the Debug browser writes the run configuration through the IDE and starts it', async () => {
+// Value: protects=a session on a page writes a JavaScript Debug run configuration through the IDE's own create_new_file when the IDE lists none, named by the page's origin with the full address as its uri, then starts it by name and says which Chrome profile the IDE will use;
+//   fails_when=the file is written past the IDE (PhpStorm 2026.3.1 did not list such a file within 10 s), the attach-by-port type is written (it never paused a page), or the session is started under another name;
+//   no_claim=that the IDE opens its Chrome and pauses in it: live check L2 (passed by the coordinator on 2026-12-09)
+test('a session on a page writes a JavaScript Debug configuration through the IDE and starts it', async () => {
   // Arrange
   const backend = backendFor()
   await backend.connect()
 
   // Act
-  const attached = await backend.startChromeAttach({ port: 9222, url: 'http://localhost:3000/' }, project)
+  const started = await backend.startBrowserDebug({ url: 'http://localhost:3000/cart?step=2' }, project)
 
   // Assert
-  const written = path.join(project, '.idea', 'runConfigurations', 'dw_debug_chrome_9222.xml')
-  expect(attached).toMatchObject({ config: 'dw debug: Chrome 9222', wroteConfig: written, state: 'running' })
+  const written = path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml')
+  expect(started).toEqual({
+    sessionId: 'sess-1',
+    state: 'running',
+    output: '',
+    config: 'dw debug: http://localhost:3000',
+    wroteConfig: written,
+    ideBrowserProfile: 'JavascriptDebugType_dw_debug__http___localhost_3000',
+  })
+  expect(fs.readFileSync(written, 'utf8')).toBe(
+    [
+      '<component name="ProjectRunConfigurationManager">',
+      '  <configuration default="false" name="dw debug: http://localhost:3000" type="JavascriptDebugType" uri="http://localhost:3000/cart?step=2">',
+      '    <method v="2" />',
+      '  </configuration>',
+      '</component>',
+      '',
+    ].join('\n'),
+  )
   expect(callsOf('create_new_file')).toEqual([
     {
-      pathInProject: '.idea/runConfigurations/dw_debug_chrome_9222.xml',
+      pathInProject: '.idea/runConfigurations/dw_debug_page.xml',
       text: fs.readFileSync(written, 'utf8'),
       overwrite: true,
       projectPath: project,
     },
   ])
-  expect(fs.readFileSync(written, 'utf8')).toContain('type="ChromiumRemoteDebugType"')
-  expect(fs.readFileSync(written, 'utf8')).toContain('port="9222"')
   expect(callsOf('xdebug_start_debugger_session')).toEqual([
-    { configurationName: 'dw debug: Chrome 9222', timeout: 60000, projectPath: project },
+    { configurationName: 'dw debug: http://localhost:3000', timeout: 60000, projectPath: project },
   ])
 })
 
+// Value: protects=a second session on the same page uses the configuration that is there; another address of the same origin rewrites it under the same name (the IDE keeps the Chrome profile, and a login, under that name);
+//   fails_when=the file is written again for nothing, or a new address starts the old one;
+//   no_claim=that the IDE picks up the rewritten uri at once: live check L2
+test('the configuration of a page is used again, and rewritten for another address of the same origin', async () => {
+  // Arrange
+  const backend = backendFor()
+  await backend.connect()
+  await backend.startBrowserDebug({ url: 'http://localhost:3000/cart' }, project)
+
+  // Act
+  await backend.startBrowserDebug({ url: 'http://localhost:3000/cart' }, project)
+  const other = await backend.startBrowserDebug({ url: 'http://localhost:3000/orders' }, project)
+
+  // Assert
+  expect(callsOf('create_new_file').map((call) => (isRecord(call) ? call['text'] : undefined))).toEqual([
+    expect.stringContaining('uri="http://localhost:3000/cart"'),
+    expect.stringContaining('uri="http://localhost:3000/orders"'),
+  ])
+  expect(other.config).toBe('dw debug: http://localhost:3000')
+})
+
 // Value: protects=an IDE that cannot write a file for dw (no create_new_file) is refused before anything is written, by the tool's name;
-//   fails_when=the attach goes on and waits for a configuration nobody wrote;
+//   fails_when=the session goes on and waits for a configuration nobody wrote;
 //   no_claim=none beyond protects
-test('attaching to the Debug browser on an IDE without create_new_file fails with DEBUG_IDE and names the tool', async () => {
+test('a session on a page with an IDE without create_new_file fails with DEBUG_IDE and names the tool', async () => {
   // Arrange
   scratch.arrange({ withoutTools: ['create_new_file'] })
   const backend = backendFor()
@@ -180,7 +216,7 @@ test('attaching to the Debug browser on an IDE without create_new_file fails wit
 
   // Act
   const failure = await backend
-    .startChromeAttach({ port: 9222, url: 'http://localhost:3000/' }, project)
+    .startBrowserDebug({ url: 'http://localhost:3000/' }, project)
     .catch((error: unknown) => error)
 
   // Assert
@@ -189,10 +225,10 @@ test('attaching to the Debug browser on an IDE without create_new_file fails wit
   expect(fs.existsSync(path.join(project, '.idea'))).toBe(false)
 })
 
-// Value: protects=when the IDE never lists the configuration dw wrote, the attach ends with DEBUG_CONFIG and the steps to create it by hand, and the file is gone again;
+// Value: protects=when the IDE never lists the configuration dw had it write, the session ends with DEBUG_CONFIG and the steps to create it by hand, and the file is gone again;
 //   fails_when=a session is started under a name the IDE does not know, or the file is left in the project;
-//   no_claim=how long PhpStorm really takes to pick up a new project file: live check L2
-test('attaching to the Debug browser fails with DEBUG_CONFIG when the IDE never lists the written configuration', async () => {
+//   no_claim=how long PhpStorm really takes to list a new project file (2 s were seen on 2026-12-09)
+test('a session on a page fails with DEBUG_CONFIG when the IDE never lists the written configuration', async () => {
   // Arrange
   scratch.arrange({ readsProjectFiles: false })
   const backend = backendFor()
@@ -200,16 +236,35 @@ test('attaching to the Debug browser fails with DEBUG_CONFIG when the IDE never 
 
   // Act
   const failure = await backend
-    .startChromeAttach({ port: 9222, url: 'http://localhost:3000/' }, project)
+    .startBrowserDebug({ url: 'http://localhost:3000/' }, project)
     .catch((error: unknown) => error)
 
   // Assert
   expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
-  expect(String(failure)).toContain('Run | Edit Configurations | + | Attach to Node.js/Chrome, port 9222')
-  expect(fs.existsSync(path.join(project, '.idea', 'runConfigurations', 'dw_debug_chrome_9222.xml'))).toBe(
-    false,
+  expect(String(failure)).toContain(
+    'Run | Edit Configurations | + | JavaScript Debug, URL http://localhost:3000/',
   )
+  expect(fs.existsSync(path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml'))).toBe(false)
   expect(callsOf('xdebug_start_debugger_session')).toEqual([])
+})
+
+// Value: protects=removing the configuration deletes its file and has the IDE reload from disk (Synchronize), so the IDE forgets it; a file that only vanished stays listed, as in the real IDE;
+//   fails_when=the file stays in the project, or the IDE goes on listing a configuration that is gone;
+//   no_claim=that every IDE version has the action Synchronize (it is called only when the IDE has invoke_ide_action)
+test('removing the configuration deletes its file and has the IDE reload from disk', async () => {
+  // Arrange
+  const backend = backendFor()
+  await backend.connect()
+  const started = await backend.startBrowserDebug({ url: 'http://localhost:3000/' }, project)
+  const written = started.wroteConfig ?? ''
+
+  // Act
+  await backend.removeConfig(written)
+
+  // Assert
+  expect(fs.existsSync(written)).toBe(false)
+  expect(callsOf('invoke_ide_action')).toEqual([{ actionId: 'Synchronize', projectPath: project }])
+  expect(scratch.scene()['projectConfigurations']).toEqual([])
 })
 
 // Value: protects=a start the IDE answers with nothing (its "Confirm Command Execution" dialog was answered late) still finds the session it started, by the configuration's name;
@@ -246,15 +301,15 @@ test('a start that is answered with nothing and started no session fails with DE
   expect(String(failure)).toContain('brave mode')
 })
 
-// Value: protects=setting breakpoints returns the IDE's id for each point; listing reads every breakpoint with a plain path; removing sends exactly the ids given;
-//   fails_when=an id is lost, a file:// URL of the IDE is kept as it is (dw would not recognise the user's breakpoint), or a removal names anything but the ids;
-//   no_claim=the ids PhpStorm gives (the stand-in's are bp-1, bp-2)
+// Value: protects=setting breakpoints returns the IDE's id for each point; listing reads every breakpoint that has a place, with a plain path; removing names each id with the owner `agent`, never an owner alone;
+//   fails_when=an id is lost, a file:// URL of the IDE is kept as it is (dw would not recognise the user's breakpoint), the IDE's breakpoint without a place breaks the list, or a removal without an id removes every breakpoint of its owner;
+//   no_claim=the ids PhpStorm gives (bp#1, bp#2 were seen; the stand-in's are bp-1, bp-2)
 test('breakpoints are set with their ids, listed with plain paths, and removed by id', async () => {
-  // Arrange: the user's own breakpoint, reported by the IDE as a URL
+  // Arrange: the user's own breakpoint, reported by the IDE as a URL, and the IDE's own one that has no place
   const source = path.join(project, 'a b.ts')
-  scratch.arrange({
-    breakpoints: [{ id: 'user-1', file: `file://${encodeURI(source)}`, line: 3, owner: 'user' }],
-  })
+  const users = { id: 'user-1', file: `file://${encodeURI(source)}`, line: 3, owner: 'user' }
+  const exceptions = { id: 'default-javascript-exception', type: 'javascript-exception', owner: 'user' }
+  scratch.arrange({ breakpoints: [exceptions, users] })
   const backend = backendFor()
   await backend.connect()
 
@@ -264,7 +319,7 @@ test('breakpoints are set with their ids, listed with plain paths, and removed b
     { filePath: source, line: 8 },
   ])
   const listed = await backend.listBreakpoints()
-  await backend.removeBreakpoints(['bp-1', 'bp-2'])
+  await backend.removeBreakpoints(set)
 
   // Assert
   expect(set).toEqual([
@@ -279,11 +334,46 @@ test('breakpoints are set with their ids, listed with plain paths, and removed b
     ['bp-2', source, 8],
   ])
   expect(callsOf('xdebug_remove_breakpoints')).toEqual([
-    { breakpoints: [{ breakpointId: 'bp-1' }, { breakpointId: 'bp-2' }], projectPath: project },
+    {
+      breakpoints: [
+        { breakpointId: 'bp-1', owner: 'agent' },
+        { breakpointId: 'bp-2', owner: 'agent' },
+      ],
+      projectPath: project,
+    },
   ])
-  expect(scratch.scene()['breakpoints']).toEqual([
-    { id: 'user-1', file: `file://${encodeURI(source)}`, line: 3, owner: 'user' },
+  expect(scratch.scene()['breakpoints']).toEqual([exceptions, users])
+})
+
+// Value: protects=after an IDE restart (dw's breakpoints then read owner `user`) dw still removes its own: a breakpoint the IDE did not remove as the agent's is removed as the user's only while that id sits where dw set it;
+//   fails_when=dw's breakpoints stay behind after a restart, or a breakpoint of the user's that got one of dw's old ids at another place is removed;
+//   no_claim=how PhpStorm reuses ids across projects (dw keeps its ids per session, with their places)
+test('after an IDE restart dw removes its own breakpoints and leaves an id that sits elsewhere', async () => {
+  // Arrange: bp-1 is where dw set it; the id bp-2 now names a breakpoint of the user's on another line
+  const source = path.join(project, 'a.ts')
+  const elsewhere = { id: 'bp-2', file: source, line: 40, owner: 'user' }
+  scratch.arrange({ breakpoints: [{ id: 'bp-1', file: source, line: 5, owner: 'user' }, elsewhere] })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  await backend.removeBreakpoints([
+    { id: 'bp-1', position: { filePath: source, line: 5 } },
+    { id: 'bp-2', position: { filePath: source, line: 8 } },
   ])
+
+  // Assert
+  expect(callsOf('xdebug_remove_breakpoints')).toEqual([
+    {
+      breakpoints: [
+        { breakpointId: 'bp-1', owner: 'agent' },
+        { breakpointId: 'bp-2', owner: 'agent' },
+      ],
+      projectPath: project,
+    },
+    { breakpoints: [{ breakpointId: 'bp-1', owner: 'user' }], projectPath: project },
+  ])
+  expect(scratch.scene()['breakpoints']).toEqual([elsewhere])
 })
 
 // Value: protects=a point the IDE set no breakpoint on is missing from the result, so the command can see it and take the others back;
@@ -362,21 +452,32 @@ test('waiting for a pause returns the pause, and `running` when the wait runs ou
   })
 })
 
-// Value: protects=the stack and the values of the paused frame are read from the toolset's answers: frames with plain paths, values from its text tree, a nested value and an expression by their own tools;
-//   fails_when=a frame's file stays a URL, a child of a value is listed as a frame value, or frameIndex, path or expression is sent under another name;
-//   no_claim=that the tree PhpStorm prints looks like the one read from its jar (├─, +, ` {type}`): live check L3
-test('the stack and the values of the paused frame are read', async () => {
-  // Arrange
+// Value: protects=the stack and the values of a paused PHP frame are read from the toolset's answers as PhpStorm 2026.3.1 gave them: frames with plain paths, values from its text tree (`+ ` before a value with children, a type in braces, a value that is only its type), a nested value and an expression by their own tools;
+//   fails_when=a frame's file stays a URL, the `+ ` mark becomes part of a name, a type is kept in the value, or frameIndex, path or expression is sent under another name;
+//   no_claim=a leaf value of a PHP frame (none was seen live; `├─ $name = value {type}` is expected)
+test('the stack and the values of a paused PHP frame are read', async () => {
+  // Arrange: the answers of live check L5, the server's values cut short
   scratch.arrange({
-    sessions: { 'sess-1': { state: 'paused', position: { filePath: '/web/a.ts', line: 3 } } },
+    sessions: {
+      'sess-1': { state: 'paused', position: { filePath: 'file:///web/app/public/index.php', line: 6 } },
+    },
     frames: [
-      { presentation: 'onSubmit (a.ts:3)', index: 0, file: 'file:///web/a.ts', line: 3, isCurrent: true },
-      { presentation: 'callCallback', index: 1, file: null, line: null, isCurrent: false },
+      {
+        presentation: 'index.php:6, {main}()',
+        index: 0,
+        file: 'file:///web/app/public/index.php',
+        line: 6,
+        isCurrent: true,
+      },
     ],
-    frameValues:
-      '├─ count = 3 {number}\n├─ +cart = {items: Array(2), total: 4200}\n│  └─ total = 4200\n└─ coupon = "WELCOME10"',
-    values: { 'cart.total': 'total = 4200 {number}' },
-    evaluations: { 'count + 1': '4' },
+    frameValues: [
+      '├─ + $_COOKIE = ["PHPSTORM"] {string[1]}',
+      '├─ + $_ENV = ["php-fpm", "8.3.37", +48 more] {string[53]}',
+      '├─ $count = 3 {int}',
+      '└─ + $_SERVER =  {array[58]}',
+    ].join('\n'),
+    values: { $_COOKIE: '$_COOKIE = ["PHPSTORM"] {string[1]}' },
+    evaluations: { PHP_VERSION: 'PHP_VERSION = "8.3.37"' },
   })
   const backend = backendFor()
   await backend.connect()
@@ -384,30 +485,79 @@ test('the stack and the values of the paused frame are read', async () => {
   // Act
   const frames = await backend.stack('sess-1')
   const values = await backend.frameValues('sess-1', 0)
-  const nested = await backend.valueAt('sess-1', 0, ['cart', 'total'])
-  const evaluated = await backend.evaluate('sess-1', 0, 'count + 1')
+  const nested = await backend.valueAt('sess-1', 0, ['$_COOKIE'])
+  const evaluated = await backend.evaluate('sess-1', 0, 'PHP_VERSION')
 
   // Assert
   expect(frames).toEqual([
-    { index: 0, label: 'onSubmit (a.ts:3)', file: '/web/a.ts', line: 3 },
-    { index: 1, label: 'callCallback' },
+    { index: 0, label: 'index.php:6, {main}()', file: '/web/app/public/index.php', line: 6 },
   ])
   expect(values).toEqual([
-    { name: 'count', value: '3', type: 'number', hasChildren: false },
-    { name: 'cart', value: '{items: Array(2), total: 4200}', hasChildren: true },
-    { name: 'coupon', value: '"WELCOME10"', hasChildren: false },
+    { name: '$_COOKIE', value: '["PHPSTORM"]', type: 'string[1]', hasChildren: true },
+    { name: '$_ENV', value: '["php-fpm", "8.3.37", +48 more]', type: 'string[53]', hasChildren: true },
+    { name: '$count', value: '3', type: 'int', hasChildren: false },
+    { name: '$_SERVER', value: '{array[58]}', type: 'array[58]', hasChildren: true },
   ])
-  expect(nested).toEqual({ name: 'cart.total', value: '4200', type: 'number', hasChildren: false })
-  expect(evaluated).toEqual({ name: 'count + 1', value: '4', hasChildren: false })
+  expect(nested).toEqual({ name: '$_COOKIE', value: '["PHPSTORM"]', type: 'string[1]', hasChildren: false })
+  expect(evaluated).toEqual({ name: 'PHP_VERSION', value: '"8.3.37"', hasChildren: false })
   expect(callsOf('xdebug_get_frame_values')).toEqual([
     { sessionId: 'sess-1', frameIndex: 0, projectPath: project },
   ])
   expect(callsOf('xdebug_get_value_by_path')).toEqual([
-    { sessionId: 'sess-1', frameIndex: 0, path: ['cart', 'total'], projectPath: project },
+    { sessionId: 'sess-1', frameIndex: 0, path: ['$_COOKIE'], projectPath: project },
   ])
   expect(callsOf('xdebug_evaluate_expression')).toEqual([
-    { sessionId: 'sess-1', frameIndex: 0, expression: 'count + 1', projectPath: project },
+    { sessionId: 'sess-1', frameIndex: 0, expression: 'PHP_VERSION', projectPath: project },
   ])
+})
+
+// Value: protects=a paused JavaScript frame, for which PhpStorm lists no values at all, gives an empty list (dw then evaluates names), and an evaluated value is read as PhpStorm writes it: `<expression> = <value>`, an object behind a comment mark, an async frame without a place;
+//   fails_when=the empty answer is an error, the expression is shown twice (`count + 1 = count + 1 = 1`), or the comment mark stays in the value;
+//   no_claim=other JavaScript debuggers' wording
+test('a paused JavaScript frame lists no values, and its evaluated values are read', async () => {
+  // Arrange: the answers of live checks L2 and L4
+  scratch.arrange({
+    sessions: {
+      'sess-1': { state: 'paused', position: { filePath: 'file:///web/app/CartButton.tsx', line: 10 } },
+    },
+    frames: [
+      {
+        presentation: 'count(), CartButton.tsx:10',
+        index: 0,
+        file: 'file:///web/app/CartButton.tsx',
+        line: 10,
+        isCurrent: false,
+      },
+      { presentation: 'Async call from await' },
+    ],
+    frameValues: '',
+    evaluations: {
+      'count + 1': 'count + 1 = 1',
+      body: 'body =  // Object {total: 1200}',
+      'a = b': 'a = b = 5',
+    },
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const frames = await backend.stack('sess-1')
+  const values = await backend.frameValues('sess-1', 0)
+  const sum = await backend.evaluate('sess-1', 0, 'count + 1')
+  const object = await backend.evaluate('sess-1', 0, 'body')
+  const assignment = await backend.evaluate('sess-1', 0, 'a = b')
+  const failure = await backend.evaluate('sess-1', 0, 'nope').catch((error: unknown) => error)
+
+  // Assert
+  expect(frames).toEqual([
+    { index: 0, label: 'count(), CartButton.tsx:10', file: '/web/app/CartButton.tsx', line: 10 },
+    { index: 1, label: 'Async call from await' },
+  ])
+  expect(values).toEqual([])
+  expect(sum).toEqual({ name: 'count + 1', value: '1', hasChildren: false })
+  expect(object).toEqual({ name: 'body', value: 'Object {total: 1200}', hasChildren: false })
+  expect(assignment).toEqual({ name: 'a = b', value: '5', hasChildren: false })
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
 })
 
 // Value: protects=resume lets the session run on without waiting for its next pause (RESUME, timeout 0); stop ends it (STOP), and a session that has ended already is no failure;

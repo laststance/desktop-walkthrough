@@ -18,8 +18,16 @@ import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
 
-/** The Debug browser `dw debug browser` opened. */
-export type BrowserRecord = { pid: number; port: number; profile: string; url: string; app: string }
+/** The Debug browser: the Chrome the page being debugged is in. */
+export type BrowserRecord = {
+  pid: number
+  port: number
+  profile: string
+  url: string
+  app: string
+  /** Who opened it: `dw debug browser`, or an IDE for its own debug session (dw never quits that one). */
+  owner: 'dw' | 'ide'
+}
 /** The Pause a session is at: its number across all sessions, since when (Unix seconds), and where. */
 export type PauseRecord = { n: number; since: number; file: string; line: number }
 /** A breakpoint dw set itself: the only kind `--clear` and `dw debug end` remove. */
@@ -33,6 +41,8 @@ export type SessionRecord = {
   config: string
   /** The run configuration file dw wrote for this session, removed again at its end. */
   wroteConfig: string | null
+  /** For a session whose IDE opened a Chrome of its own: the last folder of that Chrome's profile. */
+  ideBrowserProfile: string | null
   /** The longest this session may stay paused, in seconds. */
   holdLimit: number | null
   breakpoints: OwnBreakpoint[]
@@ -79,11 +89,15 @@ export class DebugState {
     ) {
       return null
     }
-    return { pid, port, profile, url, app }
+    return { pid, port, profile, url, app, owner: readString(stored, 'owner') === 'ide' ? 'ide' : 'dw' }
   }
 
   saveBrowser(browser: BrowserRecord): void {
     this.write('browser.json', browser)
+  }
+
+  forgetBrowser(): void {
+    fs.rmSync(path.join(this.dir, 'browser.json'), { force: true })
   }
 
   sessions(): Sessions {
@@ -138,10 +152,9 @@ export class DebugState {
     this.write('layout.json', layout)
   }
 
-  /** Removes the four state files. The Chrome profile stays unless `forgetBrowser` is set. */
-  clear(forgetBrowser: boolean): void {
+  /** Removes the four state files. The Chrome profile stays: it holds the app's login. */
+  clear(): void {
     for (const file of STATE_FILES) fs.rmSync(path.join(this.dir, file), { force: true })
-    if (forgetBrowser) fs.rmSync(this.profileDir, { recursive: true, force: true })
   }
 
   private read(file: StateFile): unknown {
@@ -181,6 +194,7 @@ function sessionRecord(entry: Record<string, unknown>): SessionRecord | null {
     sessionId,
     config,
     wroteConfig: readString(entry, 'wroteConfig') ?? null,
+    ideBrowserProfile: readString(entry, 'ideBrowserProfile') ?? null,
     holdLimit: readNumber(entry, 'holdLimit') ?? null,
     breakpoints: readRecords(entry, 'breakpoints').flatMap((breakpoint) => {
       const id = readString(breakpoint, 'id')

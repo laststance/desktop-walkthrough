@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Stand-in IDE: a local HTTP server that answers like the built-in MCP server of PhpStorm with its
- * Debugger MCP Toolset (Streamable HTTP, the 16 `xdebug_*` tools, `get_run_configurations` and
- * `create_new_file`).
+ * Debugger MCP Toolset (Streamable HTTP, the 16 `xdebug_*` tools, `get_run_configurations`,
+ * `create_new_file` and `invoke_ide_action`).
  *
  * Why it exists: `scripts/dw-check` and the unit tests of `packages/debug` run `dw debug` against it,
  * so no IDE has to run. What it stands in for and what it does not is said in each test's card.
@@ -14,14 +14,18 @@
  *   sse                  true: answer requests as an event stream, a notification before each result
  *   withoutTools         tool names left out of tools/list
  *   runConfigurations    names get_run_configurations lists
- *   readsProjectFiles    false: do not list the configurations in <projectPath>/.idea/runConfigurations
+ *   readsProjectFiles    false: a file written with create_new_file never becomes a listed configuration
+ *   projectConfigurations  names it lists from <projectPath>/.idea/runConfigurations: a file it wrote
+ *                        itself (create_new_file) is listed at once; one that changed on disk only after
+ *                        invoke_ide_action Synchronize, as in the real IDE
  *   start                { state, output, silent }: what xdebug_start_debugger_session answers (default
  *                        running); silent: the session starts, but the call is answered with an empty body
  *                        (as the IDE does when its "Confirm Command Execution" dialog is answered late)
  *   startsNothing        true: xdebug_start_debugger_session is answered with an empty body and no session
  *                        starts (nobody answered the dialog)
  *   sessions             { <sessionId>: { state, position: { filePath, line }, config } }
- *   breakpoints          [{ id, file, line, owner }]
+ *   breakpoints          [{ id, file, line, owner }]: a removal names an id and an owner, and removes
+ *                        only a breakpoint of that owner; an item with an owner alone removes all of them
  *   refuseBreakpointsAt  lines the IDE sets no breakpoint on
  *   frames               the paused session's stack (presentation, index, file, line, isCurrent)
  *   frameValues          the text xdebug_get_frame_values answers
@@ -42,6 +46,16 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const WAIT_POLL_MS = 50
+
+/** The names of the run configurations stored as files in a project. */
+function projectConfigurations(projectPath) {
+  const folder = path.join(projectPath ?? '', '.idea', 'runConfigurations')
+  if (!fs.existsSync(folder)) return []
+  return fs.readdirSync(folder).flatMap((file) => {
+    const named = /<configuration[^>]* name="([^"]+)"/.exec(fs.readFileSync(path.join(folder, file), 'utf8'))
+    return named ? [named[1].replace(/&amp;/g, '&').replace(/&quot;/g, '"')] : []
+  })
+}
 
 /**
  * Starts a stand-in IDE on a free port of 127.0.0.1.
@@ -69,17 +83,7 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
     const session = (scene.sessions ?? {})[args.sessionId]
     switch (name) {
       case 'get_run_configurations': {
-        const names = [...(scene.runConfigurations ?? [])]
-        const folder = path.join(args.projectPath ?? '', '.idea', 'runConfigurations')
-        // Like the IDE, it picks up a configuration stored as a project file
-        if (scene.readsProjectFiles !== false && fs.existsSync(folder)) {
-          for (const file of fs.readdirSync(folder)) {
-            const named = /<configuration[^>]* name="([^"]+)"/.exec(
-              fs.readFileSync(path.join(folder, file), 'utf8'),
-            )
-            if (named) names.push(named[1])
-          }
-        }
+        const names = [...(scene.runConfigurations ?? []), ...(scene.projectConfigurations ?? [])]
         return { value: { configurations: names.map((configurationName) => ({ name: configurationName })) } }
       }
       case 'create_new_file': {
@@ -88,7 +92,22 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
           return { error: `File already exists: ${args.pathInProject}` }
         fs.mkdirSync(path.dirname(file), { recursive: true })
         fs.writeFileSync(file, args.text ?? '')
-        return { text: `[success]` }
+        // A file of its own making is known to the IDE at once
+        if (scene.readsProjectFiles !== false) {
+          scene.projectConfigurations = projectConfigurations(args.projectPath)
+          writeScene(scene)
+        }
+        return { text: '[success]' }
+      }
+      case 'invoke_ide_action': {
+        if (args.actionId !== 'Synchronize')
+          return { error: `The stand-in IDE has no action ${args.actionId}` }
+        // "Reload All from Disk": what changed on disk is known from now on
+        if (scene.readsProjectFiles !== false) {
+          scene.projectConfigurations = projectConfigurations(args.projectPath)
+          writeScene(scene)
+        }
+        return { text: '[success]' }
       }
       case 'xdebug_start_debugger_session': {
         const listed = await callTool('get_run_configurations', args)
@@ -205,14 +224,22 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
         return { value: { results, totalBreakpoints: scene.breakpoints?.length ?? 0 } }
       }
       case 'xdebug_remove_breakpoints': {
-        const ids = (args.breakpoints ?? []).map((request) => request.breakpointId)
-        const results = ids.map((breakpointId, index) => ({
-          index,
-          success: true,
-          removed: (scene.breakpoints ?? []).some((breakpoint) => breakpoint.id === breakpointId),
-          breakpointId,
-        }))
-        scene.breakpoints = (scene.breakpoints ?? []).filter((breakpoint) => !ids.includes(breakpoint.id))
+        const results = (args.breakpoints ?? []).map((request, index) => {
+          const owner = request.owner ?? 'agent'
+          const isMeant = (breakpoint) =>
+            breakpoint.owner === owner &&
+            (request.breakpointId === undefined || breakpoint.id === request.breakpointId)
+          const removedCount = (scene.breakpoints ?? []).filter(isMeant).length
+          scene.breakpoints = (scene.breakpoints ?? []).filter((breakpoint) => !isMeant(breakpoint))
+          return {
+            index,
+            success: true,
+            removed: removedCount > 0,
+            removedCount,
+            ...(request.breakpointId === undefined ? {} : { breakpointId: request.breakpointId }),
+            ...(removedCount > 0 ? {} : { message: `No matching breakpoint found for owner=${owner}.` }),
+          }
+        })
         writeScene(scene)
         return { value: { results, totalBreakpoints: scene.breakpoints.length } }
       }

@@ -125,6 +125,79 @@ test('an expression is evaluated, and an entry that cannot be read says so', asy
   ])
 })
 
+// Value: protects=for a frame whose debugger lists no values (PhpStorm's JavaScript debugger) the asked-for entries and then the names on the paused line are evaluated: no keyword, no property behind a dot, no called name, nothing in quotes, and a name that is no value there is passed over;
+//   fails_when=such a Pause shows no values, a path is looked up in a list that is empty, or `const`, `status` of `response.status` or a text inside quotes is evaluated;
+//   no_claim=which names a real page has in scope: live check L3
+test('for a frame that lists no values, the names on the paused line are evaluated', async () => {
+  // Arrange: the frame lists nothing; the evaluator knows these, and `total` is not initialised yet
+  const evaluated: string[] = []
+  const known: Record<string, string> = {
+    'body.total': '1200',
+    body: 'Object {total: 1200}',
+    response: 'Response',
+    label: '"カート"',
+  }
+  const frame: ValueReaders = {
+    topLevel: [],
+    valueAt: () =>
+      Promise.reject(new Error("Property 'body' not found at path level 0. Available properties: []")),
+    evaluate: (expression) => {
+      evaluated.push(expression)
+      return read(known, expression)
+    },
+  }
+
+  // Act
+  const chosen = await chooseValues(
+    ['body.total'],
+    "  const total = await sum(body.items, response.status, 'label') // label of the cart",
+    frame,
+  )
+
+  // Assert
+  expect(chosen).toEqual([
+    { name: 'body.total', value: '1200' },
+    { name: 'body', value: 'Object {total: 1200}' },
+    { name: 'response', value: 'Response' },
+  ])
+  expect(evaluated).toEqual(['body.total', 'total', 'body', 'response'])
+})
+
+// Value: protects=PHP's superglobals are never picked unasked (they preview the environment, cookies and request data), and an asked-for $_ENV, $_SERVER, $_COOKIE or $_SESSION, or anything below or around one, is masked;
+//   fails_when=a Pause in PHP shows the server's environment or a cookie on the Note, the page or the Handout;
+//   no_claim=secrets in an application's own variables under a name that says nothing
+test("PHP's superglobals are never picked unasked, and the secret ones are masked when asked for", async () => {
+  // Arrange: a PHP frame as PhpStorm lists it, superglobals first
+  const frame = frameWith([
+    ['$_COOKIE', '["PHPSTORM"]'],
+    ['$_ENV', '["php-fpm", "8.3.37", +48 more]'],
+    ['$_GET', '[]'],
+    ['$_SERVER', '{array[58]}'],
+    ['$GLOBALS', '{array[9]}'],
+    ['$count', '3'],
+  ])
+
+  // Act
+  const unasked = await chooseValues([], '$total = price($_GET, $count);', frame)
+  const withoutLine = await chooseValues([], null, frame)
+  const asked = [
+    { name: '$_ENV', value: '["php-fpm", "8.3.37"]' },
+    { name: '$_SERVER.HTTP_HOST', value: '"app.test"' },
+    { name: "json_encode($_SESSION['user'])", value: '"{}"' },
+    { name: '$_ENVIRONMENT', value: '"staging"' },
+  ].map(valueLine)
+
+  // Assert
+  expect(unasked).toEqual([{ name: '$count', value: '3' }])
+  expect(withoutLine).toEqual([{ name: '$count', value: '3' }])
+  expect(asked).toEqual([
+    '$_ENV = •••',
+    '$_SERVER.HTTP_HOST = •••',
+    "json_encode($_SESSION['user']) = •••",
+    '$_ENVIRONMENT = "staging"',
+  ])
+})
+
 // Value: protects=a value whose name says it is a secret is never shown, whatever its text;
 //   fails_when=a token-named value is shown on the Note, the page or the Handout;
 //   no_claim=a secret under a name that says nothing (the next test covers its shape)

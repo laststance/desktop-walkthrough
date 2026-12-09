@@ -7,11 +7,11 @@ import { afterEach, beforeEach, expect, test } from 'vitest'
 import {
   bridgeChromeAttachConfig,
   bridgeEndpoint,
-  chromeRunConfigXml,
-  findJetbrainsEndpoint,
+  ideBrowserProfileName,
   jetbrainsEndpoint,
   mcpHeaders,
-  type EndpointProbes,
+  pageConfigName,
+  pageRunConfigXml,
 } from './configs'
 
 let folder: string
@@ -43,27 +43,29 @@ function settingsFolder(name: string, options: string): void {
   )
 }
 
-// Value: protects=the run configuration dw writes for PhpStorm attaches to the Debug browser's own port under the name dw starts it by;
-//   fails_when=a wrong port or name is written (the IDE would attach to another browser, or dw would start a configuration that is not there);
-//   no_claim=that this XML is what the IDE accepts (unknown U5): live check L2
-test('the run configuration names the Debug browser port', () => {
+// Value: protects=the run configuration dw has PhpStorm write is a JavaScript Debug one on the page's address, under the name dw starts it by; the name says where the IDE keeps its Chrome's profile;
+//   fails_when=the attach-by-port type is written (PhpStorm 2026.3.1 never paused a page with it), an address with & or a quote breaks the XML, or the profile's folder is guessed wrong (dw would not find the IDE's Chrome);
+//   no_claim=other IDE versions' configuration type and profile naming: live check L2 (passed on 2026-12-09)
+test('the run configuration debugs the page in a Chrome the IDE opens', () => {
   // Arrange
-  const port = 9224
+  const name = pageConfigName('http://localhost:3457')
 
   // Act
-  const xml = chromeRunConfigXml(port)
+  const xml = pageRunConfigXml(name, 'http://localhost:3457/cart?a=1&b="2"')
+  const profile = ideBrowserProfileName(name)
 
   // Assert
   expect(xml).toBe(
     [
       '<component name="ProjectRunConfigurationManager">',
-      '  <configuration default="false" name="dw debug: Chrome 9224" type="ChromiumRemoteDebugType" factoryName="Chromium Remote" port="9224" restartOnDisconnect="true">',
+      '  <configuration default="false" name="dw debug: http://localhost:3457" type="JavascriptDebugType" uri="http://localhost:3457/cart?a=1&amp;b=&quot;2&quot;">',
       '    <method v="2" />',
       '  </configuration>',
       '</component>',
       '',
     ].join('\n'),
   )
+  expect(profile).toBe('JavascriptDebugType_dw_debug__http___localhost_3457')
 })
 
 // Value: protects=the attach configuration sent to the bridge names the Debug browser's port, the project as webRoot, and only pages of the browser's own origin;
@@ -134,54 +136,6 @@ test("the endpoint falls back to the IDE's own default port, and the environment
   expect(fromEnvironment).toBe('http://127.0.0.1:5000/mcp')
   expect(bridge).toBe('http://127.0.0.1:7779')
   expect(bridgeOnOtherPort).toBe('http://127.0.0.1:7800')
-})
-
-// Value: protects=the IDE's MCP server is found with no manual step: on the IDE's default port when it answers there as that IDE, else on the port of the IDE's process that does; a port the settings or the environment name is taken unasked;
-//   fails_when=another IDE's server on a port is taken for this one (two JetBrains IDEs run), a port that does not answer is returned although the IDE listens elsewhere, or a named port is probed;
-//   no_claim=the real probes (an MCP initialize and lsof stand behind `probes`): live check L1
-test("the IDE's MCP server is found on its default port, else among the ports its process listens on", async () => {
-  // Arrange: which server answers on which port, and what the IDE's process listens on
-  const probed: string[] = []
-  const probesWith = (servers: Record<number, string>): EndpointProbes => ({
-    serverNameAt: (url) => {
-      probed.push(url)
-      return Promise.resolve(servers[Number(new URL(url).port)] ?? null)
-    },
-    listeningPorts: () => Promise.resolve([21972, 63342, 64999]),
-  })
-
-  // Act
-  const onDefault = await findJetbrainsEndpoint(
-    'phpstorm',
-    {},
-    probesWith({ 64442: 'PhpStorm MCP Server' }),
-    folder,
-  )
-  const onAnotherPort = await findJetbrainsEndpoint(
-    'phpstorm',
-    {},
-    probesWith({
-      64442: 'IntelliJ IDEA MCP Server',
-      63342: 'WebStorm MCP Server',
-      64999: 'PhpStorm MCP Server',
-    }),
-    folder,
-  )
-  const nowhere = await findJetbrainsEndpoint('phpstorm', {}, probesWith({}), folder)
-  probed.length = 0
-  const named = await findJetbrainsEndpoint(
-    'phpstorm',
-    { DW_DEBUG_MCP_URL: 'http://127.0.0.1:5000/mcp' },
-    probesWith({}),
-    folder,
-  )
-
-  // Assert
-  expect(onDefault).toBe('http://127.0.0.1:64442/stream')
-  expect(onAnotherPort).toBe('http://127.0.0.1:64999/stream')
-  expect(nowhere).toBe('http://127.0.0.1:64442/stream')
-  expect(named).toBe('http://127.0.0.1:5000/mcp')
-  expect(probed).toEqual([])
 })
 
 // Value: protects=the headers file is read only when it is readable by its owner alone, and nothing of its content is ever in a message;

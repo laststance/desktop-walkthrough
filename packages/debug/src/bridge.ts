@@ -11,8 +11,8 @@ import path from 'node:path'
 import {
   DebugError,
   type Breakpoint,
+  type BrowserDebug,
   type BrowserTarget,
-  type ChromeAttach,
   type DebuggerBackend,
   type Frame,
   type SessionState,
@@ -86,9 +86,16 @@ export class BridgeBackend implements DebuggerBackend {
     return this.launch({ configName: config })
   }
 
-  async startChromeAttach(browser: BrowserTarget, project: string): Promise<ChromeAttach> {
-    const started = await this.launch({ config: bridgeChromeAttachConfig(browser, project) })
-    return { ...started, config: chromeConfigName(browser.port), wroteConfig: null }
+  async startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug> {
+    const { port } = target
+    // The editor attaches to a Chrome that runs already: the Debug browser dw opened
+    if (port === undefined) {
+      throw new DebugError('DEBUG_BROWSER', 'no Debug browser runs: dw debug browser <url> first')
+    }
+    const started = await this.launch({
+      config: bridgeChromeAttachConfig({ port, url: target.url }, project),
+    })
+    return { ...started, config: chromeConfigName(port), wroteConfig: null, ideBrowserProfile: null }
   }
 
   async listBreakpoints(): Promise<Breakpoint[]> {
@@ -113,13 +120,10 @@ export class BridgeBackend implements DebuggerBackend {
     return set
   }
 
-  async removeBreakpoints(ids: string[]): Promise<void> {
-    for (const id of ids) {
-      const lineStart = id.lastIndexOf(':')
-      await this.http('DELETE', '/breakpoint', {
-        file: id.slice(0, lineStart),
-        line: Number(id.slice(lineStart + 1)),
-      })
+  async removeBreakpoints(breakpoints: Breakpoint[]): Promise<void> {
+    // The bridge addresses a breakpoint by its place, so one that is gone is simply not there to remove
+    for (const { position } of breakpoints) {
+      await this.http('DELETE', '/breakpoint', { file: position.filePath, line: position.line })
     }
   }
 
@@ -192,6 +196,11 @@ export class BridgeBackend implements DebuggerBackend {
   async stop(_sessionId: string): Promise<void> {
     // No session left to stop is the state STOP was for
     await this.http('POST', '/debug/stop')
+  }
+
+  removeConfig(_file: string): Promise<void> {
+    // The bridge is sent its configuration with each launch: dw writes no file for it
+    return Promise.resolve()
   }
 
   private async launch(body: Record<string, unknown>): Promise<Started> {

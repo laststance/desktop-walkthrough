@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { execFile } from "node:child_process";
 import os from "node:os";
 import net from "node:net";
 // ../../hooks/secrets.ts
@@ -242,8 +241,6 @@ var JETBRAINS_DEFAULT_MCP_PORTS = {
 	phpstorm: 64442,
 	webstorm: 64542
 };
-/** How long one look for an IDE's MCP server on a port may take. */
-var ENDPOINT_PROBE_TIMEOUT_MS = 1500;
 /** The Debug MCP Bridge's port when `VSCODE_DEBUG_PORT` is not set. */
 var BRIDGE_DEFAULT_PORT = 7779;
 /** The bridge tracks one debug session per editor window: this is its id. */
@@ -277,268 +274,6 @@ var NOTE_MEANING_MAX_BYTES = 1200;
 function isRecord(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-// src/utils/readRecords.ts
-/**
-* Reads a list property of a JSON object, keeping the entries that are objects.
-*
-* @param record - The object.
-* @param key - The property's name.
-* @returns
-* - The objects of the list, in order
-* - `[]` when the property is missing or no list
-* @example
-* readRecords({ frames: [{ index: 0 }, 'x'] }, 'frames') // => [{ index: 0 }]
-* readRecords({}, 'frames')                              // => []
-*/
-function readRecords(record, key) {
-	const value = record[key];
-	return Array.isArray(value) ? value.filter(isRecord) : [];
-}
-// src/utils/readString.ts
-/**
-* Reads a text property of a JSON object an IDE or a state file returned.
-*
-* @param record - The object.
-* @param key - The property's name.
-* @returns
-* - The property's value when it is a string
-* - `undefined` when it is missing or anything else
-* @example
-* readString({ sessionId: 'abc' }, 'sessionId') // => 'abc'
-* readString({ sessionId: 7 }, 'sessionId')     // => undefined
-*/
-function readString(record, key) {
-	const value = record[key];
-	return typeof value === "string" ? value : void 0;
-}
-// src/mcp.ts
-/**
-* A small MCP client over Streamable HTTP: what `jetbrains.ts` needs to call the tools of an IDE's
-* built-in MCP server, and nothing more (no resources, no prompts, no server-sent requests).
-*
-* Every JSON-RPC message is one POST. A request's answer arrives as one JSON object or as an event
-* stream that holds it; both are read.
-*/
-/**
-* A tool that ran and reported a failure of its own (`isError`), as opposed to a server that could
-* not be reached. The backends decide which `DEBUG_*` code it becomes.
-*/
-var McpToolError = class extends Error {
-	tool;
-	text;
-	constructor(tool, text) {
-		super(`${tool}: ${text}`);
-		this.tool = tool;
-		this.text = text;
-		this.name = "McpToolError";
-	}
-};
-/** What the IDE's settings page offers when the server wants a header this client does not send. */
-var MCP_AUTH_HELP = "the IDE's MCP server refused the connection: in the IDE, Settings | Tools | MCP Server, copy the HTTP Stream config, put its url in DW_DEBUG_MCP_URL and its headers as JSON in a 0600 file named by DW_DEBUG_MCP_HEADERS_FILE";
-/**
-* One session with an MCP server over Streamable HTTP.
-*
-* Made by `jetbrains.ts` once per `dw debug` command; {@link McpClient.initialize} runs first, every
-* later request carries the session id the server returned then.
-*
-* @example
-* ```ts
-* const client = new McpClient({ url: 'http://127.0.0.1:64342/stream' })
-* await client.initialize()
-* const tools = await client.listTools()
-* const status = await client.callTool('xdebug_get_debugger_status', {})
-* ```
-*/
-var McpClient = class {
-	url;
-	extraHeaders;
-	callTimeoutMs;
-	sessionId = null;
-	protocolVersion = null;
-	serverName = null;
-	nextRequestId = 1;
-	constructor(options) {
-		this.url = options.url;
-		this.extraHeaders = options.headers ?? {};
-		this.callTimeoutMs = options.callTimeoutMs ?? 3e4;
-	}
-	/**
-	* Opens the session: `initialize`, then `notifications/initialized`.
-	*
-	* @throws {@link DebugError} `DEBUG_IDE` when the server does not answer, `DEBUG_AUTH` on 401 or 403.
-	* @example
-	* await client.initialize()
-	*/
-	async initialize() {
-		const result = await this.request("initialize", {
-			protocolVersion: MCP_PROTOCOL_VERSION,
-			capabilities: {},
-			clientInfo: {
-				name: "dw-debug",
-				version: "1"
-			}
-		});
-		this.protocolVersion = isRecord(result) && readString(result, "protocolVersion") || "2025-06-18";
-		const serverInfo = isRecord(result) ? result["serverInfo"] : void 0;
-		this.serverName = isRecord(serverInfo) ? readString(serverInfo, "name") ?? null : null;
-		await this.post({
-			jsonrpc: "2.0",
-			method: "notifications/initialized"
-		}, this.callTimeoutMs);
-	}
-	/** The name the server gave itself at `initialize` (`PhpStorm MCP Server`), or `null` before it or without one. */
-	get server() {
-		return this.serverName;
-	}
-	/**
-	* Lists the server's tools, every page of them.
-	*
-	* @returns The tools with their input schemas, in the server's order.
-	* @example
-	* const names = (await client.listTools()).map((tool) => tool.name)
-	*/
-	async listTools() {
-		const tools = [];
-		let cursor;
-		do {
-			const result = await this.request("tools/list", cursor === void 0 ? {} : { cursor });
-			if (!isRecord(result)) break;
-			for (const entry of readRecords(result, "tools")) {
-				const name = readString(entry, "name");
-				if (name === void 0) continue;
-				const description = readString(entry, "description");
-				const inputSchema = entry["inputSchema"];
-				tools.push({
-					name,
-					...description === void 0 ? {} : { description },
-					...isRecord(inputSchema) ? { inputSchema } : {}
-				});
-			}
-			cursor = readString(result, "nextCursor");
-		} while (cursor !== void 0 && cursor !== "");
-		return tools;
-	}
-	/**
-	* Calls one tool and returns what it produced.
-	*
-	* @param name - The tool's name.
-	* @param toolArguments - Its arguments.
-	* @param timeoutMs - How long the HTTP request may take (a waiting tool needs more than the default).
-	* @returns
-	* - The tool's structured content when it sent some
-	* - Else its text parsed as JSON when it is JSON
-	* - Else its text as it is
-	* @throws {@link McpToolError} when the tool reports a failure of its own.
-	* @example
-	* await client.callTool('xdebug_control_session', { sessionId: 's1', action: 'RESUME', timeout: 0 })
-	*/
-	async callTool(name, toolArguments, timeoutMs = this.callTimeoutMs) {
-		const result = await this.request("tools/call", {
-			name,
-			arguments: toolArguments
-		}, timeoutMs);
-		if (!isRecord(result)) return result;
-		const text = readRecords(result, "content").map((part) => readString(part, "text") ?? "").join("\n");
-		if (result["isError"] === true) throw new McpToolError(name, text.trim() || "the tool reported an error");
-		const structured = result["structuredContent"];
-		if (isRecord(structured)) return structured;
-		try {
-			return JSON.parse(text);
-		} catch {
-			return text;
-		}
-	}
-	/** One JSON-RPC request and its result; a JSON-RPC error becomes `DEBUG_IDE`. */
-	async request(method, params, timeoutMs = this.callTimeoutMs) {
-		const id = this.nextRequestId++;
-		const message = await this.post({
-			jsonrpc: "2.0",
-			id,
-			method,
-			params
-		}, timeoutMs, id);
-		if (message === null) throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} gave no answer to ${method}`);
-		const error = message["error"];
-		if (isRecord(error)) throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} refused ${method}: ${readString(error, "message") ?? "no reason given"}`);
-		return message["result"];
-	}
-	/**
-	* POSTs one JSON-RPC message. With `expectedId` it returns the response that carries that id, read
-	* from a JSON body or from an event stream; without, it returns `null` (a notification has no answer).
-	*/
-	async post(body, timeoutMs, expectedId) {
-		let response;
-		try {
-			response = await fetch(this.url, {
-				method: "POST",
-				headers: {
-					...this.extraHeaders,
-					"content-type": "application/json",
-					accept: "application/json, text/event-stream",
-					...this.sessionId === null ? {} : { "mcp-session-id": this.sessionId },
-					...this.protocolVersion === null ? {} : { "mcp-protocol-version": this.protocolVersion }
-				},
-				body: JSON.stringify(body),
-				signal: AbortSignal.timeout(timeoutMs)
-			});
-		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
-			throw new DebugError("DEBUG_IDE", `the IDE's MCP server does not answer at ${this.url} (${reason}): start the IDE and enable Settings | Tools | MCP Server`);
-		}
-		if (response.status === 401 || response.status === 403) {
-			await response.body?.cancel();
-			throw new DebugError("DEBUG_AUTH", MCP_AUTH_HELP);
-		}
-		if (!response.ok) {
-			await response.body?.cancel();
-			throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} answered HTTP ${response.status}`);
-		}
-		const returnedSession = response.headers.get("mcp-session-id");
-		if (returnedSession !== null && returnedSession !== "") this.sessionId = returnedSession;
-		if (expectedId === void 0) {
-			await response.body?.cancel();
-			return null;
-		}
-		if ((response.headers.get("content-type") ?? "").includes("text/event-stream")) return readEventStream(response, expectedId);
-		const parsed = await response.json().catch(() => null);
-		return isRecord(parsed) ? parsed : null;
-	}
-};
-/**
-* Reads an event stream until the JSON-RPC response with `expectedId` arrives, then lets the stream go.
-* Notifications the server sends first (progress, logging) are passed over.
-*/
-async function readEventStream(response, expectedId) {
-	if (response.body === null) return null;
-	const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-	let buffered = "";
-	try {
-		for (;;) {
-			const { value, done } = await reader.read();
-			buffered += value ?? "";
-			const events = buffered.split(/\r?\n\r?\n/);
-			buffered = done ? "" : events.pop() ?? "";
-			for (const event of events) {
-				const message = eventMessage(event);
-				if (message !== null && message["id"] === expectedId) return message;
-			}
-			if (done) return null;
-		}
-	} finally {
-		await reader.cancel().catch(() => void 0);
-	}
-}
-/** The JSON object in one event's `data:` lines, or `null` when it holds none. */
-function eventMessage(event) {
-	const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
-	if (data === "") return null;
-	try {
-		const parsed = JSON.parse(data);
-		return isRecord(parsed) ? parsed : null;
-	} catch {
-		return null;
-	}
-}
 // src/configs.ts
 /**
 * Where an IDE's debugger API is and what an attach to the Debug browser looks like in each IDE:
@@ -570,85 +305,26 @@ var JETBRAINS_PRODUCT_FOLDERS = {
 function isIdeName(name) {
 	return Object.hasOwn(IDE_BACKENDS, name);
 }
-/** The name each IDE's MCP server gives itself at `initialize`, and its process's name as `lsof` lists it. */
-var JETBRAINS_SERVER_NAMES = {
-	phpstorm: "PhpStorm MCP Server",
-	webstorm: "WebStorm MCP Server"
-};
-var JETBRAINS_PROCESS_NAMES = {
-	phpstorm: "phpstorm",
-	webstorm: "webstorm"
-};
-var DEFAULT_SETTINGS_ROOT = path.join(os.homedir(), "Library", "Application Support", "JetBrains");
 /**
-* Finds the Streamable HTTP endpoint of a running JetBrains IDE's MCP server; `dw debug attach` and
-* `dw doctor` call it before they connect, so no port has to be told.
+* Names the Streamable HTTP endpoint of a JetBrains IDE's built-in MCP server; `dw debug attach` and
+* `dw doctor` call it before they connect. Nothing is probed: a request to another port of the IDE
+* can break it (a POST to PhpStorm's embedded browser's port ended that browser on 2026-12-09).
 *
 * @param ide - `phpstorm` or `webstorm`.
-* @param env - The environment.
-* @param probes - How this Mac is looked at.
+* @param env - The environment (`DW_DEBUG_MCP_URL` overrides everything).
 * @param settingsRoot - Where JetBrains IDEs keep their settings folders.
 * @returns
-* - The endpoint `DW_DEBUG_MCP_URL` or the IDE's settings name, when one does
-* - Else the IDE's default port when that IDE's MCP server answers there
-* - Else the port of the IDE's process that answers as that IDE's MCP server
-* - Else the default port's endpoint (nothing answers: the connect then says so)
+* - `DW_DEBUG_MCP_URL` when it is set
+* - Else `http://127.0.0.1:<port>/stream`, the port being `mcpServerPort` of the newest version's
+*   `options/mcpServer.xml`, or that IDE's own default when the file names none
 * @example
-* await findJetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64442/stream'
+* jetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64442/stream'
 */
-async function findJetbrainsEndpoint(ide, env, probes = MAC_PROBES, settingsRoot = DEFAULT_SETTINGS_ROOT) {
-	const pinned = pinnedEndpoint(ide, env, settingsRoot);
-	if (pinned !== null) return pinned;
-	const byDefault = streamUrl(JETBRAINS_DEFAULT_MCP_PORTS[ide]);
-	if (await probes.serverNameAt(byDefault) === JETBRAINS_SERVER_NAMES[ide]) return byDefault;
-	for (const port of await probes.listeningPorts(JETBRAINS_PROCESS_NAMES[ide])) {
-		const candidate = streamUrl(port);
-		if (candidate !== byDefault && await probes.serverNameAt(candidate) === JETBRAINS_SERVER_NAMES[ide]) return candidate;
-	}
-	return byDefault;
-}
-function streamUrl(port) {
-	return `http://127.0.0.1:${port}/stream`;
-}
-/** The endpoint the environment or the IDE's settings name, or `null` when neither does. */
-function pinnedEndpoint(ide, env, settingsRoot) {
+function jetbrainsEndpoint(ide, env, settingsRoot = path.join(os.homedir(), "Library", "Application Support", "JetBrains")) {
 	const override = env["DW_DEBUG_MCP_URL"];
 	if (override !== void 0 && override !== "") return override;
-	const configured = configuredMcpPort(ide, settingsRoot);
-	return configured === null ? null : streamUrl(configured);
+	return `http://127.0.0.1:${configuredMcpPort(ide, settingsRoot) ?? JETBRAINS_DEFAULT_MCP_PORTS[ide]}/stream`;
 }
-/** The real probes: an MCP `initialize`, and `lsof` for the ports a process listens on. */
-var MAC_PROBES = {
-	serverNameAt: async (url) => {
-		const client = new McpClient({
-			url,
-			callTimeoutMs: ENDPOINT_PROBE_TIMEOUT_MS
-		});
-		try {
-			await client.initialize();
-			return client.server;
-		} catch {
-			return null;
-		}
-	},
-	listeningPorts: (processName) => new Promise((resolve) => {
-		execFile("lsof", [
-			"-nP",
-			"-iTCP",
-			"-sTCP:LISTEN"
-		], { timeout: ENDPOINT_PROBE_TIMEOUT_MS * 3 }, (error, stdout) => {
-			if (error !== null) {
-				resolve([]);
-				return;
-			}
-			const ports = stdout.split("\n").flatMap((line) => {
-				const port = /:(\d+) \(LISTEN\)$/.exec(line);
-				return line.split(/\s+/)[0]?.toLowerCase() === processName && port !== null ? [Number(port[1])] : [];
-			});
-			resolve([...new Set(ports)].toSorted((left, right) => left - right));
-		});
-	})
-};
 /** The `mcpServerPort` of the newest settings folder of `ide`, or `null` when none names one. */
 function configuredMcpPort(ide, settingsRoot) {
 	const versionFolder = new RegExp(`^${JETBRAINS_PRODUCT_FOLDERS[ide]}(\\d+)\\.(\\d+)$`);
@@ -725,40 +401,67 @@ function bridgeEndpoint(env) {
 	return `http://127.0.0.1:${port !== void 0 && /^\d+$/.test(port) ? port : BRIDGE_DEFAULT_PORT}`;
 }
 /**
-* The name of the configuration that attaches an IDE to the Debug browser on `port`.
+* The name of the run configuration PhpStorm debugs the pages of `origin` with. One name per origin:
+* the IDE keeps the profile of the Chrome it opens under that name, and with it the app's login.
+*
+* @example
+* pageConfigName('http://localhost:3000') // => 'dw debug: http://localhost:3000'
+*/
+function pageConfigName(origin) {
+	return `dw debug: ${origin}`;
+}
+/**
+* Where dw has PhpStorm write its run configuration for a page: one file per project, whatever the page.
+*
+* @example
+* pageRunConfigFile('/abs/web') // => '/abs/web/.idea/runConfigurations/dw_debug_page.xml'
+*/
+function pageRunConfigFile(project) {
+	return path.join(project, ".idea", "runConfigurations", "dw_debug_page.xml");
+}
+/**
+* PhpStorm's "JavaScript Debug" run configuration for a page, as a project file. Started, the IDE
+* opens a Chrome of its own on that address and debugs it (its "Attach to Node.js/Chrome" type
+* attaches to a port but never pauses a page: seen on PhpStorm 2026.3.1).
+*
+* @param configName - The run configuration's name ({@link pageConfigName}).
+* @param url - The page's address.
+* @returns The XML of `.idea/runConfigurations/dw_debug_page.xml`.
+* @example
+* pageRunConfigXml('dw debug: http://localhost:3000', 'http://localhost:3000/cart')
+* // contains 'type="JavascriptDebugType"' and 'uri="http://localhost:3000/cart"'
+*/
+function pageRunConfigXml(configName, url) {
+	const attribute = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+	return [
+		"<component name=\"ProjectRunConfigurationManager\">",
+		`  <configuration default="false" name="${attribute(configName)}" type="JavascriptDebugType" uri="${attribute(url)}">`,
+		"    <method v=\"2\" />",
+		"  </configuration>",
+		"</component>",
+		""
+	].join("\n");
+}
+/**
+* The last folder of the profile PhpStorm gives the Chrome it opens for a JavaScript Debug run
+* configuration; `scripts/dw` finds that Chrome's process by it.
+*
+* @param configName - The run configuration's name.
+* @returns `JavascriptDebugType_` and the name with every character that is no letter or digit as `_`.
+* @example
+* ideBrowserProfileName('dw debug: http://localhost:3457') // => 'JavascriptDebugType_dw_debug__http___localhost_3457'
+*/
+function ideBrowserProfileName(configName) {
+	return `JavascriptDebugType_${configName.replace(/[^A-Za-z0-9]/g, "_")}`;
+}
+/**
+* The name of the launch configuration that attaches the bridge's editor to the Debug browser on `port`.
 *
 * @example
 * chromeConfigName(9222) // => 'dw debug: Chrome 9222'
 */
 function chromeConfigName(port) {
 	return `dw debug: Chrome ${port}`;
-}
-/**
-* Where dw writes PhpStorm's run configuration for the Debug browser on `port`.
-*
-* @example
-* chromeRunConfigFile('/abs/web', 9222) // => '/abs/web/.idea/runConfigurations/dw_debug_chrome_9222.xml'
-*/
-function chromeRunConfigFile(project, port) {
-	return path.join(project, ".idea", "runConfigurations", `dw_debug_chrome_${port}.xml`);
-}
-/**
-* PhpStorm's "Attach to Node.js/Chrome" run configuration for the Debug browser, as a project file.
-*
-* @param port - The Debug browser's debugging port.
-* @returns The XML of `.idea/runConfigurations/dw_debug_chrome_<port>.xml`.
-* @example
-* chromeRunConfigXml(9222) // contains 'type="ChromiumRemoteDebugType"' and 'port="9222"'
-*/
-function chromeRunConfigXml(port) {
-	return [
-		"<component name=\"ProjectRunConfigurationManager\">",
-		`  <configuration default="false" name="${chromeConfigName(port)}" type="ChromiumRemoteDebugType" factoryName="Chromium Remote" port="${port}" restartOnDisconnect="true">`,
-		"    <method v=\"2\" />",
-		"  </configuration>",
-		"</component>",
-		""
-	].join("\n");
 }
 /**
 * The launch configuration the bridge is sent to attach js-debug to the Debug browser.
@@ -821,6 +524,40 @@ function readNumber(record, key) {
 	const value = record[key];
 	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
 }
+// src/utils/readRecords.ts
+/**
+* Reads a list property of a JSON object, keeping the entries that are objects.
+*
+* @param record - The object.
+* @param key - The property's name.
+* @returns
+* - The objects of the list, in order
+* - `[]` when the property is missing or no list
+* @example
+* readRecords({ frames: [{ index: 0 }, 'x'] }, 'frames') // => [{ index: 0 }]
+* readRecords({}, 'frames')                              // => []
+*/
+function readRecords(record, key) {
+	const value = record[key];
+	return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+// src/utils/readString.ts
+/**
+* Reads a text property of a JSON object an IDE or a state file returned.
+*
+* @param record - The object.
+* @param key - The property's name.
+* @returns
+* - The property's value when it is a string
+* - `undefined` when it is missing or anything else
+* @example
+* readString({ sessionId: 'abc' }, 'sessionId') // => 'abc'
+* readString({ sessionId: 7 }, 'sessionId')     // => undefined
+*/
+function readString(record, key) {
+	const value = record[key];
+	return typeof value === "string" ? value : void 0;
+}
 // src/bridge.ts
 /**
 * The `vscode-bridge` backend: the Debug MCP Bridge extension (`laststance/vscode-debug-mcp`) of
@@ -870,11 +607,17 @@ var BridgeBackend = class {
 	start(config) {
 		return this.launch({ configName: config });
 	}
-	async startChromeAttach(browser, project) {
+	async startBrowserDebug(target, project) {
+		const { port } = target;
+		if (port === void 0) throw new DebugError("DEBUG_BROWSER", "no Debug browser runs: dw debug browser <url> first");
 		return {
-			...await this.launch({ config: bridgeChromeAttachConfig(browser, project) }),
-			config: chromeConfigName(browser.port),
-			wroteConfig: null
+			...await this.launch({ config: bridgeChromeAttachConfig({
+				port,
+				url: target.url
+			}, project) }),
+			config: chromeConfigName(port),
+			wroteConfig: null,
+			ideBrowserProfile: null
 		};
 	}
 	async listBreakpoints() {
@@ -903,14 +646,11 @@ var BridgeBackend = class {
 		});
 		return set;
 	}
-	async removeBreakpoints(ids) {
-		for (const id of ids) {
-			const lineStart = id.lastIndexOf(":");
-			await this.http("DELETE", "/breakpoint", {
-				file: id.slice(0, lineStart),
-				line: Number(id.slice(lineStart + 1))
-			});
-		}
+	async removeBreakpoints(breakpoints) {
+		for (const { position } of breakpoints) await this.http("DELETE", "/breakpoint", {
+			file: position.filePath,
+			line: position.line
+		});
 	}
 	async status(_sessionId) {
 		const state = BRIDGE_STATES[readString(await this.http("GET", "/state"), "state") ?? ""] ?? "stopped";
@@ -972,6 +712,9 @@ var BridgeBackend = class {
 	}
 	async stop(_sessionId) {
 		await this.http("POST", "/debug/stop");
+	}
+	removeConfig(_file) {
+		return Promise.resolve();
 	}
 	async launch(body) {
 		const answer = await this.http("POST", "/debug/launch", body);
@@ -1195,6 +938,227 @@ async function setCookie(port, cookie) {
 		socket.addEventListener("error", () => finish(`the Debug browser closed the connection on port ${port}`));
 	});
 }
+// src/mcp.ts
+/**
+* A small MCP client over Streamable HTTP: what `jetbrains.ts` needs to call the tools of an IDE's
+* built-in MCP server, and nothing more (no resources, no prompts, no server-sent requests).
+*
+* Every JSON-RPC message is one POST. A request's answer arrives as one JSON object or as an event
+* stream that holds it; both are read.
+*/
+/**
+* A tool that ran and reported a failure of its own (`isError`), as opposed to a server that could
+* not be reached. The backends decide which `DEBUG_*` code it becomes.
+*/
+var McpToolError = class extends Error {
+	tool;
+	text;
+	constructor(tool, text) {
+		super(`${tool}: ${text}`);
+		this.tool = tool;
+		this.text = text;
+		this.name = "McpToolError";
+	}
+};
+/** What the IDE's settings page offers when the server wants a header this client does not send. */
+var MCP_AUTH_HELP = "the IDE's MCP server refused the connection: in the IDE, Settings | Tools | MCP Server, copy the HTTP Stream config, put its url in DW_DEBUG_MCP_URL and its headers as JSON in a 0600 file named by DW_DEBUG_MCP_HEADERS_FILE";
+/**
+* One session with an MCP server over Streamable HTTP.
+*
+* Made by `jetbrains.ts` once per `dw debug` command; {@link McpClient.initialize} runs first, every
+* later request carries the session id the server returned then.
+*
+* @example
+* ```ts
+* const client = new McpClient({ url: 'http://127.0.0.1:64342/stream' })
+* await client.initialize()
+* const tools = await client.listTools()
+* const status = await client.callTool('xdebug_get_debugger_status', {})
+* ```
+*/
+var McpClient = class {
+	url;
+	extraHeaders;
+	callTimeoutMs;
+	sessionId = null;
+	protocolVersion = null;
+	nextRequestId = 1;
+	constructor(options) {
+		this.url = options.url;
+		this.extraHeaders = options.headers ?? {};
+		this.callTimeoutMs = options.callTimeoutMs ?? 3e4;
+	}
+	/**
+	* Opens the session: `initialize`, then `notifications/initialized`.
+	*
+	* @throws {@link DebugError} `DEBUG_IDE` when the server does not answer, `DEBUG_AUTH` on 401 or 403.
+	* @example
+	* await client.initialize()
+	*/
+	async initialize() {
+		const result = await this.request("initialize", {
+			protocolVersion: MCP_PROTOCOL_VERSION,
+			capabilities: {},
+			clientInfo: {
+				name: "dw-debug",
+				version: "1"
+			}
+		});
+		this.protocolVersion = isRecord(result) && readString(result, "protocolVersion") || "2025-06-18";
+		await this.post({
+			jsonrpc: "2.0",
+			method: "notifications/initialized"
+		}, this.callTimeoutMs);
+	}
+	/**
+	* Lists the server's tools, every page of them.
+	*
+	* @returns The tools with their input schemas, in the server's order.
+	* @example
+	* const names = (await client.listTools()).map((tool) => tool.name)
+	*/
+	async listTools() {
+		const tools = [];
+		let cursor;
+		do {
+			const result = await this.request("tools/list", cursor === void 0 ? {} : { cursor });
+			if (!isRecord(result)) break;
+			for (const entry of readRecords(result, "tools")) {
+				const name = readString(entry, "name");
+				if (name === void 0) continue;
+				const description = readString(entry, "description");
+				const inputSchema = entry["inputSchema"];
+				tools.push({
+					name,
+					...description === void 0 ? {} : { description },
+					...isRecord(inputSchema) ? { inputSchema } : {}
+				});
+			}
+			cursor = readString(result, "nextCursor");
+		} while (cursor !== void 0 && cursor !== "");
+		return tools;
+	}
+	/**
+	* Calls one tool and returns what it produced.
+	*
+	* @param name - The tool's name.
+	* @param toolArguments - Its arguments.
+	* @param timeoutMs - How long the HTTP request may take (a waiting tool needs more than the default).
+	* @returns
+	* - The tool's structured content when it sent some
+	* - Else its text parsed as JSON when it is JSON
+	* - Else its text as it is
+	* @throws {@link McpToolError} when the tool reports a failure of its own.
+	* @example
+	* await client.callTool('xdebug_control_session', { sessionId: 's1', action: 'RESUME', timeout: 0 })
+	*/
+	async callTool(name, toolArguments, timeoutMs = this.callTimeoutMs) {
+		const result = await this.request("tools/call", {
+			name,
+			arguments: toolArguments
+		}, timeoutMs);
+		if (!isRecord(result)) return result;
+		const text = readRecords(result, "content").map((part) => readString(part, "text") ?? "").join("\n");
+		if (result["isError"] === true) throw new McpToolError(name, text.trim() || "the tool reported an error");
+		const structured = result["structuredContent"];
+		if (isRecord(structured)) return structured;
+		try {
+			return JSON.parse(text);
+		} catch {
+			return text;
+		}
+	}
+	/** One JSON-RPC request and its result; a JSON-RPC error becomes `DEBUG_IDE`. */
+	async request(method, params, timeoutMs = this.callTimeoutMs) {
+		const id = this.nextRequestId++;
+		const message = await this.post({
+			jsonrpc: "2.0",
+			id,
+			method,
+			params
+		}, timeoutMs, id);
+		if (message === null) throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} gave no answer to ${method}`);
+		const error = message["error"];
+		if (isRecord(error)) throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} refused ${method}: ${readString(error, "message") ?? "no reason given"}`);
+		return message["result"];
+	}
+	/**
+	* POSTs one JSON-RPC message. With `expectedId` it returns the response that carries that id, read
+	* from a JSON body or from an event stream; without, it returns `null` (a notification has no answer).
+	*/
+	async post(body, timeoutMs, expectedId) {
+		let response;
+		try {
+			response = await fetch(this.url, {
+				method: "POST",
+				headers: {
+					...this.extraHeaders,
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+					...this.sessionId === null ? {} : { "mcp-session-id": this.sessionId },
+					...this.protocolVersion === null ? {} : { "mcp-protocol-version": this.protocolVersion }
+				},
+				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(timeoutMs)
+			});
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			throw new DebugError("DEBUG_IDE", `the IDE's MCP server does not answer at ${this.url} (${reason}): start the IDE and enable Settings | Tools | MCP Server`);
+		}
+		if (response.status === 401 || response.status === 403) {
+			await response.body?.cancel();
+			throw new DebugError("DEBUG_AUTH", MCP_AUTH_HELP);
+		}
+		if (!response.ok) {
+			await response.body?.cancel();
+			throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} answered HTTP ${response.status}`);
+		}
+		const returnedSession = response.headers.get("mcp-session-id");
+		if (returnedSession !== null && returnedSession !== "") this.sessionId = returnedSession;
+		if (expectedId === void 0) {
+			await response.body?.cancel();
+			return null;
+		}
+		if ((response.headers.get("content-type") ?? "").includes("text/event-stream")) return readEventStream(response, expectedId);
+		const parsed = await response.json().catch(() => null);
+		return isRecord(parsed) ? parsed : null;
+	}
+};
+/**
+* Reads an event stream until the JSON-RPC response with `expectedId` arrives, then lets the stream go.
+* Notifications the server sends first (progress, logging) are passed over.
+*/
+async function readEventStream(response, expectedId) {
+	if (response.body === null) return null;
+	const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+	let buffered = "";
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			buffered += value ?? "";
+			const events = buffered.split(/\r?\n\r?\n/);
+			buffered = done ? "" : events.pop() ?? "";
+			for (const event of events) {
+				const message = eventMessage(event);
+				if (message !== null && message["id"] === expectedId) return message;
+			}
+			if (done) return null;
+		}
+	} finally {
+		await reader.cancel().catch(() => void 0);
+	}
+}
+/** The JSON object in one event's `data:` lines, or `null` when it holds none. */
+function eventMessage(event) {
+	const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+	if (data === "") return null;
+	try {
+		const parsed = JSON.parse(data);
+		return isRecord(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
+}
 // src/jetbrains.ts
 /**
 * The `jetbrains` backend: PhpStorm's Debugger MCP Toolset, called through the IDE's built-in MCP
@@ -1233,12 +1197,16 @@ var SENT_PROPERTIES = {
 		"breakpoints[].filePath",
 		"breakpoints[].line"
 	],
-	xdebug_remove_breakpoints: ["breakpoints", "breakpoints[].breakpointId"],
+	xdebug_remove_breakpoints: [
+		"breakpoints",
+		"breakpoints[].breakpointId",
+		"breakpoints[].owner"
+	],
 	xdebug_list_breakpoints: [],
 	get_run_configurations: []
 };
-/** What an attach to the Debug browser sends besides: the run configuration is written through the IDE. */
-var CHROME_ATTACH_PROPERTIES = { create_new_file: [
+/** What a session on a page sends besides: its run configuration is written through the IDE. */
+var PAGE_CONFIG_PROPERTIES = { create_new_file: [
 	"pathInProject",
 	"text",
 	"overwrite"
@@ -1307,27 +1275,30 @@ var JetBrainsBackend = class {
 		if (started !== null) return started;
 		throw new DebugError("DEBUG_CONFIG", `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. Press Allow there and run this command again, or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`);
 	}
-	async startChromeAttach(browser, project) {
-		const config = chromeConfigName(browser.port);
-		let wroteConfig = null;
-		if (!(await this.runConfigurationNames()).includes(config)) {
-			const missing = missingFromToolset(this.tools, CHROME_ATTACH_PROPERTIES);
+	async startBrowserDebug(target, project) {
+		const config = pageConfigName(new URL(target.url).origin);
+		const file = pageRunConfigFile(project);
+		const xml = pageRunConfigXml(config, target.url);
+		const isListed = (await this.runConfigurationNames()).includes(config);
+		const isWritten = fs.existsSync(file) && fs.readFileSync(file, "utf8") === xml;
+		if (!isListed || fs.existsSync(file) && !isWritten) {
+			const missing = missingFromToolset(this.tools, PAGE_CONFIG_PROPERTIES);
 			if (missing !== null) throw new DebugError("DEBUG_IDE", `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`);
-			wroteConfig = chromeRunConfigFile(project, browser.port);
 			await this.call("create_new_file", {
-				pathInProject: path.relative(project, wroteConfig),
-				text: chromeRunConfigXml(browser.port),
+				pathInProject: path.relative(project, file),
+				text: xml,
 				overwrite: true
 			});
 			if (!await this.listsRunConfiguration(config)) {
-				fs.rmSync(wroteConfig, { force: true });
-				throw new DebugError("DEBUG_CONFIG", `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | Attach to Node.js/Chrome, port ${browser.port}) and run this command again`);
+				await this.removeConfig(file);
+				throw new DebugError("DEBUG_CONFIG", `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`);
 			}
 		}
 		return {
 			...await this.start(config),
 			config,
-			wroteConfig
+			wroteConfig: fs.existsSync(file) ? file : null,
+			ideBrowserProfile: ideBrowserProfileName(config)
 		};
 	}
 	async listBreakpoints() {
@@ -1365,9 +1336,18 @@ var JetBrainsBackend = class {
 			}];
 		});
 	}
-	async removeBreakpoints(ids) {
-		if (ids.length === 0) return;
-		await this.call("xdebug_remove_breakpoints", { breakpoints: ids.map((breakpointId) => ({ breakpointId })) }, "DEBUG_BREAKPOINT");
+	async removeBreakpoints(breakpoints) {
+		if (breakpoints.length === 0) return;
+		const removal = (owner, ids) => this.call("xdebug_remove_breakpoints", { breakpoints: ids.map((breakpointId) => ({
+			breakpointId,
+			owner
+		})) }, "DEBUG_BREAKPOINT");
+		const answer = await removal("agent", breakpoints.map((breakpoint) => breakpoint.id));
+		const notRemoved = (isRecord(answer) ? readRecords(answer, "results") : []).filter((result) => result["removed"] === false).flatMap((result) => readString(result, "breakpointId") ?? []);
+		if (notRemoved.length === 0) return;
+		const inIde = await this.listBreakpoints();
+		const stillOwn = breakpoints.filter((own) => notRemoved.includes(own.id) && inIde.some((listed) => listed.id === own.id && listed.position.line === own.position.line && listed.position.filePath === own.position.filePath));
+		if (stillOwn.length > 0) await removal("user", stillOwn.map((breakpoint) => breakpoint.id));
 	}
 	async status(sessionId) {
 		let result;
@@ -1423,7 +1403,7 @@ var JetBrainsBackend = class {
 				sessionId,
 				frameIndex,
 				path: valuePath
-			}))),
+			})), valuePath.at(-1)),
 			name: valuePath.join(".")
 		};
 	}
@@ -1433,7 +1413,7 @@ var JetBrainsBackend = class {
 				sessionId,
 				frameIndex,
 				expression
-			}))),
+			})), expression),
 			name: expression
 		};
 	}
@@ -1455,6 +1435,11 @@ var JetBrainsBackend = class {
 			if (!(error instanceof McpToolError)) throw error;
 			if ((await this.status(sessionId)).state !== "stopped") throw toolFailure(error, "DEBUG_IDE");
 		}
+	}
+	async removeConfig(file) {
+		fs.rmSync(file, { force: true });
+		if (!this.schemas.has("invoke_ide_action")) return;
+		await this.callTool("invoke_ide_action", { actionId: "Synchronize" });
 	}
 	/** The live session of run configuration `config`, or `null` when the IDE runs none. */
 	async sessionOf(config) {
@@ -1594,16 +1579,20 @@ var TYPE_SUFFIX = /(?:^| )\{([^{}:,="\s]+)\}$/;
 * and `xdebug_evaluate_expression`.
 *
 * @param presentation - One line of the toolset's text (the first line of a longer answer is used).
+* @param knownName - The name the text starts with, when the caller knows it: an expression can
+*   hold ` = ` itself.
 * @returns The value: its name (`''` when the text has none), its text, its type when one is given.
+*   The comment mark the JavaScript debugger puts before an object's preview is left out.
 * @example
-* presentedValue('count = 3 {int}')   // => { name: 'count', value: '3', type: 'int', hasChildren: false }
-* presentedValue('"WELCOME10"')       // => { name: '', value: '"WELCOME10"', hasChildren: false }
+* presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3', type: 'int', hasChildren: false }
+* presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}', hasChildren: false }
+* presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"', hasChildren: false }
 */
-function presentedValue(presentation) {
+function presentedValue(presentation, knownName) {
 	const firstLine = presentation.trim().split(/\r?\n/)[0] ?? "";
-	const separator = firstLine.indexOf(" = ");
+	const separator = knownName !== void 0 && firstLine.startsWith(`${knownName} = `) ? knownName.length : firstLine.indexOf(" = ");
 	const name = separator === -1 ? "" : firstLine.slice(0, separator);
-	const shown = separator === -1 ? firstLine : firstLine.slice(separator + 3);
+	const shown = (separator === -1 ? firstLine : firstLine.slice(separator + 3)).trim().replace(/^\/\/\s*/, "");
 	const type = TYPE_SUFFIX.exec(shown);
 	if (type === null) return {
 		name,
@@ -1891,11 +1880,15 @@ var DebugState = class {
 			port,
 			profile,
 			url,
-			app
+			app,
+			owner: readString(stored, "owner") === "ide" ? "ide" : "dw"
 		};
 	}
 	saveBrowser(browser) {
 		this.write("browser.json", browser);
+	}
+	forgetBrowser() {
+		fs.rmSync(path.join(this.dir, "browser.json"), { force: true });
 	}
 	sessions() {
 		const stored = this.read("sessions.json");
@@ -1951,13 +1944,9 @@ var DebugState = class {
 	saveLayout(layout) {
 		this.write("layout.json", layout);
 	}
-	/** Removes the four state files. The Chrome profile stays unless `forgetBrowser` is set. */
-	clear(forgetBrowser) {
+	/** Removes the four state files. The Chrome profile stays: it holds the app's login. */
+	clear() {
 		for (const file of STATE_FILES) fs.rmSync(path.join(this.dir, file), { force: true });
-		if (forgetBrowser) fs.rmSync(this.profileDir, {
-			recursive: true,
-			force: true
-		});
 	}
 	read(file) {
 		try {
@@ -1995,6 +1984,7 @@ function sessionRecord(entry) {
 		sessionId,
 		config,
 		wroteConfig: readString(entry, "wroteConfig") ?? null,
+		ideBrowserProfile: readString(entry, "ideBrowserProfile") ?? null,
 		holdLimit: readNumber(entry, "holdLimit") ?? null,
 		breakpoints: readRecords(entry, "breakpoints").flatMap((breakpoint) => {
 			const id = readString(breakpoint, "id");
@@ -2042,8 +2032,22 @@ function frame4(value) {
 var NAME_OR_PATH = /^[A-Za-z0-9_$.]+$/;
 /** A character that can be part of a variable's name: a name on a line stands as a whole word between two that are not. */
 var NAME_CHARACTER = /[A-Za-z0-9_$]/;
+/** A name on a line of code: not part of a longer one, and no property behind a dot. */
+var NAME_ON_A_LINE = /(?<![A-Za-z0-9_$.])[$A-Za-z_][A-Za-z0-9_$]*/g;
+/** Texts in quotes and a comment at the end of a line: the names inside them are no variables. */
+var QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g;
 /** A name that says its value is a secret. */
 var SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session/i;
+/** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
+var SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/;
+/** PHP's superglobals: request data and the environment, never picked unasked. */
+var SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/;
+/** Words of JavaScript, TypeScript and PHP that are no variables. */
+var KEYWORDS = new Set(`abstract array as async await break case catch class clone const continue declare default delete do echo
+  else elseif empty enum export extends false final finally fn for foreach from function get global if
+  implements import in instanceof interface isset keyof let list match namespace new null of print private
+  protected public readonly require return satisfies self set static super switch this throw true try type
+  typeof undefined unset use var void while yield`.split(/\s+/));
 /**
 * Picks the values a Pause shows; `dw debug show` calls it once per Pause.
 *
@@ -2052,19 +2056,20 @@ var SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session/i
 * @param pausedLine - The text of the paused line, or `null` when the local file could not be read.
 * @param readers - How the frame's values are read.
 * @returns
-* - First each requested entry, then the top-level values the paused line names as a whole word
-* - With neither: the first top-level values
-* - Six at most; an entry the debugger could not read is kept and says so
+* - First each requested entry, then the values the paused line names as a whole word
+* - With neither: the frame's first values
+* - Six at most; an entry the debugger could not read is kept and says so; PHP's superglobals are
+*   never picked unasked
 * @example
 * await chooseValues(['cart.items'], 'const total = sum(cart, coupon)', readers)
 * // => [{ name: 'cart.items', value: 'Array(3)' }, { name: 'total', … }, { name: 'cart', … }, { name: 'coupon', … }]
 */
 async function chooseValues(requested, pausedLine, readers) {
+	const listsValues = readers.topLevel.length > 0;
 	const chosen = [];
-	for (const entry of requested.slice(0, 6)) chosen.push(await readRequested(entry, readers));
-	const named = pausedLine === null ? [] : readers.topLevel.filter((value) => standsAsWord(value.name, pausedLine));
-	const fallback = chosen.length === 0 && named.length === 0 ? readers.topLevel : named;
-	for (const value of fallback) {
+	for (const entry of requested.slice(0, 6)) chosen.push(await readRequested(entry, readers, listsValues));
+	const candidates = listsValues ? listedCandidates(readers.topLevel, pausedLine, chosen.length > 0) : await evaluatedCandidates(pausedLine, readers);
+	for (const value of candidates) {
 		if (chosen.length >= 6) break;
 		if (!chosen.some((earlier) => earlier.name === value.name)) chosen.push({
 			name: value.name,
@@ -2074,9 +2079,9 @@ async function chooseValues(requested, pausedLine, readers) {
 	return chosen;
 }
 /** One `--values` entry read the way its spelling asks for; a read that fails is shown as not readable. */
-async function readRequested(entry, readers) {
+async function readRequested(entry, readers, listsValues) {
 	try {
-		if (!NAME_OR_PATH.test(entry)) return {
+		if (!listsValues || !NAME_OR_PATH.test(entry)) return {
 			name: entry,
 			value: (await readers.evaluate(entry)).value
 		};
@@ -2095,6 +2100,47 @@ async function readRequested(entry, readers) {
 		};
 	}
 }
+/**
+* What a frame's own list offers beside the asked-for values: the values the paused line names; when
+* it names none and nothing was asked for, the frame's first values.
+*/
+function listedCandidates(topLevel, pausedLine, wasAsked) {
+	const offered = topLevel.filter((value) => !SUPERGLOBAL.test(value.name));
+	const named = pausedLine === null ? [] : offered.filter((value) => standsAsWord(value.name, pausedLine));
+	return named.length === 0 && !wasAsked ? offered : named;
+}
+/**
+* Where a debugger lists no values for the frame: the names on the paused line, each asked of the
+* evaluator. A name that is no value here (a type, a tag, a `const` not yet initialised) is passed over.
+*/
+async function evaluatedCandidates(pausedLine, readers) {
+	if (pausedLine === null) return [];
+	const values = [];
+	for (const name of namesOn(pausedLine).slice(0, 12)) {
+		if (values.length >= 6) break;
+		try {
+			values.push({
+				name,
+				value: (await readers.evaluate(name)).value
+			});
+		} catch {}
+	}
+	return values;
+}
+/**
+* The names a line of code holds that can be variables, in the order they appear, each once: no
+* keyword, no property behind a dot, no name that is called, nothing inside quotes or a comment.
+*/
+function namesOn(line) {
+	const code = line.replace(QUOTED_OR_COMMENT, " ");
+	const names = [];
+	for (const found of code.matchAll(NAME_ON_A_LINE)) {
+		const name = found[0];
+		if (/^\s*\(/.test(code.slice(found.index + name.length)) || KEYWORDS.has(name) || SUPERGLOBAL.test(name) || names.includes(name)) continue;
+		names.push(name);
+	}
+	return names;
+}
 /** Whether `name` appears on `line` with no name character right before or after it. */
 function standsAsWord(name, line) {
 	if (name === "") return false;
@@ -2109,15 +2155,16 @@ function standsAsWord(name, line) {
 * Writes one value as a Note and a page show it; `dw debug show` calls it on each chosen value.
 *
 * @param chosen - The value's name and text.
-* @returns `name = value` on one line: white space collapsed, the value of a secret-named name and
-*   every secret-shaped text replaced with `•••`, cut to 80 characters (79 and `…`).
+* @returns `name = value` on one line: white space collapsed, the value of a secret-named name, of
+*   PHP's `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION`, and every secret-shaped text replaced with
+*   `•••`, cut to 80 characters (79 and `…`).
 * @example
 * valueLine({ name: 'count', value: '3' })          // => 'count = 3'
 * valueLine({ name: 'apiKey', value: '"ghp_…"' })   // => 'apiKey = •••'
 */
 function valueLine(chosen) {
-	const shownValue = SECRET_NAME.test(chosen.name) ? SECRET_MASK : chosen.value;
-	const line = maskSecrets(`${chosen.name} = ${shownValue}`.replace(/\s+/g, " ").trim());
+	const isSecret = SECRET_NAME.test(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name);
+	const line = maskSecrets(`${chosen.name} = ${isSecret ? SECRET_MASK : chosen.value}`.replace(/\s+/g, " ").trim());
 	const characters = [...line];
 	if (characters.length <= 80) return line;
 	return `${characters.slice(0, 79).join("")}…`;
@@ -2190,7 +2237,7 @@ async function connectedBackend(target, env) {
 	return backend;
 }
 function endpointOf(ide, env) {
-	return ide === "phpstorm" || ide === "webstorm" ? findJetbrainsEndpoint(ide, env) : Promise.resolve(bridgeEndpoint(env));
+	return ide === "phpstorm" || ide === "webstorm" ? jetbrainsEndpoint(ide, env) : bridgeEndpoint(env);
 }
 /** A file as the commands print it: relative to the project where it lies inside it. */
 function shownFile(project, file) {
@@ -2233,7 +2280,7 @@ async function browserPlan(context, args) {
 	});
 	const url = requiredOption("browser", values, "url");
 	const recorded = runningBrowser(context);
-	if (recorded !== null && await browserSocket(recorded.port) !== null) {
+	if (recorded !== null && recorded.owner === "dw" && await browserSocket(recorded.port) !== null) {
 		context.print(JSON.stringify({
 			reuse: true,
 			...recorded
@@ -2268,7 +2315,9 @@ async function browserRecord(context, args) {
 		pid: { type: "string" },
 		port: { type: "string" },
 		url: { type: "string" },
-		app: { type: "string" }
+		app: { type: "string" },
+		owner: { type: "string" },
+		profile: { type: "string" }
 	});
 	context.state.saveBrowser({
 		pid: numberOption("browser", values, "pid", {
@@ -2279,9 +2328,10 @@ async function browserRecord(context, args) {
 			least: 1,
 			most: 65535
 		}),
-		profile: context.state.profileDir,
+		profile: textOption(values, "profile") ?? context.state.profileDir,
 		url: requiredOption("browser", values, "url"),
-		app: requiredOption("browser", values, "app")
+		app: textOption(values, "app") ?? "",
+		owner: textOption(values, "owner") === "ide" ? "ide" : "dw"
 	});
 	return EXIT_DONE;
 }
@@ -2352,11 +2402,12 @@ async function layout(context, args) {
 	return EXIT_DONE;
 }
 async function attach(context, args) {
-	const usage = "usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--hold-limit SECONDS]";
+	const usage = "usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--hold-limit SECONDS]";
 	const { values, positionals } = parsed("attach", args, {
 		ide: { type: "string" },
 		project: { type: "string" },
 		config: { type: "string" },
+		url: { type: "string" },
 		"hold-limit": { type: "string" }
 	});
 	const name = positionals[0];
@@ -2371,23 +2422,24 @@ async function attach(context, args) {
 	});
 	const sessions = context.state.sessions();
 	if (sessions[name] !== void 0) throw new DebugError("DEBUG_STATE", `a session named "${name}" exists: dw debug end ${name} first`);
-	if (IDE_BACKENDS[ide] === "vscode-bridge") refuseSecondBridgeSession(sessions);
-	const browser = config === "@chrome" ? runningBrowser(context) : null;
-	if (config === "@chrome" && browser === null) throw new DebugError("DEBUG_BROWSER", "no Debug browser runs: dw debug browser <url> first");
+	const isJetBrains = IDE_BACKENDS[ide] === "jetbrains";
+	if (!isJetBrains) refuseSecondBridgeSession(sessions);
+	const page = config === "@chrome" ? pageOf(context, textOption(values, "url"), isJetBrains) : null;
 	const target = {
 		ide,
 		project,
-		endpoint: await endpointOf(ide, context.env)
+		endpoint: endpointOf(ide, context.env)
 	};
 	const backend = await connectedBackend(target, context.env);
-	if (IDE_BACKENDS[ide] === "jetbrains") context.warn("debug attach: the IDE may ask in a dialog (\"Confirm Command Execution\") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)");
-	const started = browser === null ? {
+	if (isJetBrains) context.warn("debug attach: the IDE may ask in a dialog (\"Confirm Command Execution\") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)");
+	const started = page === null ? {
 		...await backend.start(config),
 		config,
-		wroteConfig: null
-	} : await backend.startChromeAttach(browser, project);
+		wroteConfig: null,
+		ideBrowserProfile: null
+	} : await backend.startBrowserDebug(page, project);
 	if (started.state === "failed_to_start") {
-		if (started.wroteConfig !== null) fs.rmSync(started.wroteConfig, { force: true });
+		if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig).catch(() => void 0);
 		const output = (started.output ?? "").trim().split(/\r?\n/).slice(0, 20).join("\n");
 		throw new DebugError("DEBUG_CONFIG", `"${started.config}" failed to start${output === "" ? "" : `:\n${maskSecrets(output)}`}`);
 	}
@@ -2397,12 +2449,29 @@ async function attach(context, args) {
 		sessionId: started.sessionId,
 		config: started.config,
 		wroteConfig: started.wroteConfig,
+		ideBrowserProfile: started.ideBrowserProfile,
 		holdLimit,
 		breakpoints: [],
 		pause: null
 	}));
 	context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`);
 	return EXIT_DONE;
+}
+/**
+* The page a `--config @chrome` session debugs. PhpStorm opens a Chrome of its own on the address, so
+* it needs the address alone; the bridge's editor attaches to the Debug browser dw opened, by its port.
+*/
+function pageOf(context, url, opensOwnBrowser) {
+	const browser = runningBrowser(context);
+	const address = url ?? browser?.url;
+	if (address === void 0) throw new DebugError("DEBUG_BROWSER", opensOwnBrowser ? "no address to debug: give --url <the page's address>" : "no Debug browser runs: dw debug browser <url> first");
+	if (!URL.canParse(address)) throw new UsageError(`debug attach: --url is no address: ${address}`);
+	if (!opensOwnBrowser) return {
+		url: address,
+		...browser === null ? {} : { port: browser.port }
+	};
+	if (browser?.owner === "dw") context.warn(`debug attach: the IDE debugs a Chrome it opens itself: the Debug browser on port ${browser.port} is not used by this session`);
+	return { url: address };
 }
 /** `<file>:<line>` as a place in the session's project, checked against the local file. */
 function pointOf(session, typed) {
@@ -2432,7 +2501,7 @@ async function breakpoints(context, args) {
 	const { values, positionals } = parsed("break", args, { clear: { type: "boolean" } });
 	const { name, session } = requireSession(context, positionals[0]);
 	if (values["clear"] === true) {
-		await (await connectedBackend(session, context.env)).removeBreakpoints(session.breakpoints.map((breakpoint) => breakpoint.id));
+		await (await connectedBackend(session, context.env)).removeBreakpoints(ownBreakpoints(session));
 		context.state.updateSession(name, (stored) => stored === void 0 ? null : {
 			...stored,
 			breakpoints: []
@@ -2453,7 +2522,7 @@ async function breakpoints(context, args) {
 	const set = await backend.setBreakpoints(toSend.map((point) => point.position));
 	const refused = toSend.filter((point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)));
 	if (refused.length > 0) {
-		await backend.removeBreakpoints(set.map((breakpoint) => breakpoint.id)).catch(() => void 0);
+		await backend.removeBreakpoints(set).catch(() => void 0);
 		throw new DebugError("DEBUG_BREAKPOINT", `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(", ")} (is code on that line?): no breakpoint of this call was kept`);
 	}
 	context.state.updateSession(name, (stored) => stored === void 0 ? null : {
@@ -2466,6 +2535,16 @@ async function breakpoints(context, args) {
 	});
 	for (const point of points) context.print(isUsers(point) ? `break: ${point.shown} exists (kept, not dw's)` : `break: ${point.shown} set`);
 	return EXIT_DONE;
+}
+/** The breakpoints dw set for a session, as a backend removes them: by id, at the place dw set them. */
+function ownBreakpoints(session) {
+	return session.breakpoints.map((own) => ({
+		id: own.id,
+		position: {
+			filePath: own.file,
+			line: own.line
+		}
+	}));
 }
 /**
 * Records the Pause a paused session is at and returns it with the top frame.
@@ -2687,7 +2766,7 @@ async function listSessions(context, args) {
 	return EXIT_DONE;
 }
 async function end(context, args) {
-	const { values, positionals } = parsed("end", args, { "forget-browser": { type: "boolean" } });
+	const { positionals } = parsed("end", args, {});
 	const endsAll = positionals[0] === void 0;
 	const targets = endsAll ? Object.entries(context.state.sessions()).map(([name, session]) => ({
 		name,
@@ -2701,15 +2780,23 @@ async function end(context, args) {
 		};
 		const backend = await connectedBackend(session, context.env).catch(noteFailure);
 		if (backend !== null) {
-			await backend.removeBreakpoints(session.breakpoints.map((breakpoint) => breakpoint.id)).catch(noteFailure);
+			await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure);
 			await backend.stop(session.sessionId).catch(noteFailure);
 		}
-		if (session.wroteConfig !== null) fs.rmSync(session.wroteConfig, { force: true });
+		if (session.wroteConfig !== null) {
+			const { wroteConfig } = session;
+			if (backend === null) fs.rmSync(wroteConfig, { force: true });
+			else await backend.removeConfig(wroteConfig).catch(() => {
+				context.warn(`debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`);
+			});
+		}
+		const browser = context.state.browser();
+		if (session.ideBrowserProfile !== null && browser?.owner === "ide" && path.basename(browser.profile) === session.ideBrowserProfile) context.state.forgetBrowser();
 		context.state.updateSession(name, () => null);
 		context.print(`debug end: ${name} ended`);
 	}
 	if (endsAll) {
-		context.state.clear(values["forget-browser"] === true);
+		context.state.clear();
 		if (targets.length === 0) context.print("debug end: no sessions");
 	}
 	for (const failure of failures) context.warn(`dw: ${failure}`);
@@ -2717,7 +2804,7 @@ async function end(context, args) {
 }
 async function doctor(context, args) {
 	parsed("doctor", args, {});
-	const endpoint = await findJetbrainsEndpoint("phpstorm", context.env);
+	const endpoint = jetbrainsEndpoint("phpstorm", context.env);
 	try {
 		const client = new McpClient({
 			url: endpoint,
@@ -2750,7 +2837,7 @@ async function listIdeTools(context, args) {
 	});
 	const ide = textOption(values, "ide") ?? "phpstorm";
 	if (ide !== "phpstorm" && ide !== "webstorm") throw new UsageError("usage: debug.mjs tools --ide phpstorm|webstorm [--raw]");
-	const endpoint = await findJetbrainsEndpoint(ide, context.env);
+	const endpoint = jetbrainsEndpoint(ide, context.env);
 	const client = new McpClient({
 		url: endpoint,
 		headers: mcpHeaders(context.env)

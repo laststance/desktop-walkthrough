@@ -14,8 +14,6 @@ export const SESSION_START_TIMEOUT_MS = 60_000
  * there on the owner's Mac on 2026-12-09).
  */
 export const JETBRAINS_DEFAULT_MCP_PORTS = { phpstorm: 64442, webstorm: 64542 } as const
-/** How long one look for an IDE's MCP server on a port may take. */
-export const ENDPOINT_PROBE_TIMEOUT_MS = 1_500
 /** The Debug MCP Bridge's port when `VSCODE_DEBUG_PORT` is not set. */
 export const BRIDGE_DEFAULT_PORT = 7779
 /** How often the bridge backend asks `/state` while it waits for a pause. */
@@ -46,6 +44,8 @@ export const MAX_SHOWN_VALUES = 6
 export const VALUE_LINE_MAX_CHARS = 80
 /** What a value whose name says it is a secret is replaced with (the mark `maskSecrets` uses). */
 export const SECRET_MASK = '•••'
+/** How many names of the paused line are asked of the evaluator at most, where a debugger lists no values. */
+export const MAX_EVALUATED_NAMES = 12
 /** What a value the debugger could not read is shown as. */
 export const UNREADABLE_VALUE = '(not readable here)'
 /** Lines of code shown before and after the paused line. */

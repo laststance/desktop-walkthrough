@@ -15,6 +15,8 @@ import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
 import { maskSecrets } from '../../../hooks/secrets'
 import {
   DebugError,
+  type Breakpoint,
+  type BrowserTarget,
   type DebuggerBackend,
   type Frame,
   type SessionState,
@@ -25,7 +27,7 @@ import { BridgeBackend, refuseSecondBridgeSession } from './bridge'
 import { browserSocket, firstFreePort, isPortFree, setCookie, waitForBrowser } from './cdp'
 import {
   bridgeEndpoint,
-  findJetbrainsEndpoint,
+  jetbrainsEndpoint,
   IDE_BACKENDS,
   isIdeName,
   mcpHeaders,
@@ -145,10 +147,8 @@ async function connectedBackend(
   return backend
 }
 
-function endpointOf(ide: IdeName, env: Context['env']): Promise<string> {
-  return ide === 'phpstorm' || ide === 'webstorm'
-    ? findJetbrainsEndpoint(ide, env)
-    : Promise.resolve(bridgeEndpoint(env))
+function endpointOf(ide: IdeName, env: Context['env']): string {
+  return ide === 'phpstorm' || ide === 'webstorm' ? jetbrainsEndpoint(ide, env) : bridgeEndpoint(env)
 }
 
 /** A file as the commands print it: relative to the project where it lies inside it. */
@@ -201,8 +201,8 @@ async function browserPlan(context: Context, args: string[]): Promise<number> {
   })
   const url = requiredOption('browser', values, 'url')
   const recorded = runningBrowser(context)
-  // A Debug browser that still answers is used again: nothing is started
-  if (recorded !== null && (await browserSocket(recorded.port)) !== null) {
+  // A Debug browser dw opened that still answers is used again: nothing is started
+  if (recorded !== null && recorded.owner === 'dw' && (await browserSocket(recorded.port)) !== null) {
     context.print(JSON.stringify({ reuse: true, ...recorded }))
     return EXIT_DONE
   }
@@ -238,13 +238,17 @@ async function browserRecord(context: Context, args: string[]): Promise<number> 
     port: { type: 'string' },
     url: { type: 'string' },
     app: { type: 'string' },
+    owner: { type: 'string' },
+    profile: { type: 'string' },
   })
   context.state.saveBrowser({
     pid: numberOption('browser', values, 'pid', { least: 1, most: Number.MAX_SAFE_INTEGER }),
     port: numberOption('browser', values, 'port', { least: 1, most: 65535 }),
-    profile: context.state.profileDir,
+    // A Chrome an IDE opened has a profile of the IDE's; the one dw opens has dw's
+    profile: textOption(values, 'profile') ?? context.state.profileDir,
     url: requiredOption('browser', values, 'url'),
-    app: requiredOption('browser', values, 'app'),
+    app: textOption(values, 'app') ?? '',
+    owner: textOption(values, 'owner') === 'ide' ? 'ide' : 'dw',
   })
   return EXIT_DONE
 }
@@ -317,11 +321,12 @@ async function layout(context: Context, args: string[]): Promise<number> {
 
 async function attach(context: Context, args: string[]): Promise<number> {
   const usage =
-    'usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--hold-limit SECONDS]'
+    'usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--hold-limit SECONDS]'
   const { values, positionals } = parsed('attach', args, {
     ide: { type: 'string' },
     project: { type: 'string' },
     config: { type: 'string' },
+    url: { type: 'string' },
     'hold-limit': { type: 'string' },
   })
   const name = positionals[0]
@@ -341,25 +346,23 @@ async function attach(context: Context, args: string[]): Promise<number> {
   if (sessions[name] !== undefined) {
     throw new DebugError('DEBUG_STATE', `a session named "${name}" exists: dw debug end ${name} first`)
   }
-  if (IDE_BACKENDS[ide] === 'vscode-bridge') refuseSecondBridgeSession(sessions)
-  const browser = config === '@chrome' ? runningBrowser(context) : null
-  if (config === '@chrome' && browser === null) {
-    throw new DebugError('DEBUG_BROWSER', 'no Debug browser runs: dw debug browser <url> first')
-  }
-  const target = { ide, project, endpoint: await endpointOf(ide, context.env) }
+  const isJetBrains = IDE_BACKENDS[ide] === 'jetbrains'
+  if (!isJetBrains) refuseSecondBridgeSession(sessions)
+  const page = config === '@chrome' ? pageOf(context, textOption(values, 'url'), isJetBrains) : null
+  const target = { ide, project, endpoint: endpointOf(ide, context.env) }
   const backend = await connectedBackend(target, context.env)
-  if (IDE_BACKENDS[ide] === 'jetbrains') {
+  if (isJetBrains) {
     // The tool call waits for a person when the IDE asks: said before the wait, so the agent can say it on
     context.warn(
       'debug attach: the IDE may ask in a dialog ("Confirm Command Execution") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)',
     )
   }
   const started =
-    browser === null
-      ? { ...(await backend.start(config)), config, wroteConfig: null }
-      : await backend.startChromeAttach(browser, project)
+    page === null
+      ? { ...(await backend.start(config)), config, wroteConfig: null, ideBrowserProfile: null }
+      : await backend.startBrowserDebug(page, project)
   if (started.state === 'failed_to_start') {
-    if (started.wroteConfig !== null) fs.rmSync(started.wroteConfig, { force: true })
+    if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig).catch(() => undefined)
     const output = (started.output ?? '').trim().split(/\r?\n/).slice(0, FAILED_START_OUTPUT_LINES).join('\n')
     throw new DebugError(
       'DEBUG_CONFIG',
@@ -372,12 +375,38 @@ async function attach(context: Context, args: string[]): Promise<number> {
     sessionId: started.sessionId,
     config: started.config,
     wroteConfig: started.wroteConfig,
+    ideBrowserProfile: started.ideBrowserProfile,
     holdLimit,
     breakpoints: [],
     pause: null,
   }))
   context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`)
   return EXIT_DONE
+}
+
+/**
+ * The page a `--config @chrome` session debugs. PhpStorm opens a Chrome of its own on the address, so
+ * it needs the address alone; the bridge's editor attaches to the Debug browser dw opened, by its port.
+ */
+function pageOf(context: Context, url: string | undefined, opensOwnBrowser: boolean): BrowserTarget {
+  const browser = runningBrowser(context)
+  const address = url ?? browser?.url
+  if (address === undefined) {
+    throw new DebugError(
+      'DEBUG_BROWSER',
+      opensOwnBrowser
+        ? "no address to debug: give --url <the page's address>"
+        : 'no Debug browser runs: dw debug browser <url> first',
+    )
+  }
+  if (!URL.canParse(address)) throw new UsageError(`debug attach: --url is no address: ${address}`)
+  if (!opensOwnBrowser) return { url: address, ...(browser === null ? {} : { port: browser.port }) }
+  if (browser?.owner === 'dw') {
+    context.warn(
+      `debug attach: the IDE debugs a Chrome it opens itself: the Debug browser on port ${browser.port} is not used by this session`,
+    )
+  }
+  return { url: address }
 }
 
 // ---- break -----------------------------------------------------------------------------------
@@ -418,7 +447,7 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
   const { name, session } = requireSession(context, positionals[0])
   if (values['clear'] === true) {
     const backend = await connectedBackend(session, context.env)
-    await backend.removeBreakpoints(session.breakpoints.map((breakpoint) => breakpoint.id))
+    await backend.removeBreakpoints(ownBreakpoints(session))
     context.state.updateSession(name, (stored) =>
       stored === undefined ? null : { ...stored, breakpoints: [] },
     )
@@ -446,7 +475,7 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
   )
   if (refused.length > 0) {
     // All or none: what this call did set goes again
-    await backend.removeBreakpoints(set.map((breakpoint) => breakpoint.id)).catch(() => undefined)
+    await backend.removeBreakpoints(set).catch(() => undefined)
     throw new DebugError(
       'DEBUG_BREAKPOINT',
       `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(', ')} (is code on that line?): no breakpoint of this call was kept`,
@@ -469,6 +498,11 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
     )
   }
   return EXIT_DONE
+}
+
+/** The breakpoints dw set for a session, as a backend removes them: by id, at the place dw set them. */
+function ownBreakpoints(session: SessionRecord): Breakpoint[] {
+  return session.breakpoints.map((own) => ({ id: own.id, position: { filePath: own.file, line: own.line } }))
 }
 
 // ---- a Pause ---------------------------------------------------------------------------------
@@ -737,7 +771,7 @@ async function listSessions(context: Context, args: string[]): Promise<number> {
 }
 
 async function end(context: Context, args: string[]): Promise<number> {
-  const { values, positionals } = parsed('end', args, { 'forget-browser': { type: 'boolean' } })
+  const { positionals } = parsed('end', args, {})
   const endsAll = positionals[0] === undefined
   const targets = endsAll
     ? Object.entries(context.state.sessions()).map(([name, session]) => ({ name, session }))
@@ -755,17 +789,35 @@ async function end(context: Context, args: string[]): Promise<number> {
     }
     const backend = await connectedBackend(session, context.env).catch(noteFailure)
     if (backend !== null) {
-      await backend
-        .removeBreakpoints(session.breakpoints.map((breakpoint) => breakpoint.id))
-        .catch(noteFailure)
+      await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure)
       await backend.stop(session.sessionId).catch(noteFailure)
     }
-    if (session.wroteConfig !== null) fs.rmSync(session.wroteConfig, { force: true })
+    if (session.wroteConfig !== null) {
+      const { wroteConfig } = session
+      if (backend === null) fs.rmSync(wroteConfig, { force: true })
+      // The file is gone either way; an IDE that could not be told goes on listing it until it reloads
+      else {
+        await backend.removeConfig(wroteConfig).catch(() => {
+          context.warn(
+            `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
+          )
+        })
+      }
+    }
+    // The Chrome an IDE opened for this session closes with it: it is no longer the Debug browser
+    const browser = context.state.browser()
+    if (
+      session.ideBrowserProfile !== null &&
+      browser?.owner === 'ide' &&
+      path.basename(browser.profile) === session.ideBrowserProfile
+    ) {
+      context.state.forgetBrowser()
+    }
     context.state.updateSession(name, () => null)
     context.print(`debug end: ${name} ended`)
   }
   if (endsAll) {
-    context.state.clear(values['forget-browser'] === true)
+    context.state.clear()
     if (targets.length === 0) context.print('debug end: no sessions')
   }
   for (const failure of failures) context.warn(`dw: ${failure}`)
@@ -776,7 +828,7 @@ async function end(context: Context, args: string[]): Promise<number> {
 
 async function doctor(context: Context, args: string[]): Promise<number> {
   parsed('doctor', args, {})
-  const endpoint = await findJetbrainsEndpoint('phpstorm', context.env)
+  const endpoint = jetbrainsEndpoint('phpstorm', context.env)
   try {
     const client = new McpClient({
       url: endpoint,
@@ -819,7 +871,7 @@ async function listIdeTools(context: Context, args: string[]): Promise<number> {
   const ide = textOption(values, 'ide') ?? 'phpstorm'
   if (ide !== 'phpstorm' && ide !== 'webstorm')
     throw new UsageError('usage: debug.mjs tools --ide phpstorm|webstorm [--raw]')
-  const endpoint = await findJetbrainsEndpoint(ide, context.env)
+  const endpoint = jetbrainsEndpoint(ide, context.env)
   const client = new McpClient({ url: endpoint, headers: mcpHeaders(context.env) })
   await client.initialize()
   const listed = await client.listTools()
