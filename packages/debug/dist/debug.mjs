@@ -2997,7 +2997,7 @@ async function attach(context, args) {
 		const runs = page === null ? config : pageConfigName(new URL(page.url).origin);
 		const sharing = Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && (page === null ? other.ide === ide && other.project === project && other.config === runs : other.ideBrowserProfile === ideBrowserProfileName(runs)));
 		if (sharing !== void 0) throw new DebugError("DEBUG_STATE", `session "${sharing[0]}" already runs "${runs}": use it, or dw debug end ${sharing[0]} first`);
-		const onProjectPage = page === null ? void 0 : Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && other.pageUrl !== null && other.project === project);
+		const onProjectPage = page === null ? void 0 : Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && other.pageUrl !== null && isSameFile(other.project, project));
 		if (onProjectPage !== void 0) throw new DebugError("DEBUG_STATE", `session "${onProjectPage[0]}" already debugs a page of this project, and dw keeps one page run configuration per project: dw debug end ${onProjectPage[0]} first`);
 	}
 	const target = {

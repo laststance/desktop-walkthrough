@@ -399,13 +399,13 @@ async function attach(context: Context, args: string[]): Promise<number> {
       )
     }
     // dw keeps one page run configuration file per project: a second page session there would write
-    // over the first one's, whatever IDE has the project open
+    // over the first one's, whatever IDE has the project open and whatever link names its folder
     const onProjectPage =
       page === null
         ? undefined
         : Object.entries(sessions).find(
             ([, other]) =>
-              other.backend === 'jetbrains' && other.pageUrl !== null && other.project === project,
+              other.backend === 'jetbrains' && other.pageUrl !== null && isSameFile(other.project, project),
           )
     if (onProjectPage !== undefined) {
       throw new DebugError(
