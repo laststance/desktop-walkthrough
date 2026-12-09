@@ -51,11 +51,15 @@ test('connecting to an IDE with the Debugger MCP Toolset succeeds', async () => 
   const backend = backendFor()
 
   // Act
-  const connected = await backend.connect()
+  const connecting = backend.connect()
 
   // Assert
-  expect(connected.ide).toBe('phpstorm')
-  expect(connected.tools).toHaveLength(19)
+  await expect(connecting).resolves.toBeUndefined()
+  expect(scratch.requests().map((request) => request['method'])).toEqual([
+    'initialize',
+    'notifications/initialized',
+    'tools/list',
+  ])
 })
 
 // Value: protects=an IDE without a tool dw debug needs is refused at connect, by the tool's name (WebStorm has no Debugger MCP Toolset);
@@ -659,7 +663,7 @@ test('status says where a session is paused, and that an unknown session has end
   // Assert
   expect(paused).toEqual({
     state: 'paused',
-    position: { filePath: path.join(project, 'src/a.ts'), line: 3, column: 5 },
+    position: { filePath: path.join(project, 'src/a.ts'), line: 3 },
   })
   expect(gone).toEqual({ state: 'stopped' })
   expect(callsOf('xdebug_get_debugger_status')).toEqual([
@@ -735,17 +739,15 @@ test('the stack and the values of a paused PHP frame are read', async () => {
   const evaluated = await backend.evaluate('sess-1', 0, 'PHP_VERSION')
 
   // Assert
-  expect(frames).toEqual([
-    { index: 0, label: 'index.php:6, {main}()', file: '/web/app/public/index.php', line: 6 },
-  ])
+  expect(frames).toEqual([{ label: 'index.php:6, {main}()', file: '/web/app/public/index.php', line: 6 }])
   expect(values).toEqual([
-    { name: '$_COOKIE', value: '["PHPSTORM"]', type: 'string[1]', hasChildren: true },
-    { name: '$_ENV', value: '["php-fpm", "8.3.37", +48 more]', type: 'string[53]', hasChildren: true },
-    { name: '$count', value: '3', type: 'int', hasChildren: false },
-    { name: '$_SERVER', value: '{array[58]}', type: 'array[58]', hasChildren: true },
+    { name: '$_COOKIE', value: '["PHPSTORM"]' },
+    { name: '$_ENV', value: '["php-fpm", "8.3.37", +48 more]' },
+    { name: '$count', value: '3' },
+    { name: '$_SERVER', value: '{array[58]}' },
   ])
-  expect(nested).toEqual({ name: '$_COOKIE', value: '["PHPSTORM"]', type: 'string[1]', hasChildren: false })
-  expect(evaluated).toEqual({ name: 'PHP_VERSION', value: '"8.3.37"', hasChildren: false })
+  expect(nested).toEqual({ name: '$_COOKIE', value: '["PHPSTORM"]' })
+  expect(evaluated).toEqual({ name: 'PHP_VERSION', value: '"8.3.37"' })
   expect(callsOf('xdebug_get_frame_values')).toEqual([
     { sessionId: 'sess-1', frameIndex: 0, projectPath: project },
   ])
@@ -796,13 +798,13 @@ test('a paused JavaScript frame lists no values, and its evaluated values are re
 
   // Assert
   expect(frames).toEqual([
-    { index: 0, label: 'count(), CartButton.tsx:10', file: '/web/app/CartButton.tsx', line: 10 },
-    { index: 1, label: 'Async call from await' },
+    { label: 'count(), CartButton.tsx:10', file: '/web/app/CartButton.tsx', line: 10 },
+    { label: 'Async call from await' },
   ])
   expect(values).toEqual([])
-  expect(sum).toEqual({ name: 'count + 1', value: '1', hasChildren: false })
-  expect(object).toEqual({ name: 'body', value: 'Object {total: 1200}', hasChildren: false })
-  expect(assignment).toEqual({ name: 'a = b', value: '5', hasChildren: false })
+  expect(sum).toEqual({ name: 'count + 1', value: '1' })
+  expect(object).toEqual({ name: 'body', value: 'Object {total: 1200}' })
+  expect(assignment).toEqual({ name: 'a = b', value: '5' })
   expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
 })
 
@@ -849,10 +851,10 @@ test('the value tree is read when a value holds braces, only a type, or a line b
 
   // Assert
   expect(values).toEqual([
-    { name: '$cart', value: '{array}', type: 'array', hasChildren: false },
-    { name: 'options', value: '{items: 2}', hasChildren: false },
-    { name: 'note', value: '"first second"', hasChildren: false },
-    { name: '$user', value: '{App\\Models\\User}', type: 'App\\Models\\User', hasChildren: true },
+    { name: '$cart', value: '{array}' },
+    { name: 'options', value: '{items: 2}' },
+    { name: 'note', value: '"first second"' },
+    { name: '$user', value: '{App\\Models\\User}' },
   ])
 })
 

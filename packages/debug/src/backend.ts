@@ -34,9 +34,9 @@ export class DebugError extends Error {
 
 export type SessionState = 'running' | 'paused' | 'stopped' | 'failed_to_start'
 /** A place in a source file. `line` counts from 1; `filePath` is a plain absolute path once a backend returns it. */
-export type SourcePosition = { filePath: string; line: number; column?: number }
-export type Frame = { index: number; label: string; file?: string; line?: number }
-export type Value = { name: string; value: string; type?: string; hasChildren: boolean }
+export type SourcePosition = { filePath: string; line: number }
+export type Frame = { label: string; file?: string; line?: number }
+export type Value = { name: string; value: string }
 export type Breakpoint = { id: string; position: SourcePosition }
 export type SessionStatus = { state: SessionState; position?: SourcePosition }
 export type Started = { sessionId: string; state: SessionState; output?: string }
@@ -60,7 +60,7 @@ export type BrowserDebug = Started & {
  */
 export interface DebuggerBackend {
   /** Reach the IDE's API and check it has what this backend sends. */
-  connect(): Promise<{ ide: string; tools: string[] }>
+  connect(): Promise<void>
   /** Start the run configuration (JetBrains) or launch configuration (bridge) named `config`. */
   start(config: string): Promise<Started>
   /** Whether a session of the configuration named `config` runs or sits paused in the IDE right now. */

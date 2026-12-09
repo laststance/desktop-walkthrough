@@ -71,13 +71,14 @@ test('connecting asks /health, and a bridge that does not answer says how to sta
   await closed.close()
 
   // Act
-  const connected = await backendFor().connect()
+  const connecting = backendFor().connect()
+  await connecting
   const failure = await backendFor(closed.url)
     .connect()
     .catch((error: unknown) => error)
 
   // Assert
-  expect(connected).toEqual({ ide: 'cursor', tools: [] })
+  await expect(connecting).resolves.toBeUndefined()
   expect(received()).toEqual([['GET /health', {}]])
   expect(failure).toMatchObject({ code: 'DEBUG_IDE', message: BRIDGE_START_HELP })
 })
@@ -269,13 +270,13 @@ test('the stack and the values of the paused frame are read', async () => {
   const failure = await backend.evaluate('active', 0, 'nope').catch((error: unknown) => error)
 
   // Assert
-  expect(frames).toEqual([{ index: 0, label: 'onSubmit', file: '/web/src/a.ts', line: 3 }])
+  expect(frames).toEqual([{ label: 'onSubmit', file: '/web/src/a.ts', line: 3 }])
   expect(values).toEqual([
-    { name: 'count', value: '3', type: 'number', hasChildren: false },
-    { name: 'cart', value: '{items: Array(2)}', type: 'Object', hasChildren: true },
+    { name: 'count', value: '3' },
+    { name: 'cart', value: '{items: Array(2)}' },
   ])
-  expect(nested).toEqual({ name: 'cart.total', value: '4200', type: 'number', hasChildren: false })
-  expect(evaluated).toEqual({ name: 'count + 1', value: '4', hasChildren: false })
+  expect(nested).toEqual({ name: 'cart.total', value: '4200' })
+  expect(evaluated).toEqual({ name: 'count + 1', value: '4' })
   expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
   expect(received()).toContainEqual(['POST /debug/variables', { frameId: 7, scope: 'local' }])
   expect(received()).toContainEqual(['POST /debug/expand', { variablesReference: 41 }])

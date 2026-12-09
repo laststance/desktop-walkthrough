@@ -118,7 +118,7 @@ export class JetBrainsBackend implements DebuggerBackend {
       options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
   }
 
-  async connect(): Promise<{ ide: string; tools: string[] }> {
+  async connect(): Promise<void> {
     await this.client.initialize()
     this.tools = await this.client.listTools()
     this.schemas = new Map(this.tools.map((tool) => [tool.name, tool.inputSchema ?? {}]))
@@ -129,7 +129,6 @@ export class JetBrainsBackend implements DebuggerBackend {
         `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`,
       )
     }
-    return { ide: this.options.ide, tools: this.tools.map((tool) => tool.name) }
   }
 
   async start(config: string): Promise<Started> {
@@ -374,11 +373,10 @@ export class JetBrainsBackend implements DebuggerBackend {
   async stack(sessionId: string): Promise<Frame[]> {
     const result = await this.call('xdebug_get_stack', { sessionId })
     if (!isRecord(result)) return []
-    return readRecords(result, 'frames').map((entry, position) => {
+    return readRecords(result, 'frames').map((entry) => {
       const file = readString(entry, 'file')
       const line = readNumber(entry, 'line')
       return {
-        index: readNumber(entry, 'index') ?? position,
         label: readString(entry, 'presentation') ?? '',
         ...(file === undefined ? {} : { file: this.localPath(file) }),
         ...(line === undefined ? {} : { line }),
@@ -494,18 +492,11 @@ export class JetBrainsBackend implements DebuggerBackend {
   private statusOf(state: string | undefined, position: unknown): SessionStatus {
     const filePath = isRecord(position) ? readString(position, 'filePath') : undefined
     const line = isRecord(position) ? readNumber(position, 'line') : undefined
-    const column = isRecord(position) ? readNumber(position, 'column') : undefined
     return {
       state: sessionState(state) ?? 'stopped',
       ...(filePath === undefined || line === undefined
         ? {}
-        : {
-            position: {
-              filePath: this.localPath(filePath),
-              line,
-              ...(column === undefined ? {} : { column }),
-            },
-          }),
+        : { position: { filePath: this.localPath(filePath), line } }),
     }
   }
 
@@ -617,12 +608,12 @@ const TYPE_SUFFIX = /(?:^| )\{([^{}:,="\s]+)\}$/
  * @param presentation - One line of the toolset's text (the first line of a longer answer is used).
  * @param knownName - The name the text starts with, when the caller knows it: an expression can
  *   hold ` = ` itself.
- * @returns The value: its name (`''` when the text has none), its text, its type when one is given.
- *   The comment mark the JavaScript debugger puts before an object's preview is left out.
+ * @returns The value: its name (`''` when the text has none) and its text without its type. The
+ *   comment mark the JavaScript debugger puts before an object's preview is left out.
  * @example
- * presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3', type: 'int', hasChildren: false }
- * presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}', hasChildren: false }
- * presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"', hasChildren: false }
+ * presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3' }
+ * presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}' }
+ * presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"' }
  */
 export function presentedValue(presentation: string, knownName?: string): Value {
   const firstLine = presentation.trim().split(/\r?\n/)[0] ?? ''
@@ -635,15 +626,10 @@ export function presentedValue(presentation: string, knownName?: string): Value 
     .trim()
     .replace(/^\/\/\s*/, '')
   const type = TYPE_SUFFIX.exec(shown)
-  if (type === null) return { name, value: shown, hasChildren: false }
+  if (type === null) return { name, value: shown }
   const withoutType = shown.slice(0, type.index).trim()
   // A value that is nothing but its type (`$cart =  {array}`) keeps the braces as its text
-  return {
-    name,
-    value: withoutType === '' ? `{${type[1]}}` : withoutType,
-    type: type[1] ?? '',
-    hasChildren: false,
-  }
+  return { name, value: withoutType === '' ? `{${type[1]}}` : withoutType }
 }
 
 /** One line of the value tree: its indent (nested lines have one), its `+` mark and the value's text. */
@@ -657,8 +643,7 @@ const TREE_LINE = /^(?<indent>[│\s]*)(?<branch>[├└]─ ?)?(?<mark>\+ ?)?(?
  * @returns The frame's own values in the tree's order; children are left out.
  * @example
  * parseValueTree('├─ count = 3 {int}\n└─ +cart = {Cart}\n   └─ items = 2')
- * // => [{ name: 'count', value: '3', type: 'int', hasChildren: false },
- * //     { name: 'cart', value: '{Cart}', type: 'Cart', hasChildren: true }]
+ * // => [{ name: 'count', value: '3' }, { name: 'cart', value: '{Cart}' }]
  */
 export function parseValueTree(tree: string): Value[] {
   const values: Value[] = []
@@ -683,7 +668,7 @@ export function parseValueTree(tree: string): Value[] {
       previous.value = `${previous.value} ${value.value}`
       continue
     }
-    values.push({ ...value, hasChildren: parts['mark'] !== undefined })
+    values.push(value)
   }
   return values
 }

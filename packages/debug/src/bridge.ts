@@ -81,9 +81,8 @@ export class BridgeBackend implements DebuggerBackend {
     this.callTimeoutMs = options.callTimeoutMs ?? IDE_CALL_TIMEOUT_MS
   }
 
-  async connect(): Promise<{ ide: string; tools: string[] }> {
+  async connect(): Promise<void> {
     await this.http('GET', '/health')
-    return { ide: this.options.ide, tools: [] }
   }
 
   start(config: string): Promise<Started> {
@@ -196,13 +195,7 @@ export class BridgeBackend implements DebuggerBackend {
     const failure = readString(answer, 'error')
     if (failure !== undefined)
       throw new DebugError('DEBUG_STATE', `the debugger could not evaluate it: ${failure}`)
-    const type = readString(answer, 'type')
-    return {
-      name: expression,
-      value: readString(answer, 'result') ?? '',
-      ...(type === undefined ? {} : { type }),
-      hasChildren: (readNumber(answer, 'variablesReference') ?? 0) > 0,
-    }
+    return { name: expression, value: readString(answer, 'result') ?? '' }
   }
 
   async resume(_sessionId: string): Promise<void> {
@@ -246,13 +239,12 @@ export class BridgeBackend implements DebuggerBackend {
   /** The call stack with the bridge's own frame ids, which its other routes take. */
   private async frames(): Promise<{ frame: Frame; id: number | undefined }[]> {
     const answer = await this.http('GET', '/debug/callstack')
-    return readRecords(answer, 'frames').map((entry, index) => {
+    return readRecords(answer, 'frames').map((entry) => {
       const source = readString(entry, 'source')
       const line = readNumber(entry, 'line')
       return {
         id: readNumber(entry, 'id'),
         frame: {
-          index,
           label: readString(entry, 'name') ?? '',
           ...(source === undefined ? {} : { file: this.localPath(source) }),
           ...(line === undefined ? {} : { line }),
@@ -337,17 +329,10 @@ function variablesOf(answer: Record<string, unknown>): Variable[] {
   return readRecords(answer, 'variables').flatMap((entry) => {
     const name = readString(entry, 'name')
     if (name === undefined) return []
-    const type = readString(entry, 'type')
-    const reference = readNumber(entry, 'variablesReference') ?? 0
     return [
       {
-        reference,
-        value: {
-          name,
-          value: readString(entry, 'value') ?? '',
-          ...(type === undefined ? {} : { type }),
-          hasChildren: reference > 0,
-        },
+        reference: readNumber(entry, 'variablesReference') ?? 0,
+        value: { name, value: readString(entry, 'value') ?? '' },
       },
     ]
   })

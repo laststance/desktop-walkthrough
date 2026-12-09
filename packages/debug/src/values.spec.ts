@@ -8,7 +8,7 @@ function read(known: Record<string, string>, key: string): Promise<Value> {
   const value = known[key]
   return value === undefined
     ? Promise.reject(new Error(`the debugger has no ${key}`))
-    : Promise.resolve({ name: key, value, hasChildren: false })
+    : Promise.resolve({ name: key, value })
 }
 
 /** A frame with these top-level values; a nested value and an expression are read from the two maps. */
@@ -18,7 +18,7 @@ function frameWith(
   evaluated: Record<string, string> = {},
 ): ValueReaders {
   return {
-    topLevel: topLevel.map(([name, value]) => ({ name, value, hasChildren: false })),
+    topLevel: topLevel.map(([name, value]) => ({ name, value })),
     valueAt: (valuePath) => read(nested, valuePath.join('.')),
     evaluate: (expression) => read(evaluated, expression),
   }
@@ -400,7 +400,7 @@ test('with six asked-for values, the names on the paused line are not read', asy
     valueAt: () => Promise.reject(new Error('no such path')),
     evaluate: (expression) => {
       evaluated.push(expression)
-      return Promise.resolve({ name: expression, value: '1', hasChildren: false })
+      return Promise.resolve({ name: expression, value: '1' })
     },
   }
 
