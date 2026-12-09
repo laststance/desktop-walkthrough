@@ -232,6 +232,33 @@ test('a breakpoint request that fails midway takes back the breakpoints set befo
   ])
 })
 
+// Value: protects=when a breakpoint request fails midway and taking back an earlier one fails too, the failure names the breakpoints that stay in the editor (and only those);
+//   fails_when=the failed take-back is passed over: the breakpoint stays in the editor, dw has no record of it, and nobody is told to remove it;
+//   no_claim=that the real bridge ever fails a DELETE /breakpoint (the stand-in does)
+test('a take-back that fails after a breakpoint request failed names the breakpoints that stay', async () => {
+  // Arrange
+  scratch.arrange({ state: 'inactive', failsBreakpointAtLine: 9, failsRemovalAtLine: 3 })
+  const backend = backendFor()
+
+  // Act
+  const failure: unknown = await backend
+    .setBreakpoints([
+      { filePath: '/web/a.ts', line: 3 },
+      { filePath: '/web/a.ts', line: 5 },
+      { filePath: '/web/a.ts', line: 9 },
+    ])
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({
+    code: 'DEBUG_IDE',
+    left: [{ id: '/web/a.ts:3', position: { filePath: '/web/a.ts', line: 3 } }],
+  })
+  expect(String(failure)).toContain('could not be taken back, remove them in the editor: /web/a.ts:3')
+  expect(String(failure)).not.toContain('/web/a.ts:5')
+  expect(scratch.scene()['breakpoints']).toEqual([{ file: '/web/a.ts', line: 3, enabled: true }])
+})
+
 // Value: protects=the bridge's states are read in this issue's words: `stopped` is a pause (with the top frame's place), `inactive` an ended session;
 //   fails_when=`stopped` is reported as ended (dw would never show a Pause), or the pause comes without its place;
 //   no_claim=that the real extension answers this way: live check L6

@@ -10,6 +10,7 @@ import path from 'node:path'
 
 import {
   DebugError,
+  LeftBreakpointsError,
   type Breakpoint,
   type BrowserDebug,
   type BrowserTarget,
@@ -128,9 +129,15 @@ export class BridgeBackend implements DebuggerBackend {
       }
     } catch (error) {
       // One request per point: when one fails midway, the caller never learns what the earlier ones
-      // set, so they are taken back here (its rule is all or none)
-      await this.removeBreakpoints(set).catch(() => undefined)
-      throw error
+      // set, so they are taken back here (its rule is all or none), each on its own; one that cannot
+      // be is named
+      const left: Breakpoint[] = []
+      for (const breakpoint of set) {
+        await this.removeBreakpoints([breakpoint]).catch(() => left.push(breakpoint))
+      }
+      throw left.length > 0 && error instanceof DebugError
+        ? new LeftBreakpointsError(error, left, 'the editor')
+        : error
     }
     return set
   }

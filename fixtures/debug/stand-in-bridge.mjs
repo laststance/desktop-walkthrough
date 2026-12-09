@@ -17,6 +17,7 @@
  *   stateFails       true: GET /state is answered HTTP 500 (a bridge that took a launch and then fails)
  *   breakpoints      [{ file, line, enabled }]
  *   failsBreakpointAtLine  a line: POST /breakpoint for it is answered HTTP 500 (a request that fails midway)
+ *   failsRemovalAtLine     a line: DELETE /breakpoint for it is answered HTTP 500 and removes nothing
  *   frames           the paused session's stack: [{ id, name, source, line, column }]
  *   variables        { local: [...], all: [...] }: what /debug/variables answers with and without a scope
  *   children         { "<variablesReference>": [...] } for /debug/expand
@@ -71,6 +72,7 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
         writeScene(scene)
         return { success: true }
       case 'DELETE /breakpoint': {
+        if (scene.failsRemovalAtLine === body.line) return { httpStatus: 500 }
         const removed = (scene.breakpoints ?? []).filter(isSamePlace).length
         scene.breakpoints = (scene.breakpoints ?? []).filter((breakpoint) => !isSamePlace(breakpoint))
         writeScene(scene)

@@ -32,6 +32,39 @@ export class DebugError extends Error {
   }
 }
 
+/**
+ * A `setBreakpoints` that failed midway and could not take back what it had set before the failure:
+ * `left` are those breakpoints, still in the IDE, and no record of dw's names them.
+ *
+ * Thrown by the backends' `setBreakpoints`; `cli.ts` names `left` the way the command names places.
+ *
+ * @example
+ * ```ts
+ * throw new LeftBreakpointsError(failure, [{ id: 'bp-1', position: { filePath: '/web/a.ts', line: 3 } }], 'the IDE')
+ * // message: "<failure's message>; the breakpoints set before it could not be taken back, remove them in the IDE: /web/a.ts:3"
+ * ```
+ */
+export class LeftBreakpointsError extends DebugError {
+  /**
+   * @param failure - What made the placement fail.
+   * @param left - The breakpoints it set before and could not remove again.
+   * @param where - Where the user removes them: `the IDE`, `the editor`.
+   */
+  constructor(
+    readonly failure: DebugError,
+    readonly left: Breakpoint[],
+    where: string,
+  ) {
+    super(
+      failure.code,
+      `${failure.message}; the breakpoints set before it could not be taken back, remove them in ${where}: ${left
+        .map(({ position }) => `${position.filePath}:${position.line}`)
+        .join(', ')}`,
+    )
+    this.name = 'LeftBreakpointsError'
+  }
+}
+
 export type SessionState = 'running' | 'paused' | 'stopped' | 'failed_to_start'
 /** A place in a source file. `line` counts from 1; `filePath` is a plain absolute path once a backend returns it. */
 export type SourcePosition = { filePath: string; line: number }
@@ -71,7 +104,11 @@ export interface DebuggerBackend {
    */
   startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug>
   listBreakpoints(): Promise<Breakpoint[]>
-  /** One breakpoint per point, in the order given. A point the IDE gave no id for is left out. */
+  /**
+   * One breakpoint per point, in the order given. A point the IDE gave no id for is left out. All or
+   * none: on a failure midway what was set is removed again, and what cannot be is named
+   * ({@link LeftBreakpointsError}).
+   */
   setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]>
   /** Remove these breakpoints, each only while it still sits at its place: one that moved or is gone is passed over. */
   removeBreakpoints(breakpoints: Breakpoint[]): Promise<void>
