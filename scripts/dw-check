@@ -6806,7 +6806,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw doctor without the debug build or Node" "dw debug attach of a second session on one origin" "dw debug break --clear" \
     "dw debug wait after a Resume in the IDE" "dw debug wait with one IDE gone" "dw debug status" "dw debug resume --wait" \
     "dw debug browser with an address without its scheme" "dw debug end and the Debug browser's profile" \
-    "dw debug cookie with another listener on the port"; do
+    "dw debug cookie with another listener on the port" "a page session beside another one" "dw debug with the bridge, resume and end"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -7550,6 +7550,51 @@ case "$code:$out" in
   *) fail "dw debug cookie with another listener on the port (exit $code): $out" ;;
 esac
 
+# Value: protects=a session on a page (PhpStorm, the IDE wrote its configuration) resumes with and without --keep-note,
+#   forgets its Pause after a Resume in the IDE, and `dw debug end <name>` ends it alone: its run configuration file
+#   and the record of the IDE's Chrome go, the other session and the Pause counter stay;
+#   fails_when=ending one session drops the other's record or resets the counter, leaves the file in the project, or
+#   leaves a browser record that points at a Chrome that closed with its session;
+#   seam=the stand-in IDE; browser.json names this shell as the IDE's Chrome; no_claim=that the IDE closes its Chrome: live check L2
+# Arrange: s on a run configuration, fe on a page, the IDE's Chrome recorded as the Debug browser
+debug_fresh
+debug_scene ide '{"runConfigurations":["X"]}'
+debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+printf '{"pid":%s,"port":41234,"profile":"/caches/JavascriptDebugType_dw_debug__http___localhost_3457","url":"http://localhost:3457/","app":"","owner":"ide"}' "$$" > "$debug_home/debug/browser.json"
+page_session=$(jq -r '.fe.sessionId' "$debug_home/debug/sessions.json")
+page_pauses() {
+  debug_scene_change ide --arg file "file://$debug_web/a.ts" --arg id "$page_session" \
+    '.sessions[$id] += {state: "paused", position: {filePath: $file, line: 3}} | .frames = [{presentation: "submit(), a.ts:3", index: 0, file: $file, line: 3, isCurrent: true}]'
+}
+mkdir -p "$debug_home/explain"
+# Act
+page_pauses
+debug_dw wait fe
+printf '{"id":"1"}' > "$debug_home/explain/note.json"
+debug_dw resume fe --keep-note
+kept="$code:$([ -f "$debug_home/explain/note.json" ] && echo kept):$(jq -c '[.fe.pause, (.fe.wroteConfig != null)]' "$debug_home/debug/sessions.json")"
+page_pauses
+debug_dw wait fe
+debug_dw resume fe
+plain="$code:$([ -f "$debug_home/explain/note.json" ] && echo kept):$(jq -c '.fe.pause' "$debug_home/debug/sessions.json")"
+page_pauses
+debug_dw wait fe
+debug_scene_change ide --arg id "$page_session" '.sessions[$id] += {state: "running", position: null}'
+debug_dw wait fe --timeout 0
+resumed_in_ide="$code:$out:$(jq -c '.fe.pause' "$debug_home/debug/sessions.json")"
+: > "$debug_dir/ide/requests.jsonl"
+debug_dw end fe
+# Assert
+if [ "$kept" = "0:kept:[null,true]" ] && [ "$plain" = "0::null" ] && [ "$resumed_in_ide" = "75:running fe:null" ] \
+  && [ "$code" = 0 ] && [ "$(debug_calls xdebug_control_session | jq -c '[.sessionId, .action]')" = "[\"$page_session\",\"STOP\"]" ] \
+  && [ ! -e "$debug_web/.idea/runConfigurations/dw_debug_page.xml" ] && [ ! -e "$debug_home/debug/browser.json" ] \
+  && [ "$(jq -c 'keys' "$debug_home/debug/sessions.json")" = '["s"]' ] && [ "$(jq -c '.pauses' "$debug_home/debug/counter.json")" = 3 ]; then
+  pass "a page session resumes with and without --keep-note, forgets its Pause after a Resume in the IDE, and ends alone beside another session"
+else
+  fail "a page session beside another one: --keep-note $kept | resume $plain | resumed in the IDE $resumed_in_ide | end fe $code:$out | left $(jq -c 'keys' "$debug_home/debug/sessions.json" 2>&1) counter $(cat "$debug_home/debug/counter.json" 2>&1)"
+fi
+
 # Value: protects=issue 50, criterion 14: dw end ends the Debug sessions before the walkthrough ends (no program is left
 #   paused), and a Chrome an IDE opened is never quit by dw (it closes with the IDE's own session);
 #   fails_when=dw end leaves a session attached, or sends a signal to the IDE's Chrome;
@@ -7592,10 +7637,25 @@ debug_dw wait
 paused="$code:$out"
 debug_dw show b --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
 shown=$(cat "$debug_home/explain/note.md" 2>/dev/null)
-debug_dw resume b
-debug_dw end b
+printf '{"id":"1"}' > "$debug_home/explain/note.json"
+debug_dw resume b --keep-note
+kept="$code:$([ -f "$debug_home/explain/note.json" ] && echo kept):$(jq -r '.state' "$debug_dir/bridge/scene.json"):$(jq -c '.b.pause' "$debug_home/debug/sessions.json")"
+# The next Pause, and then a Resume pressed in the editor itself
+debug_scene_change bridge '.state = "stopped"'
+debug_dw wait
+debug_scene_change bridge '.state = "running"'
+debug_dw wait --timeout 0
+resumed_in_editor="$code:$out:$(jq -c '.b.pause' "$debug_home/debug/sessions.json")"
+rm -f "$debug_dir/kills"
+debug_dw end
+ended="$code:$(debug_kills_of_browser):$(find "$debug_home/debug" -mindepth 1 -maxdepth 1 ! -name chrome-profile 2>/dev/null | wc -l | tr -d ' ')"
 # Assert
 routes=$(debug_routes)
+if [ "$kept" = "0:kept:running:null" ] && [ "$resumed_in_editor" = "75:running b:null" ] && [ "$ended" = "0:1:0" ]; then
+  pass "a bridge session keeps the Note with --keep-note, forgets its Pause after a Resume in the editor, and its end clears the state and quits the Debug browser"
+else
+  fail "dw debug with the bridge, resume and end: --keep-note $kept | resumed in the editor $resumed_in_editor | end $ended"
+fi
 if [ "$attached" = "0:debug attach: b running (cursor, dw debug: Chrome 9222)" ] && [ "$paused" = "0:paused b a.ts:3 submit" ] \
   && printf '%s\n' "$shown" | grep -qF '`count = 3`' \
   && printf '%s\n' "$routes" | grep -qF "POST /debug/launch {\"config\":{\"type\":\"chrome\",\"request\":\"attach\",\"name\":\"dw debug: Chrome 9222\",\"port\":9222,\"webRoot\":\"$debug_web\",\"urlFilter\":\"http://localhost:3457/*\"}}" \
