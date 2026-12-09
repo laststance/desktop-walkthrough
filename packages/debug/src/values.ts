@@ -49,7 +49,7 @@ function soundsSecret(name: string): boolean {
 }
 /** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
 /** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
-const FIELD_KEY = /(["']?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g
+const FIELD_KEY = /((?:\\?["'])?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g
 
 /**
  * Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
@@ -76,6 +76,11 @@ function maskSecretFields(preview: string): string {
 
 /** Where the value that begins at `start` ends: after its closing quote or bracket, or before the next separator. */
 function endOfValue(text: string, start: number): number {
+  if (text.startsWith('\\"', start) || text.startsWith("\\'", start)) {
+    // A text inside a text (JSON in a string): it ends at its own escaped quote
+    const close = text.indexOf(text.slice(start, start + 2), start + 2)
+    return close === -1 ? text.length : close + 2
+  }
   const first = text[start] ?? ''
   if (first === '"' || first === "'") {
     for (let index = start + 1; index < text.length; index++) {
@@ -99,7 +104,8 @@ function endOfValue(text: string, start: number): number {
     // Cut off by the debugger before it closed: the rest belongs to it
     return text.length
   }
-  const rest = /[\s,;}\])]/.exec(text.slice(start))
+  // A bare value may be several words (`Authorization: Bearer abc`): it runs to the next separator
+  const rest = /[,;}\])]/.exec(text.slice(start))
   return rest === null ? text.length : start + rest.index
 }
 

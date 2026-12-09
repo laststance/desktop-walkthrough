@@ -110,7 +110,14 @@ export class DebugState {
     if (!isRecord(stored)) return sessions
     for (const [name, entry] of Object.entries(stored)) {
       const session = isRecord(entry) ? sessionRecord(entry) : null
-      if (session !== null) sessions[name] = session
+      if (session === null) {
+        // Passed over, it would be gone at the next write, and with it the only handle on its session
+        throw new DebugError(
+          'DEBUG_STATE',
+          `the record of session "${name}" in ${path.join(this.dir, 'sessions.json')} cannot be read: look at the file, then move it away (its sessions are then ended in the IDE by hand)`,
+        )
+      }
+      sessions[name] = session
     }
     return sessions
   }

@@ -155,7 +155,12 @@ async function connectedBackend(
 ): Promise<DebuggerBackend> {
   const backend: DebuggerBackend =
     IDE_BACKENDS[target.ide] === 'jetbrains'
-      ? new JetBrainsBackend({ ...target, headers: mcpHeaders(env) })
+      ? new JetBrainsBackend({
+          ...target,
+          // The headers file is for the address this environment names: a session recorded on another
+          // address is reconnected without them
+          headers: target.endpoint === endpointOf(target.ide, env) ? mcpHeaders(env) : {},
+        })
       : new BridgeBackend(target)
   // Before connect: an IDE that fails the check after it opened the session is let go of too
   openedAtIde.push(backend)
@@ -394,6 +399,15 @@ async function attach(context: Context, args: string[]): Promise<number> {
   const target = { ide, project, endpoint: endpointOf(ide, context.env) }
   const backend = await connectedBackend(target, context.env)
   if (isJetBrains && page !== null) {
+    // Asked before anything is closed: a Chrome on this configuration's profile may be the one the
+    // user debugs in right now, having started the configuration in the IDE themselves
+    const runs = pageConfigName(new URL(page.url).origin)
+    if (await backend.isRunning(runs)) {
+      throw new DebugError(
+        'DEBUG_STATE',
+        `"${runs}" runs in the IDE already: stop it there, then run this command again (dw ends what it started, so it starts its own)`,
+      )
+    }
     // A Chrome an earlier session left on this configuration's profile stops the IDE at a dialog
     const leftover = await closeLeftoverIdeBrowser(
       ideBrowserProfileName(pageConfigName(new URL(page.url).origin)),
@@ -422,11 +436,11 @@ async function attach(context: Context, args: string[]): Promise<number> {
       : backend.startBrowserDebug(page, project)
   ).catch(async (error: unknown) => {
     // No session: the breakpoints set for it go again
-    await backend.removeBreakpoints(placed.set).catch(() => undefined)
+    await takeBack(context, backend, placed.set, project)
     throw error
   })
   if (started.state === 'failed_to_start') {
-    await backend.removeBreakpoints(placed.set).catch(() => undefined)
+    await takeBack(context, backend, placed.set, project)
     if (started.wroteConfig !== null) {
       await backend.removeConfig(started.wroteConfig, started.config).catch(() => undefined)
     }
@@ -451,6 +465,28 @@ async function attach(context: Context, args: string[]): Promise<number> {
   context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`)
   printPlaced(context, points, placed.users)
   return EXIT_DONE
+}
+
+/**
+ * Removes the breakpoints an attach had set for a session that did not start. When the IDE cannot be
+ * told, they are named: no record will remember them.
+ */
+async function takeBack(
+  context: Context,
+  backend: DebuggerBackend,
+  set: Breakpoint[],
+  project: string,
+): Promise<void> {
+  if (set.length === 0) return
+  await backend.removeBreakpoints(set).catch(() => {
+    context.warn(
+      `debug attach: the breakpoints set for this session could not be taken back, remove them in the IDE: ${set
+        .map(
+          (breakpoint) => `${shownFile(project, breakpoint.position.filePath)}:${breakpoint.position.line}`,
+        )
+        .join(', ')}`,
+    )
+  })
 }
 
 /** Whether `address` is a page a browser can open and a debugger can match by its origin. */
@@ -484,7 +520,16 @@ function pageOf(context: Context, url: string | undefined, opensOwnBrowser: bool
       `debug attach: ${address} is no http(s) address (write it whole: http://localhost:3000/)`,
     )
   }
-  if (!opensOwnBrowser) return { url: address, ...(browser === null ? {} : { port: browser.port }) }
+  if (!opensOwnBrowser) {
+    if (browser !== null && browser.owner !== 'dw') {
+      // A second debugger on the page an IDE already debugs in its own Chrome
+      throw new DebugError(
+        'DEBUG_BROWSER',
+        `the Debug browser is the Chrome an IDE opened for a session (port ${browser.port}): dw debug end first, then dw debug browser <url>`,
+      )
+    }
+    return { url: address, ...(browser === null ? {} : { port: browser.port }) }
+  }
   if (browser?.owner === 'dw') {
     // The IDE's Chrome becomes the Debug browser, and dw's record of the one it opened would go with
     // that: it would run on, its debugging port open, with nothing left that quits it
@@ -510,11 +555,12 @@ function pointOf(project: string, typed: string): Point {
   const filePath = path.resolve(project, typed.slice(0, lineStart))
   const line = Number(lineText)
   const shown = `${shownFile(project, filePath)}:${line}`
-  let source: string
-  try {
-    source = fs.readFileSync(filePath, 'utf8')
-  } catch {
-    throw new DebugError('DEBUG_BREAKPOINT', `${shown}: no such file (a path is relative to ${project})`)
+  const source = sourceOf(filePath)
+  if (source === null) {
+    throw new DebugError(
+      'DEBUG_BREAKPOINT',
+      `${shown}: no such source file (a path is relative to ${project}; a plain file of at most ${SOURCE_MAX_BYTES / 1024 / 1024} MB)`,
+    )
   }
   const lineCount = source === '' ? 0 : source.split('\n').length - (source.endsWith('\n') ? 1 : 0)
   if (line > lineCount) {
@@ -598,7 +644,9 @@ async function placeBreakpoints(
   // dw's record alone does not say a breakpoint is there: the user can have removed it in the IDE
   const stale = points.flatMap((point) => {
     const recorded = recordedAt(point)
-    return recorded !== undefined && !isInIde(point) ? [recorded] : []
+    // One whose id the IDE still lists has moved with its code: it is still dw's, and still recorded
+    const isGone = recorded !== undefined && !inIde.some((existing) => existing.id === recorded.id)
+    return recorded !== undefined && isGone && !isInIde(point) ? [recorded] : []
   })
   const users = points.filter((point) => recordedAt(point) === undefined && isInIde(point))
   const toSend = points.filter((point) => !isInIde(point))
@@ -698,110 +746,84 @@ async function wait(context: Context, args: string[]): Promise<number> {
   if (targets.length === 0) {
     throw new DebugError('DEBUG_STATE', 'no sessions: dw debug attach <name> … starts one')
   }
-  // Every IDE is asked at the same time, and a session that is paused already answers at once: an
-  // IDE that is slow to answer holds up neither
-  const looks = targets.map(
-    async ({ name, session }): Promise<Watched | { name: string; unreachable: unknown }> => {
-      try {
-        const backend = await connectedBackend(session, context.env)
-        return { name, session, backend, status: await backend.status(session.sessionId) }
-      } catch (error) {
-        // Without names every session is watched: one whose IDE is closed does not end the wait on the others
-        if (named || !(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
-        return { name, unreachable: error }
-      }
-    },
-  )
-  const pausedFirst = await Promise.race([
-    Promise.any(
-      looks.map(async (look) => {
-        const entry = await look
-        if ('status' in entry && entry.status.state === 'paused') return entry
-        throw new Error('not paused')
-      }),
-    ).catch(() => null),
-    Promise.all(looks).then(() => null),
-  ])
-  if (pausedFirst !== null) return reportPause(context, pausedFirst)
-  const looked = await Promise.all(looks)
-  const watched: Watched[] = []
-  let unreachable: unknown
-  for (const entry of looked) {
-    if ('status' in entry) watched.push(entry)
-    else {
-      unreachable ??= entry.unreachable
-      context.warn(`debug wait: ${entry.name} is not waited on: its IDE does not answer`)
+  // One chain per session, all at the same time: ask its IDE, then wait on it. The first Pause wins,
+  // whichever IDE is slow to answer
+  const chains = targets.map(async ({ name, session }): Promise<ChainEnd> => {
+    let watched: Watched
+    try {
+      const backend = await connectedBackend(session, context.env)
+      watched = { name, session, backend, status: await backend.status(session.sessionId) }
+    } catch (error) {
+      // Without names every session is watched: one whose IDE is closed does not end the wait on the others
+      if (named || !(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
+      context.warn(`debug wait: ${name} is not waited on: its IDE does not answer`)
+      return { kind: 'unreachable', error }
     }
-  }
-  if (watched.length === 0) throw unreachable
-  for (const session of watched) {
-    if (session.status.state === 'paused') continue
+    if (watched.status.state === 'paused') return { kind: 'paused', watched }
+    if (watched.status.state !== 'running') return { kind: 'ended', watched }
     // Seen running: the Pause dw recorded is over, in the file and for the rest of this wait
-    forgetPause(context, session.name, session.session)
-    session.session = { ...session.session, pause: null }
-  }
-  // A session that is paused already answers at once
-  const pausedNow = watched.find((session) => session.status.state === 'paused')
-  if (pausedNow !== undefined) return reportPause(context, pausedNow)
-  const running = watched.filter((session) => session.status.state === 'running')
-  const ended = watched.filter((session) => session.status.state !== 'running')
-  // A named session that has ended is said; without names the ended ones are passed over while another runs
-  if (ended[0] !== undefined && (named || running.length === 0)) {
-    context.print(`stopped ${ended[0].name}`)
-    return EXIT_FAILED
-  }
-  const outcome = await firstToPauseOrEnd(running, timeoutMs, named)
+    forgetPause(context, name, session)
+    watched = { ...watched, session: { ...session, pause: null } }
+    // No time to wait is a look, not a wait: the IDE is not asked to wait "0 ms" (it may read that as no limit)
+    if (timeoutMs === 0) return { kind: 'running', watched }
+    let status: SessionStatus
+    try {
+      status = await watched.backend.waitForPause(session.sessionId, timeoutMs)
+    } catch (error) {
+      if (named) throw error
+      return { kind: 'unreachable', error }
+    }
+    if (status.state === 'paused') return { kind: 'paused', watched: { ...watched, status } }
+    return status.state === 'running' ? { kind: 'running', watched } : { kind: 'ended', watched }
+  })
+  const outcome = await firstOutcome(chains, named)
   if ('paused' in outcome) return reportPause(context, outcome.paused)
   if ('ended' in outcome) {
     context.print(`stopped ${outcome.ended.name}`)
     return EXIT_FAILED
   }
-  context.print(`running ${outcome.stillRunning.join(' ')}`)
+  const stillRunning = targets
+    .map((target) => target.name)
+    .filter((name) => outcome.stillRunning.includes(name))
+  context.print(`running ${stillRunning.join(' ')}`)
   return EXIT_NOT_YET
 }
 
+/** How one session's chain of a wait ended. */
+type ChainEnd =
+  { kind: 'paused' | 'ended' | 'running'; watched: Watched } | { kind: 'unreachable'; error: unknown }
+
 /**
- * Waits on every session at the same time. The first to pause wins. A named session that ends is
- * said at once; without names a session that ends, or whose IDE stops answering, is passed over
+ * The outcome of a wait on several sessions. The first Pause wins. A named session that ended is
+ * said at once; without names a session that ended, or whose IDE does not answer, is passed over
  * while another still runs.
  *
  * @throws The first failure, when no session paused, ended or is still running.
  */
-function firstToPauseOrEnd(running: Watched[], timeoutMs: number, named: boolean): Promise<WaitOutcome> {
+function firstOutcome(chains: Promise<ChainEnd>[], named: boolean): Promise<WaitOutcome> {
   return new Promise((resolve, reject) => {
-    let stillWaited = running.length
+    let stillWaited = chains.length
     const stillRunning: string[] = []
     let ended: Watched | null = null
     let failure: unknown
-    const settle = (): void => {
-      if (--stillWaited > 0) return
-      if (stillRunning.length > 0) resolve({ stillRunning })
-      else if (ended !== null) resolve({ ended })
-      else reject(failure)
-    }
-    for (const session of running) {
-      session.backend.waitForPause(session.session.sessionId, timeoutMs).then(
-        (status) => {
-          if (status.state === 'paused') {
-            resolve({ paused: { ...session, status } })
-            return
-          }
-          if (status.state === 'running') stillRunning.push(session.name)
-          else if (named) {
-            resolve({ ended: { ...session, status } })
-            return
-          } else ended ??= { ...session, status }
-          settle()
-        },
-        (error: unknown) => {
-          if (named) {
-            reject(error)
-            return
-          }
-          failure ??= error
-          settle()
-        },
-      )
+    for (const chain of chains) {
+      chain.then((end) => {
+        if (end.kind === 'paused') {
+          resolve({ paused: end.watched })
+          return
+        }
+        if (end.kind === 'ended' && named) {
+          resolve({ ended: end.watched })
+          return
+        }
+        if (end.kind === 'ended') ended ??= end.watched
+        else if (end.kind === 'running') stillRunning.push(end.watched.name)
+        else if (end.kind === 'unreachable') failure ??= end.error
+        if (--stillWaited > 0) return
+        if (stillRunning.length > 0) resolve({ stillRunning })
+        else if (ended !== null) resolve({ ended })
+        else reject(failure)
+      }, reject)
     }
   })
 }
@@ -847,7 +869,7 @@ async function show(context: Context, args: string[]): Promise<number> {
     throw new DebugError('DEBUG_STATE', `${name} is ${status.state}, not paused: dw debug wait ${name} first`)
   }
   const { pause, top } = await recordPause(context, name, session, backend, status)
-  const source = sourceOf(pause.file)
+  const source = codeOf(context, { session: name, file: pause.file })
   const requested = splitValues(textOption(values, 'values') ?? '')
   const chosen = await chooseValues(requested, source?.split(/\r?\n/)[pause.line - 1] ?? null, {
     topLevel: await backend.frameValues(session.sessionId, 0),
@@ -869,6 +891,27 @@ async function show(context: Context, args: string[]): Promise<number> {
   fs.writeFileSync(path.join(scratch, 'pause.json'), JSON.stringify(shown))
   context.print(JSON.stringify(shown))
   return EXIT_DONE
+}
+
+/**
+ * The text of the file a session is paused in, for the code on its page and the names on its line;
+ * `show` and `show-markdown` both read it here. The path is the debugger's word (a source map can
+ * name any file), so only a file of the session's project is read: `null` for one elsewhere, and
+ * the Pause then lists its values under its position.
+ */
+function codeOf(context: Context, paused: { session: string; file: string }): string | null {
+  const project = context.state.sessions()[paused.session]?.project
+  return project !== undefined && isInside(project, paused.file) ? sourceOf(paused.file) : null
+}
+
+/** Whether `file` lies in folder `root`, links followed on both. */
+function isInside(root: string, file: string): boolean {
+  try {
+    const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file))
+    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
+  } catch {
+    return false
+  }
 }
 
 /** A source file's text, or `null` when it cannot be read here (a file of the server's, a built chunk). */
@@ -937,7 +980,7 @@ async function showMarkdown(context: Context, args: string[]): Promise<number> {
       meaning,
       title: requiredOption('show', values, 'title'),
       snapshot,
-      source: sourceOf(snapshot.file),
+      source: codeOf(context, snapshot),
       picture: textOption(values, 'picture') ?? null,
     }),
   )
@@ -987,6 +1030,7 @@ async function listSessions(context: Context, args: string[]): Promise<number> {
       const current = await (await connectedBackend(session, context.env)).status(session.sessionId)
       state = current.state
       position = current.position
+      if (state !== 'paused') forgetPause(context, name, session)
     } catch {
       // An IDE that is closed is said per session: the other sessions are still listed
     }

@@ -63,6 +63,8 @@ export interface DebuggerBackend {
   connect(): Promise<{ ide: string; tools: string[] }>
   /** Start the run configuration (JetBrains) or launch configuration (bridge) named `config`. */
   start(config: string): Promise<Started>
+  /** Whether a session of the configuration named `config` runs or sits paused in the IDE right now. */
+  isRunning(config: string): Promise<boolean>
   /**
    * Start a debugger session on a page in a browser, creating its configuration when none exists:
    * attached to the Debug browser dw opened (the bridge), or in a Chrome the IDE opens itself (PhpStorm).

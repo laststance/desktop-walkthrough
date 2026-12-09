@@ -79,6 +79,8 @@ function projectConfigurations(projectPath) {
 export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
   const listedTools = JSON.parse(fs.readFileSync(toolsFile, 'utf8')).tools
   let mcpSessions = 0
+  // The ids this server gave out and has not been told to end: a request with any other id is refused
+  const liveMcpSessions = new Set()
   let breakpointsSet = 0
   const readScene = () => JSON.parse(fs.readFileSync(sceneFile, 'utf8'))
   const writeScene = (scene) => fs.writeFileSync(sceneFile, `${JSON.stringify(scene, null, 2)}\n`)
@@ -324,6 +326,7 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       return
     }
     if (endsSession) {
+      liveMcpSessions.delete(request.headers['mcp-session-id'])
       response.writeHead(200).end()
       return
     }
@@ -331,7 +334,8 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
     if (message.method === 'initialize') {
       mcpSessions += 1
       sessionHeaders['mcp-session-id'] = `stand-in-${mcpSessions}`
-    } else if (!String(request.headers['mcp-session-id'] ?? '').startsWith('stand-in-')) {
+      liveMcpSessions.add(sessionHeaders['mcp-session-id'])
+    } else if (!liveMcpSessions.has(request.headers['mcp-session-id'])) {
       // As the real server does for a request outside the session it opened
       response.writeHead(400, { 'content-type': 'application/json' })
       response.end(

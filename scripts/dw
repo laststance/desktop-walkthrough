@@ -3251,6 +3251,16 @@ debug_browser_is_live() {
   [ -n "$pid" ] && [ -n "$port" ] && [ "$(debug_browser_listener "$port" "$profile")" = "$pid" ]
 }
 
+# Quit the Chrome dw just started on profile DIR and could not record: left running, it would keep its
+# debugging port open and the profile locked, with nothing that quits it
+debug_quit_unrecorded() {
+  local pid
+  pid=$(ps -axww -o pid=,command= 2>/dev/null | awk -v flag="--user-data-dir=$1" 'index($0, " --type=") { next } index($0, flag) { print $1; exit }')
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null
+  echo "debug browser: the Chrome that was started is quit again" >&2
+}
+
 # Open the Debug browser: a Chrome of its own (its own profile, a debugging port) beside the user's
 # Chrome, for an IDE to attach to. One that still runs is named again and nothing is started
 debug_browser() {
@@ -3267,6 +3277,7 @@ debug_browser() {
   plan=$(debug_run browser-plan --url "$url" ${port:+--port "$port"} ${chrome:+--chrome "$chrome"}) || return 1
   port=$(jq -r '.port' <<< "$plan")
   if [ "$(jq -r '.reuse' <<< "$plan")" = true ]; then
+    debug_browser_is_live || { echo "dw: DEBUG_BROWSER the recorded Debug browser is no longer the process on port $port: dw debug end, then run this command again" >&2; return 1; }
     pid=$(jq -r '.pid' <<< "$plan")
   else
     app=$(jq -r '.app' <<< "$plan"); profile=$(jq -r '.profile' <<< "$plan")
@@ -3277,14 +3288,16 @@ debug_browser() {
       --no-first-run --no-default-browser-check --new-window "$url" \
       || { echo "dw: DEBUG_BROWSER could not open $app" >&2; return 1; }
     if ! debug_run browser-wait --port "$port"; then
-      # Not recorded, it would run on with its debugging port open and nothing to quit it
-      pid=$(ps -axww -o pid=,command= 2>/dev/null | awk -v flag="--user-data-dir=$profile" 'index($0, " --type=") { next } index($0, flag) { print $1; exit }')
-      [ -z "$pid" ] || { kill "$pid" 2>/dev/null; echo "debug browser: the Chrome that did not open its debugging port in time is quit" >&2; }
+      debug_quit_unrecorded "$profile"
       return 1
     fi
     # The Debug browser's pid is the listener of its debugging port that runs on dw's profile
     pid=$(debug_browser_listener "$port" "$profile")
-    [ -n "$pid" ] || { echo "dw: DEBUG_BROWSER no Chrome on $profile listens on port $port although one answered there (another program on that port?): name another port with --port" >&2; return 1; }
+    if [ -z "$pid" ]; then
+      echo "dw: DEBUG_BROWSER no Chrome on $profile listens on port $port although one answered there (another program on that port?): name another port with --port" >&2
+      debug_quit_unrecorded "$profile"
+      return 1
+    fi
     debug_run browser-record --pid "$pid" --port "$port" --url "$url" --app "$app" || return 1
   fi
   # A Chrome that was just started takes a moment to draw its window
@@ -3384,12 +3397,13 @@ debug_place() {
     [ "$attempt" = 3 ] || sleep 0.3
   done
   echo "debug layout: $id is $size, not ${width}x${height}: the app did not take that size" >&2
+  return 1
 }
 
 # The Debug browser on the left, the IDE's windows on the right, and under the browser a free strip
 # where dw debug show puts the Note. Like dw stage: under the Status bar in Default Layout, above the Dock
 debug_layout() {
-  local browser="" ides="" browser_pct="" note_pct="" displays w h top dock frames id
+  local browser="" ides="" browser_pct="" note_pct="" displays w h top dock frames id placed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --browser) browser_pct="${2:?--browser needs a percent}"; shift 2 ;;
@@ -3409,26 +3423,34 @@ debug_layout() {
     ${browser_pct:+--browser "$browser_pct"} ${note_pct:+--note "$note_pct"}) || return 1
   yield_to_user
   mark_action
-  debug_place "$browser" "$(jq -r '.browser | map(tostring) | join(" ")' <<< "$frames")"
+  # The window the page is debugged in: dw debug show pictures this one
+  ( umask 077; printf '%s\n' "$browser" > "$DEBUG_HOME/browser-window" )
+  debug_place "$browser" "$(jq -r '.browser | map(tostring) | join(" ")' <<< "$frames")" || placed=1
   # The window ids are single words: the list is split on purpose
   for id in $ides; do
-    debug_place "$id" "$(jq -r '.ide | map(tostring) | join(" ")' <<< "$frames")"
+    debug_place "$id" "$(jq -r '.ide | map(tostring) | join(" ")' <<< "$frames")" || placed=1
   done
   jq -r '.line' <<< "$frames"
+  # 1: a window kept a size of its own (said above): the Note's strip may be covered
+  return "$placed"
 }
 
 # Picture window WID (none given: the Debug browser's window) as it looks right now, for Pause N, into
 # the record's images/ and the Explainer's. Prints the picture's file name; prints nothing, and says
 # why on standard error, when there is no picture
 debug_picture() {
-  local n="$1" wid="$2" session="${3:-}" pid="" profile="" seen name dir target
+  local n="$1" wid="$2" session="${3:-}" pid="" profile="" laid="" seen name dir target
   if [ -z "$wid" ]; then
     # The session's own browser: the Chrome its IDE opened for it (another session's may be the recorded
     # one by now), else the recorded Debug browser while it still is that process
     profile=$(jq -r --arg name "$session" '.[$name].ideBrowserProfile // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
     if [ -n "$profile" ]; then pid=$(debug_ide_browser "$profile"); pid=${pid%%$'\t'*}
     elif debug_browser_is_live; then pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); fi
-    [ -n "$pid" ] && wid=$(debug_window_of "$pid")
+    # The window dw debug layout was given is the one debugged, while it still is that browser's: the
+    # browser may have a larger window by now (DevTools on its own, a popup)
+    laid=$(cat "$DEBUG_HOME/browser-window" 2>/dev/null)
+    if [ -n "$pid" ] && [ -n "$laid" ] && [ "$(ad list-windows 2>/dev/null | jq -r --arg id "$laid" '[.data[]? | select(.id == $id)][0].pid // empty')" = "$pid" ]; then wid=$laid
+    elif [ -n "$pid" ]; then wid=$(debug_window_of "$pid"); fi
   fi
   [ -n "$wid" ] || { echo "debug show: no picture (no Debug browser window: name a window with --shot <w-ID>)" >&2; return 0; }
   # The window itself is pictured, by its id: a rectangle of the screen would hold whatever lies over the
@@ -3483,12 +3505,17 @@ debug_show() {
   # picture is kept (measured against what the gate saw at the start, so that message is not passed over)
   ( yield_to_user ); part=$?
   case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
-  [ -n "$no_shot" ] || picture=$(debug_picture "$n" "$shot" "$name")
+  # Only the page holds the picture: without a page none is taken (it would lie in the record unseen)
+  [ -n "$no_shot" ] || [ -n "$no_page" ] || picture=$(debug_picture "$n" "$shot" "$name")
   if ! made=$(debug_run show-markdown --scratch "$scratch" --title "$title" --meaning "$meaning" ${picture:+--picture "$picture"}); then
     rm -rf "$scratch"; return 1
   fi
   # Each in a shell of its own: dw explain sets an exit trap and ends the shell it runs in when it fails
   if [ -z "$no_page" ]; then
+    # The picture and the Markdown took a moment: what the user sent meanwhile is seen here, before
+    # dw explain's own gate takes a new measure of the inbox
+    ( yield_to_user ); part=$?
+    case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
     ( cmd_explain "$scratch/page.md" --title "$title" --back ); part=$?
     # The gate ended it (the user sent a message or is still typing, 75; the stop button, 130): nothing more
     # is shown and no Pause is journaled, as for any command the gate ends
@@ -3507,6 +3534,8 @@ debug_show() {
       anchor=$(jq -r '.note.anchor | map(tostring) | join(",")' "$DEBUG_HOME/layout.json" 2>/dev/null)
       width=$(jq -r '.note.width' "$DEBUG_HOME/layout.json" 2>/dev/null)
     fi
+    ( yield_to_user ); part=$?
+    case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
     ( cmd_note "$scratch/note.md" --title "$title" ${anchor:+--anchor "$anchor"} ${width:+--width "$width"} ); part=$?
     case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
     [ "$part" = 0 ] || [ "$status" != 0 ] || status=$part
@@ -3534,7 +3563,7 @@ DEBUG_WAIT_SLICE=10
 # them: a stop pressed, or a message sent, while it waits ends the command within one slice (the IDE's
 # own wait cannot be interrupted). Only the last slice's lines are printed
 debug_wait_sliced() {
-  local names=() total="" slice lines status
+  local names=() total="" slice lines status deadline now said gave
   while [ $# -gt 0 ]; do
     case "$1" in
       --timeout) total="${2:?--timeout needs a number of seconds}"; shift 2 ;;
@@ -3543,20 +3572,29 @@ debug_wait_sliced() {
   done
   case "$total" in *[!0-9]*) die "dw debug wait: --timeout takes whole seconds, not \"$total\"" ;; esac
   [ "${#total}" -le 5 ] || total=$((DEBUG_WAIT_MAX + 1))
-  total=${total:-$DEBUG_WAIT_DEFAULT}
+  # 10#: a number written with a leading zero is a decimal one, not an octal one
+  total=$((10#${total:-$DEBUG_WAIT_DEFAULT}))
   if [ "$total" -gt "$DEBUG_WAIT_MAX" ]; then
     echo "debug wait: --timeout is $DEBUG_WAIT_MAX s at most: waiting $DEBUG_WAIT_MAX s" >&2
     total=$DEBUG_WAIT_MAX
   fi
+  said=$(mktemp) || die "no scratch file could be made (mktemp failed: is the disk full?): nothing changed"
+  # By the clock: a slice can take longer than its seconds (each one asks every IDE anew)
+  deadline=$(( $(date +%s) + total ))
   while :; do
-    slice=$total; [ "$slice" -le "$DEBUG_WAIT_SLICE" ] || slice=$DEBUG_WAIT_SLICE
-    lines=$(debug_run wait ${names[@]+"${names[@]}"} --timeout "$slice" 2>&1); status=$?
-    total=$((total - slice))
-    if [ "$status" != 75 ] || [ "$total" -le 0 ]; then
+    now=$(date +%s)
+    slice=$((deadline - now)); [ "$slice" -ge 0 ] || slice=0
+    [ "$slice" -le "$DEBUG_WAIT_SLICE" ] || slice=$DEBUG_WAIT_SLICE
+    lines=$(debug_run wait ${names[@]+"${names[@]}"} --timeout "$slice" 2> "$said"); status=$?
+    # After every slice, the last one too: what the user did meanwhile comes before the result
+    ( yield_to_user ); gave=$?
+    if [ "$gave" != 0 ]; then rm -f "$said"; return "$gave"; fi
+    if [ "$status" != 75 ] || [ "$(date +%s)" -ge "$deadline" ]; then
+      [ ! -s "$said" ] || cat "$said" >&2
+      rm -f "$said"
       [ -z "$lines" ] || printf '%s\n' "$lines"
       return "$status"
     fi
-    ( yield_to_user ) || return $?
   done
 }
 
@@ -3568,7 +3606,7 @@ debug_resume() {
     case "$1" in
       --wait)      wait_seconds="${2:?--wait needs a number of seconds}"; shift 2 ;;
       --keep-note) keep=1; shift ;;
-      *)           name="$1"; shift ;;
+      *)           [ -z "$name" ] || die "dw debug resume: one session at a time (got $name and $1)"; name="$1"; shift ;;
     esac
   done
   [ -n "$name" ] || die 'usage: dw debug resume <name> [--wait SECONDS] [--keep-note]'
@@ -3589,7 +3627,7 @@ debug_status() {
   local pid port wid
   if [ -f "$DEBUG_HOME/browser.json" ]; then
     pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if debug_browser_is_live; then
       wid=$(debug_window_of "$pid")
       echo "debug browser: ${wid:-w-?} pid $pid port $port"
     else
@@ -3605,7 +3643,7 @@ debug_status() {
 # not be told to end keeps its record, so the command can be run again; --forget drops the record as
 # it is. No gate: ending is never held up by the HUD
 debug_end() {
-  local name="" forget="" forget_record="" pid="" port="" record="" status=0 i
+  local name="" forget="" forget_record="" pid="" record="" status=0 i
   while [ $# -gt 0 ]; do
     case "$1" in
       --forget-browser) forget=1; shift ;;
@@ -3619,7 +3657,7 @@ debug_end() {
   [ -z "$name" ] || [ -z "$forget" ] || die "dw debug end: --forget-browser goes without a name (the Debug browser is quit when every session ends)"
   # Only a browser dw opened is dw's to quit: a Chrome an IDE opened closes with the IDE's session
   if [ -z "$name" ] && [ "$(jq -r '.owner // "dw"' "$DEBUG_HOME/browser.json" 2>/dev/null)" = dw ] && debug_browser_is_live; then
-    pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+    pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
     record=$(cat "$DEBUG_HOME/browser.json" 2>/dev/null)
   fi
   # The sessions end before the browser: an IDE that loses its browser first would try to attach again
@@ -3630,8 +3668,10 @@ debug_end() {
     [ -z "$pid" ] || echo "debug end: the Debug browser stays open (a session was not ended)" >&2
     return "$status"
   fi
-  # The Debug browser was checked above, while its record was there, to be the Chrome dw opened
-  if [ -n "$pid" ]; then
+  rm -f "$DEBUG_HOME/browser-window"
+  # The Debug browser was checked above, while its record was there, to be the Chrome dw opened; ending
+  # the sessions took a while, so the process is looked at once more right before the signal
+  if [ -n "$pid" ] && debug_process_on_profile "$pid" "$(jq -r '.profile // empty' <<< "$record")"; then
     kill "$pid" 2>/dev/null
     for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
     if kill -0 "$pid" 2>/dev/null; then
@@ -4024,6 +4064,8 @@ cmd_end() {
   rm -f "$BRIDGE/owner" "$BRIDGE/watch.gen" "$BRIDGE/harness" "$BRIDGE/tool-running"
   # Remove cached code copies when the walkthrough ends so linked files do not linger on disk
   explain_code_clear
+  # The Pauses' pictures are of a browser's page: the record keeps its own copies, the Explainer's go
+  rm -f "$EXPLAIN"/images/pause-*.png
   # End the agent-desktop session before releasing bridge.lock so a concurrent cmd_start cannot write
   # a new ad_session that this shutdown would immediately terminate.
   end_ad_session

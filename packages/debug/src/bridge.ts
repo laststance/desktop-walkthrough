@@ -102,6 +102,11 @@ export class BridgeBackend implements DebuggerBackend {
     return { ...started, config: chromeConfigName(port), wroteConfig: null, ideBrowserProfile: null }
   }
 
+  async isRunning(_config: string): Promise<boolean> {
+    // The bridge has one session per editor window, whatever its configuration
+    return (await this.status(BRIDGE_SESSION_ID)).state !== 'stopped'
+  }
+
   async listBreakpoints(): Promise<Breakpoint[]> {
     const answer = await this.http('GET', '/breakpoints')
     return readRecords(answer, 'breakpoints').flatMap((entry) => {

@@ -279,6 +279,26 @@ test('a secret field is masked whole, and short secret names count', () => {
   ])
 })
 
+// Value: protects=a secret field's value is masked to its end when it is several words (`Authorization: Bearer …`), and a secret field inside a text that holds JSON (escaped quotes) is masked too;
+//   fails_when=only `Bearer` is replaced and the token after it stays; or `"{\"password\":\"hunter2\"}"` shows its password;
+//   no_claim=every way a text can hold another text
+test('a secret field of several words, and one inside escaped JSON, are masked whole', () => {
+  // Arrange: built here so that no token-shaped text stands in this file
+  const opaque = `${'ab12'.repeat(6)}`
+
+  // Act
+  const lines = [
+    valueLine({ name: 'headers', value: `Object {Authorization: Bearer ${opaque}, Accept: "*/*"}` }),
+    valueLine({ name: 'payload', value: '"{\\"email\\":\\"a@b.c\\",\\"password\\":\\"hunter2\\"}"' }),
+  ]
+
+  // Assert
+  expect(lines).toEqual([
+    'headers = Object {Authorization: •••, Accept: "*/*"}',
+    'payload = "{\\"email\\":\\"a@b.c\\",\\"password\\":•••}"',
+  ])
+})
+
 // Value: protects=--values is cut at its commas only between entries: an expression keeps the commas inside its brackets and quotes;
 //   fails_when=`items.slice(0, 2)` becomes two entries that cannot be read, and both count toward the six values shown;
 //   no_claim=unbalanced brackets (the rest of the text is then one entry)

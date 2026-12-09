@@ -70,3 +70,26 @@ test('a session named like a member of every object is stored and found like any
   expect(after).toEqual(SESSION)
   expect(Object.keys(state.sessions())).toEqual(['constructor'])
 })
+
+// Value: protects=a record in the sessions file that cannot be read fails the command and leaves the file as it is;
+//   fails_when=the entry is passed over: the next write drops it, and `dw debug end` says "no sessions" while its program still sits paused;
+//   no_claim=how an entry would lose a field (an older dw, an edit by hand)
+test('a session record that cannot be read is not dropped', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  const stored = JSON.stringify({ fe: { ide: 'phpstorm', sessionId: 'sess-1' } })
+  fs.writeFileSync(path.join(dir, 'sessions.json'), stored)
+
+  // Act
+  let failure: unknown
+  try {
+    state.updateSession('be', () => SESSION)
+  } catch (error) {
+    failure = error
+  }
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
+  expect(String(failure)).toContain('the record of session "fe"')
+  expect(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8')).toBe(stored)
+})

@@ -176,6 +176,10 @@ export class JetBrainsBackend implements DebuggerBackend {
     )
   }
 
+  async isRunning(config: string): Promise<boolean> {
+    return (await this.liveSessions(config)).length > 0
+  }
+
   async startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug> {
     // One name per origin: the IDE keeps the profile of the Chrome it opens under it, and with it a login
     const config = pageConfigName(new URL(target.url).origin)
@@ -213,12 +217,17 @@ export class JetBrainsBackend implements DebuggerBackend {
         overwrite: true,
       })
       wroteNow = true
-      if (!(await this.listsRunConfiguration(config))) {
+      const isNowListed = await this.listsRunConfiguration(config).catch(async (error: unknown) => {
+        // The IDE went away while it was asked: the file this call wrote does not stay behind
+        await this.removeConfig(file, config).catch(() => undefined)
+        throw error
+      })
+      if (!isNowListed) {
         // Whatever the IDE says to that, the message below is the one the user needs
         await this.removeConfig(file, config).catch(() => undefined)
         throw new DebugError(
           'DEBUG_CONFIG',
-          `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`,
+          `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, with the page's address as its URL) and run this command again`,
         )
       }
     }
@@ -638,7 +647,7 @@ export function presentedValue(presentation: string, knownName?: string): Value 
 }
 
 /** One line of the value tree: its indent (nested lines have one), its `+` mark and the value's text. */
-const TREE_LINE = /^(?<indent>[│\s]*)(?:[├└]─ ?)?(?<mark>\+ ?)?(?<presentation>.*)$/u
+const TREE_LINE = /^(?<indent>[│\s]*)(?<branch>[├└]─ ?)?(?<mark>\+ ?)?(?<presentation>.*)$/u
 
 /**
  * Reads the top-level values of the tree `xdebug_get_frame_values` returns: one value per line,
@@ -653,14 +662,22 @@ const TREE_LINE = /^(?<indent>[│\s]*)(?:[├└]─ ?)?(?<mark>\+ ?)?(?<presen
  */
 export function parseValueTree(tree: string): Value[] {
   const values: Value[] = []
-  for (const line of tree.split(/\r?\n/)) {
+  const lines = tree.split(/\r?\n/)
+  // In a tree drawn with branches every value begins at one: a line without is the rest of a value
+  // that holds a line break, whatever it looks like (`pin = 1234` inside a text is no value `pin`)
+  const isDrawnWithBranches = lines.some((line) => /^[│\s]*[├└]─/u.test(line))
+  for (const line of lines) {
     const parts = TREE_LINE.exec(line)?.groups
     if (parts === undefined || parts['presentation'] === undefined || parts['presentation'].trim() === '')
       continue
+    const previous = values.at(-1)
+    if (isDrawnWithBranches && parts['branch'] === undefined && previous !== undefined) {
+      if (!line.startsWith('│')) previous.value = `${previous.value} ${parts['presentation'].trim()}`
+      continue
+    }
     // An indented line is a child of the value above it
     if (parts['indent'] !== '') continue
     const value = presentedValue(parts['presentation'])
-    const previous = values.at(-1)
     if (value.name === '' && previous !== undefined) {
       // A line without a name continues a value that holds a line break
       previous.value = `${previous.value} ${value.value}`

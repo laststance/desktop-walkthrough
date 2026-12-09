@@ -229,6 +229,8 @@ var DebugError = class extends Error {
 var MCP_PROTOCOL_VERSION = "2025-06-18";
 /** How long one call to an IDE's API may take before it is given up. */
 var IDE_CALL_TIMEOUT_MS = 3e4;
+/** The largest source file `dw debug show` reads for the code around a paused line. */
+var SOURCE_MAX_BYTES = 4194304;
 /** How long the request that ends an MCP session may take: the command is over, and nothing waits on it. */
 var MCP_CLOSE_TIMEOUT_MS = 1e3;
 /** How much longer than its own `timeout` a waiting tool call may take before the HTTP request is given up. */
@@ -692,6 +694,9 @@ var BridgeBackend = class {
 			wroteConfig: null,
 			ideBrowserProfile: null
 		};
+	}
+	async isRunning(_config) {
+		return (await this.status(BRIDGE_SESSION_ID)).state !== "stopped";
 	}
 	async listBreakpoints() {
 		return readRecords(await this.http("GET", "/breakpoints"), "breakpoints").flatMap((entry) => {
@@ -1643,6 +1648,9 @@ var JetBrainsBackend = class {
 		if (started !== void 0) return started;
 		throw new DebugError("DEBUG_CONFIG", `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. If that dialog is still open, press Deny (an Allow now would start a session dw no longer waits for), run this command again and press Allow while it waits; or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`);
 	}
+	async isRunning(config) {
+		return (await this.liveSessions(config)).length > 0;
+	}
 	async startBrowserDebug(target, project) {
 		const config = pageConfigName(new URL(target.url).origin);
 		const file = pageRunConfigFile(project);
@@ -1662,9 +1670,12 @@ var JetBrainsBackend = class {
 				overwrite: true
 			});
 			wroteNow = true;
-			if (!await this.listsRunConfiguration(config)) {
+			if (!await this.listsRunConfiguration(config).catch(async (error) => {
 				await this.removeConfig(file, config).catch(() => void 0);
-				throw new DebugError("DEBUG_CONFIG", `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`);
+				throw error;
+			})) {
+				await this.removeConfig(file, config).catch(() => void 0);
+				throw new DebugError("DEBUG_CONFIG", `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, with the page's address as its URL) and run this command again`);
 			}
 		}
 		return {
@@ -2005,7 +2016,7 @@ function presentedValue(presentation, knownName) {
 	};
 }
 /** One line of the value tree: its indent (nested lines have one), its `+` mark and the value's text. */
-var TREE_LINE = /^(?<indent>[│\s]*)(?:[├└]─ ?)?(?<mark>\+ ?)?(?<presentation>.*)$/u;
+var TREE_LINE = /^(?<indent>[│\s]*)(?<branch>[├└]─ ?)?(?<mark>\+ ?)?(?<presentation>.*)$/u;
 /**
 * Reads the top-level values of the tree `xdebug_get_frame_values` returns: one value per line,
 * `├─ ` or `└─ ` before it, `+` before a value that has children, nested values indented under theirs.
@@ -2019,12 +2030,18 @@ var TREE_LINE = /^(?<indent>[│\s]*)(?:[├└]─ ?)?(?<mark>\+ ?)?(?<presenta
 */
 function parseValueTree(tree) {
 	const values = [];
-	for (const line of tree.split(/\r?\n/)) {
+	const lines = tree.split(/\r?\n/);
+	const isDrawnWithBranches = lines.some((line) => /^[│\s]*[├└]─/u.test(line));
+	for (const line of lines) {
 		const parts = TREE_LINE.exec(line)?.groups;
 		if (parts === void 0 || parts["presentation"] === void 0 || parts["presentation"].trim() === "") continue;
+		const previous = values.at(-1);
+		if (isDrawnWithBranches && parts["branch"] === void 0 && previous !== void 0) {
+			if (!line.startsWith("│")) previous.value = `${previous.value} ${parts["presentation"].trim()}`;
+			continue;
+		}
 		if (parts["indent"] !== "") continue;
 		const value = presentedValue(parts["presentation"]);
-		const previous = values.at(-1);
 		if (value.name === "" && previous !== void 0) {
 			previous.value = `${previous.value} ${value.value}`;
 			continue;
@@ -2290,7 +2307,8 @@ var DebugState = class {
 		if (!isRecord(stored)) return sessions;
 		for (const [name, entry] of Object.entries(stored)) {
 			const session = isRecord(entry) ? sessionRecord(entry) : null;
-			if (session !== null) sessions[name] = session;
+			if (session === null) throw new DebugError("DEBUG_STATE", `the record of session "${name}" in ${path.join(this.dir, "sessions.json")} cannot be read: look at the file, then move it away (its sessions are then ended in the IDE by hand)`);
+			sessions[name] = session;
 		}
 		return sessions;
 	}
@@ -2449,7 +2467,7 @@ function soundsSecret(name) {
 }
 /** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
 /** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
-var FIELD_KEY = /(["']?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g;
+var FIELD_KEY = /((?:\\?["'])?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g;
 /**
 * Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
 * quoted text, a bare word, or a whole `{…}` / `[…]` however deep. A value the debugger cut off
@@ -2474,6 +2492,10 @@ function maskSecretFields(preview) {
 }
 /** Where the value that begins at `start` ends: after its closing quote or bracket, or before the next separator. */
 function endOfValue(text, start) {
+	if (text.startsWith("\\\"", start) || text.startsWith("\\'", start)) {
+		const close = text.indexOf(text.slice(start, start + 2), start + 2);
+		return close === -1 ? text.length : close + 2;
+	}
 	const first = text[start] ?? "";
 	if (first === "\"" || first === "'") {
 		for (let index = start + 1; index < text.length; index++) if (text[index] === "\\") index++;
@@ -2494,7 +2516,7 @@ function endOfValue(text, start) {
 		}
 		return text.length;
 	}
-	const rest = /[\s,;}\])]/.exec(text.slice(start));
+	const rest = /[,;}\])]/.exec(text.slice(start));
 	return rest === null ? text.length : start + rest.index;
 }
 var SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/;
@@ -2727,7 +2749,7 @@ function requireSession(context, name) {
 async function connectedBackend(target, env) {
 	const backend = IDE_BACKENDS[target.ide] === "jetbrains" ? new JetBrainsBackend({
 		...target,
-		headers: mcpHeaders(env)
+		headers: target.endpoint === endpointOf(target.ide, env) ? mcpHeaders(env) : {}
 	}) : new BridgeBackend(target);
 	openedAtIde.push(backend);
 	await backend.connect();
@@ -2928,6 +2950,8 @@ async function attach(context, args) {
 	};
 	const backend = await connectedBackend(target, context.env);
 	if (isJetBrains && page !== null) {
+		const runs = pageConfigName(new URL(page.url).origin);
+		if (await backend.isRunning(runs)) throw new DebugError("DEBUG_STATE", `"${runs}" runs in the IDE already: stop it there, then run this command again (dw ends what it started, so it starts its own)`);
 		if (await closeLeftoverIdeBrowser(ideBrowserProfileName(pageConfigName(new URL(page.url).origin)), { host: ideBrowserHost(context.env) }) === "closed") context.warn("debug attach: a Chrome of an earlier debug session was still open on this configuration: closed");
 	}
 	const placed = await placeBreakpoints(backend, [], points);
@@ -2938,11 +2962,11 @@ async function attach(context, args) {
 		wroteConfig: null,
 		ideBrowserProfile: null
 	})) : backend.startBrowserDebug(page, project)).catch(async (error) => {
-		await backend.removeBreakpoints(placed.set).catch(() => void 0);
+		await takeBack(context, backend, placed.set, project);
 		throw error;
 	});
 	if (started.state === "failed_to_start") {
-		await backend.removeBreakpoints(placed.set).catch(() => void 0);
+		await takeBack(context, backend, placed.set, project);
 		if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig, started.config).catch(() => void 0);
 		const output = (started.output ?? "").trim().split(/\r?\n/).slice(0, 20).join("\n");
 		throw new DebugError("DEBUG_CONFIG", `"${started.config}" failed to start${output === "" ? "" : `:\n${maskSecrets(output)}`}`);
@@ -2963,6 +2987,16 @@ async function attach(context, args) {
 	printPlaced(context, points, placed.users);
 	return EXIT_DONE;
 }
+/**
+* Removes the breakpoints an attach had set for a session that did not start. When the IDE cannot be
+* told, they are named: no record will remember them.
+*/
+async function takeBack(context, backend, set, project) {
+	if (set.length === 0) return;
+	await backend.removeBreakpoints(set).catch(() => {
+		context.warn(`debug attach: the breakpoints set for this session could not be taken back, remove them in the IDE: ${set.map((breakpoint) => `${shownFile(project, breakpoint.position.filePath)}:${breakpoint.position.line}`).join(", ")}`);
+	});
+}
 /** Whether `address` is a page a browser can open and a debugger can match by its origin. */
 function isWebAddress(address) {
 	return URL.canParse(address) && ["http:", "https:"].includes(new URL(address).protocol);
@@ -2981,10 +3015,13 @@ function pageOf(context, url, opensOwnBrowser) {
 	const address = url ?? browser?.url;
 	if (address === void 0) throw new DebugError("DEBUG_BROWSER", opensOwnBrowser ? "no address to debug: give --url <the page's address>" : "no Debug browser runs: dw debug browser <url> first");
 	if (!isWebAddress(address)) throw new UsageError(`debug attach: ${address} is no http(s) address (write it whole: http://localhost:3000/)`);
-	if (!opensOwnBrowser) return {
-		url: address,
-		...browser === null ? {} : { port: browser.port }
-	};
+	if (!opensOwnBrowser) {
+		if (browser !== null && browser.owner !== "dw") throw new DebugError("DEBUG_BROWSER", `the Debug browser is the Chrome an IDE opened for a session (port ${browser.port}): dw debug end first, then dw debug browser <url>`);
+		return {
+			url: address,
+			...browser === null ? {} : { port: browser.port }
+		};
+	}
 	if (browser?.owner === "dw") throw new DebugError("DEBUG_BROWSER", `the Debug browser dw opened runs on port ${browser.port}, and this IDE debugs a page in a Chrome it opens itself: dw debug end first (dw debug browser is for Cursor and VS Code)`);
 	return { url: address };
 }
@@ -2996,12 +3033,8 @@ function pointOf(project, typed) {
 	const filePath = path.resolve(project, typed.slice(0, lineStart));
 	const line = Number(lineText);
 	const shown = `${shownFile(project, filePath)}:${line}`;
-	let source;
-	try {
-		source = fs.readFileSync(filePath, "utf8");
-	} catch {
-		throw new DebugError("DEBUG_BREAKPOINT", `${shown}: no such file (a path is relative to ${project})`);
-	}
+	const source = sourceOf(filePath);
+	if (source === null) throw new DebugError("DEBUG_BREAKPOINT", `${shown}: no such source file (a path is relative to ${project}; a plain file of at most ${SOURCE_MAX_BYTES / 1024 / 1024} MB)`);
 	const lineCount = source === "" ? 0 : source.split("\n").length - (source.endsWith("\n") ? 1 : 0);
 	if (line > lineCount) throw new DebugError("DEBUG_BREAKPOINT", `${shown}: the file has ${lineCount} line(s): no breakpoint was set`);
 	return {
@@ -3063,7 +3096,8 @@ async function placeBreakpoints(backend, own, points) {
 	}, point.position));
 	const stale = points.flatMap((point) => {
 		const recorded = recordedAt(point);
-		return recorded !== void 0 && !isInIde(point) ? [recorded] : [];
+		const isGone = recorded !== void 0 && !inIde.some((existing) => existing.id === recorded.id);
+		return recorded !== void 0 && isGone && !isInIde(point) ? [recorded] : [];
 	});
 	const users = points.filter((point) => recordedAt(point) === void 0 && isInIde(point));
 	const toSend = points.filter((point) => !isInIde(point));
@@ -3141,10 +3175,11 @@ async function wait(context, args) {
 		session
 	}));
 	if (targets.length === 0) throw new DebugError("DEBUG_STATE", "no sessions: dw debug attach <name> … starts one");
-	const looks = targets.map(async ({ name, session }) => {
+	const outcome = await firstOutcome(targets.map(async ({ name, session }) => {
+		let watched;
 		try {
 			const backend = await connectedBackend(session, context.env);
-			return {
+			watched = {
 				name,
 				session,
 				backend,
@@ -3152,99 +3187,96 @@ async function wait(context, args) {
 			};
 		} catch (error) {
 			if (named || !(error instanceof DebugError) || error.code !== "DEBUG_IDE") throw error;
+			context.warn(`debug wait: ${name} is not waited on: its IDE does not answer`);
 			return {
-				name,
-				unreachable: error
+				kind: "unreachable",
+				error
 			};
 		}
-	});
-	const pausedFirst = await Promise.race([Promise.any(looks.map(async (look) => {
-		const entry = await look;
-		if ("status" in entry && entry.status.state === "paused") return entry;
-		throw new Error("not paused");
-	})).catch(() => null), Promise.all(looks).then(() => null)]);
-	if (pausedFirst !== null) return reportPause(context, pausedFirst);
-	const looked = await Promise.all(looks);
-	const watched = [];
-	let unreachable;
-	for (const entry of looked) if ("status" in entry) watched.push(entry);
-	else {
-		unreachable ??= entry.unreachable;
-		context.warn(`debug wait: ${entry.name} is not waited on: its IDE does not answer`);
-	}
-	if (watched.length === 0) throw unreachable;
-	for (const session of watched) {
-		if (session.status.state === "paused") continue;
-		forgetPause(context, session.name, session.session);
-		session.session = {
-			...session.session,
-			pause: null
+		if (watched.status.state === "paused") return {
+			kind: "paused",
+			watched
 		};
-	}
-	const pausedNow = watched.find((session) => session.status.state === "paused");
-	if (pausedNow !== void 0) return reportPause(context, pausedNow);
-	const running = watched.filter((session) => session.status.state === "running");
-	const ended = watched.filter((session) => session.status.state !== "running");
-	if (ended[0] !== void 0 && (named || running.length === 0)) {
-		context.print(`stopped ${ended[0].name}`);
-		return EXIT_FAILED;
-	}
-	const outcome = await firstToPauseOrEnd(running, timeoutMs, named);
+		if (watched.status.state !== "running") return {
+			kind: "ended",
+			watched
+		};
+		forgetPause(context, name, session);
+		watched = {
+			...watched,
+			session: {
+				...session,
+				pause: null
+			}
+		};
+		if (timeoutMs === 0) return {
+			kind: "running",
+			watched
+		};
+		let status;
+		try {
+			status = await watched.backend.waitForPause(session.sessionId, timeoutMs);
+		} catch (error) {
+			if (named) throw error;
+			return {
+				kind: "unreachable",
+				error
+			};
+		}
+		if (status.state === "paused") return {
+			kind: "paused",
+			watched: {
+				...watched,
+				status
+			}
+		};
+		return status.state === "running" ? {
+			kind: "running",
+			watched
+		} : {
+			kind: "ended",
+			watched
+		};
+	}), named);
 	if ("paused" in outcome) return reportPause(context, outcome.paused);
 	if ("ended" in outcome) {
 		context.print(`stopped ${outcome.ended.name}`);
 		return EXIT_FAILED;
 	}
-	context.print(`running ${outcome.stillRunning.join(" ")}`);
+	const stillRunning = targets.map((target) => target.name).filter((name) => outcome.stillRunning.includes(name));
+	context.print(`running ${stillRunning.join(" ")}`);
 	return EXIT_NOT_YET;
 }
 /**
-* Waits on every session at the same time. The first to pause wins. A named session that ends is
-* said at once; without names a session that ends, or whose IDE stops answering, is passed over
+* The outcome of a wait on several sessions. The first Pause wins. A named session that ended is
+* said at once; without names a session that ended, or whose IDE does not answer, is passed over
 * while another still runs.
 *
 * @throws The first failure, when no session paused, ended or is still running.
 */
-function firstToPauseOrEnd(running, timeoutMs, named) {
+function firstOutcome(chains, named) {
 	return new Promise((resolve, reject) => {
-		let stillWaited = running.length;
+		let stillWaited = chains.length;
 		const stillRunning = [];
 		let ended = null;
 		let failure;
-		const settle = () => {
+		for (const chain of chains) chain.then((end) => {
+			if (end.kind === "paused") {
+				resolve({ paused: end.watched });
+				return;
+			}
+			if (end.kind === "ended" && named) {
+				resolve({ ended: end.watched });
+				return;
+			}
+			if (end.kind === "ended") ended ??= end.watched;
+			else if (end.kind === "running") stillRunning.push(end.watched.name);
+			else if (end.kind === "unreachable") failure ??= end.error;
 			if (--stillWaited > 0) return;
 			if (stillRunning.length > 0) resolve({ stillRunning });
 			else if (ended !== null) resolve({ ended });
 			else reject(failure);
-		};
-		for (const session of running) session.backend.waitForPause(session.session.sessionId, timeoutMs).then((status) => {
-			if (status.state === "paused") {
-				resolve({ paused: {
-					...session,
-					status
-				} });
-				return;
-			}
-			if (status.state === "running") stillRunning.push(session.name);
-			else if (named) {
-				resolve({ ended: {
-					...session,
-					status
-				} });
-				return;
-			} else ended ??= {
-				...session,
-				status
-			};
-			settle();
-		}, (error) => {
-			if (named) {
-				reject(error);
-				return;
-			}
-			failure ??= error;
-			settle();
-		});
+		}, reject);
 	});
 }
 /**
@@ -3277,7 +3309,10 @@ async function show(context, args) {
 		throw new DebugError("DEBUG_STATE", `${name} is ${status.state}, not paused: dw debug wait ${name} first`);
 	}
 	const { pause, top } = await recordPause(context, name, session, backend, status);
-	const source = sourceOf(pause.file);
+	const source = codeOf(context, {
+		session: name,
+		file: pause.file
+	});
 	const chosen = await chooseValues(splitValues(textOption(values, "values") ?? ""), source?.split(/\r?\n/)[pause.line - 1] ?? null, {
 		topLevel: await backend.frameValues(session.sessionId, 0),
 		valueAt: (valuePath) => backend.valueAt(session.sessionId, 0, valuePath),
@@ -3296,6 +3331,25 @@ async function show(context, args) {
 	fs.writeFileSync(path.join(scratch, "pause.json"), JSON.stringify(shown));
 	context.print(JSON.stringify(shown));
 	return EXIT_DONE;
+}
+/**
+* The text of the file a session is paused in, for the code on its page and the names on its line;
+* `show` and `show-markdown` both read it here. The path is the debugger's word (a source map can
+* name any file), so only a file of the session's project is read: `null` for one elsewhere, and
+* the Pause then lists its values under its position.
+*/
+function codeOf(context, paused) {
+	const project = context.state.sessions()[paused.session]?.project;
+	return project !== void 0 && isInside(project, paused.file) ? sourceOf(paused.file) : null;
+}
+/** Whether `file` lies in folder `root`, links followed on both. */
+function isInside(root, file) {
+	try {
+		const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file));
+		return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+	} catch {
+		return false;
+	}
 }
 /** A source file's text, or `null` when it cannot be read here (a file of the server's, a built chunk). */
 function sourceOf(file) {
@@ -3350,7 +3404,7 @@ async function showMarkdown(context, args) {
 		meaning,
 		title: requiredOption("show", values, "title"),
 		snapshot,
-		source: sourceOf(snapshot.file),
+		source: codeOf(context, snapshot),
 		picture: textOption(values, "picture") ?? null
 	}));
 	fs.writeFileSync(note, noteMarkdown({
@@ -3399,6 +3453,7 @@ async function listSessions(context, args) {
 			const current = await (await connectedBackend(session, context.env)).status(session.sessionId);
 			state = current.state;
 			position = current.position;
+			if (state !== "paused") forgetPause(context, name, session);
 		} catch {}
 		const place = position === void 0 ? "" : ` ${shownFile(session.project, position.filePath)}:${position.line}`;
 		context.print(`${name} ${state}${place} ${session.ide} "${session.config}" breakpoints ${session.breakpoints.length}`);

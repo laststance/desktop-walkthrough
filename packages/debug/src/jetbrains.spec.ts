@@ -242,7 +242,7 @@ test('a session on a page fails with DEBUG_CONFIG when the IDE never lists the w
   // Assert
   expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
   expect(String(failure)).toContain(
-    'Run | Edit Configurations | + | JavaScript Debug, URL http://localhost:3000/',
+    "Run | Edit Configurations | + | JavaScript Debug, with the page's address as its URL",
   )
   expect(fs.existsSync(path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml'))).toBe(false)
   expect(callsOf('xdebug_start_debugger_session')).toEqual([])
@@ -854,4 +854,42 @@ test('the value tree is read when a value holds braces, only a type, or a line b
     { name: 'note', value: '"first second"', hasChildren: false },
     { name: '$user', value: '{App\\Models\\User}', type: 'App\\Models\\User', hasChildren: true },
   ])
+})
+
+// Value: protects=in a tree drawn with branches, a line without one is the rest of the value above it, whatever it looks like: a text that holds `pin = 1234` on its second line is one value, not a second one named `pin`;
+//   fails_when=the second line of a secret's text becomes a value of its own under a harmless name, and is shown;
+//   no_claim=how every debugger prints a text with line breaks (PHP's tree, as PhpStorm 2026.3.1 draws it)
+test('a line without a branch is the rest of the value above it, even when it reads like a value', () => {
+  // Act
+  const values = parseValueTree(
+    ['├─ credentials = "user = ann', 'pin = 1234"', '└─ count = 3 {number}'].join('\n'),
+  )
+
+  // Assert
+  expect(values.map((value) => [value.name, value.value])).toEqual([
+    ['credentials', '"user = ann pin = 1234"'],
+    ['count', '3'],
+  ])
+})
+
+// Value: protects=the backend says whether a configuration runs in the IDE right now, so attach can refuse before it closes anything;
+//   fails_when=a running configuration reads as idle: attach closes the Chrome the user debugs in and only then learns of the session;
+//   no_claim=none beyond protects
+test('a configuration is running while the IDE lists a live session of it', async () => {
+  // Arrange
+  scratch.arrange({
+    runConfigurations: ['X', 'Y'],
+    sessions: {
+      'sess-1': { state: 'paused', position: null, config: 'X' },
+      'sess-2': { state: 'stopped', position: null, config: 'Y' },
+    },
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const running = [await backend.isRunning('X'), await backend.isRunning('Y'), await backend.isRunning('Z')]
+
+  // Assert
+  expect(running).toEqual([true, false, false])
 })
