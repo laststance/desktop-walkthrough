@@ -33,6 +33,21 @@ export const BROWSER_LAST_PORT = 9229
 export const BROWSER_START_WAIT_MS = 15_000
 export const BROWSER_POLL_INTERVAL_MS = 250
 export const DEFAULT_CHROME_APP = '/Applications/Google Chrome.app'
+/** How long a Chrome gets to answer `Browser.close` on its debugging port. */
+export const BROWSER_CLOSE_TIMEOUT_MS = 5_000
+
+/**
+ * The Chrome a JetBrains IDE opens for a page session, when it is still there afterwards
+ * (`ideBrowser.ts`). Its profile folder starts with this for every configuration dw makes
+ * (`dw debug: <origin>`): no other profile is dw's to touch.
+ */
+export const DW_IDE_PROFILE_PREFIX = 'JavascriptDebugType_dw_debug_'
+/** After `STOP`, how long the IDE gets to close its Chrome itself before dw closes it. */
+export const IDE_BROWSER_OWN_CLOSE_WAIT_MS = 3_000
+/** How long that Chrome gets to go after it was asked through its debugging port, then after SIGTERM. */
+export const IDE_BROWSER_CLOSE_WAIT_MS = 5_000
+export const IDE_BROWSER_TERMINATE_WAIT_MS = 2_000
+export const IDE_BROWSER_POLL_INTERVAL_MS = 250
 
 /** `dw debug wait --timeout`: its default and its ceiling (a foreground tool call returns within about 100 s). */
 export const WAIT_DEFAULT_SECONDS = 60

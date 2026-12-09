@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest'
 
 import { startStandInChrome } from '../../../fixtures/debug/stand-in-chrome.mjs'
 import type { StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
-import { browserSocket, firstFreePort, isPortFree, setCookie } from './cdp'
+import { browserSocket, closeBrowser, firstFreePort, isPortFree, setCookie } from './cdp'
 import { makeScratch, type Scratch } from './testing/standInFiles'
 
 let scratch: Scratch
@@ -85,4 +85,25 @@ test('a debugging port answers as a browser, and a taken port is not offered for
   expect(isTakenFree).toBe(false)
   expect(offered).toBeNull()
   expect(offeredFree).toBe(closed.port)
+})
+
+// Value: protects=a Chrome is asked to close itself through its debugging port, with Browser.close on the browser's own WebSocket, and a port nothing answers on is told apart;
+//   fails_when=another method is sent (a page's close would close one tab and leave the Chrome running), or a dead port is reported as a Chrome that took the request;
+//   no_claim=that a real Chrome ends and removes its lock files on Browser.close (the stand-in only answers): seen once by hand with Chrome 159
+test('a Chrome is asked to close through Browser.close on the browser socket', async () => {
+  // Arrange
+  const closed = await startStandInChrome({
+    sceneFile: scratch.sceneFile,
+    requestsFile: scratch.requestsFile,
+  })
+  await closed.close()
+
+  // Act
+  const wasTaken = await closeBrowser(chrome.port)
+  const wasTakenByNothing = await closeBrowser(closed.port)
+
+  // Assert
+  expect(wasTaken).toBe(true)
+  expect(wasTakenByNothing).toBe(false)
+  expect(scratch.requests()).toEqual([{ id: 1, method: 'Browser.close' }])
 })

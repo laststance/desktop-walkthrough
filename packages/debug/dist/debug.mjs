@@ -3,6 +3,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import os from "node:os";
 import net from "node:net";
+import { execFileSync } from "node:child_process";
 // ../../hooks/secrets.ts
 /**
 * Secrets never reach the HUD: every text the Bridge writes for it passes {@link maskSecrets}. They
@@ -252,6 +253,9 @@ var BROWSER_FIRST_PORT = 9222;
 var BROWSER_LAST_PORT = 9229;
 /** How long Chrome gets to open its debugging port. */
 var BROWSER_START_WAIT_MS = 15e3;
+/** How long a Chrome gets to answer `Browser.close` on its debugging port. */
+var BROWSER_CLOSE_TIMEOUT_MS = 5e3;
+var IDE_BROWSER_TERMINATE_WAIT_MS = 2e3;
 /** What a value whose name says it is a secret is replaced with (the mark `maskSecrets` uses). */
 var SECRET_MASK = "•••";
 /** What a value the debugger could not read is shown as. */
@@ -953,6 +957,191 @@ async function setCookie(port, cookie) {
 		});
 		socket.addEventListener("error", () => finish(`the Debug browser closed the connection on port ${port}`));
 	});
+}
+/**
+* Asks a Chrome to close itself through its debugging port (`Browser.close`): its clean way out,
+* which takes the profile's lock files with it. `ideBrowser.ts` calls it for a Chrome an IDE left open.
+*
+* @param port - The Chrome's debugging port.
+* @returns
+* - `true` when the Chrome took the request (it answered, or closed the socket as it went)
+* - `false` when nothing answers on the port, or not within 5 s
+* @example
+* await closeBrowser(59582) // => true
+*/
+async function closeBrowser(port) {
+	const socketAddress = await browserSocket(port);
+	if (socketAddress === null) return false;
+	return new Promise((resolve) => {
+		const socket = new WebSocket(socketAddress);
+		const finish = (wasTaken) => {
+			clearTimeout(timer);
+			socket.close();
+			resolve(wasTaken);
+		};
+		const timer = setTimeout(() => finish(false), BROWSER_CLOSE_TIMEOUT_MS);
+		socket.addEventListener("open", () => socket.send(JSON.stringify({
+			id: 1,
+			method: "Browser.close"
+		})));
+		socket.addEventListener("message", () => finish(true));
+		socket.addEventListener("close", () => finish(true));
+		socket.addEventListener("error", () => finish(false));
+	});
+}
+// src/utils/isProcessAlive.ts
+/**
+* Tells whether a process still runs.
+*
+* @param pid - The process's id.
+* @returns
+* - `true` when a process has that id (one of another user counts: the signal is refused, not the id)
+* - `false` when none has
+* @example
+* isProcessAlive(process.pid) // => true
+*/
+function isProcessAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error instanceof Error && "code" in error && error.code === "EPERM";
+	}
+}
+// src/ideBrowser.ts
+/**
+* The Chrome a JetBrains IDE opens for a JavaScript Debug session, when it outlives that session.
+*
+* Why it exists: seen on PhpStorm 2026.3.1, the IDE does not always close that Chrome when its
+* session is stopped, and a Chrome that was killed leaves its lock files in the profile. Either way
+* the next session of the same configuration stops at the IDE's dialog "Another Browser Process Is
+* Already Running", and the IDE's MCP server answers nothing until a person closes that dialog.
+* `dw debug attach` (before it starts a page session) and `dw debug end` (after it stopped one) call
+* {@link closeLeftoverIdeBrowser}, so the dialog does not come up.
+*/
+/** What a running Chrome keeps in its profile folder; all four are stale once that Chrome is gone. */
+var PROFILE_RUN_FILES = [
+	"SingletonLock",
+	"SingletonCookie",
+	"SingletonSocket",
+	"DevToolsActivePort"
+];
+/**
+* The real machine. Only the `--user-data-dir` flag of one process is looked at, and no argument of
+* any process is printed.
+*
+* @param cachesRoot - Where the IDEs keep their caches (the tests and `dw-check` name a scratch folder).
+* @example
+* await closeLeftoverIdeBrowser(profileName, { host: realHost() })
+*/
+function realHost(cachesRoot = path.join(os.homedir(), "Library", "Caches", "JetBrains")) {
+	return {
+		cachesRoot,
+		isAlive: isProcessAlive,
+		usesProfile: (pid, profileDir) => {
+			try {
+				return execFileSync("ps", [
+					"-o",
+					"command=",
+					"-p",
+					String(pid)
+				], { encoding: "utf8" }).includes(`--user-data-dir=${profileDir}`);
+			} catch {
+				return false;
+			}
+		},
+		closeThroughPort: closeBrowser,
+		terminate: (pid) => {
+			try {
+				process.kill(pid, "SIGTERM");
+			} catch {}
+		},
+		sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))
+	};
+}
+/**
+* Closes the Chrome an IDE left open on a debug configuration's profile and removes the lock files a
+* dead one left there.
+*
+* @param profileName - The profile folder's name (`JavascriptDebugType_dw_debug__http___localhost_3000`).
+*   A profile of a configuration dw did not make is never touched.
+* @param options - `graceMs`: how long the IDE gets to close its Chrome itself first (`dw debug end`
+*   gives it a moment after `STOP`); `host`: the machine.
+* @returns
+* - `closed` when a Chrome still ran on the profile after the grace time and was closed: asked
+*   through its debugging port first, sent SIGTERM if it stayed
+* - `cleaned` when no Chrome ran but lock files of a dead one were removed
+* - `nothing` otherwise (also when the IDE closed its Chrome itself within the grace time)
+* @example
+* await closeLeftoverIdeBrowser('JavascriptDebugType_dw_debug__http___localhost_3000') // => 'nothing'
+*/
+async function closeLeftoverIdeBrowser(profileName, options = {}) {
+	if (!profileName.startsWith("JavascriptDebugType_dw_debug_")) return "nothing";
+	const host = options.host ?? realHost();
+	let outcome = "nothing";
+	for (const profileDir of profileDirs(profileName, host.cachesRoot)) {
+		const pid = lockOwner(profileDir);
+		const runs = () => pid !== null && host.isAlive(pid) && host.usesProfile(pid, profileDir);
+		if (pid !== null && runs() && !await isGoneWithin(runs, options.graceMs ?? 0, host)) {
+			const port = debuggingPort(profileDir);
+			if (port !== null) await host.closeThroughPort(port);
+			if (!await isGoneWithin(runs, 5e3, host)) {
+				host.terminate(pid);
+				await isGoneWithin(runs, IDE_BROWSER_TERMINATE_WAIT_MS, host);
+			}
+			outcome = "closed";
+		}
+		if (!runs() && removeRunFiles(profileDir) && outcome === "nothing") outcome = "cleaned";
+	}
+	return outcome;
+}
+/** Every folder named `profileName` among the IDEs' debug profiles (`<IDE>/JavaScriptDebugger/chrome-profiles/<id>/`). */
+function profileDirs(profileName, cachesRoot) {
+	return entriesOf(cachesRoot).flatMap((ide) => {
+		const profiles = path.join(cachesRoot, ide, "JavaScriptDebugger", "chrome-profiles");
+		return entriesOf(profiles).map((id) => path.join(profiles, id, profileName)).filter((profileDir) => fs.statSync(profileDir, { throwIfNoEntry: false })?.isDirectory() === true);
+	});
+}
+function entriesOf(dir) {
+	try {
+		return fs.readdirSync(dir);
+	} catch {
+		return [];
+	}
+}
+/** The process the profile's lock names (`SingletonLock` is a link to `<host>-<pid>`), or `null` without a lock. */
+function lockOwner(profileDir) {
+	try {
+		const pid = /-(\d+)$/.exec(fs.readlinkSync(path.join(profileDir, "SingletonLock")));
+		return pid === null ? null : Number(pid[1]);
+	} catch {
+		return null;
+	}
+}
+/** The debugging port a Chrome wrote into its profile (the first line of `DevToolsActivePort`), or `null`. */
+function debuggingPort(profileDir) {
+	try {
+		const firstLine = fs.readFileSync(path.join(profileDir, "DevToolsActivePort"), "utf8").split("\n")[0] ?? "";
+		return /^\d+$/.test(firstLine.trim()) ? Number(firstLine.trim()) : null;
+	} catch {
+		return null;
+	}
+}
+/** Removes the files of {@link PROFILE_RUN_FILES} that are there; says whether one was. */
+function removeRunFiles(profileDir) {
+	let wasThere = false;
+	for (const name of PROFILE_RUN_FILES) {
+		const file = path.join(profileDir, name);
+		if (fs.lstatSync(file, { throwIfNoEntry: false }) === void 0) continue;
+		fs.rmSync(file, { force: true });
+		wasThere = true;
+	}
+	return wasThere;
+}
+/** Waits until `runs` says no, for `waitMs` at most; tells whether it is gone. */
+async function isGoneWithin(runs, waitMs, host) {
+	for (let waitedMs = 0; waitedMs < waitMs && runs(); waitedMs += 250) await host.sleep(250);
+	return !runs();
 }
 // src/mcp.ts
 /**
@@ -2263,14 +2452,6 @@ function isSamePlace(left, right) {
 function nowSeconds() {
 	return Math.floor(Date.now() / 1e3);
 }
-function isProcessAlive(pid) {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return error instanceof Error && "code" in error && error.code === "EPERM";
-	}
-}
 /** The recorded Debug browser while its process lives; `null` when none was opened or it has quit. */
 function runningBrowser(context) {
 	const browser = context.state.browser();
@@ -2406,12 +2587,16 @@ async function layout(context, args) {
 	return EXIT_DONE;
 }
 async function attach(context, args) {
-	const usage = "usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--hold-limit SECONDS]";
+	const usage = "usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]";
 	const { values, positionals } = parsed("attach", args, {
 		ide: { type: "string" },
 		project: { type: "string" },
 		config: { type: "string" },
 		url: { type: "string" },
+		break: {
+			type: "string",
+			multiple: true
+		},
 		"hold-limit": { type: "string" }
 	});
 	const name = positionals[0];
@@ -2429,20 +2614,30 @@ async function attach(context, args) {
 	const isJetBrains = IDE_BACKENDS[ide] === "jetbrains";
 	if (!isJetBrains) refuseSecondBridgeSession(sessions);
 	const page = config === "@chrome" ? pageOf(context, textOption(values, "url"), isJetBrains) : null;
+	const asked = values["break"];
+	const points = (Array.isArray(asked) ? asked : []).map((typed) => pointOf(project, String(typed)));
 	const target = {
 		ide,
 		project,
 		endpoint: endpointOf(ide, context.env)
 	};
 	const backend = await connectedBackend(target, context.env);
+	if (isJetBrains && page !== null) {
+		if (await closeLeftoverIdeBrowser(ideBrowserProfileName(pageConfigName(new URL(page.url).origin)), { host: ideBrowserHost(context.env) }) === "closed") context.warn("debug attach: a Chrome of an earlier debug session was still open on this configuration: closed");
+	}
+	const placed = await placeBreakpoints(backend, [], points);
 	if (isJetBrains) context.warn("debug attach: the IDE may ask in a dialog (\"Confirm Command Execution\") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)");
-	const started = page === null ? {
-		...await backend.start(config),
+	const started = await (page === null ? backend.start(config).then((answer) => ({
+		...answer,
 		config,
 		wroteConfig: null,
 		ideBrowserProfile: null
-	} : await backend.startBrowserDebug(page, project);
+	})) : backend.startBrowserDebug(page, project)).catch(async (error) => {
+		await backend.removeBreakpoints(placed.set).catch(() => void 0);
+		throw error;
+	});
 	if (started.state === "failed_to_start") {
+		await backend.removeBreakpoints(placed.set).catch(() => void 0);
 		if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig).catch(() => void 0);
 		const output = (started.output ?? "").trim().split(/\r?\n/).slice(0, 20).join("\n");
 		throw new DebugError("DEBUG_CONFIG", `"${started.config}" failed to start${output === "" ? "" : `:\n${maskSecrets(output)}`}`);
@@ -2456,11 +2651,17 @@ async function attach(context, args) {
 		ideBrowserProfile: started.ideBrowserProfile,
 		pageUrl: page?.url ?? null,
 		holdLimit,
-		breakpoints: [],
+		breakpoints: placed.set.map(asOwnBreakpoint),
 		pause: null
 	}));
 	context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`);
+	printPlaced(context, points, placed.users);
 	return EXIT_DONE;
+}
+/** The machine for `ideBrowser.ts`; `DW_DEBUG_JETBRAINS_CACHES` names another caches folder (the checks name a scratch one). */
+function ideBrowserHost(env) {
+	const caches = env["DW_DEBUG_JETBRAINS_CACHES"];
+	return caches === void 0 || caches === "" ? realHost() : realHost(caches);
 }
 /**
 * The page a `--config @chrome` session debugs. PhpStorm opens a Chrome of its own on the address, so
@@ -2478,19 +2679,19 @@ function pageOf(context, url, opensOwnBrowser) {
 	if (browser?.owner === "dw") context.warn(`debug attach: the IDE debugs a Chrome it opens itself: the Debug browser on port ${browser.port} is not used by this session`);
 	return { url: address };
 }
-/** `<file>:<line>` as a place in the session's project, checked against the local file. */
-function pointOf(session, typed) {
+/** `<file>:<line>` as a place in a project, checked against the local file. */
+function pointOf(project, typed) {
 	const lineStart = typed.lastIndexOf(":");
 	const lineText = typed.slice(lineStart + 1);
 	if (lineStart < 1 || !/^[1-9]\d*$/.test(lineText)) throw new UsageError(`debug break: "${typed}" is no <file>:<line> (lines count from 1)`);
-	const filePath = path.resolve(session.project, typed.slice(0, lineStart));
+	const filePath = path.resolve(project, typed.slice(0, lineStart));
 	const line = Number(lineText);
-	const shown = `${shownFile(session.project, filePath)}:${line}`;
+	const shown = `${shownFile(project, filePath)}:${line}`;
 	let source;
 	try {
 		source = fs.readFileSync(filePath, "utf8");
 	} catch {
-		throw new DebugError("DEBUG_BREAKPOINT", `${shown}: no such file (a path is relative to ${session.project})`);
+		throw new DebugError("DEBUG_BREAKPOINT", `${shown}: no such file (a path is relative to ${project})`);
 	}
 	const lineCount = source === "" ? 0 : source.split("\n").length - (source.endsWith("\n") ? 1 : 0);
 	if (line > lineCount) throw new DebugError("DEBUG_BREAKPOINT", `${shown}: the file has ${lineCount} line(s): no breakpoint was set`);
@@ -2515,31 +2716,60 @@ async function breakpoints(context, args) {
 		return EXIT_DONE;
 	}
 	if (positionals.length < 2) throw new UsageError("usage: dw debug break <name> <file>:<line> [<file>:<line>...] | dw debug break <name> --clear");
-	const points = positionals.slice(1).map((typed) => pointOf(session, typed));
-	const backend = await connectedBackend(session, context.env);
+	const points = positionals.slice(1).map((typed) => pointOf(session.project, typed));
+	const placed = await placeBreakpoints(await connectedBackend(session, context.env), session.breakpoints, points);
+	context.state.updateSession(name, (stored) => stored === void 0 ? null : {
+		...stored,
+		breakpoints: [...stored.breakpoints, ...placed.set.map(asOwnBreakpoint)]
+	});
+	printPlaced(context, points, placed.users);
+	return EXIT_DONE;
+}
+/**
+* Sets breakpoints at the points that have none yet, all or none; `attach --break` and `break` call it.
+* A point where dw has one already is left as it is. A point where a breakpoint of the user's sits is
+* not sent and not recorded: it stays the user's.
+*
+* @param backend - The session's IDE.
+* @param own - The breakpoints dw set for the session so far.
+* @param points - The points asked for.
+* @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints.
+* @throws {@link DebugError} `DEBUG_BREAKPOINT` when the IDE set none at one of the points it was
+*   sent: what this call did set is removed again.
+*/
+async function placeBreakpoints(backend, own, points) {
+	if (points.length === 0) return {
+		set: [],
+		users: []
+	};
 	const inIde = await backend.listBreakpoints();
-	const isOwn = (point) => session.breakpoints.some((own) => isSamePlace({
-		filePath: own.file,
-		line: own.line
+	const isOwn = (point) => own.some((ownOne) => isSamePlace({
+		filePath: ownOne.file,
+		line: ownOne.line
 	}, point.position));
-	const isUsers = (point) => !isOwn(point) && inIde.some((existing) => isSamePlace(existing.position, point.position));
-	const toSend = points.filter((point) => !isOwn(point) && !isUsers(point));
+	const users = points.filter((point) => !isOwn(point) && inIde.some((existing) => isSamePlace(existing.position, point.position)));
+	const toSend = points.filter((point) => !isOwn(point) && !users.includes(point));
 	const set = await backend.setBreakpoints(toSend.map((point) => point.position));
 	const refused = toSend.filter((point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)));
 	if (refused.length > 0) {
 		await backend.removeBreakpoints(set).catch(() => void 0);
 		throw new DebugError("DEBUG_BREAKPOINT", `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(", ")} (is code on that line?): no breakpoint of this call was kept`);
 	}
-	context.state.updateSession(name, (stored) => stored === void 0 ? null : {
-		...stored,
-		breakpoints: [...stored.breakpoints, ...set.map(({ id, position }) => ({
-			id,
-			file: position.filePath,
-			line: position.line
-		}))]
-	});
-	for (const point of points) context.print(isUsers(point) ? `break: ${point.shown} exists (kept, not dw's)` : `break: ${point.shown} set`);
-	return EXIT_DONE;
+	return {
+		set,
+		users
+	};
+}
+function asOwnBreakpoint({ id, position }) {
+	return {
+		id,
+		file: position.filePath,
+		line: position.line
+	};
+}
+/** One line per point asked for: set, or left to the breakpoint the user has there. */
+function printPlaced(context, points, users) {
+	for (const point of points) context.print(users.includes(point) ? `break: ${point.shown} exists (kept, not dw's)` : `break: ${point.shown} set`);
 }
 /** The breakpoints dw set for a session, as a backend removes them: by id, at the place dw set them. */
 function ownBreakpoints(session) {
@@ -2787,6 +3017,12 @@ async function end(context, args) {
 		if (backend !== null) {
 			await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure);
 			await backend.stop(session.sessionId).catch(noteFailure);
+		}
+		if (session.ideBrowserProfile !== null) {
+			if (await closeLeftoverIdeBrowser(session.ideBrowserProfile, {
+				graceMs: 3e3,
+				host: ideBrowserHost(context.env)
+			}).catch(noteFailure) === "closed") context.print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`);
 		}
 		if (session.wroteConfig !== null) {
 			const { wroteConfig } = session;

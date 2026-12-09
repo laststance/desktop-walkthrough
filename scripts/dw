@@ -63,9 +63,10 @@
 #                                  set one cookie in the Debug browser (Xdebug's trigger cookie)
 #   debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]
 #                                  Debug browser left, IDE right, a free strip under the browser for the Note
-#   debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--hold-limit SECONDS]
+#   debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]
 #                                  start a Debug session of the IDE's own debugger. @chrome debugs a page: PhpStorm
-#                                  opens a Chrome of its own on --url; Cursor and VS Code attach to the Debug browser
+#                                  opens a Chrome of its own on --url; Cursor and VS Code attach to the Debug browser.
+#                                  --break sets a breakpoint before the session starts (name a page's breakpoints here)
 #   debug break <name> <file>:<line> [<file>:<line>...]
 #                                  set breakpoints; one that is there already stays the user's
 #   debug break <name> --clear

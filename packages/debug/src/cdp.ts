@@ -7,7 +7,7 @@
 import net from 'node:net'
 
 import { DebugError } from './backend'
-import { BROWSER_POLL_INTERVAL_MS, IDE_CALL_TIMEOUT_MS } from './constants'
+import { BROWSER_CLOSE_TIMEOUT_MS, BROWSER_POLL_INTERVAL_MS, IDE_CALL_TIMEOUT_MS } from './constants'
 import { isRecord } from './utils/isRecord'
 import { readString } from './utils/readString'
 
@@ -140,5 +140,35 @@ export async function setCookie(
       )
     })
     socket.addEventListener('error', () => finish(`the Debug browser closed the connection on port ${port}`))
+  })
+}
+
+/**
+ * Asks a Chrome to close itself through its debugging port (`Browser.close`): its clean way out,
+ * which takes the profile's lock files with it. `ideBrowser.ts` calls it for a Chrome an IDE left open.
+ *
+ * @param port - The Chrome's debugging port.
+ * @returns
+ * - `true` when the Chrome took the request (it answered, or closed the socket as it went)
+ * - `false` when nothing answers on the port, or not within 5 s
+ * @example
+ * await closeBrowser(59582) // => true
+ */
+export async function closeBrowser(port: number): Promise<boolean> {
+  const socketAddress = await browserSocket(port)
+  if (socketAddress === null) return false
+  return new Promise<boolean>((resolve) => {
+    const socket = new WebSocket(socketAddress)
+    const finish = (wasTaken: boolean): void => {
+      clearTimeout(timer)
+      socket.close()
+      resolve(wasTaken)
+    }
+    const timer = setTimeout(() => finish(false), BROWSER_CLOSE_TIMEOUT_MS)
+    socket.addEventListener('open', () => socket.send(JSON.stringify({ id: 1, method: 'Browser.close' })))
+    // Chrome answers and then goes, or goes without an answer: either way it took the request
+    socket.addEventListener('message', () => finish(true))
+    socket.addEventListener('close', () => finish(true))
+    socket.addEventListener('error', () => finish(false))
   })
 }

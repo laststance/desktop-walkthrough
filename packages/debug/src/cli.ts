@@ -27,10 +27,12 @@ import { BridgeBackend, refuseSecondBridgeSession } from './bridge'
 import { browserSocket, firstFreePort, isPortFree, setCookie, waitForBrowser } from './cdp'
 import {
   bridgeEndpoint,
+  ideBrowserProfileName,
   jetbrainsEndpoint,
   IDE_BACKENDS,
   isIdeName,
   mcpHeaders,
+  pageConfigName,
   type IdeName,
 } from './configs'
 import {
@@ -39,6 +41,7 @@ import {
   BROWSER_START_WAIT_MS,
   DEFAULT_CHROME_APP,
   FAILED_START_OUTPUT_LINES,
+  IDE_BROWSER_OWN_CLOSE_WAIT_MS,
   LAYOUT_BROWSER_DEFAULT_PERCENT,
   LAYOUT_MAX_PERCENT,
   LAYOUT_MIN_PERCENT,
@@ -47,11 +50,19 @@ import {
   WAIT_DEFAULT_SECONDS,
   WAIT_MAX_SECONDS,
 } from './constants'
+import { closeLeftoverIdeBrowser, realHost, type IdeBrowserHost } from './ideBrowser'
 import { JetBrainsBackend, missingFromToolset } from './jetbrains'
 import { debugLayout } from './layout'
 import { McpClient } from './mcp'
 import { noteMarkdown, pageMarkdown, type PauseSnapshot } from './pausePage'
-import { DebugState, type BrowserRecord, type PauseRecord, type SessionRecord } from './state'
+import {
+  DebugState,
+  type BrowserRecord,
+  type OwnBreakpoint,
+  type PauseRecord,
+  type SessionRecord,
+} from './state'
+import { isProcessAlive } from './utils/isProcessAlive'
 import { isRecord } from './utils/isRecord'
 import { readNumber } from './utils/readNumber'
 import { readString } from './utils/readString'
@@ -176,16 +187,6 @@ function nowSeconds(): number {
 }
 
 // ---- the Debug browser -----------------------------------------------------------------------
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    // A process of another user exists too: the signal was refused, not the pid
-    return error instanceof Error && 'code' in error && error.code === 'EPERM'
-  }
-}
 
 /** The recorded Debug browser while its process lives; `null` when none was opened or it has quit. */
 function runningBrowser(context: Context): BrowserRecord | null {
@@ -321,12 +322,13 @@ async function layout(context: Context, args: string[]): Promise<number> {
 
 async function attach(context: Context, args: string[]): Promise<number> {
   const usage =
-    'usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--hold-limit SECONDS]'
+    'usage: dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]'
   const { values, positionals } = parsed('attach', args, {
     ide: { type: 'string' },
     project: { type: 'string' },
     config: { type: 'string' },
     url: { type: 'string' },
+    break: { type: 'string', multiple: true },
     'hold-limit': { type: 'string' },
   })
   const name = positionals[0]
@@ -349,19 +351,45 @@ async function attach(context: Context, args: string[]): Promise<number> {
   const isJetBrains = IDE_BACKENDS[ide] === 'jetbrains'
   if (!isJetBrains) refuseSecondBridgeSession(sessions)
   const page = config === '@chrome' ? pageOf(context, textOption(values, 'url'), isJetBrains) : null
+  // Checked before the IDE hears of anything: one bad point starts no session
+  const asked = values['break']
+  const points = (Array.isArray(asked) ? asked : []).map((typed) => pointOf(project, String(typed)))
   const target = { ide, project, endpoint: endpointOf(ide, context.env) }
   const backend = await connectedBackend(target, context.env)
+  if (isJetBrains && page !== null) {
+    // A Chrome an earlier session left on this configuration's profile stops the IDE at a dialog
+    const leftover = await closeLeftoverIdeBrowser(
+      ideBrowserProfileName(pageConfigName(new URL(page.url).origin)),
+      { host: ideBrowserHost(context.env) },
+    )
+    if (leftover === 'closed') {
+      context.warn(
+        'debug attach: a Chrome of an earlier debug session was still open on this configuration: closed',
+      )
+    }
+  }
+  // Set before the session starts: a breakpoint the IDE knows at the start is bound for certain, one
+  // added to code that is loaded already was seen not to pause (PhpStorm 2026.3.1, a page's first lines)
+  const placed = await placeBreakpoints(backend, [], points)
   if (isJetBrains) {
     // The tool call waits for a person when the IDE asks: said before the wait, so the agent can say it on
     context.warn(
       'debug attach: the IDE may ask in a dialog ("Confirm Command Execution") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)',
     )
   }
-  const started =
+  const started = await (
     page === null
-      ? { ...(await backend.start(config)), config, wroteConfig: null, ideBrowserProfile: null }
-      : await backend.startBrowserDebug(page, project)
+      ? backend
+          .start(config)
+          .then((answer) => ({ ...answer, config, wroteConfig: null, ideBrowserProfile: null }))
+      : backend.startBrowserDebug(page, project)
+  ).catch(async (error: unknown) => {
+    // No session: the breakpoints set for it go again
+    await backend.removeBreakpoints(placed.set).catch(() => undefined)
+    throw error
+  })
   if (started.state === 'failed_to_start') {
+    await backend.removeBreakpoints(placed.set).catch(() => undefined)
     if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig).catch(() => undefined)
     const output = (started.output ?? '').trim().split(/\r?\n/).slice(0, FAILED_START_OUTPUT_LINES).join('\n')
     throw new DebugError(
@@ -378,11 +406,18 @@ async function attach(context: Context, args: string[]): Promise<number> {
     ideBrowserProfile: started.ideBrowserProfile,
     pageUrl: page?.url ?? null,
     holdLimit,
-    breakpoints: [],
+    breakpoints: placed.set.map(asOwnBreakpoint),
     pause: null,
   }))
   context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`)
+  printPlaced(context, points, placed.users)
   return EXIT_DONE
+}
+
+/** The machine for `ideBrowser.ts`; `DW_DEBUG_JETBRAINS_CACHES` names another caches folder (the checks name a scratch one). */
+function ideBrowserHost(env: Context['env']): IdeBrowserHost {
+  const caches = env['DW_DEBUG_JETBRAINS_CACHES']
+  return caches === undefined || caches === '' ? realHost() : realHost(caches)
 }
 
 /**
@@ -414,24 +449,21 @@ function pageOf(context: Context, url: string | undefined, opensOwnBrowser: bool
 
 type Point = { position: SourcePosition; shown: string }
 
-/** `<file>:<line>` as a place in the session's project, checked against the local file. */
-function pointOf(session: SessionRecord, typed: string): Point {
+/** `<file>:<line>` as a place in a project, checked against the local file. */
+function pointOf(project: string, typed: string): Point {
   const lineStart = typed.lastIndexOf(':')
   const lineText = typed.slice(lineStart + 1)
   if (lineStart < 1 || !/^[1-9]\d*$/.test(lineText)) {
     throw new UsageError(`debug break: "${typed}" is no <file>:<line> (lines count from 1)`)
   }
-  const filePath = path.resolve(session.project, typed.slice(0, lineStart))
+  const filePath = path.resolve(project, typed.slice(0, lineStart))
   const line = Number(lineText)
-  const shown = `${shownFile(session.project, filePath)}:${line}`
+  const shown = `${shownFile(project, filePath)}:${line}`
   let source: string
   try {
     source = fs.readFileSync(filePath, 'utf8')
   } catch {
-    throw new DebugError(
-      'DEBUG_BREAKPOINT',
-      `${shown}: no such file (a path is relative to ${session.project})`,
-    )
+    throw new DebugError('DEBUG_BREAKPOINT', `${shown}: no such file (a path is relative to ${project})`)
   }
   const lineCount = source === '' ? 0 : source.split('\n').length - (source.endsWith('\n') ? 1 : 0)
   if (line > lineCount) {
@@ -461,15 +493,43 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
     )
   }
   // Every point is checked before the IDE hears of any: one bad point sets none
-  const points = positionals.slice(1).map((typed) => pointOf(session, typed))
+  const points = positionals.slice(1).map((typed) => pointOf(session.project, typed))
   const backend = await connectedBackend(session, context.env)
+  const placed = await placeBreakpoints(backend, session.breakpoints, points)
+  context.state.updateSession(name, (stored) =>
+    stored === undefined
+      ? null
+      : { ...stored, breakpoints: [...stored.breakpoints, ...placed.set.map(asOwnBreakpoint)] },
+  )
+  printPlaced(context, points, placed.users)
+  return EXIT_DONE
+}
+
+/**
+ * Sets breakpoints at the points that have none yet, all or none; `attach --break` and `break` call it.
+ * A point where dw has one already is left as it is. A point where a breakpoint of the user's sits is
+ * not sent and not recorded: it stays the user's.
+ *
+ * @param backend - The session's IDE.
+ * @param own - The breakpoints dw set for the session so far.
+ * @param points - The points asked for.
+ * @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints.
+ * @throws {@link DebugError} `DEBUG_BREAKPOINT` when the IDE set none at one of the points it was
+ *   sent: what this call did set is removed again.
+ */
+async function placeBreakpoints(
+  backend: DebuggerBackend,
+  own: OwnBreakpoint[],
+  points: Point[],
+): Promise<{ set: Breakpoint[]; users: Point[] }> {
+  if (points.length === 0) return { set: [], users: [] }
   const inIde = await backend.listBreakpoints()
   const isOwn = (point: Point): boolean =>
-    session.breakpoints.some((own) => isSamePlace({ filePath: own.file, line: own.line }, point.position))
-  // A breakpoint that is there already and not dw's stays the user's: it is not sent and not recorded
-  const isUsers = (point: Point): boolean =>
-    !isOwn(point) && inIde.some((existing) => isSamePlace(existing.position, point.position))
-  const toSend = points.filter((point) => !isOwn(point) && !isUsers(point))
+    own.some((ownOne) => isSamePlace({ filePath: ownOne.file, line: ownOne.line }, point.position))
+  const users = points.filter(
+    (point) => !isOwn(point) && inIde.some((existing) => isSamePlace(existing.position, point.position)),
+  )
+  const toSend = points.filter((point) => !isOwn(point) && !users.includes(point))
   const set = await backend.setBreakpoints(toSend.map((point) => point.position))
   const refused = toSend.filter(
     (point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)),
@@ -482,23 +542,20 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
       `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(', ')} (is code on that line?): no breakpoint of this call was kept`,
     )
   }
-  context.state.updateSession(name, (stored) =>
-    stored === undefined
-      ? null
-      : {
-          ...stored,
-          breakpoints: [
-            ...stored.breakpoints,
-            ...set.map(({ id, position }) => ({ id, file: position.filePath, line: position.line })),
-          ],
-        },
-  )
+  return { set, users }
+}
+
+function asOwnBreakpoint({ id, position }: Breakpoint): OwnBreakpoint {
+  return { id, file: position.filePath, line: position.line }
+}
+
+/** One line per point asked for: set, or left to the breakpoint the user has there. */
+function printPlaced(context: Context, points: Point[], users: Point[]): void {
   for (const point of points) {
     context.print(
-      isUsers(point) ? `break: ${point.shown} exists (kept, not dw's)` : `break: ${point.shown} set`,
+      users.includes(point) ? `break: ${point.shown} exists (kept, not dw's)` : `break: ${point.shown} set`,
     )
   }
-  return EXIT_DONE
 }
 
 /** The breakpoints dw set for a session, as a backend removes them: by id, at the place dw set them. */
@@ -794,6 +851,17 @@ async function end(context: Context, args: string[]): Promise<number> {
     if (backend !== null) {
       await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure)
       await backend.stop(session.sessionId).catch(noteFailure)
+    }
+    if (session.ideBrowserProfile !== null) {
+      // The IDE closes the Chrome it opened most of the time, not always: one left open stops the
+      // next session of this configuration at a dialog
+      const leftover = await closeLeftoverIdeBrowser(session.ideBrowserProfile, {
+        graceMs: IDE_BROWSER_OWN_CLOSE_WAIT_MS,
+        host: ideBrowserHost(context.env),
+      }).catch(noteFailure)
+      if (leftover === 'closed') {
+        context.print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`)
+      }
     }
     if (session.wroteConfig !== null) {
       const { wroteConfig } = session

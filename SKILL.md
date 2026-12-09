@@ -159,7 +159,7 @@ Run as a background command and read its last line (`handout: written <path> (N 
 
 To show a line while the program runs, pause the IDE's own debugger there with `$DW debug` (`dw debug` lists the subcommands; read `references/debug.md` first: per-IDE setup, values, error codes). Each Pause shows the IDE at the paused line, the browser at that moment, and a Note with the line's real values; `show` also adds a page for the Handout.
 
-`attach` (Cursor: `browser` first) → `layout` → `break` → (act → `wait` → `front` the IDE → `show` → `wait-user` → `resume`)… → `end`. PhpStorm asks the user to Allow each `attach`: say so. `wait` exit 75: say it, wait again. A paused server holds its request: keep a Pause short (`--hold-limit`).
+`front` the IDE → `attach --break <file>:<line>…` (Cursor: `browser` first) → `layout` → (act → `wait` → `front` the IDE → `show` → `wait-user` → `resume`)… → `end`. PhpStorm asks the user to Allow each `attach`: say so. `wait` exit 75: say it, wait again. A paused server holds its request: keep a Pause short (`--hold-limit`).
 
 ## References
 

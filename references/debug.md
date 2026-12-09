@@ -1,6 +1,6 @@
 # dw debug: pause the IDE's debugger and explain each Pause
 
-`dw debug` drives the debugger an IDE already has. At each breakpoint it shows one Pause on three surfaces at once: the IDE at the paused line (execution line, Frames, Variables), the browser as it looks at that moment, and a Note under the browser with what the line does and the values it really holds. Each Pause also becomes an Explainer page behind the windows, so the Handout carries it.
+`dw debug` drives the debugger an IDE already has. At each breakpoint it shows one Pause on three surfaces at once: the IDE at the paused line (execution line, Frames, Variables), the browser as it looks at that moment, and a Note under the browser with what the line does and the values it really holds. Each Pause also becomes an Explainer page, so the Handout carries it; `show` closes the panel, because the browser and the IDE are the things to watch (the book button on the bar opens the page).
 
 Use it when the user wants to see code run, not only read it: one user action, stopped in the UI code, the logic it calls and the server code behind it, one after another.
 
@@ -24,14 +24,19 @@ Every IDE needs its project open. A session has a name you choose (`fe`, `be`).
 ### PhpStorm: JavaScript in the browser
 
 ```bash
-$DW debug attach fe --ide phpstorm --project <dir> --config @chrome --url http://localhost:3000/
+$DW front <ide w-ID>                            # the IDE's dialog can only be pressed while the IDE is on screen
+$DW debug attach fe --ide phpstorm --project <dir> --config @chrome --url http://localhost:3000/ \
+  --break src/CartForm.tsx:31 --break src/CartForm.tsx:40
 $DW debug layout <browser w-ID> <ide w-ID>      # the browser's w-ID is in attach's last line
-$DW debug break fe src/CartForm.tsx:31
 ```
+
+- **Name a page's breakpoints at `attach`**, one `--break <file>:<line>` each: they are set before the session starts, and PhpStorm binds those for certain. A breakpoint added later with `dw debug break` pauses in code the page loads afterwards (another page, a part loaded on demand), but in code that is loaded already it was seen not to pause (the first lines of a click handler, PhpStorm 2026.3.1). When a Pause does not come, `dw debug end <name>` and attach again with the point as `--break`.
 
 - PhpStorm debugs a Chrome **it opens itself**. `attach` has the IDE write a "JavaScript Debug" run configuration (`.idea/runConfigurations/dw_debug_page.xml`, named `dw debug: <origin>`) and starts it; `dw debug end` deletes the file. Do not run `dw debug browser` for PhpStorm: its Chrome is not used. (PhpStorm's "Attach to Node.js/Chrome" type attaches to a port but never pauses a page.)
 - That Chrome keeps its profile per origin, so a login survives from one session to the next.
-- **The IDE asks before it starts**: a dialog "Confirm Command Execution" with Deny / Allow, on every start. `attach` waits for the answer (up to 75 s) and says so first. Tell the user to press Allow, or to switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server.
+- **The IDE asks before it starts**: a dialog "Confirm Command Execution" with Deny / Allow, on every start. `attach` waits for the answer (up to 75 s) and says so first. Tell the user to press Allow, or to switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server. To press Allow yourself, run `attach` as a background command and press the button by its ref (`$DW ad snapshot`, `$DW ad click`): the dialog is in the accessibility tree only while the IDE is on the current desktop, hence `$DW front` first.
+- A Chrome the IDE left open from an earlier session of the same address is closed by `attach` before it starts, and by `dw debug end` after it stopped the session (PhpStorm does not always close it, and then stops the next start at a dialog "Another Browser Process Is Already Running" and answers nothing until it is closed). Lock files a killed Chrome left in that profile are removed the same way.
+- Open a project in an IDE that runs already with the IDE's launcher (`phpstorm <dir>`); `open -a PhpStorm --args <dir>` reaches only an IDE that is not running yet.
 - The IDE's MCP server must be on: Settings | Tools | MCP Server. dw looks for it at `DW_DEBUG_MCP_URL`, else at the port `mcpServerPort` of the IDE's settings, else at the IDE's default (PhpStorm 64442). It never probes other ports.
 - `DEBUG_AUTH` (401 or 403): the endpoint wants a header. Copy the HTTP Stream config from Settings | Tools | MCP Server: its url goes into `DW_DEBUG_MCP_URL`, its headers as one JSON object into a file of mode 0600 named by `DW_DEBUG_MCP_HEADERS_FILE`. (PhpStorm also has a restricted listener on another port that always answers 401.)
 - WebStorm has no Debugger MCP Toolset: use PhpStorm, or Cursor with the bridge.
@@ -39,9 +44,9 @@ $DW debug break fe src/CartForm.tsx:31
 ### PhpStorm: PHP on the server
 
 ```bash
-$DW debug attach be --ide phpstorm --project <dir> --config "<the PHP Remote Debug configuration's name>" --hold-limit 50
+$DW debug attach be --ide phpstorm --project <dir> --config "<the PHP Remote Debug configuration's name>" --hold-limit 50 \
+  --break app/Http/Controllers/CartController.php:42
 $DW debug cookie XDEBUG_SESSION=<IDE key> --url http://localhost:8080
-$DW debug break be app/Http/Controllers/CartController.php:42
 ```
 
 - The user makes the "PHP Remote Debug" run configuration once (its server, its path mappings, its IDE key). dw does not install or configure Xdebug.
@@ -52,7 +57,7 @@ $DW debug break be app/Http/Controllers/CartController.php:42
 
 ```bash
 $DW debug browser http://localhost:3000/          # a Chrome of its own, with a debugging port
-$DW debug attach fe --ide cursor --project <dir> --config @chrome
+$DW debug attach fe --ide cursor --project <dir> --config @chrome --break src/CartForm.tsx:31
 ```
 
 - The editor needs the extension `laststance.vscode-debug-mcp-bridge` and its server running: "Debug MCP Bridge: Start Server" in the Command Palette (`DEBUG_IDE` says so when it does not answer).
@@ -78,7 +83,9 @@ A paused server holds its request, and something in front of it gives up after a
 
 `dw debug layout` gives the browser 42% of the screen's width (`--browser PERCENT`) and leaves a strip under it for the Note (`--note PERCENT`). An app that switches to its phone layout at that width keeps its desktop layout when the page is zoomed out (`⌘-` in the browser).
 
-A click whose handler pauses can hold the call that sent it. If `dw ad click` does not return, send that click with `dw click-xy`.
+A click sent through accessibility (`dw ad click` by ref) on a page's button returned at once although its handler paused at a breakpoint (Chrome 159). Should one not return, send that click with `dw click-xy`.
+
+`dw debug layout` reads each window's size back and places it again when the app dropped the resize (PhpStorm does, right after a move); a window that still has another size is named on standard error.
 
 ## Exit statuses and error codes
 
