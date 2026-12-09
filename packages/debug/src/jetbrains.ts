@@ -24,8 +24,16 @@ import {
   type Started,
   type Value,
 } from './backend'
-import { ideBrowserProfileName, pageConfigName, pageRunConfigFile, pageRunConfigXml } from './configs'
 import {
+  ideBrowserProfileName,
+  pageConfigName,
+  pageRunConfigFile,
+  pageRunConfigKind,
+  pageRunConfigXml,
+  withPageAddress,
+} from './configs'
+import {
+  BREAKPOINTS_PER_CALL,
   IDE_CALL_TIMEOUT_MS,
   IDE_WAIT_GRACE_MS,
   RUN_CONFIG_POLL_INTERVAL_MS,
@@ -33,6 +41,7 @@ import {
   SESSION_START_TIMEOUT_MS,
 } from './constants'
 import { McpClient, McpNoAnswerError, McpToolError, type McpTool } from './mcp'
+import { inBatches } from './utils/inBatches'
 import { isRecord } from './utils/isRecord'
 import { plainPath } from './utils/plainPath'
 import { readNumber } from './utils/readNumber'
@@ -122,6 +131,9 @@ export class JetBrainsBackend implements DebuggerBackend {
   }
 
   async start(config: string): Promise<Started> {
+    // What runs under this name before the start is someone else's (the user's own run, another
+    // session of dw's): only a session that is new afterwards can be the one this call started
+    const before = (await this.liveSessions(config)).map((session) => session.sessionId)
     let answer: Record<string, unknown> = {}
     try {
       const result = await this.callTool(
@@ -147,8 +159,8 @@ export class JetBrainsBackend implements DebuggerBackend {
       }
     }
     // An answer without a session: the session may have started all the same (the dialog was answered late)
-    const started = await this.sessionOf(config)
-    if (started !== null) return started
+    const started = (await this.liveSessions(config)).find((session) => !before.includes(session.sessionId))
+    if (started !== undefined) return started
     throw new DebugError(
       'DEBUG_CONFIG',
       `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. Press Allow there and run this command again, or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`,
@@ -159,12 +171,24 @@ export class JetBrainsBackend implements DebuggerBackend {
     // One name per origin: the IDE keeps the profile of the Chrome it opens under it, and with it a login
     const config = pageConfigName(new URL(target.url).origin)
     const file = pageRunConfigFile(project)
-    const xml = pageRunConfigXml(config, target.url)
+    const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
+    const kind = existing === null ? null : pageRunConfigKind(existing, config)
+    if (kind === 'foreign') {
+      throw new DebugError(
+        'DEBUG_CONFIG',
+        `${file} holds a run configuration dw did not write as it is now (it was changed in the IDE, or is another one): dw does not overwrite it. Move the file away, or delete that configuration in the IDE, and run this command again`,
+      )
+    }
+    // What the user added to dw's configuration in the IDE stays: only its address follows the page
+    const xml =
+      existing !== null && kind === 'changed'
+        ? withPageAddress(existing, target.url)
+        : pageRunConfigXml(config, target.url)
     const isListed = (await this.runConfigurationNames()).includes(config)
-    const isWritten = fs.existsSync(file) && fs.readFileSync(file, 'utf8') === xml
+    const isWritten = existing === xml
     let wroteNow = false
     // A configuration of that name the user made elsewhere (listed, no file of dw's) is used as it is
-    if (!isListed || (fs.existsSync(file) && !isWritten)) {
+    if (!isListed || (existing !== null && !isWritten)) {
       const missing = missingFromToolset(this.tools, PAGE_CONFIG_PROPERTIES)
       if (missing !== null) {
         throw new DebugError(
@@ -216,39 +240,57 @@ export class JetBrainsBackend implements DebuggerBackend {
   }
 
   async setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]> {
-    if (points.length === 0) return []
-    const result = await this.call(
-      'xdebug_set_breakpoints',
-      { breakpoints: points.map((point) => ({ filePath: point.filePath, line: point.line })) },
-      'DEBUG_BREAKPOINT',
-    )
-    if (!isRecord(result)) return []
-    return readRecords(result, 'results').flatMap((entry, position) => {
-      const point = points[readNumber(entry, 'index') ?? position]
-      const added = entry['added']
-      const id = readString(entry, 'breakpointId') ?? (isRecord(added) ? readString(added, 'id') : undefined)
-      // A point the IDE refused (success false) or gave no id for is left out: the caller sees it is missing
-      if (point === undefined || id === undefined || entry['success'] === false) return []
-      return [{ id, position: point }]
-    })
+    const set: Breakpoint[] = []
+    try {
+      for (const batch of inBatches(points, BREAKPOINTS_PER_CALL)) {
+        const result = await this.call(
+          'xdebug_set_breakpoints',
+          { breakpoints: batch.map((point) => ({ filePath: point.filePath, line: point.line })) },
+          'DEBUG_BREAKPOINT',
+        )
+        for (const [position, entry] of (isRecord(result) ? readRecords(result, 'results') : []).entries()) {
+          const point = batch[readNumber(entry, 'index') ?? position]
+          const added = entry['added']
+          const id =
+            readString(entry, 'breakpointId') ?? (isRecord(added) ? readString(added, 'id') : undefined)
+          // A point the IDE refused (success false) or gave no id for is left out: the caller sees it is missing
+          if (point !== undefined && id !== undefined && entry['success'] !== false) {
+            set.push({ id, position: point })
+          }
+        }
+      }
+    } catch (error) {
+      // A later batch failed: the caller never learns what the earlier ones set, so they go again
+      await this.removeBreakpoints(set).catch(() => undefined)
+      throw error
+    }
+    return set
   }
 
   async removeBreakpoints(breakpoints: Breakpoint[]): Promise<void> {
     if (breakpoints.length === 0) return
-    // Always by id: an item with an owner alone would remove every breakpoint of that owner
-    const removal = (owner: 'agent' | 'user', ids: string[]): Promise<unknown> =>
-      this.call(
-        'xdebug_remove_breakpoints',
-        { breakpoints: ids.map((breakpointId) => ({ breakpointId, owner })) },
-        'DEBUG_BREAKPOINT',
-      )
-    const answer = await removal(
+    // Always by id: an item with an owner alone would remove every breakpoint of that owner.
+    // Returns the ids the IDE says it did not remove
+    const removal = async (owner: 'agent' | 'user', ids: string[]): Promise<string[]> => {
+      const refused: string[] = []
+      for (const batch of inBatches(ids, BREAKPOINTS_PER_CALL)) {
+        const answer = await this.call(
+          'xdebug_remove_breakpoints',
+          { breakpoints: batch.map((breakpointId) => ({ breakpointId, owner })) },
+          'DEBUG_BREAKPOINT',
+        )
+        for (const [position, result] of (isRecord(answer) ? readRecords(answer, 'results') : []).entries()) {
+          if (result['removed'] !== false && result['success'] !== false) continue
+          const id = readString(result, 'breakpointId') ?? batch[readNumber(result, 'index') ?? position]
+          if (id !== undefined) refused.push(id)
+        }
+      }
+      return refused
+    }
+    const notRemoved = await removal(
       'agent',
       breakpoints.map((breakpoint) => breakpoint.id),
     )
-    const notRemoved = (isRecord(answer) ? readRecords(answer, 'results') : [])
-      .filter((result) => result['removed'] === false)
-      .flatMap((result) => readString(result, 'breakpointId') ?? [])
     if (notRemoved.length === 0) return
     // After a restart the IDE says dw's breakpoints are the user's. One is still dw's only while a
     // breakpoint of that id sits where dw set it: an id the IDE gave to another place is left alone
@@ -263,10 +305,16 @@ export class JetBrainsBackend implements DebuggerBackend {
             listed.position.filePath === own.position.filePath,
         ),
     )
-    if (stillOwn.length > 0) {
-      await removal(
-        'user',
-        stillOwn.map((breakpoint) => breakpoint.id),
+    if (stillOwn.length === 0) return
+    const left = await removal(
+      'user',
+      stillOwn.map((breakpoint) => breakpoint.id),
+    )
+    if (left.length > 0) {
+      // Said, not passed over: the caller keeps its record of them and can try again
+      throw new DebugError(
+        'DEBUG_BREAKPOINT',
+        `the IDE did not remove ${left.length} breakpoint(s) dw set (${left.join(', ')})`,
       )
     }
   }
@@ -354,27 +402,32 @@ export class JetBrainsBackend implements DebuggerBackend {
     return this.client.close()
   }
 
-  async removeConfig(file: string): Promise<void> {
+  async removeConfig(file: string): Promise<'removed' | 'kept'> {
+    const written = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
+    // A configuration the user changed in the IDE is theirs now: only the file as dw writes it goes
+    if (written !== null && pageRunConfigKind(written, '') !== 'dw') return 'kept'
     fs.rmSync(file, { force: true })
     // The IDE goes on listing a configuration whose file is gone until it reloads from disk
-    if (!this.schemas.has('invoke_ide_action')) return
-    await this.callTool('invoke_ide_action', { actionId: 'Synchronize' })
+    if (this.schemas.has('invoke_ide_action')) {
+      await this.callTool('invoke_ide_action', { actionId: 'Synchronize' })
+    }
+    return 'removed'
   }
 
-  /** The live session of run configuration `config`, or `null` when the IDE runs none. */
-  private async sessionOf(config: string): Promise<Started | null> {
+  /** The live sessions (running or paused) of run configuration `config`, in the IDE's order. */
+  private async liveSessions(config: string): Promise<Started[]> {
     const result = await this.call('xdebug_get_debugger_status', {})
     const sessions = isRecord(result) ? readRecords(result, 'sessions') : []
-    for (const session of sessions) {
+    return sessions.flatMap((session) => {
       const sessionId = readString(session, 'sessionId')
       const state = sessionState(readString(session, 'state'))
       const ofConfig = [readString(session, 'runConfigurationName'), readString(session, 'name')].includes(
         config,
       )
-      if (sessionId !== undefined && ofConfig && (state === 'running' || state === 'paused'))
-        return { sessionId, state }
-    }
-    return null
+      return sessionId !== undefined && ofConfig && (state === 'running' || state === 'paused')
+        ? [{ sessionId, state }]
+        : []
+    })
   }
 
   /** The names of the project's run configurations, as `get_run_configurations` lists them. */

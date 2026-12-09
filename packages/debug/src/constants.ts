@@ -4,6 +4,8 @@
 export const MCP_PROTOCOL_VERSION = '2025-06-18'
 /** How long one call to an IDE's API may take before it is given up. */
 export const IDE_CALL_TIMEOUT_MS = 30_000
+/** How many breakpoints one `xdebug_set_breakpoints` or `xdebug_remove_breakpoints` call takes (the tools' own limit). */
+export const BREAKPOINTS_PER_CALL = 50
 /** How long the request that ends an MCP session may take: the command is over, and nothing waits on it. */
 export const MCP_CLOSE_TIMEOUT_MS = 1000
 /** How much longer than its own `timeout` a waiting tool call may take before the HTTP request is given up. */

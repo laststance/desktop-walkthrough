@@ -209,9 +209,9 @@ export class BridgeBackend implements DebuggerBackend {
     await this.http('POST', '/debug/stop')
   }
 
-  removeConfig(_file: string): Promise<void> {
+  removeConfig(_file: string): Promise<'removed' | 'kept'> {
     // The bridge is sent its configuration with each launch: dw writes no file for it
-    return Promise.resolve()
+    return Promise.resolve('removed')
   }
 
   close(): Promise<void> {

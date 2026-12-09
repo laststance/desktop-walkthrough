@@ -30,10 +30,23 @@ export async function browserSocket(port: number): Promise<string | null> {
       signal: AbortSignal.timeout(VERSION_TIMEOUT_MS),
     })
     const version: unknown = await response.json()
-    return isRecord(version) ? (readString(version, 'webSocketDebuggerUrl') ?? null) : null
+    const address = isRecord(version) ? readString(version, 'webSocketDebuggerUrl') : undefined
+    // Only the browser on this very port is talked to: an answer that points elsewhere is not it
+    return address !== undefined && isLocalSocketOn(address, port) ? address : null
   } catch {
     return null
   }
+}
+
+/** Whether `address` is a WebSocket on this Mac's own `port` (what a Chrome answers for its debugging port). */
+function isLocalSocketOn(address: string, port: number): boolean {
+  if (!URL.canParse(address)) return false
+  const socket = new URL(address)
+  return (
+    socket.protocol === 'ws:' &&
+    (socket.hostname === '127.0.0.1' || socket.hostname === 'localhost') &&
+    Number(socket.port) === port
+  )
 }
 
 /**

@@ -177,8 +177,11 @@ export function bridgeEndpoint(env: Environment): string {
  * pageConfigName('http://localhost:3000') // => 'dw debug: http://localhost:3000'
  */
 export function pageConfigName(origin: string): `dw debug: ${string}` {
-  return `dw debug: ${origin}`
+  return `${PAGE_CONFIG_PREFIX}${origin}`
 }
+
+/** What the name of every run configuration dw writes begins with. */
+const PAGE_CONFIG_PREFIX = 'dw debug: '
 
 /**
  * Where dw has PhpStorm write its run configuration for a page: one file per project, whatever the page.
@@ -203,14 +206,59 @@ export function pageRunConfigFile(project: string): string {
  * // contains 'type="JavascriptDebugType"' and 'uri="http://localhost:3000/cart"'
  */
 export function pageRunConfigXml(configName: string, url: string): string {
+  return pageRunConfigText(escapeHtml(configName), escapeHtml(url))
+}
+
+/** The one shape dw writes, for a name and an address that are escaped already. */
+function pageRunConfigText(escapedName: string, escapedUrl: string): string {
   return [
     '<component name="ProjectRunConfigurationManager">',
-    `  <configuration default="false" name="${escapeHtml(configName)}" type="JavascriptDebugType" uri="${escapeHtml(url)}">`,
+    `  <configuration default="false" name="${escapedName}" type="JavascriptDebugType" uri="${escapedUrl}">`,
     '    <method v="2" />',
     '  </configuration>',
     '</component>',
     '',
   ].join('\n')
+}
+
+/**
+ * Whose a run configuration file is, read from its content; `jetbrains.ts` asks before it overwrites
+ * or deletes `.idea/runConfigurations/dw_debug_page.xml`.
+ *
+ * @param xml - The file's content.
+ * @param configName - The run configuration the caller is about to start (`''` when it only deletes).
+ * @returns
+ * - `dw`: exactly what dw writes, for whatever page: dw may overwrite and delete it
+ * - `changed`: the configuration named `configName` with something added or changed in the IDE:
+ *   its address may follow the page, the rest is the user's
+ * - `foreign`: anything else: dw leaves it alone
+ * @example
+ * pageRunConfigKind(pageRunConfigXml('dw debug: http://localhost:3000', 'http://localhost:3000/'), '') // => 'dw'
+ */
+export function pageRunConfigKind(xml: string, configName: string): 'dw' | 'changed' | 'foreign' {
+  const opening = /<configuration\b[^>]*>/.exec(xml)?.[0] ?? ''
+  const escapedName = /\bname="([^"]*)"/.exec(opening)?.[1]
+  const escapedUrl = /\buri="([^"]*)"/.exec(opening)?.[1]
+  if (escapedName === undefined || escapedUrl === undefined) return 'foreign'
+  const isAsWritten =
+    escapedName.startsWith(escapeHtml(PAGE_CONFIG_PREFIX)) &&
+    xml === pageRunConfigText(escapedName, escapedUrl)
+  if (isAsWritten) return 'dw'
+  return escapedName === escapeHtml(configName) ? 'changed' : 'foreign'
+}
+
+/**
+ * A run configuration with its page address replaced and everything else as it is: what the user
+ * added to dw's configuration in the IDE stays when the page's address changes.
+ *
+ * @example
+ * withPageAddress(xml, 'http://localhost:3000/cart') // the same XML, uri="http://localhost:3000/cart"
+ */
+export function withPageAddress(xml: string, url: string): string {
+  return xml.replace(
+    /(<configuration\b[^>]*\buri=")[^"]*(")/,
+    (_whole, before: string, after: string) => `${before}${escapeHtml(url)}${after}`,
+  )
 }
 
 /**

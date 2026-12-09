@@ -1,3 +1,6 @@
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
+
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
 import { startStandInChrome } from '../../../fixtures/debug/stand-in-chrome.mjs'
@@ -106,4 +109,28 @@ test('a Chrome is asked to close through Browser.close on the browser socket', a
   expect(wasTaken).toBe(true)
   expect(wasTakenByNothing).toBe(false)
   expect(scratch.requests()).toEqual([{ id: 1, method: 'Browser.close' }])
+})
+
+// Value: protects=only a browser on the asked port itself is talked to: an answer whose socket address points to another host or port is no Debug browser;
+//   fails_when=the cookie (it may be a credential) is sent to whatever address the listener on that port names;
+//   no_claim=that a real Chrome always names 127.0.0.1 and its own port (it did, Chrome 159)
+test('a debugging port whose answer points elsewhere is no browser', async () => {
+  // Arrange: a listener that names a socket on another host
+  const elsewhere = http.createServer((_request, response) => {
+    response.setHeader('content-type', 'application/json')
+    response.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://example.invalid:9222/devtools/browser/x' }))
+  })
+  await new Promise<void>((resolve) => elsewhere.listen(0, '127.0.0.1', resolve))
+  const { port } = elsewhere.address() as AddressInfo
+
+  // Act
+  const socket = await browserSocket(port)
+  const failure: unknown = await setCookie(port, { name: 'a', value: 'b', url: 'http://localhost/' }).catch(
+    (error: unknown) => error,
+  )
+  await new Promise<void>((resolve) => elsewhere.close(() => resolve()))
+
+  // Assert
+  expect(socket).toBeNull()
+  expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
 })

@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 
 import type { Value } from './backend'
-import { chooseValues, valueLine, type ValueReaders } from './values'
+import { chooseValues, splitValues, type ValueReaders, valueLine } from './values'
 
 /** The value `key` of `known`, as a debugger answers: a value, or a refusal for one it does not have. */
 function read(known: Record<string, string>, key: string): Promise<Value> {
@@ -228,6 +228,38 @@ test('a value with a secret-sounding name is masked', () => {
     'cookieJar = •••',
     'clientSecret = •••',
   ])
+})
+
+// Value: protects=a secret-named field inside a value's preview is masked although the value's own name is harmless: an object's password, a PHP array's "token" key, a nested session;
+//   fails_when=`body = Object {password: "hunter2"}` reaches the Note, the page and a Handout as it is (dw picks `body` unasked when the paused line names it);
+//   no_claim=every preview format of every debugger (JavaScript object previews and PHP arrays, as PhpStorm 2026.3.1 prints them)
+test('a secret-named field inside a preview is masked', () => {
+  // Act
+  const lines = [
+    valueLine({ name: 'body', value: 'Object {email: "a@b.c", password: "hunter2"}' }),
+    valueLine({ name: '$request', value: '["token" => "t-1 2", "page" => 3]' }),
+    valueLine({ name: 'state', value: 'Object {session: {id: 1, user: "x"}, total: 5}' }),
+    valueLine({ name: 'body', value: 'Object {total: 1200}' }),
+  ]
+
+  // Assert
+  expect(lines).toEqual([
+    'body = Object {email: "a@b.c", password: •••}',
+    '$request = ["token" => •••, "page" => 3]',
+    'state = Object {session: •••, total: 5}',
+    'body = Object {total: 1200}',
+  ])
+})
+
+// Value: protects=--values is cut at its commas only between entries: an expression keeps the commas inside its brackets and quotes;
+//   fails_when=`items.slice(0, 2)` becomes two entries that cannot be read, and both count toward the six values shown;
+//   no_claim=unbalanced brackets (the rest of the text is then one entry)
+test('a --values list is cut at the commas between entries, not inside an expression', () => {
+  // Act
+  const entries = splitValues(' count, items.slice(0, 2),names["a,b"] , f(\'x,y\', [1, 2]),, ')
+
+  // Assert
+  expect(entries).toEqual(['count', 'items.slice(0, 2)', 'names["a,b"]', "f('x,y', [1, 2])"])
 })
 
 // Value: protects=a secret-shaped text is masked under any name (the shapes the Mirror hides and a Handout refuses);

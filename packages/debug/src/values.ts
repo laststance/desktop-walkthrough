@@ -40,6 +40,15 @@ const QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g
 /** A name that says its value is a secret. */
 const SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session/i
 /** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
+/**
+ * A field inside a value's preview whose key sounds like a secret, with its value: `password: "x"`,
+ * `"token" => 'y'`, `apiKey=z`, `session: {id: 1}`. Group 1 is the key up to its value.
+ */
+const SECRET_FIELD = new RegExp(
+  `(["']?[\\w$-]*(?:${SECRET_NAME.source})[\\w$-]*["']?\\s*(?:=>|[:=])\\s*)` +
+    `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\\{[^{}]*\\}|\\[[^\\[\\]]*\\]|[^\\s,;}\\])]+)`,
+  'gi',
+)
 const SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/
 /** PHP's superglobals: request data and the environment, never picked unasked. */
 const SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/
@@ -164,21 +173,60 @@ function standsAsWord(name: string, line: string): boolean {
 }
 
 /**
+ * Splits a `--values` list at its commas, but not at a comma inside brackets or quotes: an entry may
+ * be an expression. `dw debug show` calls it on the option's text.
+ *
+ * @param list - The option's text.
+ * @returns The entries, trimmed, without empty ones.
+ * @example
+ * splitValues('count, items.slice(0, 2), names["a,b"]') // => ['count', 'items.slice(0, 2)', 'names["a,b"]']
+ */
+export function splitValues(list: string): string[] {
+  const entries: string[] = []
+  let entry = ''
+  let depth = 0
+  let quote = ''
+  for (let index = 0; index < list.length; index++) {
+    const character = list[index] ?? ''
+    if (quote !== '') {
+      // Inside a quoted text only its own closing quote counts; a backslash takes the next character with it
+      if (character === '\\') entry += character + (list[++index] ?? '')
+      else {
+        if (character === quote) quote = ''
+        entry += character
+      }
+      continue
+    }
+    if (character === ',' && depth === 0) {
+      entries.push(entry)
+      entry = ''
+      continue
+    }
+    if (character === '"' || character === "'" || character === '`') quote = character
+    else if ('([{'.includes(character)) depth++
+    else if (')]}'.includes(character)) depth = Math.max(0, depth - 1)
+    entry += character
+  }
+  entries.push(entry)
+  return entries.map((piece) => piece.trim()).filter((piece) => piece !== '')
+}
+
+/**
  * Writes one value as a Note and a page show it; `dw debug show` calls it on each chosen value.
  *
  * @param chosen - The value's name and text.
  * @returns `name = value` on one line: white space collapsed, the value of a secret-named name, of
- *   PHP's `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION`, and every secret-shaped text replaced with
- *   `•••`, cut to 80 characters (79 and `…`).
+ *   PHP's `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION`, of a secret-named field inside the value's
+ *   preview (`body = Object {password: •••}`), and every secret-shaped text replaced with `•••`, cut
+ *   to 80 characters (79 and `…`).
  * @example
  * valueLine({ name: 'count', value: '3' })          // => 'count = 3'
  * valueLine({ name: 'apiKey', value: '"ghp_…"' })   // => 'apiKey = •••'
  */
 export function valueLine(chosen: ChosenValue): string {
   const isSecret = SECRET_NAME.test(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name)
-  const line = maskSecrets(
-    `${chosen.name} = ${isSecret ? SECRET_MASK : chosen.value}`.replace(/\s+/g, ' ').trim(),
-  )
+  const shown = isSecret ? SECRET_MASK : chosen.value.replace(SECRET_FIELD, `$1${SECRET_MASK}`)
+  const line = maskSecrets(`${chosen.name} = ${shown}`.replace(/\s+/g, ' ').trim())
   const characters = [...line]
   if (characters.length <= VALUE_LINE_MAX_CHARS) return line
   return `${characters.slice(0, VALUE_LINE_MAX_CHARS - 1).join('')}…`

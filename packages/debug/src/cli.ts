@@ -33,6 +33,7 @@ import {
   isIdeName,
   mcpHeaders,
   pageConfigName,
+  pageRunConfigKind,
   type IdeName,
 } from './configs'
 import {
@@ -66,7 +67,7 @@ import { isProcessAlive } from './utils/isProcessAlive'
 import { isRecord } from './utils/isRecord'
 import { readNumber } from './utils/readNumber'
 import { readString } from './utils/readString'
-import { chooseValues, valueLine } from './values'
+import { chooseValues, splitValues, valueLine } from './values'
 
 /** A command called the wrong way: printed as `dw: <message>`, without a `DEBUG_` code. */
 class UsageError extends Error {}
@@ -154,8 +155,9 @@ async function connectedBackend(
     IDE_BACKENDS[target.ide] === 'jetbrains'
       ? new JetBrainsBackend({ ...target, headers: mcpHeaders(env) })
       : new BridgeBackend(target)
-  await backend.connect()
+  // Before connect: an IDE that fails the check after it opened the session is let go of too
   openedAtIde.push(backend)
+  await backend.connect()
   return backend
 }
 
@@ -205,9 +207,21 @@ async function browserPlan(context: Context, args: string[]): Promise<number> {
     chrome: { type: 'string' },
   })
   const url = requiredOption('browser', values, 'url')
+  if (!isWebAddress(url)) {
+    throw new UsageError(
+      `debug browser: ${url} is no http(s) address (write it whole: http://localhost:3000/)`,
+    )
+  }
   const recorded = runningBrowser(context)
   // A Debug browser dw opened that still answers is used again: nothing is started
   if (recorded !== null && recorded.owner === 'dw' && (await browserSocket(recorded.port)) !== null) {
+    if (URL.canParse(recorded.url) && new URL(recorded.url).origin !== new URL(url).origin) {
+      // Named again as if it had opened the new address, it would leave the session on the old one
+      throw new DebugError(
+        'DEBUG_BROWSER',
+        `the Debug browser runs on ${recorded.url} (port ${recorded.port}): dw debug end first, then open ${url}`,
+      )
+    }
     context.print(JSON.stringify({ reuse: true, ...recorded }))
     return EXIT_DONE
   }
@@ -358,6 +372,24 @@ async function attach(context: Context, args: string[]): Promise<number> {
   // Checked before the IDE hears of anything: one bad point starts no session
   const asked = values['break']
   const points = (Array.isArray(asked) ? asked : []).map((typed) => pointOf(project, String(typed)))
+  if (isJetBrains) {
+    // The IDE has one session per run configuration, and one Chrome per page origin: a second
+    // session of dw's on either would be handed the first one's, and would end it
+    const runs = page === null ? config : pageConfigName(new URL(page.url).origin)
+    const sharing = Object.entries(sessions).find(
+      ([, other]) =>
+        other.backend === 'jetbrains' &&
+        (page === null
+          ? other.ide === ide && other.project === project && other.config === runs
+          : other.ideBrowserProfile === ideBrowserProfileName(runs)),
+    )
+    if (sharing !== undefined) {
+      throw new DebugError(
+        'DEBUG_STATE',
+        `session "${sharing[0]}" already runs "${runs}": use it, or dw debug end ${sharing[0]} first`,
+      )
+    }
+  }
   const target = { ide, project, endpoint: endpointOf(ide, context.env) }
   const backend = await connectedBackend(target, context.env)
   if (isJetBrains && page !== null) {
@@ -418,6 +450,11 @@ async function attach(context: Context, args: string[]): Promise<number> {
   return EXIT_DONE
 }
 
+/** Whether `address` is a page a browser can open and a debugger can match by its origin. */
+function isWebAddress(address: string): boolean {
+  return URL.canParse(address) && ['http:', 'https:'].includes(new URL(address).protocol)
+}
+
 /** The machine for `ideBrowser.ts`; `DW_DEBUG_JETBRAINS_CACHES` names another caches folder (the checks name a scratch one). */
 function ideBrowserHost(env: Context['env']): IdeBrowserHost {
   const caches = env['DW_DEBUG_JETBRAINS_CACHES']
@@ -439,7 +476,11 @@ function pageOf(context: Context, url: string | undefined, opensOwnBrowser: bool
         : 'no Debug browser runs: dw debug browser <url> first',
     )
   }
-  if (!URL.canParse(address)) throw new UsageError(`debug attach: --url is no address: ${address}`)
+  if (!isWebAddress(address)) {
+    throw new UsageError(
+      `debug attach: ${address} is no http(s) address (write it whole: http://localhost:3000/)`,
+    )
+  }
   if (!opensOwnBrowser) return { url: address, ...(browser === null ? {} : { port: browser.port }) }
   if (browser?.owner === 'dw') {
     // The IDE's Chrome becomes the Debug browser, and dw's record of the one it opened would go with
@@ -486,6 +527,11 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
   const { values, positionals } = parsed('break', args, { clear: { type: 'boolean' } })
   const { name, session } = requireSession(context, positionals[0])
   if (values['clear'] === true) {
+    if (positionals.length > 1) {
+      throw new UsageError(
+        'debug break: --clear takes no <file>:<line>: it removes every breakpoint dw set for the session',
+      )
+    }
     const backend = await connectedBackend(session, context.env)
     await backend.removeBreakpoints(ownBreakpoints(session))
     context.state.updateSession(name, (stored) =>
@@ -603,9 +649,15 @@ async function recordPause(
   const top = (await backend.stack(session.sessionId))[0]
   const file = status.position?.filePath ?? top?.file ?? ''
   const line = status.position?.line ?? top?.line ?? 0
+  // The same Pause seen again keeps its number and its start; a Pause at another place is a new one
+  // (the user resumed in the IDE, and the program went on to the next breakpoint)
+  const earlier =
+    session.pause !== null && session.pause.file === file && session.pause.line === line
+      ? session.pause
+      : null
   const pause: PauseRecord = {
-    n: session.pause?.n ?? context.state.nextPauseNumber(),
-    since: session.pause?.since ?? nowSeconds(),
+    n: earlier?.n ?? context.state.nextPauseNumber(),
+    since: earlier?.since ?? nowSeconds(),
     file,
     line,
   }
@@ -614,6 +666,8 @@ async function recordPause(
 }
 
 type Watched = { name: string; session: SessionRecord; backend: DebuggerBackend; status: SessionStatus }
+/** How a wait on several sessions ended: one paused, one ended, or the time ran out on those named. */
+type WaitOutcome = { paused: Watched } | { ended: Watched } | { stillRunning: string[] }
 
 async function wait(context: Context, args: string[]): Promise<number> {
   const { values, positionals } = parsed('wait', args, { timeout: { type: 'string' } })
@@ -633,20 +687,32 @@ async function wait(context: Context, args: string[]): Promise<number> {
   if (targets.length === 0) {
     throw new DebugError('DEBUG_STATE', 'no sessions: dw debug attach <name> … starts one')
   }
+  // Every IDE is asked at the same time: one that is slow does not hold up a session that is paused
+  const looked = await Promise.all(
+    targets.map(async ({ name, session }): Promise<Watched | { name: string; unreachable: unknown }> => {
+      try {
+        const backend = await connectedBackend(session, context.env)
+        return { name, session, backend, status: await backend.status(session.sessionId) }
+      } catch (error) {
+        // Without names every session is watched: one whose IDE is closed does not end the wait on the others
+        if (named || !(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
+        return { name, unreachable: error }
+      }
+    }),
+  )
   const watched: Watched[] = []
   let unreachable: unknown
-  for (const { name, session } of targets) {
-    try {
-      const backend = await connectedBackend(session, context.env)
-      watched.push({ name, session, backend, status: await backend.status(session.sessionId) })
-    } catch (error) {
-      // Without names every session is watched: one whose IDE is closed does not end the wait on the others
-      if (named || !(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
-      unreachable ??= error
-      context.warn(`debug wait: ${name} is not waited on: its IDE does not answer`)
+  for (const entry of looked) {
+    if ('status' in entry) watched.push(entry)
+    else {
+      unreachable ??= entry.unreachable
+      context.warn(`debug wait: ${entry.name} is not waited on: its IDE does not answer`)
     }
   }
   if (watched.length === 0) throw unreachable
+  for (const session of watched) {
+    if (session.status.state !== 'paused') forgetPause(context, session.name, session.session)
+  }
   // A session that is paused already answers at once
   const pausedNow = watched.find((session) => session.status.state === 'paused')
   if (pausedNow !== undefined) return reportPause(context, pausedNow)
@@ -657,27 +723,69 @@ async function wait(context: Context, args: string[]): Promise<number> {
     context.print(`stopped ${ended[0].name}`)
     return EXIT_FAILED
   }
-  const first = await firstToPauseOrEnd(running, timeoutMs)
-  if (first === null) {
-    context.print(`running ${running.map((session) => session.name).join(' ')}`)
-    return EXIT_NOT_YET
+  const outcome = await firstToPauseOrEnd(running, timeoutMs, named)
+  if ('paused' in outcome) return reportPause(context, outcome.paused)
+  if ('ended' in outcome) {
+    context.print(`stopped ${outcome.ended.name}`)
+    return EXIT_FAILED
   }
-  if (first.status.state === 'paused') return reportPause(context, first)
-  context.print(`stopped ${first.name}`)
-  return EXIT_FAILED
+  context.print(`running ${outcome.stillRunning.join(' ')}`)
+  return EXIT_NOT_YET
 }
 
-/** Waits on every session at the same time: the first to pause or end wins; `null` when none did in time. */
-function firstToPauseOrEnd(running: Watched[], timeoutMs: number): Promise<Watched | null> {
+/**
+ * Waits on every session at the same time. The first to pause wins. A named session that ends is
+ * said at once; without names a session that ends, or whose IDE stops answering, is passed over
+ * while another still runs.
+ *
+ * @throws The first failure, when no session paused, ended or is still running.
+ */
+function firstToPauseOrEnd(running: Watched[], timeoutMs: number, named: boolean): Promise<WaitOutcome> {
   return new Promise((resolve, reject) => {
-    let stillRunning = running.length
+    let stillWaited = running.length
+    const stillRunning: string[] = []
+    let ended: Watched | null = null
+    let failure: unknown
+    const settle = (): void => {
+      if (--stillWaited > 0) return
+      if (stillRunning.length > 0) resolve({ stillRunning })
+      else if (ended !== null) resolve({ ended })
+      else reject(failure)
+    }
     for (const session of running) {
-      session.backend.waitForPause(session.session.sessionId, timeoutMs).then((status) => {
-        if (status.state !== 'running') resolve({ ...session, status })
-        else if (--stillRunning === 0) resolve(null)
-      }, reject)
+      session.backend.waitForPause(session.session.sessionId, timeoutMs).then(
+        (status) => {
+          if (status.state === 'paused') {
+            resolve({ paused: { ...session, status } })
+            return
+          }
+          if (status.state === 'running') stillRunning.push(session.name)
+          else if (named) {
+            resolve({ ended: { ...session, status } })
+            return
+          } else ended ??= { ...session, status }
+          settle()
+        },
+        (error: unknown) => {
+          if (named) {
+            reject(error)
+            return
+          }
+          failure ??= error
+          settle()
+        },
+      )
     }
   })
+}
+
+/**
+ * Forgets the Pause dw recorded for a session that is seen running again (the user pressed Resume
+ * in the IDE): its number and its start belong to a Pause that is over.
+ */
+function forgetPause(context: Context, name: string, session: SessionRecord): void {
+  if (session.pause === null) return
+  context.state.updateSession(name, (stored) => (stored === undefined ? null : { ...stored, pause: null }))
 }
 
 async function reportPause(context: Context, paused: Watched): Promise<number> {
@@ -695,7 +803,8 @@ async function reportPause(context: Context, paused: Watched): Promise<number> {
 }
 
 /** What `show` keeps for `show-markdown` in the scratch folder: the Pause as read, and the time left to hold it. */
-type ShownPause = PauseSnapshot & { holdLeft: number | null; holdLimit: number | null }
+/** `holdUntil`: when the Hold limit of this Pause is over, in seconds since 1970 (`null` without a limit). */
+type ShownPause = PauseSnapshot & { holdUntil: number | null }
 
 async function show(context: Context, args: string[]): Promise<number> {
   const { values, positionals } = parsed('show', args, {
@@ -707,14 +816,12 @@ async function show(context: Context, args: string[]): Promise<number> {
   const backend = await connectedBackend(session, context.env)
   const status = await backend.status(session.sessionId)
   if (status.state !== 'paused') {
+    forgetPause(context, name, session)
     throw new DebugError('DEBUG_STATE', `${name} is ${status.state}, not paused: dw debug wait ${name} first`)
   }
   const { pause, top } = await recordPause(context, name, session, backend, status)
   const source = sourceOf(pause.file)
-  const requested = (textOption(values, 'values') ?? '')
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter((entry) => entry !== '')
+  const requested = splitValues(textOption(values, 'values') ?? '')
   const chosen = await chooseValues(requested, source?.split(/\r?\n/)[pause.line - 1] ?? null, {
     topLevel: await backend.frameValues(session.sessionId, 0),
     valueAt: (valuePath) => backend.valueAt(session.sessionId, 0, valuePath),
@@ -728,10 +835,9 @@ async function show(context: Context, args: string[]): Promise<number> {
     line: pause.line,
     label: top?.label ?? '',
     valueLines: chosen.map(valueLine),
-    holdLimit: session.holdLimit,
-    // What is left of the Hold limit, never less than nothing
-    holdLeft:
-      session.holdLimit === null ? null : Math.max(0, session.holdLimit - (nowSeconds() - pause.since)),
+    // The moment, not the seconds left: what is left is worked out when it is printed, after the
+    // picture and the page took their time
+    holdUntil: session.holdLimit === null ? null : pause.since + session.holdLimit,
   }
   fs.writeFileSync(path.join(scratch, 'pause.json'), JSON.stringify(shown))
   context.print(JSON.stringify(shown))
@@ -819,6 +925,7 @@ async function resume(context: Context, args: string[]): Promise<number> {
   const backend = await connectedBackend(session, context.env)
   const status = await backend.status(session.sessionId)
   if (status.state !== 'paused') {
+    forgetPause(context, name, session)
     throw new DebugError('DEBUG_STATE', `${name} is ${status.state}, not paused: there is nothing to resume`)
   }
   await backend.resume(session.sessionId)
@@ -863,14 +970,16 @@ async function listSessions(context: Context, args: string[]): Promise<number> {
 }
 
 async function end(context: Context, args: string[]): Promise<number> {
-  const { positionals } = parsed('end', args, {})
+  const { values, positionals } = parsed('end', args, { forget: { type: 'boolean' } })
+  const forgets = values['forget'] === true
   const endsAll = positionals[0] === undefined
   const targets = endsAll
     ? Object.entries(context.state.sessions()).map(([name, session]) => ({ name, session }))
     : [requireSession(context, positionals[0])]
   const failures: string[] = []
   for (const { name, session } of targets) {
-    // Each step is tried whatever the one before it did: a session never stays half ended
+    const failuresBefore = failures.length
+    // Each step is tried whatever the one before it did
     const noteFailure = (error: unknown): null => {
       failures.push(
         error instanceof DebugError
@@ -880,22 +989,23 @@ async function end(context: Context, args: string[]): Promise<number> {
       return null
     }
     const backend = await connectedBackend(session, context.env).catch(noteFailure)
-    let areBreakpointsRemoved = false
     if (backend !== null) {
-      areBreakpointsRemoved = await backend.removeBreakpoints(ownBreakpoints(session)).then(
-        () => true,
-        (error: unknown) => {
-          noteFailure(error)
-          return false
-        },
-      )
+      await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure)
       await backend.stop(session.sessionId).catch(noteFailure)
     }
-    if (!areBreakpointsRemoved && session.breakpoints.length > 0) {
-      // dw forgets the session below, and with it which breakpoints were its own: they are named
-      // here, the last time dw can, for the user to remove in the IDE
+    const isEnded = failures.length === failuresBefore
+    if (!isEnded && !forgets) {
+      // The session id and dw's breakpoints are the only handle on a program that may still sit
+      // paused: the record stays, so the same command can be run again
       failures.push(
-        `DEBUG_BREAKPOINT ${name}: the breakpoints dw set stay in the IDE, remove them there: ${session.breakpoints
+        `DEBUG_STATE ${name}: not ended, and its record is kept: run dw debug end ${name} again once the IDE answers (it may still sit paused there), or dw debug end ${name} --forget to drop the record as it is`,
+      )
+      continue
+    }
+    if (!isEnded && session.breakpoints.length > 0) {
+      // Forgotten with its breakpoints unremoved: named here, the last time dw can
+      failures.push(
+        `DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints
           .map((own) => `${shownFile(session.project, own.file)}:${own.line}`)
           .join(', ')}`,
       )
@@ -912,15 +1022,17 @@ async function end(context: Context, args: string[]): Promise<number> {
       }
     }
     if (session.wroteConfig !== null) {
-      const { wroteConfig } = session
-      if (backend === null) fs.rmSync(wroteConfig, { force: true })
-      // The file is gone either way; an IDE that could not be told goes on listing it until it reloads
-      else {
-        await backend.removeConfig(wroteConfig).catch(() => {
-          context.warn(
-            `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
-          )
-        })
+      const kept = await removePageConfig(backend, session.wroteConfig).catch(() => {
+        // The file is gone; an IDE that could not be told goes on listing it until it reloads
+        context.warn(
+          `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
+        )
+        return 'removed' as const
+      })
+      if (kept === 'kept') {
+        context.print(
+          `debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays (it was changed in the IDE since dw wrote it)`,
+        )
       }
     }
     // The Chrome an IDE opened for this session closes with it: it is no longer the Debug browser
@@ -933,14 +1045,27 @@ async function end(context: Context, args: string[]): Promise<number> {
       context.state.forgetBrowser()
     }
     context.state.updateSession(name, () => null)
-    context.print(`debug end: ${name} ended`)
+    context.print(isEnded ? `debug end: ${name} ended` : `debug end: ${name} forgotten (it was not ended)`)
   }
   if (endsAll) {
-    context.state.clear()
+    // The other state files go with the last session: one that could not be ended keeps them
+    if (Object.keys(context.state.sessions()).length === 0) context.state.clear()
     if (targets.length === 0) context.print('debug end: no sessions')
   }
   for (const failure of failures) context.warn(`dw: ${failure}`)
   return failures.length === 0 ? EXIT_DONE : EXIT_FAILED
+}
+
+/**
+ * Removes the run configuration file dw had an IDE write, unless the user changed it since: through
+ * the IDE when it answers (it then forgets the configuration at once), else from disk.
+ */
+async function removePageConfig(backend: DebuggerBackend | null, file: string): Promise<'removed' | 'kept'> {
+  if (backend !== null) return backend.removeConfig(file)
+  const written = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
+  if (written !== null && pageRunConfigKind(written, '') !== 'dw') return 'kept'
+  fs.rmSync(file, { force: true })
+  return 'removed'
 }
 
 // ---- doctor, tools ---------------------------------------------------------------------------

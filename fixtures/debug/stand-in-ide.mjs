@@ -27,6 +27,7 @@
  *   breakpoints          [{ id, file, line, owner }]: a removal names an id and an owner, and removes
  *                        only a breakpoint of that owner; an item with an owner alone removes all of them
  *   refuseBreakpointsAt  lines the IDE sets no breakpoint on
+ *   refusesRemovals      true: xdebug_remove_breakpoints removes nothing and answers success false per item
  *   frames               the paused session's stack (presentation, index, file, line, isCurrent)
  *   frameValues          the text xdebug_get_frame_values answers
  *   values               { "<path joined by .>": text } for xdebug_get_value_by_path
@@ -227,6 +228,9 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       }
       case 'xdebug_remove_breakpoints': {
         const results = (args.breakpoints ?? []).map((request, index) => {
+          if (scene.refusesRemovals) {
+            return { index, success: false, error: 'The breakpoint could not be removed.' }
+          }
           const owner = request.owner ?? 'agent'
           const isMeant = (breakpoint) =>
             breakpoint.owner === owner &&

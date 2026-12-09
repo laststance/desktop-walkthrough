@@ -165,6 +165,41 @@ test('an event stream that never brings the answer, or breaks off, is a DEBUG_ID
   expect(String(brokenOff)).toContain('closed the connection before it answered')
 })
 
+// Value: protects=a request to the IDE follows no redirect: the headers of the private headers file are for that one address;
+//   fails_when=a redirect is followed and the headers travel on to the address it names;
+//   no_claim=that an IDE ever redirects (none was seen to)
+test('a redirect is not followed, and the headers go nowhere else', async () => {
+  // Arrange: a server that redirects to a second one, which records what reaches it
+  const reached: string[] = []
+  const second = http.createServer((request, response) => {
+    reached.push(String(request.headers['x-test']))
+    response.end('{}')
+  })
+  await new Promise<void>((resolve) => second.listen(0, '127.0.0.1', resolve))
+  const secondPort = (second.address() as AddressInfo).port
+  const first = http.createServer((request, response) => {
+    request.resume()
+    response.writeHead(307, { location: `http://127.0.0.1:${secondPort}/stream` }).end()
+  })
+  await new Promise<void>((resolve) => first.listen(0, '127.0.0.1', resolve))
+  const firstPort = (first.address() as AddressInfo).port
+
+  // Act
+  const failure: unknown = await new McpClient({
+    url: `http://127.0.0.1:${firstPort}/stream`,
+    headers: { 'X-Test': 'h-123' },
+  })
+    .initialize()
+    .catch((error: unknown) => error)
+  await new Promise<void>((resolve) => first.close(() => resolve()))
+  await new Promise<void>((resolve) => second.close(() => resolve()))
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).not.toContain('h-123')
+  expect(reached).toEqual([])
+})
+
 // Value: protects=a command ends its MCP session when it is done (one DELETE with the session's id), and a server that is gone by then changes nothing;
 //   fails_when=every dw debug command leaves a session in the IDE's MCP server until it expires, or the closing request fails a command that had succeeded;
 //   no_claim=other servers' answer to DELETE (PhpStorm 2026.3.1 answered 200 and forgot the session; the stand-in does the same)

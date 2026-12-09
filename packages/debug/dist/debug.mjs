@@ -433,8 +433,10 @@ function bridgeEndpoint(env) {
 * pageConfigName('http://localhost:3000') // => 'dw debug: http://localhost:3000'
 */
 function pageConfigName(origin) {
-	return `dw debug: ${origin}`;
+	return `${PAGE_CONFIG_PREFIX}${origin}`;
 }
+/** What the name of every run configuration dw writes begins with. */
+var PAGE_CONFIG_PREFIX = "dw debug: ";
 /**
 * Where dw has PhpStorm write its run configuration for a page: one file per project, whatever the page.
 *
@@ -457,14 +459,50 @@ function pageRunConfigFile(project) {
 * // contains 'type="JavascriptDebugType"' and 'uri="http://localhost:3000/cart"'
 */
 function pageRunConfigXml(configName, url) {
+	return pageRunConfigText(escapeHtml(configName), escapeHtml(url));
+}
+/** The one shape dw writes, for a name and an address that are escaped already. */
+function pageRunConfigText(escapedName, escapedUrl) {
 	return [
 		"<component name=\"ProjectRunConfigurationManager\">",
-		`  <configuration default="false" name="${escapeHtml(configName)}" type="JavascriptDebugType" uri="${escapeHtml(url)}">`,
+		`  <configuration default="false" name="${escapedName}" type="JavascriptDebugType" uri="${escapedUrl}">`,
 		"    <method v=\"2\" />",
 		"  </configuration>",
 		"</component>",
 		""
 	].join("\n");
+}
+/**
+* Whose a run configuration file is, read from its content; `jetbrains.ts` asks before it overwrites
+* or deletes `.idea/runConfigurations/dw_debug_page.xml`.
+*
+* @param xml - The file's content.
+* @param configName - The run configuration the caller is about to start (`''` when it only deletes).
+* @returns
+* - `dw`: exactly what dw writes, for whatever page: dw may overwrite and delete it
+* - `changed`: the configuration named `configName` with something added or changed in the IDE:
+*   its address may follow the page, the rest is the user's
+* - `foreign`: anything else: dw leaves it alone
+* @example
+* pageRunConfigKind(pageRunConfigXml('dw debug: http://localhost:3000', 'http://localhost:3000/'), '') // => 'dw'
+*/
+function pageRunConfigKind(xml, configName) {
+	const opening = /<configuration\b[^>]*>/.exec(xml)?.[0] ?? "";
+	const escapedName = /\bname="([^"]*)"/.exec(opening)?.[1];
+	const escapedUrl = /\buri="([^"]*)"/.exec(opening)?.[1];
+	if (escapedName === void 0 || escapedUrl === void 0) return "foreign";
+	if (escapedName.startsWith(escapeHtml(PAGE_CONFIG_PREFIX)) && xml === pageRunConfigText(escapedName, escapedUrl)) return "dw";
+	return escapedName === escapeHtml(configName) ? "changed" : "foreign";
+}
+/**
+* A run configuration with its page address replaced and everything else as it is: what the user
+* added to dw's configuration in the IDE stays when the page's address changes.
+*
+* @example
+* withPageAddress(xml, 'http://localhost:3000/cart') // the same XML, uri="http://localhost:3000/cart"
+*/
+function withPageAddress(xml, url) {
+	return xml.replace(/(<configuration\b[^>]*\buri=")[^"]*(")/, (_whole, before, after) => `${before}${escapeHtml(url)}${after}`);
 }
 /**
 * The last folder of the profile PhpStorm gives the Chrome it opens for a JavaScript Debug run
@@ -745,7 +783,7 @@ var BridgeBackend = class {
 		await this.http("POST", "/debug/stop");
 	}
 	removeConfig(_file) {
-		return Promise.resolve();
+		return Promise.resolve("removed");
 	}
 	close() {
 		return Promise.resolve();
@@ -883,10 +921,17 @@ var VERSION_TIMEOUT_MS = 1e3;
 async function browserSocket(port) {
 	try {
 		const version = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(VERSION_TIMEOUT_MS) })).json();
-		return isRecord(version) ? readString(version, "webSocketDebuggerUrl") ?? null : null;
+		const address = isRecord(version) ? readString(version, "webSocketDebuggerUrl") : void 0;
+		return address !== void 0 && isLocalSocketOn(address, port) ? address : null;
 	} catch {
 		return null;
 	}
+}
+/** Whether `address` is a WebSocket on this Mac's own `port` (what a Chrome answers for its debugging port). */
+function isLocalSocketOn(address, port) {
+	if (!URL.canParse(address)) return false;
+	const socket = new URL(address);
+	return socket.protocol === "ws:" && (socket.hostname === "127.0.0.1" || socket.hostname === "localhost") && Number(socket.port) === port;
 }
 /**
 * Waits for a Chrome that was just launched to open its debugging port.
@@ -1255,6 +1300,7 @@ var McpClient = class {
 		this.sessionId = null;
 		await fetch(this.url, {
 			method: "DELETE",
+			redirect: "error",
 			headers: {
 				...this.extraHeaders,
 				"mcp-session-id": sessionId
@@ -1343,6 +1389,7 @@ var McpClient = class {
 		try {
 			response = await fetch(this.url, {
 				method: "POST",
+				redirect: "error",
 				headers: {
 					...this.extraHeaders,
 					"content-type": "application/json",
@@ -1433,6 +1480,22 @@ function eventMessage(event) {
 	} catch {
 		return null;
 	}
+}
+// src/utils/inBatches.ts
+/**
+* Cuts a list into runs of at most `size`, in order; the JetBrains backend sends its breakpoints
+* this way because one tool call takes 50 of them.
+*
+* @param items - The list.
+* @param size - The most one run holds (1 or more).
+* @returns The runs; none for an empty list.
+* @example
+* inBatches([1, 2, 3], 2) // => [[1, 2], [3]]
+*/
+function inBatches(items, size) {
+	const batches = [];
+	for (let start = 0; start < items.length; start += size) batches.push(items.slice(start, start + size));
+	return batches;
 }
 // src/jetbrains.ts
 /**
@@ -1527,6 +1590,7 @@ var JetBrainsBackend = class {
 		};
 	}
 	async start(config) {
+		const before = (await this.liveSessions(config)).map((session) => session.sessionId);
 		let answer = {};
 		try {
 			const result = await this.callTool("xdebug_start_debugger_session", {
@@ -1546,18 +1610,21 @@ var JetBrainsBackend = class {
 			state: state ?? "running",
 			...output === void 0 ? {} : { output }
 		};
-		const started = await this.sessionOf(config);
-		if (started !== null) return started;
+		const started = (await this.liveSessions(config)).find((session) => !before.includes(session.sessionId));
+		if (started !== void 0) return started;
 		throw new DebugError("DEBUG_CONFIG", `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. Press Allow there and run this command again, or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`);
 	}
 	async startBrowserDebug(target, project) {
 		const config = pageConfigName(new URL(target.url).origin);
 		const file = pageRunConfigFile(project);
-		const xml = pageRunConfigXml(config, target.url);
+		const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+		const kind = existing === null ? null : pageRunConfigKind(existing, config);
+		if (kind === "foreign") throw new DebugError("DEBUG_CONFIG", `${file} holds a run configuration dw did not write as it is now (it was changed in the IDE, or is another one): dw does not overwrite it. Move the file away, or delete that configuration in the IDE, and run this command again`);
+		const xml = existing !== null && kind === "changed" ? withPageAddress(existing, target.url) : pageRunConfigXml(config, target.url);
 		const isListed = (await this.runConfigurationNames()).includes(config);
-		const isWritten = fs.existsSync(file) && fs.readFileSync(file, "utf8") === xml;
+		const isWritten = existing === xml;
 		let wroteNow = false;
-		if (!isListed || fs.existsSync(file) && !isWritten) {
+		if (!isListed || existing !== null && !isWritten) {
 			const missing = missingFromToolset(this.tools, PAGE_CONFIG_PROPERTIES);
 			if (missing !== null) throw new DebugError("DEBUG_IDE", `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`);
 			await this.call("create_new_file", {
@@ -1599,35 +1666,53 @@ var JetBrainsBackend = class {
 		});
 	}
 	async setBreakpoints(points) {
-		if (points.length === 0) return [];
-		const result = await this.call("xdebug_set_breakpoints", { breakpoints: points.map((point) => ({
-			filePath: point.filePath,
-			line: point.line
-		})) }, "DEBUG_BREAKPOINT");
-		if (!isRecord(result)) return [];
-		return readRecords(result, "results").flatMap((entry, position) => {
-			const point = points[readNumber(entry, "index") ?? position];
-			const added = entry["added"];
-			const id = readString(entry, "breakpointId") ?? (isRecord(added) ? readString(added, "id") : void 0);
-			if (point === void 0 || id === void 0 || entry["success"] === false) return [];
-			return [{
-				id,
-				position: point
-			}];
-		});
+		const set = [];
+		try {
+			for (const batch of inBatches(points, 50)) {
+				const result = await this.call("xdebug_set_breakpoints", { breakpoints: batch.map((point) => ({
+					filePath: point.filePath,
+					line: point.line
+				})) }, "DEBUG_BREAKPOINT");
+				for (const [position, entry] of (isRecord(result) ? readRecords(result, "results") : []).entries()) {
+					const point = batch[readNumber(entry, "index") ?? position];
+					const added = entry["added"];
+					const id = readString(entry, "breakpointId") ?? (isRecord(added) ? readString(added, "id") : void 0);
+					if (point !== void 0 && id !== void 0 && entry["success"] !== false) set.push({
+						id,
+						position: point
+					});
+				}
+			}
+		} catch (error) {
+			await this.removeBreakpoints(set).catch(() => void 0);
+			throw error;
+		}
+		return set;
 	}
 	async removeBreakpoints(breakpoints) {
 		if (breakpoints.length === 0) return;
-		const removal = (owner, ids) => this.call("xdebug_remove_breakpoints", { breakpoints: ids.map((breakpointId) => ({
-			breakpointId,
-			owner
-		})) }, "DEBUG_BREAKPOINT");
-		const answer = await removal("agent", breakpoints.map((breakpoint) => breakpoint.id));
-		const notRemoved = (isRecord(answer) ? readRecords(answer, "results") : []).filter((result) => result["removed"] === false).flatMap((result) => readString(result, "breakpointId") ?? []);
+		const removal = async (owner, ids) => {
+			const refused = [];
+			for (const batch of inBatches(ids, 50)) {
+				const answer = await this.call("xdebug_remove_breakpoints", { breakpoints: batch.map((breakpointId) => ({
+					breakpointId,
+					owner
+				})) }, "DEBUG_BREAKPOINT");
+				for (const [position, result] of (isRecord(answer) ? readRecords(answer, "results") : []).entries()) {
+					if (result["removed"] !== false && result["success"] !== false) continue;
+					const id = readString(result, "breakpointId") ?? batch[readNumber(result, "index") ?? position];
+					if (id !== void 0) refused.push(id);
+				}
+			}
+			return refused;
+		};
+		const notRemoved = await removal("agent", breakpoints.map((breakpoint) => breakpoint.id));
 		if (notRemoved.length === 0) return;
 		const inIde = await this.listBreakpoints();
 		const stillOwn = breakpoints.filter((own) => notRemoved.includes(own.id) && inIde.some((listed) => listed.id === own.id && listed.position.line === own.position.line && listed.position.filePath === own.position.filePath));
-		if (stillOwn.length > 0) await removal("user", stillOwn.map((breakpoint) => breakpoint.id));
+		if (stillOwn.length === 0) return;
+		const left = await removal("user", stillOwn.map((breakpoint) => breakpoint.id));
+		if (left.length > 0) throw new DebugError("DEBUG_BREAKPOINT", `the IDE did not remove ${left.length} breakpoint(s) dw set (${left.join(", ")})`);
 	}
 	async status(sessionId) {
 		let result;
@@ -1720,24 +1805,24 @@ var JetBrainsBackend = class {
 		return this.client.close();
 	}
 	async removeConfig(file) {
+		const written = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+		if (written !== null && pageRunConfigKind(written, "") !== "dw") return "kept";
 		fs.rmSync(file, { force: true });
-		if (!this.schemas.has("invoke_ide_action")) return;
-		await this.callTool("invoke_ide_action", { actionId: "Synchronize" });
+		if (this.schemas.has("invoke_ide_action")) await this.callTool("invoke_ide_action", { actionId: "Synchronize" });
+		return "removed";
 	}
-	/** The live session of run configuration `config`, or `null` when the IDE runs none. */
-	async sessionOf(config) {
+	/** The live sessions (running or paused) of run configuration `config`, in the IDE's order. */
+	async liveSessions(config) {
 		const result = await this.call("xdebug_get_debugger_status", {});
-		const sessions = isRecord(result) ? readRecords(result, "sessions") : [];
-		for (const session of sessions) {
+		return (isRecord(result) ? readRecords(result, "sessions") : []).flatMap((session) => {
 			const sessionId = readString(session, "sessionId");
 			const state = sessionState(readString(session, "state"));
 			const ofConfig = [readString(session, "runConfigurationName"), readString(session, "name")].includes(config);
-			if (sessionId !== void 0 && ofConfig && (state === "running" || state === "paused")) return {
+			return sessionId !== void 0 && ofConfig && (state === "running" || state === "paused") ? [{
 				sessionId,
 				state
-			};
-		}
-		return null;
+			}] : [];
+		});
 	}
 	/** The names of the project's run configurations, as `get_run_configurations` lists them. */
 	async runConfigurationNames() {
@@ -2057,8 +2142,9 @@ function pageMarkdown(page) {
 	if (around === null) {
 		if (snapshot.valueLines.length > 0) blocks.push(valueList(snapshot.valueLines));
 	} else {
-		const fence = fenceFor(around.code);
-		blocks.push(`${fence}${languageOf(snapshot.file)}\n${around.code}\n${fence}`);
+		const code = maskSecrets(around.code);
+		const fence = fenceFor(code);
+		blocks.push(`${fence}${languageOf(snapshot.file)}\n${code}\n${fence}`);
 		if (snapshot.valueLines.length > 0) {
 			const rows = snapshot.valueLines.map((valueLine) => `${around.row}: ${valueLine}`);
 			blocks.push([
@@ -2310,6 +2396,11 @@ var QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g;
 /** A name that says its value is a secret. */
 var SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session/i;
 /** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
+/**
+* A field inside a value's preview whose key sounds like a secret, with its value: `password: "x"`,
+* `"token" => 'y'`, `apiKey=z`, `session: {id: 1}`. Group 1 is the key up to its value.
+*/
+var SECRET_FIELD = new RegExp(`(["']?[\\w$-]*(?:${SECRET_NAME.source})[\\w$-]*["']?\\s*(?:=>|[:=])\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\\{[^{}]*\\}|\\[[^\\[\\]]*\\]|[^\\s,;}\\])]+)`, "gi");
 var SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/;
 /** PHP's superglobals: request data and the environment, never picked unasked. */
 var SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/;
@@ -2423,19 +2514,57 @@ function standsAsWord(name, line) {
 	return false;
 }
 /**
+* Splits a `--values` list at its commas, but not at a comma inside brackets or quotes: an entry may
+* be an expression. `dw debug show` calls it on the option's text.
+*
+* @param list - The option's text.
+* @returns The entries, trimmed, without empty ones.
+* @example
+* splitValues('count, items.slice(0, 2), names["a,b"]') // => ['count', 'items.slice(0, 2)', 'names["a,b"]']
+*/
+function splitValues(list) {
+	const entries = [];
+	let entry = "";
+	let depth = 0;
+	let quote = "";
+	for (let index = 0; index < list.length; index++) {
+		const character = list[index] ?? "";
+		if (quote !== "") {
+			if (character === "\\") entry += character + (list[++index] ?? "");
+			else {
+				if (character === quote) quote = "";
+				entry += character;
+			}
+			continue;
+		}
+		if (character === "," && depth === 0) {
+			entries.push(entry);
+			entry = "";
+			continue;
+		}
+		if (character === "\"" || character === "'" || character === "`") quote = character;
+		else if ("([{".includes(character)) depth++;
+		else if (")]}".includes(character)) depth = Math.max(0, depth - 1);
+		entry += character;
+	}
+	entries.push(entry);
+	return entries.map((piece) => piece.trim()).filter((piece) => piece !== "");
+}
+/**
 * Writes one value as a Note and a page show it; `dw debug show` calls it on each chosen value.
 *
 * @param chosen - The value's name and text.
 * @returns `name = value` on one line: white space collapsed, the value of a secret-named name, of
-*   PHP's `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION`, and every secret-shaped text replaced with
-*   `•••`, cut to 80 characters (79 and `…`).
+*   PHP's `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION`, of a secret-named field inside the value's
+*   preview (`body = Object {password: •••}`), and every secret-shaped text replaced with `•••`, cut
+*   to 80 characters (79 and `…`).
 * @example
 * valueLine({ name: 'count', value: '3' })          // => 'count = 3'
 * valueLine({ name: 'apiKey', value: '"ghp_…"' })   // => 'apiKey = •••'
 */
 function valueLine(chosen) {
-	const isSecret = SECRET_NAME.test(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name);
-	const line = maskSecrets(`${chosen.name} = ${isSecret ? SECRET_MASK : chosen.value}`.replace(/\s+/g, " ").trim());
+	const shown = SECRET_NAME.test(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name) ? SECRET_MASK : chosen.value.replace(SECRET_FIELD, `$1${SECRET_MASK}`);
+	const line = maskSecrets(`${chosen.name} = ${shown}`.replace(/\s+/g, " ").trim());
 	const characters = [...line];
 	if (characters.length <= 80) return line;
 	return `${characters.slice(0, 79).join("")}…`;
@@ -2504,8 +2633,8 @@ async function connectedBackend(target, env) {
 		...target,
 		headers: mcpHeaders(env)
 	}) : new BridgeBackend(target);
-	await backend.connect();
 	openedAtIde.push(backend);
+	await backend.connect();
 	return backend;
 }
 /** What this command opened at an IDE (an MCP session per backend or client): `main` lets go of it at the end. */
@@ -2545,8 +2674,10 @@ async function browserPlan(context, args) {
 		chrome: { type: "string" }
 	});
 	const url = requiredOption("browser", values, "url");
+	if (!isWebAddress(url)) throw new UsageError(`debug browser: ${url} is no http(s) address (write it whole: http://localhost:3000/)`);
 	const recorded = runningBrowser(context);
 	if (recorded !== null && recorded.owner === "dw" && await browserSocket(recorded.port) !== null) {
+		if (URL.canParse(recorded.url) && new URL(recorded.url).origin !== new URL(url).origin) throw new DebugError("DEBUG_BROWSER", `the Debug browser runs on ${recorded.url} (port ${recorded.port}): dw debug end first, then open ${url}`);
 		context.print(JSON.stringify({
 			reuse: true,
 			...recorded
@@ -2697,6 +2828,11 @@ async function attach(context, args) {
 	const page = config === "@chrome" ? pageOf(context, textOption(values, "url"), isJetBrains) : null;
 	const asked = values["break"];
 	const points = (Array.isArray(asked) ? asked : []).map((typed) => pointOf(project, String(typed)));
+	if (isJetBrains) {
+		const runs = page === null ? config : pageConfigName(new URL(page.url).origin);
+		const sharing = Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && (page === null ? other.ide === ide && other.project === project && other.config === runs : other.ideBrowserProfile === ideBrowserProfileName(runs)));
+		if (sharing !== void 0) throw new DebugError("DEBUG_STATE", `session "${sharing[0]}" already runs "${runs}": use it, or dw debug end ${sharing[0]} first`);
+	}
 	const target = {
 		ide,
 		project,
@@ -2739,6 +2875,10 @@ async function attach(context, args) {
 	printPlaced(context, points, placed.users);
 	return EXIT_DONE;
 }
+/** Whether `address` is a page a browser can open and a debugger can match by its origin. */
+function isWebAddress(address) {
+	return URL.canParse(address) && ["http:", "https:"].includes(new URL(address).protocol);
+}
 /** The machine for `ideBrowser.ts`; `DW_DEBUG_JETBRAINS_CACHES` names another caches folder (the checks name a scratch one). */
 function ideBrowserHost(env) {
 	const caches = env["DW_DEBUG_JETBRAINS_CACHES"];
@@ -2752,7 +2892,7 @@ function pageOf(context, url, opensOwnBrowser) {
 	const browser = runningBrowser(context);
 	const address = url ?? browser?.url;
 	if (address === void 0) throw new DebugError("DEBUG_BROWSER", opensOwnBrowser ? "no address to debug: give --url <the page's address>" : "no Debug browser runs: dw debug browser <url> first");
-	if (!URL.canParse(address)) throw new UsageError(`debug attach: --url is no address: ${address}`);
+	if (!isWebAddress(address)) throw new UsageError(`debug attach: ${address} is no http(s) address (write it whole: http://localhost:3000/)`);
 	if (!opensOwnBrowser) return {
 		url: address,
 		...browser === null ? {} : { port: browser.port }
@@ -2788,6 +2928,7 @@ async function breakpoints(context, args) {
 	const { values, positionals } = parsed("break", args, { clear: { type: "boolean" } });
 	const { name, session } = requireSession(context, positionals[0]);
 	if (values["clear"] === true) {
+		if (positionals.length > 1) throw new UsageError("debug break: --clear takes no <file>:<line>: it removes every breakpoint dw set for the session");
 		await (await connectedBackend(session, context.env)).removeBreakpoints(ownBreakpoints(session));
 		context.state.updateSession(name, (stored) => stored === void 0 ? null : {
 			...stored,
@@ -2880,9 +3021,10 @@ async function recordPause(context, name, session, backend, status) {
 	const top = (await backend.stack(session.sessionId))[0];
 	const file = status.position?.filePath ?? top?.file ?? "";
 	const line = status.position?.line ?? top?.line ?? 0;
+	const earlier = session.pause !== null && session.pause.file === file && session.pause.line === line ? session.pause : null;
 	const pause = {
-		n: session.pause?.n ?? context.state.nextPauseNumber(),
-		since: session.pause?.since ?? nowSeconds(),
+		n: earlier?.n ?? context.state.nextPauseNumber(),
+		since: earlier?.since ?? nowSeconds(),
 		file,
 		line
 	};
@@ -2910,22 +3052,32 @@ async function wait(context, args) {
 		session
 	}));
 	if (targets.length === 0) throw new DebugError("DEBUG_STATE", "no sessions: dw debug attach <name> … starts one");
+	const looked = await Promise.all(targets.map(async ({ name, session }) => {
+		try {
+			const backend = await connectedBackend(session, context.env);
+			return {
+				name,
+				session,
+				backend,
+				status: await backend.status(session.sessionId)
+			};
+		} catch (error) {
+			if (named || !(error instanceof DebugError) || error.code !== "DEBUG_IDE") throw error;
+			return {
+				name,
+				unreachable: error
+			};
+		}
+	}));
 	const watched = [];
 	let unreachable;
-	for (const { name, session } of targets) try {
-		const backend = await connectedBackend(session, context.env);
-		watched.push({
-			name,
-			session,
-			backend,
-			status: await backend.status(session.sessionId)
-		});
-	} catch (error) {
-		if (named || !(error instanceof DebugError) || error.code !== "DEBUG_IDE") throw error;
-		unreachable ??= error;
-		context.warn(`debug wait: ${name} is not waited on: its IDE does not answer`);
+	for (const entry of looked) if ("status" in entry) watched.push(entry);
+	else {
+		unreachable ??= entry.unreachable;
+		context.warn(`debug wait: ${entry.name} is not waited on: its IDE does not answer`);
 	}
 	if (watched.length === 0) throw unreachable;
+	for (const session of watched) if (session.status.state !== "paused") forgetPause(context, session.name, session.session);
 	const pausedNow = watched.find((session) => session.status.state === "paused");
 	if (pausedNow !== void 0) return reportPause(context, pausedNow);
 	const running = watched.filter((session) => session.status.state === "running");
@@ -2934,26 +3086,73 @@ async function wait(context, args) {
 		context.print(`stopped ${ended[0].name}`);
 		return EXIT_FAILED;
 	}
-	const first = await firstToPauseOrEnd(running, timeoutMs);
-	if (first === null) {
-		context.print(`running ${running.map((session) => session.name).join(" ")}`);
-		return EXIT_NOT_YET;
+	const outcome = await firstToPauseOrEnd(running, timeoutMs, named);
+	if ("paused" in outcome) return reportPause(context, outcome.paused);
+	if ("ended" in outcome) {
+		context.print(`stopped ${outcome.ended.name}`);
+		return EXIT_FAILED;
 	}
-	if (first.status.state === "paused") return reportPause(context, first);
-	context.print(`stopped ${first.name}`);
-	return EXIT_FAILED;
+	context.print(`running ${outcome.stillRunning.join(" ")}`);
+	return EXIT_NOT_YET;
 }
-/** Waits on every session at the same time: the first to pause or end wins; `null` when none did in time. */
-function firstToPauseOrEnd(running, timeoutMs) {
+/**
+* Waits on every session at the same time. The first to pause wins. A named session that ends is
+* said at once; without names a session that ends, or whose IDE stops answering, is passed over
+* while another still runs.
+*
+* @throws The first failure, when no session paused, ended or is still running.
+*/
+function firstToPauseOrEnd(running, timeoutMs, named) {
 	return new Promise((resolve, reject) => {
-		let stillRunning = running.length;
+		let stillWaited = running.length;
+		const stillRunning = [];
+		let ended = null;
+		let failure;
+		const settle = () => {
+			if (--stillWaited > 0) return;
+			if (stillRunning.length > 0) resolve({ stillRunning });
+			else if (ended !== null) resolve({ ended });
+			else reject(failure);
+		};
 		for (const session of running) session.backend.waitForPause(session.session.sessionId, timeoutMs).then((status) => {
-			if (status.state !== "running") resolve({
+			if (status.state === "paused") {
+				resolve({ paused: {
+					...session,
+					status
+				} });
+				return;
+			}
+			if (status.state === "running") stillRunning.push(session.name);
+			else if (named) {
+				resolve({ ended: {
+					...session,
+					status
+				} });
+				return;
+			} else ended ??= {
 				...session,
 				status
-			});
-			else if (--stillRunning === 0) resolve(null);
-		}, reject);
+			};
+			settle();
+		}, (error) => {
+			if (named) {
+				reject(error);
+				return;
+			}
+			failure ??= error;
+			settle();
+		});
+	});
+}
+/**
+* Forgets the Pause dw recorded for a session that is seen running again (the user pressed Resume
+* in the IDE): its number and its start belong to a Pause that is over.
+*/
+function forgetPause(context, name, session) {
+	if (session.pause === null) return;
+	context.state.updateSession(name, (stored) => stored === void 0 ? null : {
+		...stored,
+		pause: null
 	});
 }
 async function reportPause(context, paused) {
@@ -2970,10 +3169,13 @@ async function show(context, args) {
 	const scratch = requiredOption("show", values, "scratch");
 	const backend = await connectedBackend(session, context.env);
 	const status = await backend.status(session.sessionId);
-	if (status.state !== "paused") throw new DebugError("DEBUG_STATE", `${name} is ${status.state}, not paused: dw debug wait ${name} first`);
+	if (status.state !== "paused") {
+		forgetPause(context, name, session);
+		throw new DebugError("DEBUG_STATE", `${name} is ${status.state}, not paused: dw debug wait ${name} first`);
+	}
 	const { pause, top } = await recordPause(context, name, session, backend, status);
 	const source = sourceOf(pause.file);
-	const chosen = await chooseValues((textOption(values, "values") ?? "").split(",").map((entry) => entry.trim()).filter((entry) => entry !== ""), source?.split(/\r?\n/)[pause.line - 1] ?? null, {
+	const chosen = await chooseValues(splitValues(textOption(values, "values") ?? ""), source?.split(/\r?\n/)[pause.line - 1] ?? null, {
 		topLevel: await backend.frameValues(session.sessionId, 0),
 		valueAt: (valuePath) => backend.valueAt(session.sessionId, 0, valuePath),
 		evaluate: (expression) => backend.evaluate(session.sessionId, 0, expression)
@@ -2986,8 +3188,7 @@ async function show(context, args) {
 		line: pause.line,
 		label: top?.label ?? "",
 		valueLines: chosen.map(valueLine),
-		holdLimit: session.holdLimit,
-		holdLeft: session.holdLimit === null ? null : Math.max(0, session.holdLimit - (nowSeconds() - pause.since))
+		holdUntil: session.holdLimit === null ? null : pause.since + session.holdLimit
 	};
 	fs.writeFileSync(path.join(scratch, "pause.json"), JSON.stringify(shown));
 	context.print(JSON.stringify(shown));
@@ -3065,7 +3266,10 @@ async function resume(context, args) {
 	const { name, session } = requireSession(context, positionals[0]);
 	const backend = await connectedBackend(session, context.env);
 	const status = await backend.status(session.sessionId);
-	if (status.state !== "paused") throw new DebugError("DEBUG_STATE", `${name} is ${status.state}, not paused: there is nothing to resume`);
+	if (status.state !== "paused") {
+		forgetPause(context, name, session);
+		throw new DebugError("DEBUG_STATE", `${name} is ${status.state}, not paused: there is nothing to resume`);
+	}
 	await backend.resume(session.sessionId);
 	context.state.updateSession(name, (stored) => stored === void 0 ? null : {
 		...stored,
@@ -3097,7 +3301,8 @@ async function listSessions(context, args) {
 	return EXIT_DONE;
 }
 async function end(context, args) {
-	const { positionals } = parsed("end", args, {});
+	const { values, positionals } = parsed("end", args, { forget: { type: "boolean" } });
+	const forgets = values["forget"] === true;
 	const endsAll = positionals[0] === void 0;
 	const targets = endsAll ? Object.entries(context.state.sessions()).map(([name, session]) => ({
 		name,
@@ -3105,20 +3310,22 @@ async function end(context, args) {
 	})) : [requireSession(context, positionals[0])];
 	const failures = [];
 	for (const { name, session } of targets) {
+		const failuresBefore = failures.length;
 		const noteFailure = (error) => {
 			failures.push(error instanceof DebugError ? `${error.code} ${name}: ${error.message}` : `DEBUG_IDE ${name}: ${String(error)}`);
 			return null;
 		};
 		const backend = await connectedBackend(session, context.env).catch(noteFailure);
-		let areBreakpointsRemoved = false;
 		if (backend !== null) {
-			areBreakpointsRemoved = await backend.removeBreakpoints(ownBreakpoints(session)).then(() => true, (error) => {
-				noteFailure(error);
-				return false;
-			});
+			await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure);
 			await backend.stop(session.sessionId).catch(noteFailure);
 		}
-		if (!areBreakpointsRemoved && session.breakpoints.length > 0) failures.push(`DEBUG_BREAKPOINT ${name}: the breakpoints dw set stay in the IDE, remove them there: ${session.breakpoints.map((own) => `${shownFile(session.project, own.file)}:${own.line}`).join(", ")}`);
+		const isEnded = failures.length === failuresBefore;
+		if (!isEnded && !forgets) {
+			failures.push(`DEBUG_STATE ${name}: not ended, and its record is kept: run dw debug end ${name} again once the IDE answers (it may still sit paused there), or dw debug end ${name} --forget to drop the record as it is`);
+			continue;
+		}
+		if (!isEnded && session.breakpoints.length > 0) failures.push(`DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints.map((own) => `${shownFile(session.project, own.file)}:${own.line}`).join(", ")}`);
 		if (session.ideBrowserProfile !== null) {
 			if (await closeLeftoverIdeBrowser(session.ideBrowserProfile, {
 				graceMs: 3e3,
@@ -3126,23 +3333,33 @@ async function end(context, args) {
 			}).catch(noteFailure) === "closed") context.print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`);
 		}
 		if (session.wroteConfig !== null) {
-			const { wroteConfig } = session;
-			if (backend === null) fs.rmSync(wroteConfig, { force: true });
-			else await backend.removeConfig(wroteConfig).catch(() => {
+			if (await removePageConfig(backend, session.wroteConfig).catch(() => {
 				context.warn(`debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`);
-			});
+				return "removed";
+			}) === "kept") context.print(`debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays (it was changed in the IDE since dw wrote it)`);
 		}
 		const browser = context.state.browser();
 		if (session.ideBrowserProfile !== null && browser?.owner === "ide" && path.basename(browser.profile) === session.ideBrowserProfile) context.state.forgetBrowser();
 		context.state.updateSession(name, () => null);
-		context.print(`debug end: ${name} ended`);
+		context.print(isEnded ? `debug end: ${name} ended` : `debug end: ${name} forgotten (it was not ended)`);
 	}
 	if (endsAll) {
-		context.state.clear();
+		if (Object.keys(context.state.sessions()).length === 0) context.state.clear();
 		if (targets.length === 0) context.print("debug end: no sessions");
 	}
 	for (const failure of failures) context.warn(`dw: ${failure}`);
 	return failures.length === 0 ? EXIT_DONE : EXIT_FAILED;
+}
+/**
+* Removes the run configuration file dw had an IDE write, unless the user changed it since: through
+* the IDE when it answers (it then forgets the configuration at once), else from disk.
+*/
+async function removePageConfig(backend, file) {
+	if (backend !== null) return backend.removeConfig(file);
+	const written = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+	if (written !== null && pageRunConfigKind(written, "") !== "dw") return "kept";
+	fs.rmSync(file, { force: true });
+	return "removed";
 }
 async function doctor(context, args) {
 	parsed("doctor", args, {});

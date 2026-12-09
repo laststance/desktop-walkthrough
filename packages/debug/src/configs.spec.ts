@@ -11,7 +11,9 @@ import {
   jetbrainsEndpoint,
   mcpHeaders,
   pageConfigName,
+  pageRunConfigKind,
   pageRunConfigXml,
+  withPageAddress,
 } from './configs'
 
 let folder: string
@@ -136,6 +138,35 @@ test("the endpoint falls back to the IDE's own default port, and the environment
   expect(fromEnvironment).toBe('http://127.0.0.1:5000/mcp')
   expect(bridge).toBe('http://127.0.0.1:7779')
   expect(bridgeOnOtherPort).toBe('http://127.0.0.1:7800')
+})
+
+// Value: protects=dw tells its own run configuration file from one the user changed and from anything else, by content: only the file exactly as dw writes it is dw's to overwrite and delete;
+//   fails_when=a changed file is taken for dw's (it is overwritten or deleted), or dw's own file for another page is taken for foreign (the next attach is refused);
+//   no_claim=what an IDE adds to the file when its user edits the configuration
+test("a run configuration file is dw's only exactly as dw writes it", () => {
+  // Arrange
+  const written = pageRunConfigXml('dw debug: http://localhost:3000', 'http://localhost:3000/a?b=1&c=2')
+  const changed = written.replace('    <method v="2" />', '    <mapping url="x" />\n    <method v="2" />')
+
+  // Act
+  const kinds = [
+    pageRunConfigKind(written, 'dw debug: http://localhost:3000'),
+    pageRunConfigKind(written, 'dw debug: http://localhost:5173'),
+    pageRunConfigKind(changed, 'dw debug: http://localhost:3000'),
+    pageRunConfigKind(changed, 'dw debug: http://localhost:5173'),
+    pageRunConfigKind(written.replace('dw debug: ', 'my page: '), 'my page: http://localhost:3000'),
+    pageRunConfigKind('<component />', 'dw debug: http://localhost:3000'),
+  ]
+  const moved = withPageAddress(changed, 'http://localhost:3000/$1?q="x"')
+
+  // Assert
+  expect(kinds).toEqual(['dw', 'dw', 'changed', 'foreign', 'changed', 'foreign'])
+  expect(moved).toBe(
+    changed.replace(
+      'uri="http://localhost:3000/a?b=1&amp;c=2"',
+      'uri="http://localhost:3000/$1?q=&quot;x&quot;"',
+    ),
+  )
 })
 
 // Value: protects=a header fetch would refuse to send (a line break in its value, a space in its name) is refused when the file is read, with a message that quotes nothing;

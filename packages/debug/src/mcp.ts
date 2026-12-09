@@ -112,6 +112,7 @@ export class McpClient {
     this.sessionId = null
     await fetch(this.url, {
       method: 'DELETE',
+      redirect: 'error',
       headers: { ...this.extraHeaders, 'mcp-session-id': sessionId },
       signal: AbortSignal.timeout(MCP_CLOSE_TIMEOUT_MS),
     })
@@ -217,6 +218,8 @@ export class McpClient {
     try {
       response = await fetch(this.url, {
         method: 'POST',
+        // The extra headers are a credential for this address alone: they follow no redirect
+        redirect: 'error',
         headers: {
           ...this.extraHeaders,
           'content-type': 'application/json',

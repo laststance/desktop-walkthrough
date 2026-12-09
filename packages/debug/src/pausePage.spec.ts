@@ -220,3 +220,34 @@ test('a note holds the meaning and the values as inline code', () => {
   expect(note).toBe('カートを送る。\n\n**値**\n\n- `count = 3`\n- `` tpl = `a` ``\n')
   expect(bare).toBe('カートを送る。\n')
 })
+
+// Value: protects=a credential written in the source beside the paused line is masked in the page's code, like one among the values;
+//   fails_when=the excerpt is copied as it is: a token in the file reaches the record's page and handbook before any Handout check;
+//   no_claim=which shapes count as a secret (hooks/secrets.ts decides; a GitHub token shape is used here)
+test('a secret-shaped text in the code around the paused line is masked', () => {
+  // Arrange: built here so that no token-shaped text stands in this file
+  const tokenShaped = `ghp_${'a1B2c3D4e5F6'.repeat(3)}`
+  const source = ['const a = 1', `const key = '${tokenShaped}'`, 'send(a, key)'].join('\n')
+
+  // Act
+  const page = pageMarkdown({
+    meaning: '送る。',
+    title: '送信',
+    snapshot: {
+      n: 1,
+      session: 'fe',
+      file: '/web/a.ts',
+      shownFile: 'a.ts',
+      line: 3,
+      label: 'send()',
+      valueLines: [],
+    },
+    source,
+    picture: null,
+  })
+
+  // Assert
+  expect(page).not.toContain(tokenShaped)
+  expect(page).toContain('const a = 1')
+  expect(page).toContain('send(a, key)')
+})

@@ -339,7 +339,137 @@ test('a start the server refuses is reported as it is, not as a dialog nobody an
   expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
   expect(String(failure)).toContain('refused tools/call: Unknown tool: xdebug_start_debugger_session')
   expect(String(failure)).not.toContain('Confirm Command Execution')
-  expect(callsOf('xdebug_get_debugger_status')).toEqual([])
+  // Asked once, before the start (which sessions ran already), and not again after the refusal
+  expect(callsOf('xdebug_get_debugger_status')).toHaveLength(1)
+})
+
+// Value: protects=a start that got no answer and started nothing does not take over a session of that configuration that ran before (the user's own run, another session of dw's);
+//   fails_when=the session that was there is returned as the new one: dw debug end would later stop a session dw never started;
+//   no_claim=whether a real IDE starts a second session of a configuration that runs already
+test('a start that started nothing does not take over a session that ran before it', async () => {
+  // Arrange
+  scratch.arrange({
+    runConfigurations: ['X'],
+    startsNothing: true,
+    sessions: { 'sess-user': { state: 'running', position: null, config: 'X' } },
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const failure: unknown = await backend.start('X').catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
+  expect(String(failure)).toContain('the IDE started no session for "X"')
+})
+
+// Value: protects=what the user added in the IDE to the configuration dw wrote stays: a new address of the page changes the address alone, and removeConfig leaves the file (it is theirs now);
+//   fails_when=the next attach rewrites the file as dw first wrote it (the user's mapping is gone), or dw debug end deletes a configuration the user changed;
+//   no_claim=what the IDE itself writes into the file when a configuration is edited (the test adds one line by hand)
+test('a configuration the user changed keeps its additions, follows the address, and is not deleted', async () => {
+  // Arrange: dw's configuration, with a mapping added in the IDE
+  const backend = backendFor()
+  await backend.connect()
+  const first = await backend.startBrowserDebug({ url: 'http://localhost:3000/' }, project)
+  const written = first.wroteConfig ?? ''
+  const changed = fs
+    .readFileSync(written, 'utf8')
+    .replace(
+      '    <method v="2" />',
+      '    <mapping url="http://localhost:3000" local-file="$PROJECT_DIR$" />\n    <method v="2" />',
+    )
+  fs.writeFileSync(written, changed)
+
+  // Act
+  await backend.startBrowserDebug({ url: 'http://localhost:3000/cart' }, project)
+  const afterAttach = fs.readFileSync(written, 'utf8')
+  const removal = await backend.removeConfig(written)
+
+  // Assert
+  expect(afterAttach).toBe(
+    changed.replace('uri="http://localhost:3000/"', 'uri="http://localhost:3000/cart"'),
+  )
+  expect(removal).toBe('kept')
+  expect(fs.readFileSync(written, 'utf8')).toBe(afterAttach)
+})
+
+// Value: protects=a file at dw's path that is not dw's configuration (another name, changed in the IDE) is never overwritten: the attach fails with DEBUG_CONFIG and says to move it;
+//   fails_when=attach overwrites it (overwrite: true) and dw debug end then deletes it;
+//   no_claim=none beyond protects
+test('a run configuration file that is not as dw wrote it is not overwritten', async () => {
+  // Arrange
+  const backend = backendFor()
+  await backend.connect()
+  const file = path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml')
+  const theirs = [
+    '<component name="ProjectRunConfigurationManager">',
+    '  <configuration default="false" name="dw debug: http://localhost:8080" type="JavascriptDebugType" uri="http://localhost:8080/">',
+    '    <mapping url="http://localhost:8080" local-file="$PROJECT_DIR$/public" />',
+    '    <method v="2" />',
+    '  </configuration>',
+    '</component>',
+    '',
+  ].join('\n')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, theirs)
+
+  // Act
+  const failure: unknown = await backend
+    .startBrowserDebug({ url: 'http://localhost:3000/' }, project)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
+  expect(String(failure)).toContain('dw does not overwrite it')
+  expect(fs.readFileSync(file, 'utf8')).toBe(theirs)
+  expect(callsOf('create_new_file')).toEqual([])
+})
+
+// Value: protects=more breakpoints than one tool call takes (50) are set and removed in calls of 50 at most, and all of them come back;
+//   fails_when=the 51st breakpoint is sent in one call with the rest (the IDE refuses the call) or is dropped;
+//   no_claim=that the real IDE refuses 51 items (its tool description says 1..50)
+test('fifty-one breakpoints are set and removed in two calls', async () => {
+  // Arrange
+  const backend = backendFor()
+  await backend.connect()
+  const points = Array.from({ length: 51 }, (_unused, index) => ({ filePath: '/web/a.ts', line: index + 1 }))
+
+  // Act
+  const set = await backend.setBreakpoints(points)
+  await backend.removeBreakpoints(set)
+
+  // Assert
+  expect(set.map((breakpoint) => breakpoint.position.line)).toEqual(points.map((point) => point.line))
+  expect(
+    callsOf('xdebug_set_breakpoints').map(
+      (call) => readRecords(isRecord(call) ? call : {}, 'breakpoints').length,
+    ),
+  ).toEqual([50, 1])
+  expect(
+    callsOf('xdebug_remove_breakpoints').map(
+      (call) => readRecords(isRecord(call) ? call : {}, 'breakpoints').length,
+    ),
+  ).toEqual([50, 1])
+  expect(await backend.listBreakpoints()).toEqual([])
+})
+
+// Value: protects=a removal the IDE refuses item by item (success false) is a failure the caller hears of: DEBUG_BREAKPOINT with the ids;
+//   fails_when=only `removed: false` is read, so a refused removal passes for done and dw forgets breakpoints that still pause the program;
+//   no_claim=when a real IDE refuses a removal
+test('a removal the IDE refuses is reported, not passed over', async () => {
+  // Arrange
+  const backend = backendFor()
+  await backend.connect()
+  const set = await backend.setBreakpoints([{ filePath: '/web/a.ts', line: 3 }])
+  scratch.arrange({ ...scratch.scene(), refusesRemovals: true })
+
+  // Act
+  const failure: unknown = await backend.removeBreakpoints(set).catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_BREAKPOINT' })
+  expect(String(failure)).toContain(`did not remove 1 breakpoint(s) dw set (${set[0]?.id ?? ''})`)
 })
 
 // Value: protects=setting breakpoints returns the IDE's id for each point; listing reads every breakpoint that has a place, with a plain path; removing names each id with the owner `agent`, never an owner alone;

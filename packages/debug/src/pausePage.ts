@@ -7,6 +7,7 @@
  */
 import path from 'node:path'
 
+import { maskSecrets } from '../../../hooks/secrets'
 import { EXCERPT_CONTEXT_LINES, PICTURE_WIDTH_PX } from './constants'
 import { escapeHtml } from './utils/escapeHtml'
 import { inlineCode } from './utils/inlineCode'
@@ -88,8 +89,11 @@ export function pageMarkdown(page: {
     // No code to hang the values on: they follow the position as a list
     if (snapshot.valueLines.length > 0) blocks.push(valueList(snapshot.valueLines))
   } else {
-    const fence = fenceFor(around.code)
-    blocks.push(`${fence}${languageOf(snapshot.file)}\n${around.code}\n${fence}`)
+    // The page goes into the record and the handbook: a credential written in the source beside the
+    // paused line is masked like one among the values
+    const code = maskSecrets(around.code)
+    const fence = fenceFor(code)
+    blocks.push(`${fence}${languageOf(snapshot.file)}\n${code}\n${fence}`)
     if (snapshot.valueLines.length > 0) {
       const rows = snapshot.valueLines.map((valueLine) => `${around.row}: ${valueLine}`)
       blocks.push(['```values', 'source: run', ...rows, '```'].join('\n'))

@@ -81,8 +81,11 @@
 #                                  let the session run on (--wait: then wait for the next Pause of any session)
 #   debug status
 #                                  the Debug browser and every Debug session
-#   debug end [<name>] [--forget-browser]
-#                                  end one session, or all of them and the Debug browser (dw end does that too)
+#   debug end [<name>] [--forget]
+#                                  end one session, or all of them and the Debug browser (dw end does that too);
+#                                  --forget drops the record of a session the IDE could not be told to end
+#   debug end --forget-browser
+#                                  end them all, and remove the Debug browser's profile too (the app's login)
 #   term open [-n NAME] [DIR]      dedicated Terminal window with an exit-status hook
 #   term run  [-n NAME] "<cmd>"    start a command and return at once
 #   term check [-n NAME] [SECONDS] [LINES]   RUNNING (exit 2) / OK (0) / FAILED (1) + output tail
@@ -3320,6 +3323,14 @@ debug_cookie() {
   local pair="${1:-}"
   case "$pair" in ?*=*) ;; *) die 'usage: dw debug cookie <name>=<value> --url <url>' ;; esac
   gate; note_owner
+  # The cookie may be a credential: it goes to the Debug browser only while that process still owns the
+  # debugging port dw recorded for it (a pid is used again, and so is a port)
+  local pid port
+  pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+  if [ -n "$pid" ] && [ -n "$port" ] && [ "$(debug_listener "$port")" != "$pid" ]; then
+    echo "dw: DEBUG_BROWSER the Debug browser no longer runs on port $port: open it again (dw debug browser <url>, or dw debug attach for PhpStorm), then set the cookie" >&2
+    return 1
+  fi
   debug_run cookie "$@" || return 1
   journal "🍪 デバッグブラウザに cookie「${pair%%=*}」を設定"
 }
@@ -3381,21 +3392,24 @@ debug_layout() {
 # the record's images/ and the Explainer's. Prints the picture's file name; prints nothing, and says
 # why on standard error, when there is no picture
 debug_picture() {
-  local n="$1" wid="$2" pid="" bounds name dir target
+  local n="$1" wid="$2" pid="" seen name dir target
   if [ -z "$wid" ]; then
     pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
     [ -n "$pid" ] && wid=$(debug_window_of "$pid")
   fi
   [ -n "$wid" ] || { echo "debug show: no picture (no Debug browser window: name a window with --shot <w-ID>)" >&2; return 0; }
-  bounds=$(ad list-windows 2>/dev/null | jq -r --arg id "$wid" \
-    '[.data[]? | select(.id == $id)][0].bounds | select(. != null) | "\(.x | floor),\(.y | floor),\(.width | floor),\(.height | floor)"')
-  [ -n "$bounds" ] || { echo "debug show: no picture (there is no window $wid)" >&2; return 0; }
+  # The window itself is pictured, by its id: a rectangle of the screen would hold whatever lies over the
+  # browser just then (a chat, a password manager), and that picture goes into the record
+  case "${wid#w-}" in ''|*[!0-9]*) echo "debug show: no picture ($wid is no window id)" >&2; return 0 ;; esac
+  seen=$(ad list-windows 2>/dev/null | jq -r --arg id "$wid" '[.data[]? | select(.id == $id)][0] | select(. != null) | (.visible != false)')
+  [ -n "$seen" ] || { echo "debug show: no picture (there is no window $wid)" >&2; return 0; }
+  [ "$seen" = true ] || { echo "debug show: no picture (window $wid is not on screen)" >&2; return 0; }
   name="pause-$(date +%Y%m%d-%H%M%S)-$n.png"
   mkdir -p "$EXPLAIN/images"
   # Kept in the record, and copied to where the HUD reads pictures; without a record, only there
   dir=$(record_dir)
   if [ -n "$dir" ] && mkdir -p "$dir/images" 2>/dev/null; then target="$dir/images/$name"; else target="$EXPLAIN/images/$name"; fi
-  if ! screencapture -x -R "$bounds" "$target" 2>/dev/null || [ ! -s "$target" ]; then
+  if ! screencapture -x -o -l "${wid#w-}" "$target" 2>/dev/null || [ ! -s "$target" ]; then
     rm -f "$target"
     echo "debug show: no picture (screencapture failed: allow Screen Recording for the terminal)" >&2
     return 0
@@ -3410,7 +3424,7 @@ debug_picture() {
 # nothing is written
 debug_show() {
   local name="" title="" meaning="" values="" shot="" no_shot="" no_page="" no_note="" scratch shown made
-  local n file line picture="" anchor="" width="" left status=0 part
+  local n file line picture="" anchor="" width="" left until status=0 part
   while [ $# -gt 0 ]; do
     case "$1" in
       --title)   title="${2:?--title needs a value}"; shift 2 ;;
@@ -3432,6 +3446,9 @@ debug_show() {
     rm -rf "$scratch"; return 1
   fi
   n=$(jq -r '.n' <<< "$shown"); file=$(jq -r '.shownFile' <<< "$shown"); line=$(jq -r '.line' <<< "$shown")
+  # Reading the IDE took a while: a stop pressed meanwhile ends the command before a picture is kept
+  ( gate ); part=$?
+  case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
   [ -n "$no_shot" ] || picture=$(debug_picture "$n" "$shot")
   if ! made=$(debug_run show-markdown --scratch "$scratch" --title "$title" --meaning "$meaning" ${picture:+--picture "$picture"}); then
     rm -rf "$scratch"; return 1
@@ -3463,8 +3480,13 @@ debug_show() {
   rm -rf "$scratch"
   journal "⏸ 停止 ${n}「${title}」 ${file}:${line}（${name}）"
   echo "debug show: pause $n $file:$line"
-  left=$(jq -r '.holdLeft // empty' <<< "$shown")
-  [ -z "$left" ] || echo "hold: resume $name within $left s"
+  # What is left of the Hold limit now, after the picture and the page took their time
+  until=$(jq -r '.holdUntil // empty' <<< "$shown")
+  if [ -n "$until" ]; then
+    left=$((until - $(date +%s)))
+    if [ "$left" -gt 0 ]; then echo "hold: resume $name within $left s"
+    else echo "hold: the Hold limit of $name is over: resume it now (what it held may have timed out)"; fi
+  fi
   return "$status"
 }
 
@@ -3480,6 +3502,8 @@ debug_resume() {
     esac
   done
   [ -n "$name" ] || die 'usage: dw debug resume <name> [--wait SECONDS] [--keep-note]'
+  # Checked before the session runs on: a bad number found afterwards would lose the Pause for nothing
+  case "$wait_seconds" in *[!0-9]*) die "dw debug resume: --wait takes whole seconds, not \"$wait_seconds\"" ;; esac
   gate; note_owner
   debug_run resume "$name" || return 1
   [ -n "$keep" ] || cmd_note --clear >/dev/null
@@ -3504,26 +3528,41 @@ debug_status() {
 
 # End one session (its own breakpoints removed, the session stopped, the run configuration dw wrote
 # deleted), or with no name every session, the Debug browser dw opened and the state files. That
-# browser's profile holds the app's login and stays unless --forget-browser. No gate: ending always works
+# browser's profile holds the app's login and stays unless --forget-browser. A session the IDE could
+# not be told to end keeps its record, so the command can be run again; --forget drops the record as
+# it is. No gate: ending is never held up by the HUD
 debug_end() {
-  local name="" forget="" pid="" port="" status=0 i
+  local name="" forget="" forget_record="" pid="" port="" status=0 i
   while [ $# -gt 0 ]; do
     case "$1" in
       --forget-browser) forget=1; shift ;;
+      --forget)         forget_record=1; shift ;;
       *)                name="$1"; shift ;;
     esac
   done
+  # The profile belongs to the Debug browser, which only the end of every session quits
+  [ -z "$name" ] || [ -z "$forget" ] || die "dw debug end: --forget-browser goes without a name (the Debug browser is quit when every session ends)"
   # Only a browser dw opened is dw's to quit: a Chrome an IDE opened closes with the IDE's session
   if [ -z "$name" ] && [ "$(jq -r '.owner // "dw"' "$DEBUG_HOME/browser.json" 2>/dev/null)" = dw ]; then
     pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
   fi
   # The sessions end before the browser: an IDE that loses its browser first would try to attach again
-  debug_run end ${name:+"$name"} || status=1
+  debug_run end ${name:+"$name"} ${forget_record:+--forget} || status=1
   [ -z "$name" ] || return "$status"
+  if [ "$status" != 0 ] && [ -f "$DEBUG_HOME/sessions.json" ]; then
+    # A session that could not be ended keeps its record, and the browser it debugs in stays with it
+    [ -z "$pid" ] || echo "debug end: the Debug browser stays open (a session was not ended)" >&2
+    return "$status"
+  fi
   # Quit the Debug browser only while its pid still owns its debugging port (a pid is used again)
   if [ -n "$pid" ] && [ -n "$port" ] && [ "$(debug_listener "$port")" = "$pid" ]; then
     kill "$pid" 2>/dev/null
-    for i in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    if kill -0 "$pid" 2>/dev/null; then
+      # Said as it is: its profile is in use while it runs, so it is not removed either
+      echo "dw: DEBUG_BROWSER the Debug browser (pid $pid) did not quit within 5 s: quit it by hand${forget:+; its profile is kept, run dw debug end --forget-browser again afterwards}" >&2
+      return 1
+    fi
     echo "debug end: Debug browser closed"
   fi
   if [ -n "$forget" ]; then
@@ -3777,6 +3816,10 @@ cmd_start() {
     echo "hud:      NOT running: see $DW_HOME/hud.log"
   fi
   echo "session:  ${session:-none (agent-desktop session start failed)}"
+  # Sessions an earlier walkthrough left attached would answer this one's dw debug wait
+  if [ -s "$DEBUG_HOME/sessions.json" ] && [ "$(jq -r 'keys | length' "$DEBUG_HOME/sessions.json" 2>/dev/null)" != 0 ]; then
+    echo "debug:    $(jq -r 'keys | join(", ")' "$DEBUG_HOME/sessions.json" 2>/dev/null) still attached from an earlier walkthrough: dw debug end ends them"
+  fi
   echo "owner:    ${owner:-unknown} ${chat:+chat window w-$chat (never send input there)}"
   if [ "$bridge" = connected ]; then echo "bridge:   connected (mirror, message box and ⏹ are live)"
   elif [ "$harness" = "antigravity" ] && [ -z "$sid" ]; then echo "bridge:   not connected (ANTIGRAVITY_CONVERSATION_ID is unset). The status bar and its settings work without it; the mirror, the message box and stopping mid-command do not"

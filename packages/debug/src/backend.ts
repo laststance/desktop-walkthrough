@@ -85,8 +85,11 @@ export interface DebuggerBackend {
   /** Let the session run on, without waiting for its next pause. */
   resume(sessionId: string): Promise<void>
   stop(sessionId: string): Promise<void>
-  /** Delete the configuration file dw had written for a session, and have the IDE forget the configuration. */
-  removeConfig(file: string): Promise<void>
+  /**
+   * Delete the configuration file dw had written for a session, and have the IDE forget the
+   * configuration. `kept`: the file was changed in the IDE since, so it is the user's and stays.
+   */
+  removeConfig(file: string): Promise<'removed' | 'kept'>
   /** Let go of what `connect` opened at the IDE (an MCP session), when the command is done. Never throws. */
   close(): Promise<void>
 }
