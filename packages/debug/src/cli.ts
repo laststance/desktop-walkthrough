@@ -439,8 +439,11 @@ async function attach(context: Context, args: string[]): Promise<number> {
     })
     if (started.state === 'failed_to_start') {
       await takeBack(context, backend, placed.set, project)
+      // The backend deleted the file it wrote; one that is still there was changed since, and is the user's
       if (started.wroteConfig !== null) {
-        await backend.removeConfig(started.wroteConfig, started.config).catch(() => undefined)
+        context.warn(
+          `debug attach: ${shownFile(project, started.wroteConfig)} stays (it was changed since dw wrote it)`,
+        )
       }
       const output = (started.output ?? '')
         .trim()

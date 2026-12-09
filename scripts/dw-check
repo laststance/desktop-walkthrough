@@ -6831,7 +6831,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
     "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
     "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start" \
-    "dw debug end with a run configuration file that cannot be deleted" "dw debug end with an IDE that hangs after it connected"; do
+    "dw debug end with a run configuration file that cannot be deleted" "dw debug end with an IDE that hangs after it connected" \
+    "dw debug attach refused after the page's address was changed by hand"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -7738,6 +7739,38 @@ if [ "$first" = '1:1:[null,[],true,null]:1:[]' ] && [ "$second" = '0:1:::0' ] &&
   pass "dw debug end keeps what it could not remove in the record, and a second end removes that alone"
 else
   fail "dw debug end with a run configuration file that cannot be deleted: first $first | second $second | --forget $forgotten"
+fi
+
+# Value: protects=a page attach whose start is refused deletes the run configuration file only while its text is
+#   exactly what it wrote: an address changed by hand while the start waited keeps the file, both when the session
+#   failed to start and when the IDE started none;
+#   fails_when=dw takes the file for its own whatever its address and deletes it with the user's edit;
+#   seam=the stand-in IDE holds the start 1.5 s, and the case changes the file's uri meanwhile; no_claim=an edit made in
+#   PhpStorm's own editor (the same file on disk)
+# Arrange
+debug_refused_after_edit() {
+  local attach_pid waited=0
+  debug_fresh
+  debug_scene ide "$1"
+  ( debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+    printf '%s\n%s\n' "$code" "$out" > "$debug_dir/attach-refused" ) &
+  attach_pid=$!
+  until [ -n "$(debug_calls xdebug_start_debugger_session)" ] || [ "$waited" -ge 200 ]; do sleep 0.05; waited=$((waited + 1)); done
+  sed -i '' 's|uri="http://localhost:3457/"|uri="http://localhost:3457/by-hand"|' "$debug_page_config"
+  wait "$attach_pid"
+  code=$(head -n 1 "$debug_dir/attach-refused")
+  out=$(tail -n +2 "$debug_dir/attach-refused")
+}
+# Act
+debug_refused_after_edit '{"start":{"state":"failed_to_start","output":"x"},"holdTools":{"xdebug_start_debugger_session":1500}}'
+failed="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_CONFIG "dw debug: http://localhost:3457" failed to start'):$(printf '%s\n' "$out" | grep -c '^debug attach: .idea/runConfigurations/dw_debug_page.xml stays (it was changed since dw wrote it)$'):$(grep -c 'uri="http://localhost:3457/by-hand"' "$debug_page_config" 2>/dev/null):$([ -e "$debug_home/debug/sessions.json" ] && echo record)"
+debug_refused_after_edit '{"startsNothing":true,"holdTools":{"xdebug_start_debugger_session":1500}}'
+none="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_CONFIG the IDE started no session for "dw debug: http://localhost:3457"'):$(grep -c 'uri="http://localhost:3457/by-hand"' "$debug_page_config" 2>/dev/null):$([ -e "$debug_home/debug/sessions.json" ] && echo record)"
+# Assert
+if [ "$failed" = '1:1:1:1:' ] && [ "$none" = '1:1:1:' ]; then
+  pass "dw debug attach refused after the page's address was changed by hand keeps the run configuration file"
+else
+  fail "dw debug attach refused after the page's address was changed by hand: failed to start $failed | started none $none"
 fi
 
 # Value: protects=issue 50, criterion 7: wait says `running` (exit 75) while the session runs; once it pauses it prints
