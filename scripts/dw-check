@@ -6731,8 +6731,8 @@ debug_web="$debug_dir/web"
 debug_record="$RECORDS/debug-check"
 debug_pids=""
 mkdir -p "$debug_home" "$debug_web" "$debug_dir/ide" "$debug_dir/bridge" "$debug_dir/chrome"
-# The stand-ins end with the suite, however it ends (the trap above, and them)
-trap 'kill $debug_pids 2>/dev/null; chflags -R nouchg "$scratch" 2>/dev/null; chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
+# The stand-ins end with the suite, however it ends (the trap above, and them), every stand-in Chrome a case started too
+trap 'kill $debug_pids $(cat "$debug_dir/chrome/pids" 2>/dev/null) 2>/dev/null; chflags -R nouchg "$scratch" 2>/dev/null; chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
 # A source file of 10 lines; line 3 names count and apiKey
 printf '%s\n' 'export function submit(cart: Cart) {' '  const count = cart.items.length' '  send(count, apiKey)' \
   '  return count' '}' '' 'function send(count: number, key: string) {' '  post({ count, key })' '}' '// end' > "$debug_web/a.ts"
@@ -8364,14 +8364,14 @@ open_starts_the_stand_in_chrome() {
     printf '%s\n' "$*" >> "$debug_dir/opens"
     node fixtures/debug/stand-in-chrome.mjs --scene "$debug_dir/chrome/scene.json" --requests "$debug_dir/chrome/requests.jsonl" \
       --port-file "$debug_dir/chrome/port" --port "$(printf '%s\n' "$*" | sed -n 's/.*--remote-debugging-port=\([0-9]*\).*/\1/p')" > /dev/null 2>&1 &
-    printf '%s' "$!" > "$debug_dir/chrome/pid"
+    # Every one is kept: the suite ends them all, a Chrome a later call started by mistake too
+    printf '%s\n' "$!" >> "$debug_dir/chrome/pids"
   }
   "$@"
 }
 printf '{}' > "$debug_dir/chrome/scene.json"; : > "$debug_dir/chrome/requests.jsonl"
 # Act
 DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
-debug_pids="$debug_pids $(cat "$debug_dir/chrome/pid" 2>/dev/null)"
 opened="$code:$out"
 chrome_port=$(jq -r '.port' "$debug_home/debug/browser.json" 2>/dev/null)
 DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
@@ -8414,7 +8414,6 @@ chmod 500 "$debug_home/debug"
 # Act
 DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
 chmod 700 "$debug_home/debug"
-debug_pids="$debug_pids $(cat "$debug_dir/chrome/pid" 2>/dev/null)"
 # Assert
 if [ "$code" = 1 ] && [ ! -e "$debug_home/debug/browser.json" ] && grep -qx '4242' "$debug_dir/kills" 2>/dev/null \
   && printf '%s' "$out" | grep -q 'the Chrome that was started is quit again'; then
@@ -8482,10 +8481,11 @@ else
   fail "dock_room: 35.4 gives $fraction | 'big' gives $code:$out"
 fi
 
-# The stand-ins end here: what follows needs none
-# shellcheck disable=SC2086
-kill $debug_pids 2>/dev/null
+# The stand-ins end here: what follows needs none. Their pids are forgotten, so the trap ends no process that took one since
+# shellcheck disable=SC2046,SC2086
+kill $debug_pids $(cat "$debug_dir/chrome/pids" 2>/dev/null) 2>/dev/null
 debug_pids=""
+rm -f "$debug_dir/chrome/pids"
 fi
 
 # == summary
