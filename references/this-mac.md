@@ -70,7 +70,7 @@ Checked on 2026-12-09. `dw doctor` says what answers right now.
 | --- | --- | --- | --- |
 | PhpStorm | 2026.3.1 | Its built-in MCP server (Streamable HTTP at `http://127.0.0.1:64442/stream`, no token) with the bundled Debugger MCP Toolset: 16 `xdebug_*` tools among 90 | Called live: `initialize`, `tools/list`, sessions for JavaScript and PHP |
 | WebStorm | 2026.3.1 | Built-in MCP server, but no Debugger MCP Toolset | The app's `plugins/` folder |
-| Cursor | 3.34.3 | Extension `laststance.vscode-debug-mcp-bridge` 0.1.3: HTTP on `127.0.0.1:7779` once "Debug MCP Bridge: Start Server" ran | Its source; not called live |
+| Cursor | 3.34.3 | Extension `laststance.vscode-debug-mcp-bridge` 0.1.3: HTTP on `127.0.0.1:7779` once "Debug MCP Bridge: Start Server" ran | Called live on 2026-12-10: `/health`, `/breakpoint` and `/breakpoints` answered; `POST /debug/launch` for the attach gave no answer in 40 s (issue 51) |
 | VS Code | 1.149.1 | The same bridge, not installed | Extension folder absent |
 | Zed | 1.31.0 | None | |
 

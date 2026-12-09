@@ -290,12 +290,16 @@ test('a secret field of several words, and one inside escaped JSON, are masked w
   const lines = [
     valueLine({ name: 'headers', value: `Object {Authorization: Bearer ${opaque}, Accept: "*/*"}` }),
     valueLine({ name: 'payload', value: '"{\\"email\\":\\"a@b.c\\",\\"password\\":\\"hunter2\\"}"' }),
+    valueLine({ name: 'request', value: 'Object {Cookie: theme=dark; sid=abc123, Accept: "*/*"}' }),
+    valueLine({ name: 'payload', value: '"{\\"password\\":\\"a\\\\\\"example\\",\\"n\\":1}"' }),
   ]
 
   // Assert
   expect(lines).toEqual([
     'headers = Object {Authorization: •••, Accept: "*/*"}',
     'payload = "{\\"email\\":\\"a@b.c\\",\\"password\\":•••}"',
+    'request = Object {Cookie: •••, Accept: "*/*"}',
+    'payload = "{\\"password\\":•••,\\"n\\":1}"',
   ])
 })
 

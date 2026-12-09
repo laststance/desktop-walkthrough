@@ -3224,11 +3224,16 @@ debug_window_of() {
     | (map(select(.visible != false))[0] // .[0]).id // empty'
 }
 
+# awk: whether a command line names the profile folder in `flag` itself, and not one whose name only begins
+# like it (chrome-profile-backup): the flag ends there, or another argument follows
+# shellcheck disable=SC2016
+DEBUG_ON_PROFILE='function on_profile(line,   at, after) { at = index(line, flag); if (!at) return 0; after = substr(line, at + length(flag), 1); return after == "" || after == " " }'
+
 # Whether process PID is a Chrome on profile folder DIR. Only that one flag of the process is read, and
 # no argument of any process is printed
 debug_process_on_profile() {
   [ -n "$1" ] && [ -n "$2" ] || return 1
-  ps -ww -o command= -p "$1" 2>/dev/null | awk -v flag="--user-data-dir=$2" 'index($0, flag) { found = 1 } END { exit !found }'
+  ps -ww -o command= -p "$1" 2>/dev/null | awk -v flag="--user-data-dir=$2" "$DEBUG_ON_PROFILE"' { if (on_profile($0)) found = 1 } END { exit !found }'
 }
 
 # The listener of debugging port PORT that is the Chrome on profile DIR ("" when there is none). Another
@@ -3255,7 +3260,7 @@ debug_browser_is_live() {
 # debugging port open and the profile locked, with nothing that quits it
 debug_quit_unrecorded() {
   local pid
-  pid=$(ps -axww -o pid=,command= 2>/dev/null | awk -v flag="--user-data-dir=$1" 'index($0, " --type=") { next } index($0, flag) { print $1; exit }')
+  pid=$(ps -axww -o pid=,command= 2>/dev/null | awk -v flag="--user-data-dir=$1" "$DEBUG_ON_PROFILE"' index($0, " --type=") { next } on_profile($0) { print $1; exit }')
   [ -n "$pid" ] || return 0
   kill "$pid" 2>/dev/null
   echo "debug browser: the Chrome that was started is quit again" >&2
@@ -3473,6 +3478,16 @@ debug_picture() {
   printf '%s' "$name"
 }
 
+# Remove picture NAME again from the record and the Explainer: its page was never made (the gate ended
+# the show), and a picture no page holds would stay in the record unseen
+debug_drop_picture() {
+  local dir
+  [ -n "${1:-}" ] || return 0
+  dir=$(record_dir)
+  [ -z "$dir" ] || rm -f "$dir/images/$1"
+  rm -f "$EXPLAIN/images/$1"
+}
+
 # Show the Pause a session is at: an explainer page (the meaning, the code around the line with its
 # run-time values, a picture of the browser) with the panel closed, then a Note with the meaning and the
 # values. The page comes first because a new page removes a Note. Needs a paused session: otherwise
@@ -3497,7 +3512,8 @@ debug_show() {
   gate; note_owner; ensure_hud
   scratch=$(mktemp -d) || die "no scratch folder could be made (mktemp failed: is the disk full?): nothing changed"
   # The position, the stack and the values of frame 0, chosen, masked and cut (DEBUG_STATE unless paused)
-  if ! shown=$(debug_run show "$name" --scratch "$scratch" ${values:+--values "$values"}); then
+  # --values=… and --title=…: as one word each, so a value that begins with a dash is not read as an option
+  if ! shown=$(debug_run show "$name" --scratch "$scratch" ${values:+--values="$values"}); then
     rm -rf "$scratch"; return 1
   fi
   n=$(jq -r '.n' <<< "$shown"); file=$(jq -r '.shownFile' <<< "$shown"); line=$(jq -r '.line' <<< "$shown")
@@ -3507,19 +3523,19 @@ debug_show() {
   case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
   # Only the page holds the picture: without a page none is taken (it would lie in the record unseen)
   [ -n "$no_shot" ] || [ -n "$no_page" ] || picture=$(debug_picture "$n" "$shot" "$name")
-  if ! made=$(debug_run show-markdown --scratch "$scratch" --title "$title" --meaning "$meaning" ${picture:+--picture "$picture"}); then
-    rm -rf "$scratch"; return 1
+  if ! made=$(debug_run show-markdown --scratch "$scratch" --title="$title" --meaning="$meaning" ${picture:+--picture="$picture"}); then
+    debug_drop_picture "$picture"; rm -rf "$scratch"; return 1
   fi
   # Each in a shell of its own: dw explain sets an exit trap and ends the shell it runs in when it fails
   if [ -z "$no_page" ]; then
     # The picture and the Markdown took a moment: what the user sent meanwhile is seen here, before
     # dw explain's own gate takes a new measure of the inbox
     ( yield_to_user ); part=$?
-    case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
+    case "$part" in 75|130) debug_drop_picture "$picture"; rm -rf "$scratch"; return "$part" ;; esac
     ( cmd_explain "$scratch/page.md" --title "$title" --back ); part=$?
     # The gate ended it (the user sent a message or is still typing, 75; the stop button, 130): nothing more
     # is shown and no Pause is journaled, as for any command the gate ends
-    case "$part" in 75|130) rm -rf "$scratch"; return "$part" ;; esac
+    case "$part" in 75|130) debug_drop_picture "$picture"; rm -rf "$scratch"; return "$part" ;; esac
     [ "$part" = 0 ] || status=$part
     # Behind the frontmost window the panel would still lie over the other one (the browser and the IDE sit
     # side by side): it is closed, and the book button on the bar opens the page. After the page was
@@ -3643,7 +3659,7 @@ debug_status() {
 # not be told to end keeps its record, so the command can be run again; --forget drops the record as
 # it is. No gate: ending is never held up by the HUD
 debug_end() {
-  local name="" forget="" forget_record="" pid="" record="" status=0 i
+  local name="" forget="" forget_record="" pid="" record="" using="" status=0 i
   while [ $# -gt 0 ]; do
     case "$1" in
       --forget-browser) forget=1; shift ;;
@@ -3685,7 +3701,13 @@ debug_end() {
     echo "debug end: Debug browser closed"
   fi
   if [ -n "$forget" ]; then
-    if rm -rf "$DEBUG_HOME/chrome-profile" 2>/dev/null && [ ! -e "$DEBUG_HOME/chrome-profile" ]; then
+    # Never from under a Chrome that still runs on it, recorded or not (its record may be gone, or lsof
+    # could not name it)
+    using=$(ps -axww -o pid=,command= 2>/dev/null | awk -v flag="--user-data-dir=$DEBUG_HOME/chrome-profile" "$DEBUG_ON_PROFILE"' index($0, " --type=") { next } on_profile($0) { print $1; exit }')
+    if [ -n "$using" ]; then
+      echo "dw: DEBUG_BROWSER a Chrome (pid $using) still runs on $DEBUG_HOME/chrome-profile: quit it, then run dw debug end --forget-browser again" >&2
+      status=1
+    elif rm -rf "$DEBUG_HOME/chrome-profile" 2>/dev/null && [ ! -e "$DEBUG_HOME/chrome-profile" ]; then
       echo "debug end: the Debug browser's profile removed (the app's login with it)"
     else
       echo "dw: DEBUG_BROWSER $DEBUG_HOME/chrome-profile could not be removed (is a Chrome still using it?): the app's login is still in it" >&2

@@ -78,7 +78,10 @@ function maskSecretFields(preview: string): string {
 function endOfValue(text: string, start: number): number {
   if (text.startsWith('\\"', start) || text.startsWith("\\'", start)) {
     // A text inside a text (JSON in a string): it ends at its own escaped quote
-    const close = text.indexOf(text.slice(start, start + 2), start + 2)
+    const quote = text.slice(start, start + 2)
+    // A quote inside that text is written with one more backslash before it: not the closing one
+    let close = text.indexOf(quote, start + 2)
+    while (close !== -1 && text[close - 1] === '\\') close = text.indexOf(quote, close + 2)
     return close === -1 ? text.length : close + 2
   }
   const first = text[start] ?? ''
@@ -104,8 +107,9 @@ function endOfValue(text: string, start: number): number {
     // Cut off by the debugger before it closed: the rest belongs to it
     return text.length
   }
-  // A bare value may be several words (`Authorization: Bearer abc`): it runs to the next separator
-  const rest = /[,;}\])]/.exec(text.slice(start))
+  // A bare value may be several words or pairs (`Authorization: Bearer abc`, `Cookie: a=1; sid=…`): it
+  // runs to the next comma or closing bracket. Too much masked is the safe side
+  const rest = /[,}\])]/.exec(text.slice(start))
   return rest === null ? text.length : start + rest.index
 }
 

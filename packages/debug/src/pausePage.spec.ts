@@ -291,3 +291,40 @@ test('a private key that begins above the excerpt is masked, and a label keeps t
   expect(page).toContain('send(a, b)')
   expect(page).toContain('`send <b>x</b>`')
 })
+
+// Value: protects=a secret whose key stands on the line above its value is masked in the page's code, as it would be on one line;
+//   fails_when=the code is masked one line at a time: `"token":` on one line and the credential on the next reach the record's page;
+//   no_claim=a value more than one line below its key
+test('a credential on the line below its key is masked', () => {
+  // Arrange: built here so that no credential-shaped text stands in this file
+  const credential = `${'a1B2c3D4'.repeat(2)}`
+  const source = [
+    'const config = {',
+    '  "token":',
+    `    "${credential}",`,
+    '  "retries": 3,',
+    '}',
+    'send(config)',
+  ].join('\n')
+
+  // Act
+  const page = pageMarkdown({
+    meaning: '送る。',
+    title: '送信',
+    snapshot: {
+      n: 1,
+      session: 'fe',
+      file: '/web/a.ts',
+      shownFile: 'a.ts',
+      line: 6,
+      label: 'send()',
+      valueLines: [],
+    },
+    source,
+    picture: null,
+  })
+
+  // Assert
+  expect(page).not.toContain(credential)
+  expect(page).toContain('"retries": 3,')
+})

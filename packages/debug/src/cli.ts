@@ -177,6 +177,8 @@ function endpointOf(ide: IdeName, env: Context['env']): string {
 
 /** A file as the commands print it: relative to the project where it lies inside it. */
 function shownFile(project: string, file: string): string {
+  // A script the debugger names by its address: without the query, which may carry a signature
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(file)) return file.replace(/[?#].*$/, '')
   const relative = path.relative(project, file)
   return relative === '' || relative.startsWith('..') || path.isAbsolute(relative) ? file : relative
 }

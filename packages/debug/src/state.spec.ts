@@ -93,3 +93,19 @@ test('a session record that cannot be read is not dropped', () => {
   expect(String(failure)).toContain('the record of session "fe"')
   expect(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8')).toBe(stored)
 })
+
+// Value: protects=dw debug's state is readable by its owner alone: the folder 0700, each file 0600 (the folder also holds the Debug browser's profile, with the app's login);
+//   fails_when=a state file or the folder is made with the default mode and other accounts of the Mac can read which sessions run and on which ports;
+//   no_claim=the mode of the Chrome profile itself (Chrome makes it)
+test('the state folder and its files are readable by their owner alone', () => {
+  // Arrange
+  const stateDir = path.join(dir, 'debug')
+  const state = new DebugState(stateDir)
+
+  // Act
+  state.updateSession('fe', () => SESSION)
+
+  // Assert
+  expect(fs.statSync(stateDir).mode & 0o777).toBe(0o700)
+  expect(fs.statSync(path.join(stateDir, 'sessions.json')).mode & 0o777).toBe(0o600)
+})

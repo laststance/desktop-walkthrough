@@ -2166,10 +2166,15 @@ function excerpt(source, line) {
 	const lastLine = Math.min(lines.length, line + 6);
 	let isInPrivateKey = false;
 	return {
-		code: lines.map((text) => {
+		code: lines.map((text, index) => {
 			if (PRIVATE_KEY_BEGIN.test(text)) isInPrivateKey = true;
-			const masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text);
+			let masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text);
 			if (PRIVATE_KEY_END.test(text)) isInPrivateKey = false;
+			const above = lines[index - 1];
+			if (!isInPrivateKey && above !== void 0) {
+				const together = maskSecrets(`${above}\n${text}`).split("\n");
+				if (together.length === 2 && together[1] !== void 0 && together[1] !== text) masked = together[1];
+			}
 			return masked;
 		}).slice(firstLine - 1, lastLine).join("\n"),
 		row: line - firstLine + 1
@@ -2192,7 +2197,7 @@ function excerpt(source, line) {
 */
 function pageMarkdown(page) {
 	const { snapshot } = page;
-	const blocks = [page.meaning.trim(), `**止まった位置** ${inlineCode(`${snapshot.shownFile}:${snapshot.line}`)}（${snapshot.label === "" ? "" : `${inlineCode(snapshot.label)}・`}${escapeHtml(snapshot.session)}）`];
+	const blocks = [page.meaning.trim(), `**止まった位置** ${inlineCode(maskSecrets(`${snapshot.shownFile}:${snapshot.line}`))}（${snapshot.label === "" ? "" : `${inlineCode(maskSecrets(snapshot.label))}・`}${escapeHtml(snapshot.session)}）`];
 	const around = page.source === null ? null : excerpt(page.source, snapshot.line);
 	if (around === null) {
 		if (snapshot.valueLines.length > 0) blocks.push(valueList(snapshot.valueLines));
@@ -2493,7 +2498,9 @@ function maskSecretFields(preview) {
 /** Where the value that begins at `start` ends: after its closing quote or bracket, or before the next separator. */
 function endOfValue(text, start) {
 	if (text.startsWith("\\\"", start) || text.startsWith("\\'", start)) {
-		const close = text.indexOf(text.slice(start, start + 2), start + 2);
+		const quote = text.slice(start, start + 2);
+		let close = text.indexOf(quote, start + 2);
+		while (close !== -1 && text[close - 1] === "\\") close = text.indexOf(quote, close + 2);
 		return close === -1 ? text.length : close + 2;
 	}
 	const first = text[start] ?? "";
@@ -2516,7 +2523,7 @@ function endOfValue(text, start) {
 		}
 		return text.length;
 	}
-	const rest = /[,;}\])]/.exec(text.slice(start));
+	const rest = /[,}\])]/.exec(text.slice(start));
 	return rest === null ? text.length : start + rest.index;
 }
 var SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/;
@@ -2762,6 +2769,7 @@ function endpointOf(ide, env) {
 }
 /** A file as the commands print it: relative to the project where it lies inside it. */
 function shownFile(project, file) {
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(file)) return file.replace(/[?#].*$/, "");
 	const relative = path.relative(project, file);
 	return relative === "" || relative.startsWith("..") || path.isAbsolute(relative) ? file : relative;
 }

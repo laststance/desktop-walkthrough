@@ -60,10 +60,17 @@ export function excerpt(source: string, line: number): { code: string; row: numb
   // one among the values. A private key is masked line by line from where it begins in the file, so
   // one whose first line lies above the excerpt does not show its body
   let isInPrivateKey = false
-  const shown = lines.map((text) => {
+  const shown = lines.map((text, index) => {
     if (PRIVATE_KEY_BEGIN.test(text)) isInPrivateKey = true
-    const masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text)
+    let masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text)
     if (PRIVATE_KEY_END.test(text)) isInPrivateKey = false
+    // A key on the line above and its value here (`"token":` then `"…"`): read together, as the
+    // masker would see them on one line
+    const above = lines[index - 1]
+    if (!isInPrivateKey && above !== undefined) {
+      const together = maskSecrets(`${above}\n${text}`).split('\n')
+      if (together.length === 2 && together[1] !== undefined && together[1] !== text) masked = together[1]
+    }
     return masked
   })
   return { code: shown.slice(firstLine - 1, lastLine).join('\n'), row: line - firstLine + 1 }
@@ -95,7 +102,7 @@ export function pageMarkdown(page: {
   const blocks = [
     page.meaning.trim(),
     // The frame's label is code too: as plain text, PHP's `__invoke` or `{closure}` would be read as Markdown
-    `**止まった位置** ${inlineCode(`${snapshot.shownFile}:${snapshot.line}`)}（${snapshot.label === '' ? '' : `${inlineCode(snapshot.label)}・`}${escapeHtml(snapshot.session)}）`,
+    `**止まった位置** ${inlineCode(maskSecrets(`${snapshot.shownFile}:${snapshot.line}`))}（${snapshot.label === '' ? '' : `${inlineCode(maskSecrets(snapshot.label))}・`}${escapeHtml(snapshot.session)}）`,
   ]
   const around = page.source === null ? null : excerpt(page.source, snapshot.line)
   if (around === null) {

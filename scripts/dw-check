@@ -6826,7 +6826,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug end with a Debug browser that does not quit" "dw debug end --forget" "dw end with a Debug session that cannot be ended" \
     "dw debug attach failed to start" "dw debug attach beside a running configuration" "dw debug break after its breakpoint moved" \
     "dw debug wait's seconds and ended sessions" "dw debug resume with two names" "dw debug show for a Pause outside the project" \
-    "headers to another address" "dw debug layout with windows that keep their size"; do
+    "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
+    "dw debug end and dw clear with a session left" "dw debug show's hold line"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -7542,6 +7543,29 @@ else
   fail "headers to another address: $other_address | cursor attach beside the IDE's Chrome $code:$out"
 fi
 
+# Value: protects=dw debug attach refuses, before the IDE hears of anything: a session name in use (DEBUG_STATE), a
+#   --project that is no folder, and a PhpStorm page session without --url (it has no address to debug);
+#   fails_when=a second attach under a used name overwrites the first session's record (its session can then never
+#   be ended), or an attach with a bad project or no address reaches the IDE;
+#   seam=the stand-in IDE; no_claim=none beyond protects
+# Arrange
+debug_attached
+: > "$debug_dir/ide/requests.jsonl"
+# Act
+debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+used_name="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE a session named "s" exists'):$(jq -r '.s.sessionId' "$debug_home/debug/sessions.json")"
+debug_dw attach t --ide phpstorm --project "$debug_web/no-such-folder" --config X
+no_folder="$code:$(printf '%s\n' "$out" | grep -c -- '--project is no folder')"
+debug_dw attach t --ide phpstorm --project "$debug_web" --config @chrome
+# Assert
+if [ "$used_name" = "1:1:sess-1" ] && [ "$no_folder" = "1:1" ] && [ "$code" = 1 ] \
+  && printf '%s\n' "$out" | grep -q '^dw: DEBUG_BROWSER no address to debug: give --url' \
+  && [ -z "$(debug_calls xdebug_start_debugger_session)" ] && [ "$(jq -c 'keys' "$debug_home/debug/sessions.json")" = '["s"]' ]; then
+  pass "dw debug attach refuses a used name, a project that is no folder and a PhpStorm page without --url, before the IDE hears of it"
+else
+  fail "dw debug attach's refusals: used name $used_name | no folder $no_folder | no url $code:$out"
+fi
+
 # Value: protects=issue 50, criterion 7: wait says `running` (exit 75) while the session runs; once it pauses it prints
 #   `paused <name> <file>:<line> <frame>` (exit 0) and counts one Pause; a second wait on the same Pause prints the same
 #   line and counts nothing; after a resume the next Pause is number 2;
@@ -7651,10 +7675,12 @@ debug_pauses
 debug_dw wait
 notes_before=$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ')
 journal_before=$(grep -c '⏸' "$debug_record/journal.md" 2>/dev/null)
+pictures_before=$(find "$debug_record/images" "$debug_home/explain/images" -name 'pause-*.png' 2>/dev/null | wc -l | tr -d ' ')
+printf '{"pid":%s,"port":9222,"profile":"%s","url":"http://localhost:3457/","app":"x","owner":"dw"}' "$$" "$debug_home/debug/chrome-profile" > "$debug_home/debug/browser.json"
 rm -f "$debug_home/explain/note.md"
 debug_show_ended_by_the_gate() {
   cmd_explain() { echo "✍️ the user sent a message" >&2; exit 75; }
-  debug_stand_ins cmd_debug show s --title "送信" --meaning "$debug_dir/m.md" --no-shot
+  debug_stand_ins cmd_debug show s --title "送信" --meaning "$debug_dir/m.md"
 }
 # Act
 DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_show_ended_by_the_gate
@@ -7662,8 +7688,9 @@ DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_show_ended_b
 if [ "$code" = 75 ] && [ ! -e "$debug_home/explain/note.md" ] \
   && [ "$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ')" = "$notes_before" ] \
   && [ "$(grep -c '⏸' "$debug_record/journal.md" 2>/dev/null)" = "$journal_before" ] \
+  && [ "$(find "$debug_record/images" "$debug_home/explain/images" -name 'pause-*.png' 2>/dev/null | wc -l | tr -d ' ')" = "$pictures_before" ] \
   && ! printf '%s\n' "$out" | grep -q '^debug show: pause'; then
-  pass "dw debug show ended by the gate shows no Note, journals no Pause and ends with the gate's status"
+  pass "dw debug show ended by the gate shows no Note, journals no Pause, keeps no picture and ends with the gate's status"
 else
   fail "dw debug show ended by the gate (exit $code): $out | notes $(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ') (before $notes_before)"
 fi
@@ -7767,6 +7794,26 @@ else
   fail "dw debug resume over the Hold limit (exit $code): $out"
 fi
 
+# Value: protects=dw debug show says what is left of the Hold limit when it is done, and that the limit is over once
+#   it is (the request the Pause holds may have timed out);
+#   fails_when=the line is missing, or still names seconds left after the limit passed;
+#   seam=the stand-in IDE; two real seconds pass; no HUD; no_claim=what the held request really did: live check L4
+# Arrange
+debug_attached --hold-limit 2
+debug_pauses
+debug_dw wait
+# Act
+debug_dw show s --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
+within=$(printf '%s\n' "$out" | grep -c '^hold: resume s within [12] s$')
+sleep 2
+debug_dw show s --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
+# Assert
+if [ "$within" = 1 ] && printf '%s\n' "$out" | grep -q '^hold: the Hold limit of s is over: resume it now'; then
+  pass "dw debug show says the seconds left of the Hold limit, and that it is over once it has passed"
+else
+  fail "dw debug show's hold line: within $within | after the limit: $out"
+fi
+
 # Value: protects=issue 50, criterion 14: dw debug end removes exactly the breakpoints dw set (the user's stays), stops
 #   each session, deletes the run configuration it had the IDE write, quits the Debug browser it opened and removes
 #   its four state files;
@@ -7853,14 +7900,20 @@ not_its_port="$code:$(debug_kills_of_browser):$([ -e "$debug_home/debug/chrome-p
 debug_browser_record
 debug_dw end
 plain="$code:$(debug_kills_of_browser):$([ -e "$debug_home/debug/chrome-profile/Cookies" ] && echo kept)"
+# A Chrome that still runs on the profile, with no record of it: the profile is not removed from under it
+# (one on a folder whose name only begins like the profile's is no user of it)
+printf '4241 Google Chrome --user-data-dir=%s-backup --remote-debugging-port=9333\n4242 Google Chrome --user-data-dir=%s --remote-debugging-port=9222\n' "$debug_home/debug/chrome-profile" "$debug_home/debug/chrome-profile" > "$debug_dir/processes"
+debug_dw end --forget-browser
+still_used="$code:$(printf '%s\n' "$out" | grep -c 'a Chrome (pid 4242) still runs on'):$([ -e "$debug_home/debug/chrome-profile/Cookies" ] && echo kept)"
+rm -f "$debug_dir/processes"
 debug_browser_record
 debug_dw end --forget-browser
 # Assert
-if [ "$with_a_name" = "1:kept:s" ] && [ "$not_its_port" = "0:0:kept" ] && [ "$plain" = "0:1:kept" ] \
+if [ "$with_a_name" = "1:kept:s" ] && [ "$not_its_port" = "0:0:kept" ] && [ "$plain" = "0:1:kept" ] && [ "$still_used" = "1:1:kept" ] \
   && [ "$code" = 0 ] && [ ! -e "$debug_home/debug/chrome-profile" ]; then
   pass "dw debug end keeps the Debug browser's profile unless --forget-browser, refuses that flag with a name, and quits only a pid that still owns the port"
 else
-  fail "dw debug end and the Debug browser's profile: with a name $with_a_name | another listener $not_its_port | plain $plain | --forget-browser $code:$out"
+  fail "dw debug end and the Debug browser's profile: with a name $with_a_name | another listener $not_its_port | plain $plain | still used $still_used | --forget-browser $code:$out"
 fi
 
 # Value: protects=a Debug browser that does not quit is said (exit 1), its record is put back so the end can be run
@@ -7885,6 +7938,30 @@ if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q "^dw: DEBUG_BROWSER the Deb
 else
   fail "dw debug end with a Debug browser that does not quit (exit $code): $out | record $(cat "$debug_home/debug/browser.json" 2>&1)"
 fi
+
+# Value: protects=a dw debug end that could not end a session leaves the Debug browser dw opened running and its
+#   record in place (the session still debugs in it), and exits 1; dw clear then still clears the screen and exits 1;
+#   fails_when=the browser is quit from under a session that is still attached, or dw clear stops halfway (or says
+#   0) while a Debug session is left;
+#   seam=the session's recorded endpoint is a port nothing listens on; kill is a stand-in; no_claim=real Terminal windows
+# Arrange
+debug_attached
+debug_browser_record
+jq '.s.endpoint = "http://127.0.0.1:9/stream"' "$debug_home/debug/sessions.json" > "$debug_home/debug/sessions.part" \
+  && mv "$debug_home/debug/sessions.part" "$debug_home/debug/sessions.json"
+rm -f "$debug_dir/kills"
+# Act
+debug_dw end
+browser_kept="$code:$(debug_kills_of_browser):$(jq -r '.owner' "$debug_home/debug/browser.json" 2>/dev/null):$(printf '%s\n' "$out" | grep -c 'the Debug browser stays open')"
+printf '%s' "$debug_record" > "$debug_home/record_dir"
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins cmd_clear
+# Assert
+if [ "$browser_kept" = "1:0:dw:1" ] && [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q '^cleared: nothing of the walkthrough is left on screen'; then
+  pass "dw debug end keeps dw's Debug browser while a session is not ended, and dw clear still clears and exits 1"
+else
+  fail "dw debug end and dw clear with a session left: browser $browser_kept | clear $code:$out"
+fi
+printf '%s' "$debug_record" > "$debug_home/record_dir"
 
 # Value: protects=dw debug end --forget drops the record of a page session and of a bridge session whose IDE is gone:
 #   the run configuration file dw wrote goes from disk, one the user changed stays, and a bridge session's
