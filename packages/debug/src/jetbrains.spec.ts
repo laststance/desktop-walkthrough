@@ -14,9 +14,19 @@ let scratch: Scratch
 let ide: StandIn
 let project: string
 
-/** A backend for the scratch project, talking to the stand-in IDE; its waits between two looks return at once. */
+/** A backend for the scratch project, talking to the stand-in IDE; its waits between two looks return at once, and its clock moves by them alone. */
 function backendFor(endpoint: string = ide.url): JetBrainsBackend {
-  return new JetBrainsBackend({ ide: 'phpstorm', project, endpoint, sleep: () => Promise.resolve() })
+  let clock = 0
+  return new JetBrainsBackend({
+    ide: 'phpstorm',
+    project,
+    endpoint,
+    now: () => clock,
+    sleep: (milliseconds) => {
+      clock += milliseconds
+      return Promise.resolve()
+    },
+  })
 }
 
 /** The arguments the stand-in received for each call of `tool`, in order. */
@@ -250,6 +260,35 @@ test('a session on a page fails with DEBUG_CONFIG when the IDE never lists the w
   )
   expect(fs.existsSync(path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml'))).toBe(false)
   expect(callsOf('xdebug_start_debugger_session')).toEqual([])
+})
+
+// Value: protects=the look for a run configuration dw had the IDE write lasts 10 s by the clock, however long each of the IDE's answers takes;
+//   fails_when=the poll counts its sleeps: with answers of 400 ms it lasts 20 looks of 900 ms, about 18 s, before attach says the IDE does not list the configuration;
+//   no_claim=how long PhpStorm takes to answer get_run_configurations (2 s to list a new file were seen on 2026-12-09)
+test('the look for a written configuration ends after 10 s by the clock, also when the IDE answers slowly', async () => {
+  // Arrange: each look costs its 500 ms of sleep and an answer of 400 ms
+  scratch.arrange({ readsProjectFiles: false })
+  let clock = 0
+  const backend = new JetBrainsBackend({
+    ide: 'phpstorm',
+    project,
+    endpoint: ide.url,
+    now: () => clock,
+    sleep: (milliseconds) => {
+      clock += milliseconds + 400
+      return Promise.resolve()
+    },
+  })
+  await backend.connect()
+
+  // Act
+  const failure = await backend
+    .startBrowserDebug({ url: 'http://localhost:3000/' }, project)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
+  expect(clock).toBe(10_800)
 })
 
 // Value: protects=removing the configuration deletes its file and has the IDE reload from disk (Synchronize), so the IDE forgets it; a file that only vanished stays listed, as in the real IDE;

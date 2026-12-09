@@ -476,12 +476,14 @@ export class JetBrainsBackend implements DebuggerBackend {
     return namesIn(await this.call('get_run_configurations', {}))
   }
 
-  /** Asks for the run configurations every 500 ms, for up to 10 s, until `config` is among them. */
+  /** Asks for the run configurations every 500 ms, for 10 s by the clock, until `config` is among them. */
   private async listsRunConfiguration(config: string): Promise<boolean> {
-    for (let waitedMs = 0; waitedMs < RUN_CONFIG_WAIT_MS; waitedMs += RUN_CONFIG_POLL_INTERVAL_MS) {
+    // By the clock, not by the sleeps: each answer of the IDE takes its own time too
+    const deadline = this.now() + RUN_CONFIG_WAIT_MS
+    do {
       await this.sleep(RUN_CONFIG_POLL_INTERVAL_MS)
       if ((await this.runConfigurationNames()).includes(config)) return true
-    }
+    } while (this.now() < deadline)
     return false
   }
 
