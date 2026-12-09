@@ -6811,7 +6811,7 @@ debug_pauses() {
 if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
   for case_name in "dw debug prints its subcommands" "dw debug attach" "dw debug attach's hint" "dw debug attach --break" \
     "dw debug break with a take-back that fails" "dw debug wait with an IDE that stops answering" \
-    "dw debug show-markdown after the file changed" \
+    "dw debug show-markdown after the file changed" "dw debug break on a PhpStorm page session" \
     "dw debug attach with a bad --break point" "dw debug attach @chrome over stale lock files" "dw debug attach without a needed tool" \
     "dw debug attach refused by the IDE" "dw debug attach with a headers file" "dw debug attach @chrome" "dw debug attach @chrome never listed" \
     "dw debug break with a bad point" "dw debug break on the user's breakpoint" "dw debug wait while running" "dw debug wait at a Pause" \
@@ -8315,6 +8315,29 @@ else
   fail "dw debug show-markdown after the file changed (exit $code): $out | row 3: $paused_row | page: $(head -20 "$show_scratch/page.md" 2>&1 | tr '\n' '~')"
 fi
 rm -rf "$show_scratch"
+
+# Value: protects=issue 52: dw debug break on a page session of PhpStorm says that the breakpoint may not pause in
+#   code the page has loaded already, and names the sure way (end the session, attach again with --break); a session
+#   of a run configuration gets no such word;
+#   fails_when=the breakpoint is said to be set and nothing more: the agent waits for a Pause that never comes;
+#   seam=the stand-in IDE; no_claim=when PhpStorm binds a late breakpoint (issue 52: not found)
+# Arrange
+debug_fresh
+debug_scene ide '{}'
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+# Act
+debug_dw break fe a.ts:3
+on_a_page="$code:$out"
+debug_attached
+debug_dw break s a.ts:3
+# Assert
+if [ "$on_a_page" = "0:break: a.ts:3 set
+debug break: fe debugs a page, and a breakpoint added while it runs may not pause in code the page has loaded already: dw debug end fe, then dw debug attach fe … --break <file>:<line>, is the sure way" ] \
+  && [ "$code:$out" = "0:break: a.ts:3 set" ]; then
+  pass "dw debug break on a PhpStorm page session says the breakpoint may not pause in code loaded already, and the sure way"
+else
+  fail "dw debug break on a PhpStorm page session: page $on_a_page | configuration $code:$out"
+fi
 
 # Value: protects=issue 50, criterion 16: with the stop button pressed, dw debug wait ends at dw's gate with exit 130
 #   and the IDE hears nothing;

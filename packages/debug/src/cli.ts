@@ -633,6 +633,13 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
         },
   )
   printPlaced(context, points, placed.users)
+  if (session.backend === 'jetbrains' && session.pageUrl !== null && placed.set.length > 0) {
+    // Seen on PhpStorm 2026.3.1 (issue 52): a breakpoint added to a page session that runs did not always
+    // pause in code the page had loaded already, while one named at attach always did
+    context.warn(
+      `debug break: ${name} debugs a page, and a breakpoint added while it runs may not pause in code the page has loaded already: dw debug end ${name}, then dw debug attach ${name} … --break <file>:<line>, is the sure way`,
+    )
+  }
   return EXIT_DONE
 }
 

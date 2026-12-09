@@ -30,7 +30,17 @@ $DW debug attach fe --ide phpstorm --project <dir> --config @chrome --url http:/
 $DW debug layout <browser w-ID> <ide w-ID>      # the browser's w-ID is in attach's last line
 ```
 
-- **Name a page's breakpoints at `attach`**, one `--break <file>:<line>` each: they are set before the session starts, and PhpStorm binds those for certain. A breakpoint added later with `dw debug break` pauses in code the page loads afterwards (another page, a part loaded on demand), but in code that is loaded already it was seen not to pause (the first lines of a click handler, PhpStorm 2026.3.1). When a Pause does not come, `dw debug end <name>` and attach again with the point as `--break`.
+- **Name a page's breakpoints at `attach`**, one `--break <file>:<line>` each: they are set before the session starts, and PhpStorm binds those for certain. A breakpoint added later with `dw debug break` pauses in code the page loads afterwards (another page, a part loaded on demand), but in code that is loaded already it was seen not to pause (the first lines of a click handler, PhpStorm 2026.3.1). When a Pause does not come, `dw debug end <name>` and attach again with the point as `--break`. `dw debug break` on a PhpStorm page session says so on standard error each time it sets one. What was seen on 2026-12-10 (PhpStorm 2026.3.1, a Next.js 16.5.1 dev server with Turbopack, Chrome 159; one click handler, line 10 its first statement, line 14 after an `await`):
+
+  | Breakpoints when the session started | Added afterwards with `dw debug break` | Click | Result |
+  | --- | --- | --- | --- |
+  | line 10 and line 14 | none | one | paused at 10, then at 14 (6 runs of 6) |
+  | none | line 10 and line 14 | one | paused at 14 only, never at 10 (2 runs); a page reload did not change it |
+  | none | line 10, then 11, then 14 | one each | no pause at all (1 run, in an IDE that had been through a stuck dialog before) |
+  | line 10 | line 14 while paused at 10, then line 12 while running | two | paused at 14, then on the next click at 10, 12 and 14 (1 run) |
+  | line 10 | line 14 while running | one | paused at 10 only (1 run) |
+
+  In every run the IDE set the breakpoint with an id, listed it as enabled and reported no breakpoint error. A breakpoint added in a file the page loaded later (after a navigation) did pause.
 
 - PhpStorm debugs a Chrome **it opens itself**. `attach` has the IDE write a "JavaScript Debug" run configuration (`.idea/runConfigurations/dw_debug_page.xml`, named `dw debug: <origin>`) and starts it; `dw debug end` deletes the file, unless the user changed the configuration in the IDE since (then it is theirs: it stays, and the next `attach` changes its address alone). Do not run `dw debug browser` for PhpStorm: while that browser runs, `attach` is refused (`DEBUG_BROWSER`). (PhpStorm's "Attach to Node.js/Chrome" type attaches to a port but never pauses a page.)
 - Give `--url` an address without a credential in it: it is written into that file for as long as the session runs.
