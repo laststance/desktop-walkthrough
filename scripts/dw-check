@@ -6831,7 +6831,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
     "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
     "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start" \
-    "dw debug end with a run configuration file that cannot be deleted"; do
+    "dw debug end with a run configuration file that cannot be deleted" "dw debug end with an IDE that hangs after it connected"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -8177,6 +8177,36 @@ if [ "$as_written" = '1::[]' ] && [ "$changed" = "1:stays:1" ] && [ "$code" = 1 
   pass "dw debug end --forget drops a page session (its own file goes, a changed one stays) and a bridge session (its breakpoints named)"
 else
   fail "dw debug end --forget: file as written $as_written | changed $changed | bridge $code:$out"
+fi
+
+# Value: protects=dw debug end keeps one time budget for the whole command: with an IDE that hangs after it connected it
+#   returns once the budget is over, says the budget ran out, and keeps that session's record; a session of another IDE
+#   ends meanwhile (the sessions end at the same time);
+#   fails_when=each call waits its own 30 s and more, and `dw end` outlasts a two-minute tool timeout, or the session
+#   after the hanging one gets no time at all;
+#   seam=the stand-in IDE holds every breakpoint removal and STOP for 60 s; DW_DEBUG_END_BUDGET gives 2 s instead of 90;
+#   no_claim=which call a real IDE hangs on
+# Arrange
+debug_fresh
+debug_scene ide '{"runConfigurations":["X"]}'
+debug_scene bridge '{"state":"inactive"}'
+mkdir -p "$debug_home/debug"
+debug_browser_record
+debug_dw attach s --ide phpstorm --project "$debug_web" --config X --break a.ts:3
+debug_dw attach b --ide cursor --project "$debug_web" --config @chrome
+debug_scene_change ide '.holdTools = {"xdebug_remove_breakpoints": 60000, "xdebug_control_session": 60000}'
+end_started=$(date +%s)
+# Act
+DW_DEBUG_END_BUDGET=2 debug_dw end
+end_seconds=$(( $(date +%s) - end_started ))
+# Assert
+if [ "$code" = 1 ] && [ "$end_seconds" -le 8 ] && printf '%s\n' "$out" | grep -q '^debug end: b ended$' \
+  && printf '%s\n' "$out" | grep -q '^dw: DEBUG_IDE s: the 2 s dw debug end has for all its sessions ran out before the IDE answered$' \
+  && printf '%s\n' "$out" | grep -q '^dw: DEBUG_STATE s: not ended, and its record is kept' \
+  && [ "$(jq -c '[keys, .s.sessionId, (.s.breakpoints | length)]' "$debug_home/debug/sessions.json")" = '[["s"],"sess-1",1]' ]; then
+  pass "dw debug end returns within its budget with an IDE that hangs after it connected, and ends another IDE's session meanwhile"
+else
+  fail "dw debug end with an IDE that hangs after it connected ($end_seconds s, exit $code): $out | record $(cat "$debug_home/debug/sessions.json" 2>&1)"
 fi
 
 # Value: protects=a cookie (it may be a credential) goes to the Debug browser only while the recorded process still owns

@@ -42,6 +42,7 @@ import {
   BROWSER_LAST_PORT,
   BROWSER_START_WAIT_MS,
   DEFAULT_CHROME_APP,
+  END_BUDGET_MS,
   FAILED_START_OUTPUT_LINES,
   IDE_BROWSER_OWN_CLOSE_WAIT_MS,
   SOURCE_MAX_BYTES,
@@ -1119,138 +1120,18 @@ async function end(context: Context, args: string[]): Promise<number> {
   const targets = endsAll
     ? Object.entries(context.state.records()).map(([name, session]) => ({ name, session }))
     : [{ name: positionals[0] ?? '', session: context.state.storedSession(positionals[0] ?? '') }]
-  const failures: string[] = []
-  for (const { name, session } of targets) {
-    const failuresBefore = failures.length
-    // Each step is tried whatever the one before it did
-    const noteFailure = (error: unknown): null => {
-      failures.push(
-        error instanceof DebugError
-          ? `${error.code} ${name}: ${error.message}`
-          : `DEBUG_IDE ${name}: ${String(error)}`,
-      )
-      return null
+  // One budget for the whole command, within a tool call's two minutes: the sessions end at the same
+  // time, so an IDE that hangs takes no time from another one
+  const budget = endBudget(context.env)
+  const ended = await Promise.all(
+    targets.map(({ name, session }) => endSession(context, name, session, forgets, budget)),
+  )
+  // Said in the order of the sessions, whichever IDE answered first
+  for (const { lines } of ended) {
+    for (const line of lines) {
+      if (line.isWarning) context.warn(line.text)
+      else context.print(line.text)
     }
-    const { sessionId } = session
-    let runsInIde = false
-    const backend = await connectedBackend(session, context.env).catch(noteFailure)
-    if (backend !== null) {
-      await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure)
-      if (sessionId !== null) await backend.stop(sessionId).catch(noteFailure)
-      else {
-        // No debugger session is known to stop: the IDE may run one all the same (a start allowed
-        // after its attach was killed), and only the user can tell it from one of their own
-        runsInIde = (await backend.isRunning(session.config).catch(noteFailure)) === true
-        if (runsInIde) {
-          context.warn(
-            `debug end: ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there`,
-          )
-        }
-      }
-    }
-    const isEnded = failures.length === failuresBefore
-    if (!isEnded && !forgets) {
-      // The session id and dw's breakpoints are the only handle on a program that may still sit
-      // paused: the record stays, so the same command can be run again
-      failures.push(
-        `DEBUG_STATE ${name}: not ended, and its record is kept: run dw debug end ${name} again once the IDE answers (it may still sit paused there), or dw debug end ${name} --forget to drop the record as it is`,
-      )
-      continue
-    }
-    if (!isEnded && session.breakpoints.length > 0) {
-      // Forgotten with its breakpoints unremoved: named here, the last time dw can
-      failures.push(
-        `DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints
-          .map((own) => `${shownFile(session.project, own.file)}:${own.line}`)
-          .join(', ')}`,
-      )
-    }
-    let isChromeLeft = false
-    // A Chrome of a configuration that runs is in use, not left: it stays
-    if (session.ideBrowserProfile !== null && !runsInIde) {
-      // The IDE closes the Chrome it opened most of the time, not always: one left open stops the
-      // next session of this configuration at a dialog
-      const leftover = await closeLeftoverIdeBrowser(session.ideBrowserProfile, {
-        graceMs: IDE_BROWSER_OWN_CLOSE_WAIT_MS,
-        host: ideBrowserHost(context.env),
-      }).catch((error: unknown) => {
-        noteFailure(error)
-        return 'left' as const
-      })
-      isChromeLeft = leftover === 'left'
-      if (leftover === 'closed') {
-        context.print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`)
-      }
-    }
-    let isConfigLeft = false
-    if (session.wroteConfig !== null) {
-      const { wroteConfig } = session
-      const kept = await removePageConfig(backend, wroteConfig, session.config).catch((error: unknown) => {
-        // The file itself could not be removed: said, not passed off as done
-        if (fs.existsSync(wroteConfig)) {
-          noteFailure(error)
-          return 'left' as const
-        }
-        // The file is gone; an IDE that could not be told goes on listing it until it reloads
-        context.warn(
-          `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
-        )
-        return 'removed' as const
-      })
-      isConfigLeft = kept === 'left'
-      if (kept === 'kept') {
-        context.print(
-          `debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays (it was changed in the IDE since dw wrote it)`,
-        )
-      }
-    }
-    if ((isChromeLeft || isConfigLeft) && !forgets) {
-      // The debugger is stopped and dw's breakpoints are gone: the record keeps only what is still to
-      // clean up, so that a second end tries that alone
-      context.state.updateSession(name, (stored) =>
-        stored === undefined
-          ? null
-          : {
-              ...stored,
-              sessionId: null,
-              breakpoints: [],
-              pause: null,
-              ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
-              wroteConfig: isConfigLeft ? stored.wroteConfig : null,
-            },
-      )
-      const left = [
-        ...(isChromeLeft ? ['the Chrome the IDE opened'] : []),
-        ...(isConfigLeft && session.wroteConfig !== null
-          ? [shownFile(session.project, session.wroteConfig)]
-          : []),
-      ]
-      failures.push(
-        `DEBUG_STATE ${name}: its debugger session is over, but ${left.join(' and ')} could not be removed, and its record keeps them: run dw debug end ${name} again`,
-      )
-      continue
-    }
-    if (isConfigLeft) {
-      // Forgotten with its file in the project: named here, the last time dw can
-      failures.push(`DEBUG_CONFIG ${name}: ${session.wroteConfig} could not be deleted: delete it by hand`)
-    }
-    // The Chrome an IDE opened for this session closes with it: it is no longer the Debug browser
-    const browser = context.state.browser()
-    if (
-      session.ideBrowserProfile !== null &&
-      browser?.owner === 'ide' &&
-      path.basename(browser.profile) === session.ideBrowserProfile
-    ) {
-      context.state.forgetBrowser()
-    }
-    context.state.updateSession(name, () => null)
-    context.print(
-      !isEnded
-        ? `debug end: ${name} forgotten (it was not ended)`
-        : sessionId === null
-          ? `debug end: ${name} cleaned up (it had no debugger session to stop)`
-          : `debug end: ${name} ended`,
-    )
   }
   if (endsAll) {
     // The other state files go with the last session: one that could not be ended keeps them, and so
@@ -1260,8 +1141,236 @@ async function end(context: Context, args: string[]): Promise<number> {
     })
     if (targets.length === 0) context.print('debug end: no sessions')
   }
+  const failures = ended.flatMap((one) => one.failures)
   for (const failure of failures) context.warn(`dw: ${failure}`)
   return failures.length === 0 ? EXIT_DONE : EXIT_FAILED
+}
+
+/** The time `dw debug end` has for all its sessions: when it is over, and how many seconds it was. */
+type EndBudget = { deadline: number; seconds: number }
+
+/**
+ * The budget of one `dw debug end`: {@link END_BUDGET_MS}, or the whole seconds in `DW_DEBUG_END_BUDGET`
+ * (the checks give it a few). `end` takes it once, before it ends any session.
+ *
+ * @example
+ * ```ts
+ * endBudget({ DW_DEBUG_END_BUDGET: '2' }).seconds // => 2
+ * ```
+ */
+function endBudget(env: Context['env']): EndBudget {
+  const asked = env['DW_DEBUG_END_BUDGET']
+  const seconds = asked !== undefined && /^[1-9]\d*$/.test(asked) ? Number(asked) : END_BUDGET_MS / 1000
+  return { deadline: Date.now() + seconds * 1000, seconds }
+}
+
+/**
+ * Runs one step of `dw debug end` in the time its budget has left.
+ *
+ * @param step - Started here, unless no time is left.
+ * @param what - What the step does, as the failure names it (`the IDE answered`).
+ * @throws {@link DebugError} `DEBUG_IDE` when the budget runs out first. The step may still be out:
+ *   `main` exits the process all the same.
+ */
+function withinBudget<T>(step: () => Promise<T>, budget: EndBudget, what: string): Promise<T> {
+  const ranOut = new DebugError(
+    'DEBUG_IDE',
+    `the ${budget.seconds} s dw debug end has for all its sessions ran out before ${what}`,
+  )
+  const left = budget.deadline - Date.now()
+  // Nothing is started that could not finish in time
+  if (left <= 0) return Promise.reject(ranOut)
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(ranOut), left)
+    step().then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error: unknown) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+/** What ending one session has to say: its lines in their order, and its failures for the end of the output. */
+type SessionEnd = { lines: { isWarning: boolean; text: string }[]; failures: string[] }
+
+/**
+ * Ends one session for `dw debug end`: its breakpoints removed and its debugger session stopped, then
+ * the IDE's Chrome and the page run configuration file cleaned up. Each step is tried whatever the one
+ * before it did, in the time the budget has left. A session that could not be ended keeps its record
+ * as it is (unless `forgets`); one that stopped but left its Chrome or its file keeps a record of
+ * those alone. `end` runs one per session, all at the same time.
+ */
+async function endSession(
+  context: Context,
+  name: string,
+  session: StoredSession,
+  forgets: boolean,
+  budget: EndBudget,
+): Promise<SessionEnd> {
+  const lines: SessionEnd['lines'] = []
+  const failures: string[] = []
+  const print = (text: string): void => {
+    lines.push({ isWarning: false, text })
+  }
+  const warn = (text: string): void => {
+    lines.push({ isWarning: true, text })
+  }
+  const noteFailure = (error: unknown): null => {
+    const failure =
+      error instanceof DebugError
+        ? `${error.code} ${name}: ${error.message}`
+        : `DEBUG_IDE ${name}: ${String(error)}`
+    // Once the budget is over every later step fails the same way: said once
+    if (!failures.includes(failure)) failures.push(failure)
+    return null
+  }
+  const { sessionId } = session
+  let runsInIde = false
+  const backend = await withinBudget(
+    () => connectedBackend(session, context.env),
+    budget,
+    'the IDE answered',
+  ).catch(noteFailure)
+  if (backend !== null) {
+    await withinBudget(
+      () => backend.removeBreakpoints(ownBreakpoints(session)),
+      budget,
+      'the IDE answered',
+    ).catch(noteFailure)
+    if (sessionId !== null)
+      await withinBudget(() => backend.stop(sessionId), budget, 'the IDE answered').catch(noteFailure)
+    else {
+      // No debugger session is known to stop: the IDE may run one all the same (a start allowed
+      // after its attach was killed), and only the user can tell it from one of their own
+      runsInIde =
+        (await withinBudget(() => backend.isRunning(session.config), budget, 'the IDE answered').catch(
+          noteFailure,
+        )) === true
+      if (runsInIde) {
+        warn(
+          `debug end: ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there`,
+        )
+      }
+    }
+  }
+  const isEnded = failures.length === 0
+  if (!isEnded && !forgets) {
+    // The session id and dw's breakpoints are the only handle on a program that may still sit
+    // paused: the record stays, so the same command can be run again
+    failures.push(
+      `DEBUG_STATE ${name}: not ended, and its record is kept: run dw debug end ${name} again once the IDE answers (it may still sit paused there), or dw debug end ${name} --forget to drop the record as it is`,
+    )
+    return { lines, failures }
+  }
+  if (!isEnded && session.breakpoints.length > 0) {
+    // Forgotten with its breakpoints unremoved: named here, the last time dw can
+    failures.push(
+      `DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints
+        .map((own) => `${shownFile(session.project, own.file)}:${own.line}`)
+        .join(', ')}`,
+    )
+  }
+  let isChromeLeft = false
+  // A Chrome of a configuration that runs is in use, not left: it stays
+  if (session.ideBrowserProfile !== null && !runsInIde) {
+    const profile = session.ideBrowserProfile
+    // The IDE closes the Chrome it opened most of the time, not always: one left open stops the
+    // next session of this configuration at a dialog
+    const leftover = await withinBudget(
+      () =>
+        closeLeftoverIdeBrowser(profile, {
+          graceMs: IDE_BROWSER_OWN_CLOSE_WAIT_MS,
+          host: ideBrowserHost(context.env),
+        }),
+      budget,
+      "the IDE's Chrome was closed",
+    ).catch((error: unknown) => {
+      noteFailure(error)
+      return 'left' as const
+    })
+    isChromeLeft = leftover === 'left'
+    if (leftover === 'closed')
+      print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`)
+  }
+  let isConfigLeft = false
+  if (session.wroteConfig !== null) {
+    const { wroteConfig } = session
+    const kept = await withinBudget(
+      () => removePageConfig(backend, wroteConfig, session.config),
+      budget,
+      'the run configuration file was removed',
+    ).catch((error: unknown) => {
+      // The file itself could not be removed: said, not passed off as done
+      if (fs.existsSync(wroteConfig)) {
+        noteFailure(error)
+        return 'left' as const
+      }
+      // The file is gone; an IDE that could not be told goes on listing it until it reloads
+      warn(
+        `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
+      )
+      return 'removed' as const
+    })
+    isConfigLeft = kept === 'left'
+    if (kept === 'kept') {
+      print(
+        `debug end: ${name}: ${shownFile(session.project, wroteConfig)} stays (it was changed in the IDE since dw wrote it)`,
+      )
+    }
+  }
+  if ((isChromeLeft || isConfigLeft) && !forgets) {
+    // The debugger is stopped and dw's breakpoints are gone: the record keeps only what is still to
+    // clean up, so that a second end tries that alone
+    context.state.updateSession(name, (stored) =>
+      stored === undefined
+        ? null
+        : {
+            ...stored,
+            sessionId: null,
+            breakpoints: [],
+            pause: null,
+            ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
+            wroteConfig: isConfigLeft ? stored.wroteConfig : null,
+          },
+    )
+    const left = [
+      ...(isChromeLeft ? ['the Chrome the IDE opened'] : []),
+      ...(isConfigLeft && session.wroteConfig !== null
+        ? [shownFile(session.project, session.wroteConfig)]
+        : []),
+    ]
+    failures.push(
+      `DEBUG_STATE ${name}: its debugger session is over, but ${left.join(' and ')} could not be removed, and its record keeps them: run dw debug end ${name} again`,
+    )
+    return { lines, failures }
+  }
+  if (isConfigLeft) {
+    // Forgotten with its file in the project: named here, the last time dw can
+    failures.push(`DEBUG_CONFIG ${name}: ${session.wroteConfig} could not be deleted: delete it by hand`)
+  }
+  // The Chrome an IDE opened for this session closes with it: it is no longer the Debug browser
+  const browser = context.state.browser()
+  if (
+    session.ideBrowserProfile !== null &&
+    browser?.owner === 'ide' &&
+    path.basename(browser.profile) === session.ideBrowserProfile
+  ) {
+    context.state.forgetBrowser()
+  }
+  context.state.updateSession(name, () => null)
+  print(
+    !isEnded
+      ? `debug end: ${name} forgotten (it was not ended)`
+      : sessionId === null
+        ? `debug end: ${name} cleaned up (it had no debugger session to stop)`
+        : `debug end: ${name} ended`,
+  )
+  return { lines, failures }
 }
 
 /**

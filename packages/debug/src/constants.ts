@@ -57,6 +57,9 @@ export const IDE_BROWSER_CLOSE_WAIT_MS = 5_000
 export const IDE_BROWSER_TERMINATE_WAIT_MS = 2_000
 export const IDE_BROWSER_POLL_INTERVAL_MS = 250
 
+/** How long one `dw debug end` takes at most, for all its sessions together: within a tool call's two minutes. */
+export const END_BUDGET_MS = 90_000
+
 /** `dw debug wait --timeout`: its default and its ceiling (a foreground tool call returns within about 100 s). */
 export const WAIT_DEFAULT_SECONDS = 60
 export const WAIT_MAX_SECONDS = 90
