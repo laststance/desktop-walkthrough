@@ -185,6 +185,12 @@ export class JetBrainsBackend implements DebuggerBackend {
     return (await this.liveSessions(config)).length > 0
   }
 
+  /**
+   * Starts a page session in a Chrome the IDE opens itself, through dw's run configuration of the
+   * page's origin (written through the IDE when it is not there as it should be). When no session
+   * comes of it, the file is deleted only while its text is exactly what this call started with: an
+   * edit made meanwhile, in the IDE or by hand, keeps it. `wroteConfig` names the file while it is there.
+   */
   async startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug> {
     // One name per origin: the IDE keeps the profile of the Chrome it opens under it, and with it a login
     const config = pageConfigName(new URL(target.url).origin)
@@ -224,12 +230,12 @@ export class JetBrainsBackend implements DebuggerBackend {
       wroteNow = true
       const isNowListed = await this.listsRunConfiguration(config).catch(async (error: unknown) => {
         // The IDE went away while it was asked: the file this call wrote does not stay behind
-        await this.removeConfig(file, config).catch(() => undefined)
+        await this.removeAsWritten(file, config, xml)
         throw error
       })
       if (!isNowListed) {
         // Whatever the IDE says to that, the message below is the one the user needs
-        await this.removeConfig(file, config).catch(() => undefined)
+        await this.removeAsWritten(file, config, xml)
         throw new DebugError(
           'DEBUG_CONFIG',
           `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, with the page's address as its URL) and run this command again`,
@@ -239,9 +245,11 @@ export class JetBrainsBackend implements DebuggerBackend {
     const started = await this.start(config).catch(async (error: unknown) => {
       // No session came of it (nobody pressed Allow, the IDE refused): the file this call wrote does
       // not stay in the user's project
-      if (wroteNow) await this.removeConfig(file, config).catch(() => undefined)
+      if (wroteNow) await this.removeAsWritten(file, config, xml)
       throw error
     })
+    // The IDE tried and failed: nothing runs on the file, whoever wrote it
+    if (started.state === 'failed_to_start') await this.removeAsWritten(file, config, xml)
     return {
       ...started,
       config,
@@ -453,6 +461,19 @@ export class JetBrainsBackend implements DebuggerBackend {
       await this.callTool('invoke_ide_action', { actionId: 'Synchronize' })
     }
     return 'removed'
+  }
+
+  /**
+   * Deletes the page run configuration file of a start that came to nothing, only while its text is
+   * exactly `written`, the text the start went with: an edit made while the start waited (its address
+   * changed by hand, a setting added in the IDE) keeps the file. Never throws: the start's own failure
+   * is the one the user needs.
+   */
+  private async removeAsWritten(file: string, config: string, written: string): Promise<void> {
+    const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
+    // Gone already, or changed since: nothing of this call's to delete
+    if (text !== written) return
+    await this.removeConfig(file, config).catch(() => undefined)
   }
 
   /** The live sessions (running or paused) of run configuration `config`, in the IDE's order. */

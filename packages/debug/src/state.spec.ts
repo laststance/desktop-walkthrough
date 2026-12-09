@@ -1,12 +1,35 @@
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { build } from 'vite'
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest'
 
 import { DebugState, type SessionRecord } from './state'
 
 let dir: string
+/** `testing/stateChild.ts`, bundled once: a child process that changes the state the way a command does. */
+let child: string
+
+beforeAll(async () => {
+  const bundleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dw-debug-state-child-'))
+  await build({
+    configFile: false,
+    logLevel: 'silent',
+    build: {
+      ssr: path.join(import.meta.dirname, 'testing', 'stateChild.ts'),
+      outDir: bundleDir,
+      minify: false,
+      rolldownOptions: { output: { entryFileNames: 'stateChild.mjs' } },
+    },
+  })
+  child = path.join(bundleDir, 'stateChild.mjs')
+}, 60_000)
+
+afterAll(() => {
+  fs.rmSync(path.dirname(child), { recursive: true, force: true })
+})
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dw-debug-state-'))
@@ -15,6 +38,25 @@ beforeEach(() => {
 afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+type Ended = { code: number | null; stdout: string; stderr: string }
+
+/** Runs the child on the test's state folder; `onLine` sees each line it prints, as it prints it. */
+function runChild(args: string[], onLine?: (line: string, pid: number) => void): Promise<Ended> {
+  return new Promise((resolve) => {
+    const running = spawn(process.execPath, [child, dir, ...args])
+    let stdout = ''
+    let stderr = ''
+    running.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString()
+      for (const line of chunk.toString().split('\n').filter(Boolean)) onLine?.(line, running.pid ?? 0)
+    })
+    running.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString()
+    })
+    running.on('close', (code) => resolve({ code, stdout, stderr }))
+  })
+}
 
 const SESSION: SessionRecord = {
   ide: 'phpstorm',
@@ -132,3 +174,130 @@ test('a sessions file that holds a list fails the command and is left alone', ()
   expect(String(failure)).toContain('does not hold sessions by their names')
   expect(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8')).toBe(stored)
 })
+
+// Value: protects=a record without a debugger session (an attach that was killed while it waited at the IDE) is kept
+//   and read back as such, and a wait on every session passes it over;
+//   fails_when=the record fails every command as unreadable, or is taken for a session and its null id is sent to the IDE;
+//   no_claim=what `dw debug end` does with it (scripts/dw-check)
+test('a record without a debugger session is kept, and left out of the sessions a wait looks at', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  const pending = { ...SESSION, sessionId: null, config: 'dw debug: http://localhost:3457' }
+
+  // Act
+  state.updateSession('fe', () => pending)
+  state.updateSession('be', () => SESSION)
+
+  // Assert
+  expect(state.records()['fe']).toEqual(pending)
+  expect(Object.keys(state.sessions())).toEqual(['be'])
+})
+
+// Value: protects=break, wait <name>, show and resume refuse a session whose record has no debugger session, and tell
+//   the user what cleans it up;
+//   fails_when=the command asks the IDE about a session id that is null, or says the name is unknown although
+//   `dw debug status` lists it;
+//   no_claim=none beyond protects
+test('a command on a session without a debugger session is refused and told to run dw debug end', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  state.updateSession('fe', () => ({ ...SESSION, sessionId: null }))
+
+  // Act
+  let failure: unknown
+  try {
+    state.attachedSession('fe')
+  } catch (error) {
+    failure = error
+  }
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
+  expect(String(failure)).toContain('"fe" has no debugger session')
+  expect(String(failure)).toContain('run dw debug end fe')
+})
+
+// Value: protects=an attach that claimed its name and then failed leaves nothing behind: with its record dropped and no
+//   other session, sessions.json goes (dw end then has no Debug session to end);
+//   fails_when=an empty sessions file stays, and the next dw end runs dw debug end for nothing;
+//   no_claim=none beyond protects
+test('the sessions file goes with its last record', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  state.updateSession('fe', () => ({ ...SESSION, sessionId: null }))
+
+  // Act
+  state.updateSession('fe', () => null)
+
+  // Assert
+  expect(fs.existsSync(path.join(dir, 'sessions.json'))).toBe(false)
+})
+
+// Value: protects=two dw debug commands that count Pauses at the same moment (a `wait` and a `show` on two sessions)
+//   give every Pause its own number: the counter is read, raised and written under one lock;
+//   fails_when=both read the same count and write the same next one: two Pause pages carry one number;
+//   no_claim=how long a command waits for the lock (STATE_LOCK_WAIT_MS)
+test('two commands that count Pauses at once give every number once', async () => {
+  // Arrange
+  const counts = ['count', '50']
+
+  // Act
+  const ended = await Promise.all([runChild(counts), runChild(counts)])
+
+  // Assert
+  const given = ended
+    .flatMap((one) => JSON.parse(one.stdout) as number[])
+    .toSorted((left, right) => left - right)
+  expect(ended.map((one) => one.code)).toEqual([0, 0])
+  expect(given).toEqual(Array.from({ length: 100 }, (_unused, index) => index + 1))
+  expect(JSON.parse(fs.readFileSync(path.join(dir, 'counter.json'), 'utf8'))).toEqual({ pauses: 100 })
+})
+
+// Value: protects=two dw debug commands that each write a session's record at the same moment both keep their
+//   record: sessions.json is read, changed and written under one lock;
+//   fails_when=the later write is made from what it read before the other's write: a session's record is gone, and
+//   dw debug end can no longer stop it or take back its breakpoints;
+//   no_claim=none beyond protects
+test('two commands that add a session each at once both find both sessions afterwards', async () => {
+  // Arrange
+  const state = new DebugState(dir)
+
+  // Act
+  const ended = await Promise.all([runChild(['add', 'fe', '25']), runChild(['add', 'be', '25'])])
+
+  // Assert
+  const names = Object.keys(state.sessions()).toSorted()
+  expect(ended.map((one) => one.code)).toEqual([0, 0])
+  expect(names).toHaveLength(50)
+  expect(names.filter((name) => name.startsWith('fe-'))).toHaveLength(25)
+  expect(names.filter((name) => name.startsWith('be-'))).toHaveLength(25)
+})
+
+// Value: protects=a lock left by a command that was killed while it held it is taken over, by one command at a
+//   time: the commands after it go on, and two that found the same dead owner do not both take the lock;
+//   fails_when=every later command waits for a lock nobody will let go and fails with DEBUG_STATE, or two commands
+//   that broke the same dead lock both write (a Pause number given twice);
+//   no_claim=a lock whose pid now belongs to another program (it is waited for, then named)
+test('a lock left by a killed command is taken over, by one command at a time', async () => {
+  // Arrange
+  const holding = runChild(['hold'], (line, pid) => {
+    if (line === 'held') process.kill(pid, 'SIGKILL')
+  })
+  const killed = await holding
+  const isLeft = fs.existsSync(path.join(dir, 'state.lock'))
+
+  // Act
+  const ended = await Promise.all([runChild(['count', '20']), runChild(['count', '20'])])
+
+  // Assert
+  const given = ended
+    .flatMap((one) => JSON.parse(one.stdout || '[]') as number[])
+    .toSorted((left, right) => left - right)
+  expect([killed.code, isLeft]).toEqual([null, true])
+  expect(ended.map((one) => [one.code, one.stderr])).toEqual([
+    [0, ''],
+    [0, ''],
+  ])
+  expect(given).toEqual(Array.from({ length: 40 }, (_unused, index) => index + 1))
+  expect(fs.existsSync(path.join(dir, 'state.lock'))).toBe(false)
+}, 20_000)

@@ -26,6 +26,8 @@
  *   endlessTools         true: tools/list always names a next page
  *   startsNothing        true: xdebug_start_debugger_session is answered with an empty body and no session
  *                        starts (nobody answered the dialog)
+ *   holdTools            { <tool name>: milliseconds }: a call of that tool is answered that much later (an IDE
+ *                        that waits at its dialog, or hangs); one whose client gave up meanwhile is not carried out
  *   sessions             { <sessionId>: { state, position: { filePath, line }, config } }
  *   breakpoints          [{ id, file, line, owner }]: a removal names an id and an owner, and removes
  *                        only a breakpoint of that owner; an item with an owner alone removes all of them
@@ -359,6 +361,18 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
     if (message.id === undefined) {
       response.writeHead(202, sessionHeaders).end()
       return
+    }
+    const heldMs = message.method === 'tools/call' ? (scene.holdTools ?? {})[message.params?.name] : undefined
+    if (typeof heldMs === 'number') {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, heldMs)
+        request.socket.once('close', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+      // The client gave up (a killed command, a timeout): nothing of the call reaches the scene of a later case
+      if (request.socket.destroyed) return
     }
     const result = await answerTo(message)
     if (result.silent) {

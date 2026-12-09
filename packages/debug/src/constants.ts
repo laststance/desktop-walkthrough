@@ -63,6 +63,9 @@ export const IDE_BROWSER_CLOSE_WAIT_MS = 5_000
 export const IDE_BROWSER_TERMINATE_WAIT_MS = 2_000
 export const IDE_BROWSER_POLL_INTERVAL_MS = 250
 
+/** How long one `dw debug end` takes at most, for all its sessions together: within a tool call's two minutes. */
+export const END_BUDGET_MS = 90_000
+
 /** `dw debug wait --timeout`: its default and its ceiling (a foreground tool call returns within about 100 s). */
 export const WAIT_DEFAULT_SECONDS = 60
 export const WAIT_MAX_SECONDS = 90
@@ -99,3 +102,7 @@ export const NOTE_SIDE_MARGINS_PX = 22
 /** Folder and file modes of the state under `$DW_HOME/debug`: the owner alone. */
 export const STATE_DIR_MODE = 0o700
 export const STATE_FILE_MODE = 0o600
+/** How long a command waits for `state.lock` while another holds it (held around file reads and writes only). */
+export const STATE_LOCK_WAIT_MS = 5_000
+/** How often a command that waits for `state.lock` looks again. */
+export const STATE_LOCK_POLL_MS = 10
