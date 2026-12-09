@@ -2171,9 +2171,9 @@ function excerpt(source, line) {
 			let masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text);
 			if (PRIVATE_KEY_END.test(text)) isInPrivateKey = false;
 			const above = lines[index - 1];
-			if (!isInPrivateKey && above !== void 0) {
+			if (!isInPrivateKey && above !== void 0 && masked === text) {
 				const together = maskSecrets(`${above}\n${text}`).split("\n");
-				if (together.length === 2 && together[1] !== void 0 && together[1] !== text) masked = together[1];
+				if (together.length === 2 && together[1] !== void 0) masked = together[1];
 			}
 			return masked;
 		}).slice(firstLine - 1, lastLine).join("\n"),
@@ -2495,12 +2495,18 @@ function maskSecretFields(preview) {
 	}
 	return masked + preview.slice(from);
 }
+/** How many backslashes stand right before `index`. */
+function backslashesBefore(text, index) {
+	let count = 0;
+	while (text[index - 1 - count] === "\\") count++;
+	return count;
+}
 /** Where the value that begins at `start` ends: after its closing quote or bracket, or before the next separator. */
 function endOfValue(text, start) {
 	if (text.startsWith("\\\"", start) || text.startsWith("\\'", start)) {
 		const quote = text.slice(start, start + 2);
 		let close = text.indexOf(quote, start + 2);
-		while (close !== -1 && text[close - 1] === "\\") close = text.indexOf(quote, close + 2);
+		while (close !== -1 && backslashesBefore(text, close) % 4 === 2) close = text.indexOf(quote, close + 2);
 		return close === -1 ? text.length : close + 2;
 	}
 	const first = text[start] ?? "";
@@ -2523,8 +2529,16 @@ function endOfValue(text, start) {
 		}
 		return text.length;
 	}
-	const rest = /[,}\])]/.exec(text.slice(start));
-	return rest === null ? text.length : start + rest.index;
+	let depth = 0;
+	for (let index = start; index < text.length; index++) {
+		const character = text[index] ?? "";
+		if ("([{".includes(character)) depth++;
+		else if (")]}".includes(character)) {
+			if (depth === 0) return index;
+			depth--;
+		} else if (character === "," && depth === 0) return index;
+	}
+	return text.length;
 }
 var SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/;
 /** PHP's superglobals: request data and the environment, never picked unasked. */
@@ -2769,9 +2783,9 @@ function endpointOf(ide, env) {
 }
 /** A file as the commands print it: relative to the project where it lies inside it. */
 function shownFile(project, file) {
-	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(file)) return file.replace(/[?#].*$/, "");
 	const relative = path.relative(project, file);
-	return relative === "" || relative.startsWith("..") || path.isAbsolute(relative) ? file : relative;
+	const shown = relative === "" || relative.startsWith("..") || path.isAbsolute(relative) ? file : relative;
+	return /https?:\/{1,2}/i.test(shown) ? shown.replace(/[?#].*$/, "") : shown;
 }
 function isSamePlace(left, right) {
 	return left.line === right.line && isSameFile(left.filePath, right.filePath);

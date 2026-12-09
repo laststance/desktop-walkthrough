@@ -74,14 +74,22 @@ function maskSecretFields(preview: string): string {
   return masked + preview.slice(from)
 }
 
+/** How many backslashes stand right before `index`. */
+function backslashesBefore(text: string, index: number): number {
+  let count = 0
+  while (text[index - 1 - count] === '\\') count++
+  return count
+}
+
 /** Where the value that begins at `start` ends: after its closing quote or bracket, or before the next separator. */
 function endOfValue(text: string, start: number): number {
   if (text.startsWith('\\"', start) || text.startsWith("\\'", start)) {
     // A text inside a text (JSON in a string): it ends at its own escaped quote
     const quote = text.slice(start, start + 2)
-    // A quote inside that text is written with one more backslash before it: not the closing one
+    // A quote inside that text has two more backslashes before it (`\\\"`), a backslash that ends the
+    // text four (`\\\\\"`): only a quote with a multiple of four before it closes the text
     let close = text.indexOf(quote, start + 2)
-    while (close !== -1 && text[close - 1] === '\\') close = text.indexOf(quote, close + 2)
+    while (close !== -1 && backslashesBefore(text, close) % 4 === 2) close = text.indexOf(quote, close + 2)
     return close === -1 ? text.length : close + 2
   }
   const first = text[start] ?? ''
@@ -107,10 +115,19 @@ function endOfValue(text: string, start: number): number {
     // Cut off by the debugger before it closed: the rest belongs to it
     return text.length
   }
-  // A bare value may be several words or pairs (`Authorization: Bearer abc`, `Cookie: a=1; sid=…`): it
-  // runs to the next comma or closing bracket. Too much masked is the safe side
-  const rest = /[,}\])]/.exec(text.slice(start))
-  return rest === null ? text.length : start + rest.index
+  // A bare value may be several words or pairs (`Authorization: Bearer abc`, `Cookie: a=(1); sid=…`): it
+  // runs to the next comma, or to the bracket that closes what holds it (one it did not open itself).
+  // Too much masked is the safe side
+  let depth = 0
+  for (let index = start; index < text.length; index++) {
+    const character = text[index] ?? ''
+    if ('([{'.includes(character)) depth++
+    else if (')]}'.includes(character)) {
+      if (depth === 0) return index
+      depth--
+    } else if (character === ',' && depth === 0) return index
+  }
+  return text.length
 }
 
 const SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/

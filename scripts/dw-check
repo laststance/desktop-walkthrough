@@ -6827,7 +6827,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug attach failed to start" "dw debug attach beside a running configuration" "dw debug break after its breakpoint moved" \
     "dw debug wait's seconds and ended sessions" "dw debug resume with two names" "dw debug show for a Pause outside the project" \
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
-    "dw debug end and dw clear with a session left" "dw debug show's hold line"; do
+    "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -6862,7 +6862,7 @@ dw debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [-
 dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]
 dw debug break <name> <file>:<line> [<file>:<line>...]
 dw debug break <name> --clear
-dw debug wait [<name>...] [--timeout SECONDS]
+dw debug wait [<name>...] [--timeout SECONDS]   (60 s unless given, 90 s at most)
 dw debug show <name> --title "<title>" --meaning <file.md> [--values a,b.c,expr] [--shot <w-ID>|--no-shot] [--no-page] [--no-note]
 dw debug resume <name> [--wait SECONDS] [--keep-note]
 dw debug status
@@ -7521,6 +7521,23 @@ else
   fail "dw debug show for a Pause outside the project (exit $code): $(printf '%s' "$out" | tail -n 1 | cut -c1-80) | page '$page': $(head -12 "$page" 2>&1 | tr '\n' '~')"
 fi
 
+# Value: protects=a Pause in a script the debugger names by its address is said without the address's query (it may
+#   carry a signature): in the wait's line and so in the journal;
+#   fails_when=`…/app.js?sig=…` is printed and journaled as the paused file;
+#   seam=the stand-in IDE pauses in a file named by an https address; no_claim=how each IDE names such a script
+# Arrange
+debug_attached
+debug_scene_change ide '.sessions["sess-1"] += {state: "paused", position: {filePath: "https://cdn.example/app.js?sig=s-12345", line: 2}}
+   | .frames = [{presentation: "run(), app.js:2", index: 0, file: "https://cdn.example/app.js?sig=s-12345", line: 2, isCurrent: true}]'
+# Act
+debug_dw wait
+# Assert
+if [ "$code" = 0 ] && printf '%s\n' "$out" | grep -q 'cdn.example/app.js:2' && ! printf '%s\n' "$out" | grep -q 's-12345'; then
+  pass "dw debug wait names a script by its address without the address's query"
+else
+  fail "dw debug wait for a script named by its address (exit $code): $out"
+fi
+
 # Value: protects=the headers of the private headers file go only to the address the environment names now: a session
 #   recorded on another address is reconnected without them; and an editor's attach is refused while the Debug
 #   browser is the Chrome an IDE opened;
@@ -7677,7 +7694,7 @@ notes_before=$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' 
 journal_before=$(grep -c '⏸' "$debug_record/journal.md" 2>/dev/null)
 pictures_before=$(find "$debug_record/images" "$debug_home/explain/images" -name 'pause-*.png' 2>/dev/null | wc -l | tr -d ' ')
 printf '{"pid":%s,"port":9222,"profile":"%s","url":"http://localhost:3457/","app":"x","owner":"dw"}' "$$" "$debug_home/debug/chrome-profile" > "$debug_home/debug/browser.json"
-rm -f "$debug_home/explain/note.md"
+rm -f "$debug_home/explain/note.md" "$debug_dir/captures"
 debug_show_ended_by_the_gate() {
   cmd_explain() { echo "✍️ the user sent a message" >&2; exit 75; }
   debug_stand_ins cmd_debug show s --title "送信" --meaning "$debug_dir/m.md"
@@ -7688,6 +7705,7 @@ DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_show_ended_b
 if [ "$code" = 75 ] && [ ! -e "$debug_home/explain/note.md" ] \
   && [ "$(find "$debug_record/notes" -type f 2>/dev/null | wc -l | tr -d ' ')" = "$notes_before" ] \
   && [ "$(grep -c '⏸' "$debug_record/journal.md" 2>/dev/null)" = "$journal_before" ] \
+  && [ -s "$debug_dir/captures" ] \
   && [ "$(find "$debug_record/images" "$debug_home/explain/images" -name 'pause-*.png' 2>/dev/null | wc -l | tr -d ' ')" = "$pictures_before" ] \
   && ! printf '%s\n' "$out" | grep -q '^debug show: pause'; then
   pass "dw debug show ended by the gate shows no Note, journals no Pause, keeps no picture and ends with the gate's status"
@@ -7797,15 +7815,17 @@ fi
 # Value: protects=dw debug show says what is left of the Hold limit when it is done, and that the limit is over once
 #   it is (the request the Pause holds may have timed out);
 #   fails_when=the line is missing, or still names seconds left after the limit passed;
-#   seam=the stand-in IDE; two real seconds pass; no HUD; no_claim=what the held request really did: live check L4
+#   seam=the stand-in IDE; the Pause's recorded start is moved back instead of waiting; no HUD;
+#   no_claim=what the held request really did: live check L4
 # Arrange
-debug_attached --hold-limit 2
+debug_attached --hold-limit 600
 debug_pauses
 debug_dw wait
 # Act
 debug_dw show s --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
-within=$(printf '%s\n' "$out" | grep -c '^hold: resume s within [12] s$')
-sleep 2
+within=$(printf '%s\n' "$out" | grep -c '^hold: resume s within [0-9][0-9]* s$')
+jq '.s.pause.since -= 1000' "$debug_home/debug/sessions.json" > "$debug_home/debug/sessions.part" \
+  && mv "$debug_home/debug/sessions.part" "$debug_home/debug/sessions.json"
 debug_dw show s --title "送信" --meaning "$debug_dir/m.md" --no-shot --no-page
 # Assert
 if [ "$within" = 1 ] && printf '%s\n' "$out" | grep -q '^hold: the Hold limit of s is over: resume it now'; then

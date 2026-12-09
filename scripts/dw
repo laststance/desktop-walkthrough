@@ -71,7 +71,7 @@
 #                                  set breakpoints; one that is there already stays the user's
 #   debug break <name> --clear
 #                                  remove the breakpoints dw set
-#   debug wait [<name>...] [--timeout SECONDS]
+#   debug wait [<name>...] [--timeout SECONDS]   (60 s unless given, 90 s at most)
 #                                  wait for a Pause: paused (exit 0) / still running (75) / the session ended (1)
 #   debug show <name> --title "<title>" --meaning <file.md> [--values a,b.c,expr] [--shot <w-ID>|--no-shot] [--no-page] [--no-note]
 #                                  show the Pause: a Note under the browser, and an explainer page (the line's meaning,
@@ -3536,6 +3536,9 @@ debug_show() {
     # The gate ended it (the user sent a message or is still typing, 75; the stop button, 130): nothing more
     # is shown and no Pause is journaled, as for any command the gate ends
     case "$part" in 75|130) debug_drop_picture "$picture"; rm -rf "$scratch"; return "$part" ;; esac
+    # dw explain failed: when it made no page that holds the picture (its text did not pass), the picture
+    # goes; a page that was written (the HUD closed, the record not written) keeps it
+    [ "$part" = 0 ] || [ -z "$picture" ] || grep -rqsF "$picture" "$EXPLAIN/pages" || debug_drop_picture "$picture"
     [ "$part" = 0 ] || status=$part
     # Behind the frontmost window the panel would still lie over the other one (the browser and the IDE sit
     # side by side): it is closed, and the book button on the bar opens the page. After the page was

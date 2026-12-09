@@ -9,7 +9,7 @@ It needs Node 22 or newer (`dw doctor` says whether it is there, and whether an 
 ## The rhythm of one Pause
 
 1. `dw say` what you are about to do in the browser, then do it (a click, a key).
-2. `dw debug wait`. On exit 75 (`running`), say so and wait again. It waits in slices of 10 s and gives way between them, so a stop or a message of the user ends it within one slice.
+2. `dw debug wait` (60 s unless `--timeout`, 90 s at most). On exit 75 with a `running <names>` line, say so and wait again. It waits in slices of 10 s and gives way between them: a stop of the user ends it with 130, and a message of theirs with 75 and no `running` line (read the message first, as after any command the gate ends).
 3. `dw front <the IDE window of the paused session>`.
 4. `dw debug show <name> --title "<n/total: what runs here>" --meaning <file.md>`. The meaning says what this line is for, why it runs now, and what will change on the screen next. A few sentences: it is a Note.
 5. `dw say` where to look, then `dw wait-user "<what to read>" --ok "次へ"`.
@@ -51,7 +51,7 @@ $DW debug cookie XDEBUG_SESSION=<IDE key> --url http://localhost:8080
 ```
 
 - The user makes the "PHP Remote Debug" run configuration once (its server, its path mappings, its IDE key). dw does not install or configure Xdebug.
-- The trigger cookie's value is the configuration's IDE key (`session_id`; `PHPSTORM` by default). Set it in the browser the requests come from. The journal names a cookie, never its value.
+- The trigger cookie's value is the configuration's IDE key (`session_id`; `PHPSTORM` by default). Set it in the browser the requests come from: `dw debug cookie` sets it in the Debug browser, so attach the page session first (its Chrome is the Debug browser). The journal names a cookie, never its value.
 - After a `resume` the session stays `running` when the request ends: it listens for the next request.
 
 ### Cursor or VS Code: the Debug MCP Bridge
@@ -93,7 +93,7 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 
 ## Exit statuses and error codes
 
-`0` done, `75` not yet (`wait` ran out: `running <names>`), `130` the user pressed stop, `3` the HUD is closed, `1` failed with `dw: DEBUG_<CODE> <what and how to fix it>`:
+`0` done, `75` not yet (`wait` ran out: `running <names>`; or the user is typing or sent a message), `130` the user pressed stop, `3` the HUD is closed, `1` failed: `dw: DEBUG_<CODE> <what and how to fix it>`, a usage error (`dw: debug …`), or `stopped <name>` from a `wait` on a session that has ended:
 
 | Code | Cause |
 | --- | --- |
@@ -103,7 +103,7 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 | `DEBUG_CONFIG` | the run configuration does not exist, the IDE started no session (its dialog was not answered), the session failed to start, or `.idea/runConfigurations/dw_debug_page.xml` holds a configuration that is not as dw wrote it |
 | `DEBUG_BREAKPOINT` | a file is missing, a line is past the end of its file, or the IDE refused to set or remove a breakpoint; at `dw debug end <name> --forget`: the breakpoints that may be left in the IDE (remove them there) |
 | `DEBUG_STATE` | the command needs a paused session and it is not paused; the session name is unknown or taken; a session already debugs that page origin or runs that configuration (one of dw's, or one started in the IDE); `dw debug end` could not end a session and kept its record; or `sessions.json` cannot be read |
-| `DEBUG_BROWSER` | Chrome did not open its debugging port within 15 s, the command needs a Debug browser (or `--url`) and has none, a PhpStorm page session was asked for while the Debug browser dw opened still runs (`dw debug end` first: PhpStorm opens its own), the Debug browser no longer owns its debugging port, or it did not quit |
+| `DEBUG_BROWSER` | Chrome did not open its debugging port within 15 s, the command needs a Debug browser (or `--url`) and has none, a PhpStorm page session was asked for while the Debug browser dw opened still runs (`dw debug end` first: PhpStorm opens its own); `dw debug browser` while the Debug browser runs on another origin or is the Chrome an IDE opened, with no free port from 9222 to 9229 (or a taken `--port`), or with no Chrome at `--chrome`; the Debug browser no longer owns its debugging port, or a Chrome did not quit |
 | `DEBUG_HOLD` | a warning, not a failure: the session stayed paused longer than its Hold limit |
 
 ## What it leaves behind

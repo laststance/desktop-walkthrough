@@ -67,9 +67,10 @@ export function excerpt(source: string, line: number): { code: string; row: numb
     // A key on the line above and its value here (`"token":` then `"…"`): read together, as the
     // masker would see them on one line
     const above = lines[index - 1]
-    if (!isInPrivateKey && above !== undefined) {
+    // Only for a line the masker left as it is: what it masked alone stays masked
+    if (!isInPrivateKey && above !== undefined && masked === text) {
       const together = maskSecrets(`${above}\n${text}`).split('\n')
-      if (together.length === 2 && together[1] !== undefined && together[1] !== text) masked = together[1]
+      if (together.length === 2 && together[1] !== undefined) masked = together[1]
     }
     return masked
   })
