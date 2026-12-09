@@ -15,7 +15,7 @@ It needs Node 22 or newer (`dw doctor` says whether it is there, and whether an 
 5. `dw say` where to look, then `dw wait-user "<what to read>" --ok "次へ"`.
 6. `dw debug resume <name>`, then step 2.
 
-`dw debug end` (or `dw end`) ends every session, so no program stays paused. `dw end` ends the walkthrough even when a session could not be ended, and then exits 1. A session whose IDE did not answer is not forgotten: its record stays and the command fails, so run `dw debug end <name>` again once the IDE answers (the program may still sit paused there). `dw debug end <name> --forget` drops the record as it is and names the breakpoints that may be left in the IDE.
+`dw debug end` (or `dw end`) ends every session, so no program stays paused. `dw end` ends the walkthrough even when a session could not be ended, and then exits 1. When another dw command holds the walkthrough's lock longer than dw waits for it, `dw end` fails before it ends a session (`… is being changed by another dw`): run it again. `dw start` names the sessions an earlier walkthrough left attached (its `debug:` line) and does not end them, since ending a debugger nobody asked to end can lose a program that sits paused there: `dw debug end` ends them. A session whose IDE did not answer is not forgotten: its record stays and the command fails, so run `dw debug end <name>` again once the IDE answers (the program may still sit paused there). `dw debug end <name> --forget` drops the record as it is and names the breakpoints that may be left in the IDE.
 
 ## Preparing a session
 
@@ -100,7 +100,7 @@ A paused server holds its request, and something in front of it gives up after a
 
 A click sent through accessibility (`dw ad click` by ref) on a page's button returned at once although its handler paused at a breakpoint (Chrome 159). Should one not return, send that click with `dw click-xy`.
 
-`dw debug layout` reads each window's size back and places it again when the app dropped the resize (PhpStorm does, right after a move); a window that still has another size is named on standard error, and the command exits 1 (the Note's strip may be covered: try another `--browser` percent).
+`dw debug layout` reads each window's size back and places it again when the app dropped the resize (PhpStorm does, right after a move); a window that still has another size is named on standard error, and the command exits 1 (the Note's strip may be covered: try another `--browser` percent). The Note's place changes only once every window took its frame: after a window that kept its own size, or a layout the gate ended, the Note goes where the layout before put it (nowhere in particular when there was none).
 
 ## Exit statuses and error codes
 
@@ -123,5 +123,5 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 - A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, by the id the IDE gave each (after an IDE restart, when the IDE lists them as the user's, only one that still sits where dw set it). One of dw's that the user removed in the IDE is set again when it is asked for again. A `dw debug break` (or `attach --break`) whose request to the IDE fails midway removes what it had set; one the IDE does not let it remove is named in the failure (`may remain in the IDE, remove them there: a.ts:3`).
 - Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start. A file the user changed in the IDE is theirs and stays.
 - Nothing in the IDE's MCP server: each command ends the MCP sessions it opened (one that was still being opened when the command ended is left to expire).
-- The Pauses' pictures: in the record's `images/`; the Explainer's own copies go at `dw end`.
+- The Pauses' pictures: in the record's `images/`; the Explainer's own copies go at `dw end` and come back at `dw resume`.
 - In a project where `dw debug end` did not run: `.idea/runConfigurations/dw_debug_page.xml`. Run `dw debug end`: it removes the file as dw wrote it and keeps one changed in the IDE. Delete the file by hand only when the session's record is gone and the file holds nothing of yours.

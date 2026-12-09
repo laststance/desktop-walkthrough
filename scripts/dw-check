@@ -5148,6 +5148,30 @@ else
 fi
 rm -rf "$DW_HOME/debug" "$DW_HOME/session-start-lock" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$RECORDS/lock-check"
 
+# Value: protects=dw resume brings the Pauses' pictures back from the record into the Explainer, whose copies dw end
+#   removed, before the HUD starts: the Pause pages it puts back show their pictures (#55 row 21); a picture in the
+#   record that is a link is not followed;
+#   fails_when=a resumed Pause page draws a broken picture: its file is in the record's images/ and not where the HUD
+#   reads it; or a link there puts its target where the HUD reads pictures;
+#   seam=dw start's screen, HUD and agent-desktop are stand-ins (start_stand_ins); the record is made by hand as dw
+#   debug show and dw end leave one; no_claim=the HUD drawing the picture
+# Arrange
+dir=$(two_page_record pause-pictures)
+mkdir -p "$dir/images"
+printf 'png 1' > "$dir/images/pause-20261210-101500-1.png"
+ln -s "$dir/journal.md" "$dir/images/pause-20261210-101600-2.png"
+rm -rf "$DW_HOME/explain"
+# Act
+in_dw start_stand_ins cmd_resume pause-pictures
+# Assert
+if [ "$code" = 0 ] && [ "$(cat "$DW_HOME/explain/images/pause-20261210-101500-1.png" 2>/dev/null)" = 'png 1' ] \
+  && [ ! -e "$DW_HOME/explain/images/pause-20261210-101600-2.png" ]; then
+  pass "dw resume brings the Pauses' pictures back from the record into the Explainer, and follows no link there"
+else
+  fail "dw resume and the Pauses' pictures (exit $code): $(ls -l "$DW_HOME/explain/images" 2>&1 | tr '\n' ';') | $out"
+fi
+rm -rf "$DW_HOME/explain" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$dir"
+
 echo "== CLAUDE.md: Default Layout way back copies before removing and stops on copy failure"
 # Value: protects=issue 22: the sh command under ## Default Layout in CLAUDE.md copies kept files before
 #   removing current ones, stops non-zero without removing current files if a copy fails, handles an empty
@@ -6707,8 +6731,8 @@ debug_web="$debug_dir/web"
 debug_record="$RECORDS/debug-check"
 debug_pids=""
 mkdir -p "$debug_home" "$debug_web" "$debug_dir/ide" "$debug_dir/bridge" "$debug_dir/chrome"
-# The stand-ins end with the suite, however it ends (the trap above, and them)
-trap 'kill $debug_pids 2>/dev/null; chflags -R nouchg "$scratch" 2>/dev/null; chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
+# The stand-ins end with the suite, however it ends (the trap above, and them), every stand-in Chrome a case started too
+trap 'kill $debug_pids $(cat "$debug_dir/chrome/pids" 2>/dev/null) 2>/dev/null; chflags -R nouchg "$scratch" 2>/dev/null; chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
 # A source file of 10 lines; line 3 names count and apiKey
 printf '%s\n' 'export function submit(cart: Cart) {' '  const count = cart.items.length' '  send(count, apiKey)' \
   '  return count' '}' '' 'function send(count: number, key: string) {' '  post({ count, key })' '}' '// end' > "$debug_web/a.ts"
@@ -6808,6 +6832,8 @@ debug_pauses() {
      | .frameValues = "├─ count = 3 {number}\n└─ apiKey = \"\($shaped)\""'
 }
 
+# Set once both stand-ins listen: the cases run only then
+debug_ready=""
 if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
   for case_name in "dw debug prints its subcommands" "dw debug attach" "dw debug attach's hint" "dw debug attach --break" \
     "dw debug break with a take-back that fails" "dw debug wait with an IDE that stops answering" \
@@ -6831,7 +6857,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug attach failed to start" "dw debug attach beside a running configuration" "dw debug break after its breakpoint moved" \
     "dw debug wait's seconds and ended sessions" "dw debug resume with two names" "dw debug show for a Pause outside the project" \
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
-    "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address"; do
+    "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
+    "dw end and the bridge lock" "dw debug layout ended by the gate"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -6843,10 +6870,13 @@ debug_ide_port="$stand_in_port"
 debug_stand_in bridge
 debug_bridge_port="$stand_in_port"
 # Without a stand-in's port dw debug would fall back to the real IDE's and the real bridge's: the cases
-# would then drive the developer's own editor. Nothing is run in that case
+# would then drive the developer's own editor. None of them runs in that case, and this one line says why
 case "$debug_ide_port:$debug_bridge_port" in
-  *[!0-9:]*|:*|*:) fail "dw debug: a stand-in did not start (IDE port '$debug_ide_port', bridge port '$debug_bridge_port'): none of its cases ran"; debug_ide_url="http://127.0.0.1:9/stream"; debug_bridge_port=9 ;;
+  *[!0-9:]*|:*|*:) fail "dw debug: a stand-in did not start (IDE port '$debug_ide_port', bridge port '$debug_bridge_port'): none of its cases ran" ;;
+  *) debug_ready=1 ;;
 esac
+fi
+if [ -n "$debug_ready" ]; then
 # The debug profiles of the IDEs' own Chromes are looked for in a scratch folder: no case may close a Chrome, or
 # remove a lock file, of a debug session that really runs on this machine
 export DW_DEBUG_JETBRAINS_CACHES="$debug_dir/caches"
@@ -7463,25 +7493,36 @@ fi
 
 # Value: protects=a page session is refused while its run configuration already runs in the IDE (the user started it
 #   there), before anything is closed: the Chrome on that configuration's profile is the one they debug in;
-#   fails_when=attach closes that Chrome as a leftover and only then learns that the configuration runs;
-#   seam=the stand-in IDE lists a live session of the configuration; a profile with a live lock in the scratch caches;
-#   kill is a stand-in; no_claim=what the real IDE does with a second start
+#   fails_when=attach closes that Chrome as a leftover and only then learns that the configuration runs (the case
+#   passed then too while no Chrome ran on that profile: #55 row 23);
+#   seam=the stand-in IDE lists a live session of the configuration; a stand-in Chrome (a perl process whose command
+#   line names the profile) holds that profile's lock in the scratch caches; kill is a stand-in;
+#   no_claim=what the real IDE does with a second start
 # Arrange
 debug_fresh
 debug_scene ide '{"sessions":{"sess-user":{"state":"running","position":null,"config":"dw debug: http://localhost:3457"}}}'
+users_profile="$debug_dir/caches/PhpStorm2026.3/JavaScriptDebugger/chrome-profiles/17301dde/JavascriptDebugType_dw_debug__http___localhost_3457"
+mkdir -p "$users_profile"
+perl -e 'sleep 60' -- --user-data-dir="$users_profile" > /dev/null 2>&1 &
+users_chrome=$!
+debug_pids="$debug_pids $users_chrome"
+disown "$users_chrome"
+ln -s "my-mac.local-$users_chrome" "$users_profile/SingletonLock"
 rm -f "$debug_dir/kills"
 # Act
 debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
 # Assert
 case "$code:$out" in
   1:'dw: DEBUG_STATE "dw debug: http://localhost:3457" runs in the IDE already: stop it there'*)
-    if [ -z "$(debug_calls create_new_file)" ] && [ -z "$(debug_calls xdebug_start_debugger_session)" ] && [ ! -s "$debug_dir/kills" ]; then
+    if [ -z "$(debug_calls create_new_file)" ] && [ -z "$(debug_calls xdebug_start_debugger_session)" ] && [ ! -s "$debug_dir/kills" ] \
+      && kill -0 "$users_chrome" 2>/dev/null && [ -L "$users_profile/SingletonLock" ]; then
       pass "dw debug attach refuses a page whose run configuration already runs in the IDE, before it closes or writes anything"
     else
-      fail "dw debug attach beside a running configuration reached the IDE or a process: $(jq -c '.tool' "$debug_dir/ide/requests.jsonl" | tr '\n' ' ')"
+      fail "dw debug attach beside a running configuration reached the IDE or a process: $(jq -c '.tool' "$debug_dir/ide/requests.jsonl" | tr '\n' ' ') | the Chrome on its profile: $(kill -0 "$users_chrome" 2>/dev/null && echo runs || echo gone), lock $([ -L "$users_profile/SingletonLock" ] && echo kept || echo removed)"
     fi ;;
   *) fail "dw debug attach beside a running configuration (exit $code): $out" ;;
 esac
+kill "$users_chrome" 2>/dev/null
 
 # Value: protects=a breakpoint dw set that moved with its code (the IDE lists its id at another line) is still dw's:
 #   asked for at its old line again, a new one is set there and both are on record, so --clear removes both;
@@ -7802,24 +7843,51 @@ debug_dw layout w-7 w-9
 # Assert
 if [ "$code" = 0 ] && [ "$out" = "debug layout: browser 725x694 | note under it | ide 1003x1084" ] \
   && [ "$(tr '\n' ';' < "$debug_dir/moves")" = "move-window --window-id w-7 --x 0 --y 33;resize-window --window-id w-7 --width 725 --height 694;move-window --window-id w-9 --x 725 --y 33;resize-window --window-id w-9 --width 1003 --height 1084;" ] \
-  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ]; then
+  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ] \
+  && [ "$(cat "$debug_home/debug/browser-window" 2>/dev/null)" = w-7 ]; then
   pass "dw debug layout places the Debug browser and the IDE side by side and keeps the Note's place under the browser"
 else
   fail "dw debug layout (exit $code): $out | $(tr '\n' ';' < "$debug_dir/moves" 2>&1) | $(jq -c . "$debug_home/debug/layout.json" 2>&1)"
 fi
 
 # Value: protects=dw debug layout remembers the browser's window for the Pause's picture, and exits 1 when a window did
-#   not take its size (the Note's strip may then be covered);
-#   fails_when=the layout says done with a window that kept its own size, or show later pictures another window of
-#   the browser's process;
+#   not take its size (the Note's strip may then be covered), keeping the Note's place of the layout before;
+#   fails_when=the layout says done with a window that kept its own size, show later pictures another window of
+#   the browser's process, or the Note goes under a browser frame no window took (#55 row 19, #53 row 4);
 #   seam=agent-desktop's stand-in never changes a window's size; no_claim=a real app's minimum size
 # Act: the stand-in's windows keep their sizes, so no placement takes
 DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins cmd_debug layout w-7 w-9 --browser 50
 # Assert
-if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q 'the app did not take that size' && [ "$(cat "$debug_home/debug/browser-window" 2>/dev/null)" = w-7 ]; then
-  pass "dw debug layout exits 1 when a window kept its own size, and remembers the browser's window"
+if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q 'the app did not take that size' && [ "$(cat "$debug_home/debug/browser-window" 2>/dev/null)" = w-7 ] \
+  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ]; then
+  pass "dw debug layout exits 1 when a window kept its own size, remembers the browser's window and keeps the Note's place"
 else
-  fail "dw debug layout with windows that keep their size (exit $code): $out | window: $(cat "$debug_home/debug/browser-window" 2>&1)"
+  fail "dw debug layout with windows that keep their size (exit $code): $out | window: $(cat "$debug_home/debug/browser-window" 2>&1) | layout: $(jq -c . "$debug_home/debug/layout.json" 2>&1)"
+fi
+
+# Value: protects=a dw debug layout that the gate ends while it moves the windows keeps the Note's place of the layout
+#   before (#55 row 19, #53 row 4);
+#   fails_when=the new layout's anchor is kept although its windows were never placed, and the next Note goes under
+#   a browser frame no window has;
+#   seam=agent-desktop's stand-in turns the stop flag on as it moves the browser; dw's own yield_to_user reads it;
+#   no_claim=the HUD's stop button itself
+# Arrange
+stop_pressed_while_moving() {
+  eval "$(declare -f ad | sed '1s/^ad/dw_check_ad/')"
+  ad() { if [ "$1" = move-window ]; then printf 'on' > "$BRIDGE/stop"; fi; dw_check_ad "$@"; }
+  "$@"
+}
+mkdir -p "$debug_home/bridge"
+rm -f "$debug_dir/moves"
+# Act
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins stop_pressed_while_moving cmd_debug layout w-7 w-9 --browser 50
+rm -f "$debug_home/bridge/stop"
+# Assert
+if [ "$code" = 130 ] && [ "$(cat "$debug_dir/moves")" = "move-window --window-id w-7 --x 0 --y 33" ] \
+  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ]; then
+  pass "dw debug layout ended by the gate while it moves the windows keeps the Note's place of the layout before"
+else
+  fail "dw debug layout ended by the gate (exit $code): $out | moves: $(tr '\n' ';' < "$debug_dir/moves" 2>&1) | layout: $(jq -c . "$debug_home/debug/layout.json" 2>&1)"
 fi
 
 # Value: protects=issue 50, criterion 12: resume lets the session run on without waiting for its next pause (RESUME,
@@ -8176,6 +8244,44 @@ else
 fi
 printf '%s' "$debug_record" > "$debug_home/record_dir"
 
+# Value: protects=dw end with another dw command holding the bridge lock (DW_LOCK_WAIT=0) fails before it ends anything,
+#   and without that command it lets the lock go while the Debug sessions end (the IDE's calls can take minutes);
+#   fails_when=dw end stops the Debug sessions and only then fails at the lock, so the walkthrough goes on without
+#   them (#55 row 8), or it holds the lock across the IDE's calls and every other dw command and hook waits;
+#   seam=the stand-in IDE; a perl process holds the lock as another dw would; debug_end looks at the lock first;
+#   no HUD runs; no_claim=another dw command that takes the lock while the sessions end (dw end then fails after them)
+# Arrange
+debug_attached
+mkdir -p "$debug_home/bridge"
+holder=$(hold_like_another_dw "$debug_home/bridge/bridge.lock")
+# Act
+DW_LOCK_WAIT=0 DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins cmd_end
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+held="$code:$(debug_calls xdebug_control_session | wc -l | tr -d ' '):$(jq -c 'keys' "$debug_home/debug/sessions.json" 2>&1):$([ -e "$debug_home/record_dir" ] && echo open)"
+held_out=$out
+debug_end_looking_at_the_lock() {
+  eval "$(declare -f debug_end | sed '1s/^debug_end/dw_debug_end/')"
+  debug_end() {
+    perl -MFcntl=:flock -e 'open(my $lock, ">>", $ARGV[0]) or exit 2; flock($lock, LOCK_EX | LOCK_NB) or exit 1; exit 0' "$BRIDGE/bridge.lock"
+    printf '%s' "$?" > "$debug_dir/lock-while-ending"
+    dw_debug_end "$@"
+  }
+  "$@"
+}
+rm -f "$debug_dir/lock-while-ending"
+: > "$debug_dir/ide/requests.jsonl"
+DW_LOCK_WAIT=0 DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins debug_end_looking_at_the_lock cmd_end
+# Assert
+if [ "$held" = '1:0:["s"]:open' ] && printf '%s\n' "$held_out" | grep -q 'is being changed by another dw: nothing changed' \
+  && [ "$code" = 0 ] && [ "$(cat "$debug_dir/lock-while-ending" 2>/dev/null)" = 0 ] \
+  && [ "$(debug_calls xdebug_control_session | jq -c '[.sessionId, .action]')" = '["sess-1","STOP"]' ]; then
+  pass "dw end fails before it ends a Debug session while another dw holds the bridge lock, and holds no lock while they end"
+else
+  fail "dw end and the bridge lock: held by another dw $held: $held_out | free: exit $code, lock while ending '$(cat "$debug_dir/lock-while-ending" 2>&1)': $out"
+fi
+printf '%s' "$debug_record" > "$debug_home/record_dir"
+
 # Value: protects=issue 50, criterion 15: with --ide cursor every step goes through the Debug MCP Bridge's own routes:
 #   attach to the Debug browser (/debug/launch, a chrome attach with its port), /breakpoint, a wait that returns once
 #   /state says stopped, the Pause read from /debug/callstack and /debug/variables, /debug/continue, and at the end
@@ -8374,14 +8480,14 @@ open_starts_the_stand_in_chrome() {
     printf '%s\n' "$*" >> "$debug_dir/opens"
     node fixtures/debug/stand-in-chrome.mjs --scene "$debug_dir/chrome/scene.json" --requests "$debug_dir/chrome/requests.jsonl" \
       --port-file "$debug_dir/chrome/port" --port "$(printf '%s\n' "$*" | sed -n 's/.*--remote-debugging-port=\([0-9]*\).*/\1/p')" > /dev/null 2>&1 &
-    printf '%s' "$!" > "$debug_dir/chrome/pid"
+    # Every one is kept: the suite ends them all, a Chrome a later call started by mistake too
+    printf '%s\n' "$!" >> "$debug_dir/chrome/pids"
   }
   "$@"
 }
 printf '{}' > "$debug_dir/chrome/scene.json"; : > "$debug_dir/chrome/requests.jsonl"
 # Act
 DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
-debug_pids="$debug_pids $(cat "$debug_dir/chrome/pid" 2>/dev/null)"
 opened="$code:$out"
 chrome_port=$(jq -r '.port' "$debug_home/debug/browser.json" 2>/dev/null)
 DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
@@ -8424,7 +8530,6 @@ chmod 500 "$debug_home/debug"
 # Act
 DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/ --chrome "$debug_dir/Fake Chrome.app"
 chmod 700 "$debug_home/debug"
-debug_pids="$debug_pids $(cat "$debug_dir/chrome/pid" 2>/dev/null)"
 # Assert
 if [ "$code" = 1 ] && [ ! -e "$debug_home/debug/browser.json" ] && grep -qx '4242' "$debug_dir/kills" 2>/dev/null \
   && printf '%s' "$out" | grep -q 'the Chrome that was started is quit again'; then
@@ -8492,10 +8597,11 @@ else
   fail "dock_room: 35.4 gives $fraction | 'big' gives $code:$out"
 fi
 
-# The stand-ins end here: what follows needs none
-# shellcheck disable=SC2086
-kill $debug_pids 2>/dev/null
+# The stand-ins end here: what follows needs none. Their pids are forgotten, so the trap ends no process that took one since
+# shellcheck disable=SC2046,SC2086
+kill $debug_pids $(cat "$debug_dir/chrome/pids" 2>/dev/null) 2>/dev/null
 debug_pids=""
+rm -f "$debug_dir/chrome/pids"
 fi
 
 # == summary

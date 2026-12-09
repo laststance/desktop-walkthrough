@@ -310,6 +310,20 @@ async function cookie(context: Context, args: string[]): Promise<number> {
 
 // ---- layout ----------------------------------------------------------------------------------
 
+/**
+ * Plans the frames of `dw debug layout`, or records them once the windows took them.
+ *
+ * `scripts/dw` (`debug_layout`) runs it twice with the same screen: first without `--record`, for the
+ * frames it places the windows at; then with `--record` once every window took its frame, which keeps
+ * them in `layout.json` (the Note's anchor). A layout that was not applied (the gate ended the
+ * command, or a window kept its own size) never reaches `layout.json`: the one before stays.
+ *
+ * @example
+ * ```sh
+ * node debug.mjs layout --width 1728 --height 1117 --top 33 --dock 0           # prints the frames as JSON
+ * node debug.mjs layout --width 1728 --height 1117 --top 33 --dock 0 --record  # keeps them in layout.json
+ * ```
+ */
 async function layout(context: Context, args: string[]): Promise<number> {
   const { values } = parsed('layout', args, {
     width: { type: 'string' },
@@ -318,6 +332,7 @@ async function layout(context: Context, args: string[]): Promise<number> {
     dock: { type: 'string' },
     browser: { type: 'string' },
     note: { type: 'string' },
+    record: { type: 'boolean' },
   })
   const pixels = { least: 0, most: 100_000, fallback: 0 }
   const percent = { least: LAYOUT_MIN_PERCENT, most: LAYOUT_MAX_PERCENT }
@@ -335,7 +350,11 @@ async function layout(context: Context, args: string[]): Promise<number> {
       fallback: LAYOUT_NOTE_DEFAULT_PERCENT,
     }),
   })
-  context.state.saveLayout(frames)
+  // The windows took these frames: the Note goes under the browser from now on
+  if (values['record'] === true) {
+    context.state.saveLayout(frames)
+    return EXIT_DONE
+  }
   const [, , browserWidth, browserHeight] = frames.browser
   const [, , ideWidth, ideHeight] = frames.ide
   context.print(
