@@ -687,6 +687,28 @@ test('a later batch that fails, with a take-back the IDE refuses, names the brea
   expect(String(failure)).toContain('remove them in the IDE: /web/a.ts:1, /web/a.ts:2,')
 })
 
+// Value: protects=after an IDE restart dw still finds its own breakpoint when the IDE lists it under another spelling of the path (a link) and the file is gone: the spellings are compared through the folders that are still there;
+//   fails_when=the two paths cannot be compared once the file is gone: dw debug end says ended and the breakpoint stays in the IDE;
+//   no_claim=that PhpStorm lists a deleted file's breakpoint under the link-free path (it lists a path as it resolved it)
+test('after an IDE restart dw removes its breakpoint in a deleted file that the IDE names through another spelling', async () => {
+  // Arrange: dw set it through a link to the project; the IDE names the project's own path; the file is gone
+  const link = path.join(scratch.dir, 'link')
+  fs.symlinkSync(project, link)
+  scratch.arrange({
+    breakpoints: [{ id: 'bp-1', file: path.join(project, 'gone.ts'), line: 5, owner: 'user' }],
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  await backend.removeBreakpoints([
+    { id: 'bp-1', position: { filePath: path.join(link, 'gone.ts'), line: 5 } },
+  ])
+
+  // Assert
+  expect(scratch.scene()['breakpoints']).toEqual([])
+})
+
 // Value: protects=a point the IDE set no breakpoint on is missing from the result, so the command can see it and take the others back;
 //   fails_when=a refused point is reported as set;
 //   no_claim=which lines PhpStorm refuses
