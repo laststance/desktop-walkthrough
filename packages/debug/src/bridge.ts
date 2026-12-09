@@ -1,0 +1,333 @@
+/**
+ * The `vscode-bridge` backend: the Debug MCP Bridge extension (`laststance/vscode-debug-mcp`) of
+ * Cursor and VS Code, plain HTTP on 127.0.0.1.
+ *
+ * The bridge tracks one debug session per editor window and gives a breakpoint no id, so this
+ * backend's session id is always {@link BRIDGE_SESSION_ID} and a breakpoint's id is `<file>:<line>`.
+ * Its `/state` says `stopped` for a session that is paused, `inactive` when there is none.
+ */
+import path from 'node:path'
+
+import {
+  DebugError,
+  type Breakpoint,
+  type BrowserTarget,
+  type ChromeAttach,
+  type DebuggerBackend,
+  type Frame,
+  type SessionState,
+  type SessionStatus,
+  type SourcePosition,
+  type Started,
+  type Value,
+} from './backend'
+import { bridgeChromeAttachConfig, chromeConfigName } from './configs'
+import { BRIDGE_POLL_INTERVAL_MS, BRIDGE_SESSION_ID, IDE_CALL_TIMEOUT_MS } from './constants'
+import { isRecord } from './utils/isRecord'
+import { plainPath } from './utils/plainPath'
+import { readNumber } from './utils/readNumber'
+import { readRecords } from './utils/readRecords'
+import { readString } from './utils/readString'
+
+/** The bridge's `/state` in this package's words. */
+const BRIDGE_STATES: Record<string, SessionState> = {
+  stopped: 'paused',
+  running: 'running',
+  inactive: 'stopped',
+}
+
+/** The scope whose variables are a frame's own: js-debug calls it `Local`, the PHP adapter `Locals`. */
+const LOCAL_SCOPE = 'local'
+
+export const BRIDGE_START_HELP =
+  'the Debug MCP Bridge does not answer: open the project in the editor and run "Debug MCP Bridge: Start Server" from the Command Palette'
+
+export type BridgeOptions = {
+  /** `cursor` or `code`, as `--ide` named it. */
+  ide: string
+  /** The project folder: what relative paths of the bridge are relative to. */
+  project: string
+  /** The bridge's address, `http://127.0.0.1:<port>`. */
+  endpoint: string
+  /** The wait between two looks at `/state`: the tests pass one that returns at once. */
+  sleep?: (milliseconds: number) => Promise<void>
+  /** The clock a wait is measured with: the tests pass their own. */
+  now?: () => number
+}
+
+/**
+ * {@link DebuggerBackend} over the Debug MCP Bridge's HTTP operations.
+ *
+ * Made by `cli.ts` for a session whose `--ide` is `cursor` or `code`.
+ *
+ * @example
+ * ```ts
+ * const backend = new BridgeBackend({ ide: 'cursor', project: '/abs/web', endpoint: 'http://127.0.0.1:7779' })
+ * await backend.connect()
+ * await backend.setBreakpoints([{ filePath: '/abs/web/src/CartForm.tsx', line: 31 }])
+ * ```
+ */
+export class BridgeBackend implements DebuggerBackend {
+  private readonly sleep: (milliseconds: number) => Promise<void>
+  private readonly now: () => number
+
+  constructor(private readonly options: BridgeOptions) {
+    this.sleep =
+      options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
+    this.now = options.now ?? Date.now
+  }
+
+  async connect(): Promise<{ ide: string; tools: string[] }> {
+    await this.http('GET', '/health')
+    return { ide: this.options.ide, tools: [] }
+  }
+
+  start(config: string): Promise<Started> {
+    return this.launch({ configName: config })
+  }
+
+  async startChromeAttach(browser: BrowserTarget, project: string): Promise<ChromeAttach> {
+    const started = await this.launch({ config: bridgeChromeAttachConfig(browser, project) })
+    return { ...started, config: chromeConfigName(browser.port), wroteConfig: null }
+  }
+
+  async listBreakpoints(): Promise<Breakpoint[]> {
+    const answer = await this.http('GET', '/breakpoints')
+    return readRecords(answer, 'breakpoints').flatMap((entry) => {
+      const file = readString(entry, 'file')
+      const line = readNumber(entry, 'line')
+      if (file === undefined || line === undefined) return []
+      const filePath = this.localPath(file)
+      return [{ id: breakpointId(filePath, line), position: { filePath, line } }]
+    })
+  }
+
+  async setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]> {
+    const set: Breakpoint[] = []
+    for (const point of points) {
+      const answer = await this.http('POST', '/breakpoint', { file: point.filePath, line: point.line })
+      // A point the bridge refused is left out: the caller sees it is missing
+      if (answer['success'] === true)
+        set.push({ id: breakpointId(point.filePath, point.line), position: point })
+    }
+    return set
+  }
+
+  async removeBreakpoints(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const lineStart = id.lastIndexOf(':')
+      await this.http('DELETE', '/breakpoint', {
+        file: id.slice(0, lineStart),
+        line: Number(id.slice(lineStart + 1)),
+      })
+    }
+  }
+
+  async status(_sessionId: string): Promise<SessionStatus> {
+    const answer = await this.http('GET', '/state')
+    const state = BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
+    if (state !== 'paused') return { state }
+    // /state names no place: the top frame of the call stack is where the session is paused
+    const top = (await this.stack(BRIDGE_SESSION_ID))[0]
+    return top?.file === undefined || top.line === undefined
+      ? { state }
+      : { state, position: { filePath: top.file, line: top.line } }
+  }
+
+  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+    const deadline = this.now() + timeoutMs
+    for (;;) {
+      const status = await this.status(sessionId)
+      if (status.state !== 'running' || this.now() >= deadline) return status
+      await this.sleep(BRIDGE_POLL_INTERVAL_MS)
+    }
+  }
+
+  async stack(_sessionId: string): Promise<Frame[]> {
+    return (await this.frames()).map(({ frame }) => frame)
+  }
+
+  async frameValues(_sessionId: string, frameIndex: number): Promise<Value[]> {
+    return (await this.frameVariables(frameIndex)).map(({ value }) => value)
+  }
+
+  async valueAt(_sessionId: string, frameIndex: number, valuePath: string[]): Promise<Value> {
+    let level = await this.frameVariables(frameIndex)
+    let found: Variable | undefined
+    // One level per path part: each part is looked up among the children of the one before it
+    for (const [depth, part] of valuePath.entries()) {
+      found = level.find((variable) => variable.value.name === part)
+      if (found === undefined) break
+      if (depth < valuePath.length - 1) {
+        level = variablesOf(await this.http('POST', '/debug/expand', { variablesReference: found.reference }))
+      }
+    }
+    if (found === undefined) {
+      throw new DebugError('DEBUG_STATE', `no value ${valuePath.join('.')} in this frame`)
+    }
+    return { ...found.value, name: valuePath.join('.') }
+  }
+
+  async evaluate(_sessionId: string, frameIndex: number, expression: string): Promise<Value> {
+    const answer = await this.http('POST', '/debug/evaluate', {
+      expression,
+      frameId: await this.frameId(frameIndex),
+    })
+    const failure = readString(answer, 'error')
+    if (failure !== undefined)
+      throw new DebugError('DEBUG_STATE', `the debugger could not evaluate it: ${failure}`)
+    const type = readString(answer, 'type')
+    return {
+      name: expression,
+      value: readString(answer, 'result') ?? '',
+      ...(type === undefined ? {} : { type }),
+      hasChildren: (readNumber(answer, 'variablesReference') ?? 0) > 0,
+    }
+  }
+
+  async resume(_sessionId: string): Promise<void> {
+    this.mustSucceed(await this.http('POST', '/debug/continue'), 'continue')
+  }
+
+  async stop(_sessionId: string): Promise<void> {
+    // No session left to stop is the state STOP was for
+    await this.http('POST', '/debug/stop')
+  }
+
+  private async launch(body: Record<string, unknown>): Promise<Started> {
+    const answer = await this.http('POST', '/debug/launch', body)
+    if (answer['success'] !== true) {
+      return {
+        sessionId: BRIDGE_SESSION_ID,
+        state: 'failed_to_start',
+        output: readString(answer, 'error') ?? 'the editor did not start the debug session',
+      }
+    }
+    return { sessionId: BRIDGE_SESSION_ID, state: (await this.status(BRIDGE_SESSION_ID)).state }
+  }
+
+  /** The call stack with the bridge's own frame ids, which its other routes take. */
+  private async frames(): Promise<{ frame: Frame; id: number | undefined }[]> {
+    const answer = await this.http('GET', '/debug/callstack')
+    return readRecords(answer, 'frames').map((entry, index) => {
+      const source = readString(entry, 'source')
+      const line = readNumber(entry, 'line')
+      return {
+        id: readNumber(entry, 'id'),
+        frame: {
+          index,
+          label: readString(entry, 'name') ?? '',
+          ...(source === undefined ? {} : { file: this.localPath(source) }),
+          ...(line === undefined ? {} : { line }),
+        },
+      }
+    })
+  }
+
+  /** The bridge's id of the frame at `frameIndex`; `undefined` lets the bridge take the top frame. */
+  private async frameId(frameIndex: number): Promise<number | undefined> {
+    return (await this.frames())[frameIndex]?.id
+  }
+
+  /** A frame's own variables: its local scope, or every scope where the debugger names none "local". */
+  private async frameVariables(frameIndex: number): Promise<Variable[]> {
+    const frameId = await this.frameId(frameIndex)
+    const locals = variablesOf(await this.http('POST', '/debug/variables', { frameId, scope: LOCAL_SCOPE }))
+    return locals.length > 0 ? locals : variablesOf(await this.http('POST', '/debug/variables', { frameId }))
+  }
+
+  private mustSucceed(answer: Record<string, unknown>, action: string): void {
+    if (answer['success'] === true) return
+    throw new DebugError(
+      'DEBUG_STATE',
+      `the editor did not ${action}: ${readString(answer, 'error') ?? 'no reason given'}`,
+    )
+  }
+
+  /** One request to the bridge and its JSON answer. */
+  private async http(
+    method: string,
+    route: string,
+    body?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    let response: Response
+    try {
+      response = await fetch(`${this.options.endpoint}${route}`, {
+        method,
+        ...(body === undefined
+          ? {}
+          : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(IDE_CALL_TIMEOUT_MS),
+      })
+    } catch {
+      throw new DebugError('DEBUG_IDE', BRIDGE_START_HELP)
+    }
+    const answer: unknown = await response.json().catch(() => null)
+    if (response.status === 401 || response.status === 403) {
+      throw new DebugError(
+        'DEBUG_AUTH',
+        `the Debug MCP Bridge at ${this.options.endpoint} refused the connection`,
+      )
+    }
+    if (!response.ok || !isRecord(answer)) {
+      const reason = isRecord(answer) ? readString(answer, 'error') : undefined
+      throw new DebugError(
+        'DEBUG_IDE',
+        `the Debug MCP Bridge at ${this.options.endpoint} answered HTTP ${response.status} to ${method} ${route}${reason === undefined ? '' : `: ${reason}`}`,
+      )
+    }
+    return answer
+  }
+
+  /** A path of the bridge's as a plain absolute path. */
+  private localPath(filePath: string): string {
+    return path.resolve(this.options.project, plainPath(filePath))
+  }
+}
+
+type Variable = { value: Value; reference: number }
+
+/** The variables of a `/debug/variables` or `/debug/expand` answer, each with the reference its children are read by. */
+function variablesOf(answer: Record<string, unknown>): Variable[] {
+  return readRecords(answer, 'variables').flatMap((entry) => {
+    const name = readString(entry, 'name')
+    if (name === undefined) return []
+    const type = readString(entry, 'type')
+    const reference = readNumber(entry, 'variablesReference') ?? 0
+    return [
+      {
+        reference,
+        value: {
+          name,
+          value: readString(entry, 'value') ?? '',
+          ...(type === undefined ? {} : { type }),
+          hasChildren: reference > 0,
+        },
+      },
+    ]
+  })
+}
+
+/** The id this backend gives a breakpoint: the bridge addresses one by its file and line. */
+function breakpointId(filePath: string, line: number): `${string}:${number}` {
+  return `${filePath}:${line}`
+}
+
+/**
+ * Refuses a second session with a bridge IDE; `dw debug attach` calls it before it starts one.
+ * The bridge tracks one debug session per editor window, so a second attach would steer the first.
+ *
+ * @param sessions - The sessions dw debug has open, by name, with the backend each uses.
+ * @throws {@link DebugError} `DEBUG_STATE` naming the session that exists.
+ * @example
+ * refuseSecondBridgeSession({ fe: { backend: 'vscode-bridge' } }) // throws: … "fe" …
+ * refuseSecondBridgeSession({ be: { backend: 'jetbrains' } })     // returns
+ */
+export function refuseSecondBridgeSession(sessions: Record<string, { backend: string }>): void {
+  const existing = Object.entries(sessions).find(([, session]) => session.backend === 'vscode-bridge')
+  if (existing === undefined) return
+  throw new DebugError(
+    'DEBUG_STATE',
+    `the Debug MCP Bridge tracks one debug session and "${existing[0]}" uses it: dw debug end ${existing[0]} first`,
+  )
+}

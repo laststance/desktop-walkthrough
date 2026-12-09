@@ -1,0 +1,18 @@
+{
+  "name": "@dw/debug",
+  "version": "0.0.0",
+  "private": true,
+  "description": "dw debug: drives the debugger an IDE already has (PhpStorm's Debugger MCP Toolset, the Debug MCP Bridge of Cursor and VS Code) and builds the page and the Note of each Pause, as one committed Node ESM bundle",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1"
+  }
+}

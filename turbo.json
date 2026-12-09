@@ -41,6 +41,20 @@
       "dependsOn": ["build"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts", "$TURBO_ROOT$/scripts/agy-hook"]
     },
+    "@dw/debug#build": {
+      "dependsOn": ["^build"],
+      "env": ["NODE_ENV"],
+      "outputs": ["dist/**"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts"]
+    },
+    "@dw/debug#typecheck": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts", "$TURBO_ROOT$/fixtures/debug/**"]
+    },
+    "@dw/debug#test": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/hooks/secrets.ts", "$TURBO_ROOT$/fixtures/debug/**"]
+    },
     "@dw/codepreview#typecheck": {
       "dependsOn": ["^build"],
       "inputs": [

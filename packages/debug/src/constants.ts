@@ -1,0 +1,66 @@
+/** Numbers and fixed texts of `dw debug`. One place, so a limit is changed once. */
+
+/** The MCP protocol version this client asks for at `initialize`. */
+export const MCP_PROTOCOL_VERSION = '2025-06-18'
+/** How long one call to an IDE's API may take before it is given up. */
+export const IDE_CALL_TIMEOUT_MS = 30_000
+/** How much longer than its own `timeout` a waiting tool call may take before the HTTP request is given up. */
+export const IDE_WAIT_GRACE_MS = 15_000
+/** How long `xdebug_start_debugger_session` may wait for the session. */
+export const SESSION_START_TIMEOUT_MS = 60_000
+/** The built-in MCP server's port when the IDE's settings file names none. */
+export const JETBRAINS_DEFAULT_MCP_PORT = 64342
+/** The Debug MCP Bridge's port when `VSCODE_DEBUG_PORT` is not set. */
+export const BRIDGE_DEFAULT_PORT = 7779
+/** How often the bridge backend asks `/state` while it waits for a pause. */
+export const BRIDGE_POLL_INTERVAL_MS = 250
+/** The bridge tracks one debug session per editor window: this is its id. */
+export const BRIDGE_SESSION_ID = 'active'
+
+/** How often `get_run_configurations` is asked for a configuration dw has just written. */
+export const RUN_CONFIG_POLL_INTERVAL_MS = 500
+/** How long the IDE gets to list a configuration dw has just written. */
+export const RUN_CONFIG_WAIT_MS = 10_000
+
+/** The debugging ports `dw debug browser` tries, in order, when none is given. */
+export const BROWSER_FIRST_PORT = 9222
+export const BROWSER_LAST_PORT = 9229
+/** How long Chrome gets to open its debugging port. */
+export const BROWSER_START_WAIT_MS = 15_000
+export const BROWSER_POLL_INTERVAL_MS = 250
+export const DEFAULT_CHROME_APP = '/Applications/Google Chrome.app'
+
+/** `dw debug wait --timeout`: its default and its ceiling (a foreground tool call returns within about 100 s). */
+export const WAIT_DEFAULT_SECONDS = 60
+export const WAIT_MAX_SECONDS = 90
+
+/** How many values a Note and a page show at most. */
+export const MAX_SHOWN_VALUES = 6
+/** The longest value line; a longer one is cut to one character less and an ellipsis. */
+export const VALUE_LINE_MAX_CHARS = 80
+/** What a value whose name says it is a secret is replaced with (the mark `maskSecrets` uses). */
+export const SECRET_MASK = '•••'
+/** What a value the debugger could not read is shown as. */
+export const UNREADABLE_VALUE = '(not readable here)'
+/** Lines of code shown before and after the paused line. */
+export const EXCERPT_CONTEXT_LINES = 6
+/** A `--meaning` file longer than this gets a warning: a Note is a few sentences. */
+export const NOTE_MEANING_MAX_BYTES = 1200
+/** The width of a Pause page's picture. */
+export const PICTURE_WIDTH_PX = 860
+/** How many lines of the IDE's output a failed start prints. */
+export const FAILED_START_OUTPUT_LINES = 20
+
+/** `dw debug layout`: the default shares, in percent, and what it accepts. */
+export const LAYOUT_BROWSER_DEFAULT_PERCENT = 42
+export const LAYOUT_NOTE_DEFAULT_PERCENT = 36
+export const LAYOUT_MIN_PERCENT = 10
+export const LAYOUT_MAX_PERCENT = 90
+/** The Note's anchor sits this far under the browser's lower edge. */
+export const NOTE_ANCHOR_GAP_PX = 8
+/** The Note is this much narrower than the browser (11 pt of margin on each side). */
+export const NOTE_SIDE_MARGINS_PX = 22
+
+/** Folder and file modes of the state under `$DW_HOME/debug`: the owner alone. */
+export const STATE_DIR_MODE = 0o700
+export const STATE_FILE_MODE = 0o600

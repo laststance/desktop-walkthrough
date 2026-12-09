@@ -1,0 +1,504 @@
+{
+  "_source": "written by hand from the tool names, parameter names and descriptions in debuggerMcp.jar of PhpStorm 2026.3.1; not recorded from a running IDE. Live check L1 replaces it: node packages/debug/dist/debug.mjs tools --ide phpstorm --raw",
+  "tools": [
+    {
+      "name": "xdebug_start_debugger_session",
+      "description": "Start a debugger session for either an existing run configuration by name or a code location",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "configurationName": {
+            "type": "string"
+          },
+          "filePath": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer"
+          },
+          "timeout": {
+            "type": "integer"
+          },
+          "graceWaitMs": {
+            "type": "integer"
+          },
+          "programArguments": {
+            "type": "string"
+          },
+          "workingDirectory": {
+            "type": "string"
+          },
+          "envs": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "xdebug_attach_to_process",
+      "description": "Attach a debugger to an already-running local process by PID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pid": {
+            "type": "integer"
+          },
+          "debuggerKind": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "pid"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_control_session",
+      "description": "Controls the execution of a debug session.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "STEP_INTO",
+              "STEP_OVER",
+              "STEP_OUT",
+              "RESUME",
+              "PAUSE",
+              "STOP",
+              "WAIT_FOR_PAUSE",
+              "DRAIN_EVENTS"
+            ]
+          },
+          "timeout": {
+            "type": "integer"
+          },
+          "eventsLimit": {
+            "type": "integer"
+          },
+          "clearEventsAfterRead": {
+            "type": "boolean"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_get_threads",
+      "description": "Returns the list of threads in the debug session.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "xdebug_get_stack",
+      "description": "Returns the call stack for a thread in the debug session.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "xdebug_get_frame_values",
+      "description": "Returns the values visible in the specified stack frame as a tree structure.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "frameIndex": {
+            "type": "integer"
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "xdebug_get_value_by_path",
+      "description": "Gets the value of a nested object by following a path of property names.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "frameIndex": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_evaluate_expression",
+      "description": "Evaluates an expression in the context of the current stack frame.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "frameIndex": {
+            "type": "integer"
+          },
+          "expression": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "expression"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_get_debugger_status",
+      "description": "Returns active and retained debugger sessions, or one session selected by sessionId.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "xdebug_get_process_output",
+      "description": "Returns captured stdout and stderr for a debug session.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "startLine": {
+            "type": "integer"
+          },
+          "maxLines": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "sessionId"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_set_breakpoints",
+      "description": "Creates or updates one or more breakpoints or logpoints in one request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "breakpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "breakpointId": {
+                  "type": "string"
+                },
+                "filePath": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": "integer"
+                },
+                "condition": {
+                  "type": "string"
+                },
+                "logExpression": {
+                  "type": "string"
+                },
+                "isLogMessage": {
+                  "type": "boolean"
+                },
+                "isLogStack": {
+                  "type": "boolean"
+                },
+                "isCaptureThreadDump": {
+                  "type": "boolean"
+                },
+                "temporary": {
+                  "type": "boolean"
+                },
+                "suspendPolicy": {
+                  "type": "string",
+                  "enum": [
+                    "ALL",
+                    "THREAD",
+                    "NONE"
+                  ]
+                },
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "breakpoints"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_set_breakpoints_muted",
+      "description": "Mutes or unmutes all breakpoints for a debug session.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "muted": {
+            "type": "boolean"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "muted"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_remove_breakpoints",
+      "description": "Removes one or more breakpoints in one request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "breakpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "breakpointId": {
+                  "type": "string"
+                },
+                "filePath": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": "integer"
+                },
+                "owner": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "agent"
+                  ]
+                }
+              }
+            }
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "breakpoints"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_list_breakpoints",
+      "description": "Lists all breakpoints in the project or in a specific file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filePath": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "xdebug_run_to_line",
+      "description": "Resumes execution to a target line.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "filePath": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer"
+          },
+          "timeout": {
+            "type": "integer"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "filePath",
+          "line"
+        ]
+      }
+    },
+    {
+      "name": "xdebug_set_variable",
+      "description": "Mutates a variable value by path in the selected stack frame.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "frameIndex": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "newValue": {
+            "type": "string"
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": [
+          "path",
+          "newValue"
+        ]
+      }
+    },
+    {
+      "name": "get_run_configurations",
+      "description": "Returns the run configurations of the project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "description": "The project path."
+          }
+        },
+        "required": []
+      }
+    }
+  ]
+}

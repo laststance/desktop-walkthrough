@@ -1,0 +1,485 @@
+/**
+ * The `jetbrains` backend: PhpStorm's Debugger MCP Toolset, called through the IDE's built-in MCP
+ * server. The `xdebug_*` tools are the IntelliJ Platform's XDebugger, so the same calls drive the
+ * JavaScript debugger and the PHP debugger.
+ *
+ * What each method sends is one row of {@link SENT_PROPERTIES}; `connect` checks those rows against
+ * the schemas the IDE itself lists, so a toolset that changed fails there, by name, not in mid-walkthrough.
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { maskSecrets } from '../../../hooks/secrets'
+import {
+  DebugError,
+  type Breakpoint,
+  type BrowserTarget,
+  type ChromeAttach,
+  type DebugCode,
+  type DebuggerBackend,
+  type Frame,
+  type SessionState,
+  type SessionStatus,
+  type SourcePosition,
+  type Started,
+  type Value,
+} from './backend'
+import { chromeConfigName, chromeRunConfigFile, chromeRunConfigXml } from './configs'
+import {
+  IDE_CALL_TIMEOUT_MS,
+  IDE_WAIT_GRACE_MS,
+  RUN_CONFIG_POLL_INTERVAL_MS,
+  RUN_CONFIG_WAIT_MS,
+  SESSION_START_TIMEOUT_MS,
+} from './constants'
+import { McpClient, McpToolError, type McpTool } from './mcp'
+import { isRecord } from './utils/isRecord'
+import { plainPath } from './utils/plainPath'
+import { readNumber } from './utils/readNumber'
+import { readRecords } from './utils/readRecords'
+import { readString } from './utils/readString'
+
+/**
+ * Every tool this backend calls, with the properties it sends to it. `a[].b` is property `b` of the
+ * items of list `a`. `projectPath` is not listed: it is sent wherever a tool's schema has it.
+ */
+export const SENT_PROPERTIES = {
+  xdebug_start_debugger_session: ['configurationName', 'timeout'],
+  xdebug_control_session: ['sessionId', 'action', 'timeout'],
+  xdebug_get_debugger_status: ['sessionId'],
+  xdebug_get_stack: ['sessionId'],
+  xdebug_get_frame_values: ['sessionId', 'frameIndex'],
+  xdebug_get_value_by_path: ['sessionId', 'frameIndex', 'path'],
+  xdebug_evaluate_expression: ['sessionId', 'frameIndex', 'expression'],
+  xdebug_set_breakpoints: ['breakpoints', 'breakpoints[].filePath', 'breakpoints[].line'],
+  xdebug_remove_breakpoints: ['breakpoints', 'breakpoints[].breakpointId'],
+  xdebug_list_breakpoints: [],
+  get_run_configurations: [],
+} as const satisfies Record<string, readonly string[]>
+type ToolName = keyof typeof SENT_PROPERTIES
+
+/** How long the IDE gets to end a session before `STOP` returns. */
+const STOP_TIMEOUT_MS = 5_000
+
+export type JetBrainsOptions = {
+  /** `phpstorm` or `webstorm`, as `--ide` named it. */
+  ide: string
+  /** The project folder: sent as `projectPath`, and what relative paths of the IDE are relative to. */
+  project: string
+  /** The MCP server's Streamable HTTP endpoint. */
+  endpoint: string
+  headers?: Record<string, string>
+  /** The wait between two looks for a new run configuration: the tests pass one that returns at once. */
+  sleep?: (milliseconds: number) => Promise<void>
+}
+
+/**
+ * {@link DebuggerBackend} over PhpStorm's Debugger MCP Toolset.
+ *
+ * Made by `cli.ts` for a session whose `--ide` is `phpstorm` or `webstorm`; {@link JetBrainsBackend.connect}
+ * runs before any other method.
+ *
+ * @example
+ * ```ts
+ * const backend = new JetBrainsBackend({ ide: 'phpstorm', project: '/abs/web', endpoint: 'http://127.0.0.1:64342/stream' })
+ * await backend.connect()
+ * const started = await backend.start('dw debug: Chrome 9222')
+ * ```
+ */
+export class JetBrainsBackend implements DebuggerBackend {
+  private readonly client: McpClient
+  private readonly sleep: (milliseconds: number) => Promise<void>
+  private schemas = new Map<string, Record<string, unknown>>()
+
+  constructor(private readonly options: JetBrainsOptions) {
+    this.client = new McpClient({
+      url: options.endpoint,
+      ...(options.headers === undefined ? {} : { headers: options.headers }),
+    })
+    this.sleep =
+      options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
+  }
+
+  async connect(): Promise<{ ide: string; tools: string[] }> {
+    await this.client.initialize()
+    const tools = await this.client.listTools()
+    this.schemas = new Map(tools.map((tool) => [tool.name, tool.inputSchema ?? {}]))
+    const missing = missingFromToolset(tools)
+    if (missing !== null) {
+      throw new DebugError(
+        'DEBUG_IDE',
+        `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`,
+      )
+    }
+    return { ide: this.options.ide, tools: tools.map((tool) => tool.name) }
+  }
+
+  async start(config: string): Promise<Started> {
+    const result = await this.call(
+      'xdebug_start_debugger_session',
+      { configurationName: config, timeout: SESSION_START_TIMEOUT_MS },
+      'DEBUG_CONFIG',
+      SESSION_START_TIMEOUT_MS + IDE_WAIT_GRACE_MS,
+    )
+    const answer = isRecord(result) ? result : {}
+    const sessionId = readString(answer, 'sessionId')
+    const output = readString(answer, 'output')
+    const state =
+      sessionState(readString(answer, 'state')) ?? (sessionId === undefined ? 'failed_to_start' : 'running')
+    return { sessionId: sessionId ?? '', state, ...(output === undefined ? {} : { output }) }
+  }
+
+  async startChromeAttach(browser: BrowserTarget, project: string): Promise<ChromeAttach> {
+    const config = chromeConfigName(browser.port)
+    let wroteConfig: string | null = null
+    if (!(await this.runConfigurationNames()).includes(config)) {
+      wroteConfig = chromeRunConfigFile(project, browser.port)
+      fs.mkdirSync(path.dirname(wroteConfig), { recursive: true })
+      fs.writeFileSync(wroteConfig, chromeRunConfigXml(browser.port))
+      // The IDE reads the new project file by itself: it is asked until it lists the name
+      if (!(await this.listsRunConfiguration(config))) {
+        fs.rmSync(wroteConfig, { force: true })
+        throw new DebugError(
+          'DEBUG_CONFIG',
+          `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | Attach to Node.js/Chrome, port ${browser.port}) and run this command again`,
+        )
+      }
+    }
+    return { ...(await this.start(config)), config, wroteConfig }
+  }
+
+  async listBreakpoints(): Promise<Breakpoint[]> {
+    const result = await this.call('xdebug_list_breakpoints', {})
+    if (!isRecord(result)) return []
+    return readRecords(result, 'breakpoints').flatMap((entry) => {
+      const id = readString(entry, 'id')
+      const file = readString(entry, 'file')
+      const line = readNumber(entry, 'line')
+      if (id === undefined || file === undefined || line === undefined) return []
+      return [{ id, position: { filePath: this.localPath(file), line } }]
+    })
+  }
+
+  async setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]> {
+    if (points.length === 0) return []
+    const result = await this.call(
+      'xdebug_set_breakpoints',
+      { breakpoints: points.map((point) => ({ filePath: point.filePath, line: point.line })) },
+      'DEBUG_BREAKPOINT',
+    )
+    if (!isRecord(result)) return []
+    return readRecords(result, 'results').flatMap((entry, position) => {
+      const point = points[readNumber(entry, 'index') ?? position]
+      const added = entry['added']
+      const id = readString(entry, 'breakpointId') ?? (isRecord(added) ? readString(added, 'id') : undefined)
+      // A point the IDE refused (success false) or gave no id for is left out: the caller sees it is missing
+      if (point === undefined || id === undefined || entry['success'] === false) return []
+      return [{ id, position: point }]
+    })
+  }
+
+  async removeBreakpoints(ids: string[]): Promise<void> {
+    if (ids.length === 0) return
+    await this.call(
+      'xdebug_remove_breakpoints',
+      { breakpoints: ids.map((breakpointId) => ({ breakpointId })) },
+      'DEBUG_BREAKPOINT',
+    )
+  }
+
+  async status(sessionId: string): Promise<SessionStatus> {
+    let result: unknown
+    try {
+      result = await this.callTool('xdebug_get_debugger_status', { sessionId })
+    } catch (error) {
+      // A session the IDE no longer knows has ended
+      if (error instanceof McpToolError) return { state: 'stopped' }
+      throw error
+    }
+    const sessions = isRecord(result) ? readRecords(result, 'sessions') : []
+    const session = sessions.find((entry) => readString(entry, 'sessionId') === sessionId)
+    if (session === undefined) return { state: 'stopped' }
+    return this.statusOf(readString(session, 'state'), session['currentPosition'])
+  }
+
+  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+    let result: unknown
+    try {
+      result = await this.callTool(
+        'xdebug_control_session',
+        { sessionId, action: 'WAIT_FOR_PAUSE', timeout: timeoutMs },
+        timeoutMs + IDE_WAIT_GRACE_MS,
+      )
+    } catch (error) {
+      // The wait ran out, or the session ended meanwhile: the session's own state says which
+      if (error instanceof McpToolError) return this.status(sessionId)
+      throw error
+    }
+    const answer = isRecord(result) ? result : {}
+    const waited = this.statusOf(readString(answer, 'status'), answer['newPosition'])
+    // A pause reported without its place: the status call has it
+    return waited.state === 'paused' && waited.position === undefined ? this.status(sessionId) : waited
+  }
+
+  async stack(sessionId: string): Promise<Frame[]> {
+    const result = await this.call('xdebug_get_stack', { sessionId })
+    if (!isRecord(result)) return []
+    return readRecords(result, 'frames').map((entry, position) => {
+      const file = readString(entry, 'file')
+      const line = readNumber(entry, 'line')
+      return {
+        index: readNumber(entry, 'index') ?? position,
+        label: readString(entry, 'presentation') ?? '',
+        ...(file === undefined ? {} : { file: this.localPath(file) }),
+        ...(line === undefined ? {} : { line }),
+      }
+    })
+  }
+
+  async frameValues(sessionId: string, frameIndex: number): Promise<Value[]> {
+    return parseValueTree(textOf(await this.call('xdebug_get_frame_values', { sessionId, frameIndex })))
+  }
+
+  async valueAt(sessionId: string, frameIndex: number, valuePath: string[]): Promise<Value> {
+    const text = textOf(
+      await this.call('xdebug_get_value_by_path', { sessionId, frameIndex, path: valuePath }),
+    )
+    return { ...presentedValue(text), name: valuePath.join('.') }
+  }
+
+  async evaluate(sessionId: string, frameIndex: number, expression: string): Promise<Value> {
+    const text = textOf(await this.call('xdebug_evaluate_expression', { sessionId, frameIndex, expression }))
+    return { ...presentedValue(text), name: expression }
+  }
+
+  async resume(sessionId: string): Promise<void> {
+    await this.call('xdebug_control_session', { sessionId, action: 'RESUME', timeout: 0 })
+  }
+
+  async stop(sessionId: string): Promise<void> {
+    try {
+      await this.callTool('xdebug_control_session', { sessionId, action: 'STOP', timeout: STOP_TIMEOUT_MS })
+    } catch (error) {
+      if (!(error instanceof McpToolError)) throw error
+      // A session that has ended already is what STOP was for; any other refusal is said
+      if ((await this.status(sessionId)).state !== 'stopped') throw toolFailure(error, 'DEBUG_IDE')
+    }
+  }
+
+  /** The names of the project's run configurations, as `get_run_configurations` lists them. */
+  private async runConfigurationNames(): Promise<string[]> {
+    return namesIn(await this.call('get_run_configurations', {}))
+  }
+
+  /** Asks for the run configurations every 500 ms, for up to 10 s, until `config` is among them. */
+  private async listsRunConfiguration(config: string): Promise<boolean> {
+    for (let waitedMs = 0; waitedMs < RUN_CONFIG_WAIT_MS; waitedMs += RUN_CONFIG_POLL_INTERVAL_MS) {
+      await this.sleep(RUN_CONFIG_POLL_INTERVAL_MS)
+      if ((await this.runConfigurationNames()).includes(config)) return true
+    }
+    return false
+  }
+
+  /** A tool call whose own failure ends the command with `failure`. */
+  private async call(
+    tool: ToolName,
+    toolArguments: Record<string, unknown>,
+    failure: DebugCode = 'DEBUG_IDE',
+    timeoutMs: number = IDE_CALL_TIMEOUT_MS,
+  ): Promise<unknown> {
+    try {
+      return await this.callTool(tool, toolArguments, timeoutMs)
+    } catch (error) {
+      throw error instanceof McpToolError ? toolFailure(error, failure) : error
+    }
+  }
+
+  /** A tool call in this project: `projectPath` goes along wherever the tool's schema lists it. */
+  private callTool(
+    tool: ToolName,
+    toolArguments: Record<string, unknown>,
+    timeoutMs: number = IDE_CALL_TIMEOUT_MS,
+  ): Promise<unknown> {
+    const takesProject = propertiesOf(this.schemas.get(tool))?.['projectPath'] !== undefined
+    return this.client.callTool(
+      tool,
+      takesProject ? { ...toolArguments, projectPath: this.options.project } : toolArguments,
+      timeoutMs,
+    )
+  }
+
+  private statusOf(state: string | undefined, position: unknown): SessionStatus {
+    const filePath = isRecord(position) ? readString(position, 'filePath') : undefined
+    const line = isRecord(position) ? readNumber(position, 'line') : undefined
+    const column = isRecord(position) ? readNumber(position, 'column') : undefined
+    return {
+      state: sessionState(state) ?? 'stopped',
+      ...(filePath === undefined || line === undefined
+        ? {}
+        : {
+            position: {
+              filePath: this.localPath(filePath),
+              line,
+              ...(column === undefined ? {} : { column }),
+            },
+          }),
+    }
+  }
+
+  /** A path of the IDE's as a plain absolute path: a `file://` URL decoded, a relative one under the project. */
+  private localPath(filePath: string): string {
+    return path.resolve(this.options.project, plainPath(filePath))
+  }
+}
+
+/** The failure of a tool as the command's failure. The tool's text may quote values: secrets are masked. */
+function toolFailure(error: McpToolError, code: DebugCode): DebugError {
+  return new DebugError(code, `${error.tool}: ${maskSecrets(error.text)}`)
+}
+
+/**
+ * Says what the IDE's tool list lacks of what this backend sends; `connect` and `dw doctor` call it
+ * on the answer to `tools/list`.
+ *
+ * @param tools - The tools the IDE's MCP server lists.
+ * @returns
+ * - `null` when every tool of {@link SENT_PROPERTIES} is there with every property sent to it
+ * - Else the reason, naming the missing tools or the first tool and property that is missing
+ * @example
+ * missingFromToolset([]) // => 'has no tool xdebug_start_debugger_session, …: dw debug needs the Debugger MCP Toolset …'
+ */
+export function missingFromToolset(tools: McpTool[]): string | null {
+  const schemas = new Map(tools.map((tool) => [tool.name, tool.inputSchema ?? {}]))
+  const missingTools = Object.keys(SENT_PROPERTIES).filter((tool) => !schemas.has(tool))
+  if (missingTools.length > 0) {
+    return `has no tool ${missingTools.join(', ')}: dw debug needs the Debugger MCP Toolset (PhpStorm has it, WebStorm does not)`
+  }
+  for (const [tool, sent] of Object.entries(SENT_PROPERTIES)) {
+    for (const property of sent) {
+      if (!schemaLists(schemas.get(tool), property)) {
+        return `lists no property "${property}" for its tool ${tool}: this version's Debugger MCP Toolset differs from the one dw debug was written for`
+      }
+    }
+  }
+  return null
+}
+
+/** Whether a tool's input schema lists `property` (`a[].b`: `b` of the items of `a`). */
+function schemaLists(schema: Record<string, unknown> | undefined, property: string): boolean {
+  const [listName, itemProperty] = property.split('[].')
+  const topLevel = propertiesOf(schema)
+  if (listName === undefined || topLevel === undefined) return false
+  if (itemProperty === undefined) return topLevel[listName] !== undefined
+  const list = topLevel[listName]
+  const items = isRecord(list) ? resolved(list['items'], schema) : undefined
+  const ofItems = propertiesOf(items)
+  // A list whose items the schema does not describe cannot be checked: it is taken as it is
+  return ofItems === undefined || ofItems[itemProperty] !== undefined
+}
+
+function propertiesOf(schema: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const properties = schema?.['properties']
+  return isRecord(properties) ? properties : undefined
+}
+
+/** A sub-schema, with a local `$ref` (`#/$defs/Name`) followed into the tool's schema. */
+function resolved(
+  subSchema: unknown,
+  root: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!isRecord(subSchema)) return undefined
+  const reference = readString(subSchema, '$ref')
+  if (reference === undefined || !reference.startsWith('#/')) return subSchema
+  let target: unknown = root
+  for (const key of reference.slice('#/'.length).split('/')) {
+    target = isRecord(target) ? target[key] : undefined
+  }
+  return isRecord(target) ? target : undefined
+}
+
+/** A state the IDE reported, in this package's words; `undefined` for a text that is none of them. */
+function sessionState(state: string | undefined): SessionState | undefined {
+  const known: readonly SessionState[] = ['running', 'paused', 'stopped', 'failed_to_start']
+  return known.find((candidate) => candidate === state?.toLowerCase())
+}
+
+/** Every text found under a key `name` in a tool's answer, however the answer nests its entries. */
+function namesIn(answer: unknown): string[] {
+  if (Array.isArray(answer)) return answer.flatMap(namesIn)
+  if (!isRecord(answer)) return []
+  const ownName = readString(answer, 'name')
+  return [...(ownName === undefined ? [] : [ownName]), ...Object.values(answer).flatMap(namesIn)]
+}
+
+/** The text of a tool that answers in text, whether it arrived bare or as the one text of an object. */
+function textOf(result: unknown): string {
+  if (typeof result === 'string') return result
+  if (isRecord(result)) return Object.values(result).find((value) => typeof value === 'string') ?? ''
+  return result === null || result === undefined ? '' : JSON.stringify(result)
+}
+
+/** A type the debugger appends to a value: ` {int}`, ` {App\Models\Cart}`. An object's own braces hold `:` or spaces. */
+const TYPE_SUFFIX = /(?:^| )\{([^{}:,="\s]+)\}$/
+
+/**
+ * Reads one value as the toolset presents it: `name = value {type}`, the type being optional.
+ *
+ * Called for each line of {@link parseValueTree} and for the answers of `xdebug_get_value_by_path`
+ * and `xdebug_evaluate_expression`.
+ *
+ * @param presentation - One line of the toolset's text (the first line of a longer answer is used).
+ * @returns The value: its name (`''` when the text has none), its text, its type when one is given.
+ * @example
+ * presentedValue('count = 3 {int}')   // => { name: 'count', value: '3', type: 'int', hasChildren: false }
+ * presentedValue('"WELCOME10"')       // => { name: '', value: '"WELCOME10"', hasChildren: false }
+ */
+export function presentedValue(presentation: string): Value {
+  const firstLine = presentation.trim().split(/\r?\n/)[0] ?? ''
+  const separator = firstLine.indexOf(' = ')
+  const name = separator === -1 ? '' : firstLine.slice(0, separator)
+  const shown = separator === -1 ? firstLine : firstLine.slice(separator + ' = '.length)
+  const type = TYPE_SUFFIX.exec(shown)
+  if (type === null) return { name, value: shown, hasChildren: false }
+  const withoutType = shown.slice(0, type.index).trim()
+  // A value that is nothing but its type (`$cart = {array}`) keeps the braces as its text
+  return {
+    name,
+    value: withoutType === '' ? `{${type[1]}}` : withoutType,
+    type: type[1] ?? '',
+    hasChildren: false,
+  }
+}
+
+/** One line of the value tree: its indent (nested lines have one), its `+` mark and the value's text. */
+const TREE_LINE = /^(?<indent>[│\s]*)(?:[├└]─ ?)?(?<mark>\+ ?)?(?<presentation>.*)$/u
+
+/**
+ * Reads the top-level values of the tree `xdebug_get_frame_values` returns: one value per line,
+ * `├─ ` or `└─ ` before it, `+` before a value that has children, nested values indented under theirs.
+ *
+ * @param tree - The toolset's text.
+ * @returns The frame's own values in the tree's order; children are left out.
+ * @example
+ * parseValueTree('├─ count = 3 {int}\n└─ +cart = {Cart}\n   └─ items = 2')
+ * // => [{ name: 'count', value: '3', type: 'int', hasChildren: false },
+ * //     { name: 'cart', value: '{Cart}', type: 'Cart', hasChildren: true }]
+ */
+export function parseValueTree(tree: string): Value[] {
+  const values: Value[] = []
+  for (const line of tree.split(/\r?\n/)) {
+    const parts = TREE_LINE.exec(line)?.groups
+    if (parts === undefined || parts['presentation'] === undefined || parts['presentation'].trim() === '')
+      continue
+    // An indented line is a child of the value above it
+    if (parts['indent'] !== '') continue
+    const value = presentedValue(parts['presentation'])
+    const previous = values.at(-1)
+    if (value.name === '' && previous !== undefined) {
+      // A line without a name continues a value that holds a line break
+      previous.value = `${previous.value} ${value.value}`
+      continue
+    }
+    values.push({ ...value, hasChildren: parts['mark'] !== undefined })
+  }
+  return values
+}
