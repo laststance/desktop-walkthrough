@@ -33,6 +33,10 @@ export type PauseSnapshot = {
 /** The code fence language of each file extension the Explainer highlights. */
 const LANGUAGES = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'php', 'vue', 'py', 'rb', 'go', 'java', 'kt'])
 
+/** The first and the last line of a private key written in a source file. */
+const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/
+const PRIVATE_KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/
+
 /**
  * Cuts the lines around a paused line out of its file; {@link pageMarkdown} shows them as the page's code.
  *
@@ -46,9 +50,6 @@ const LANGUAGES = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'php', 'vue', 'py', 
  * excerpt('a\nb\nc\n', 2) // => { code: 'a\nb\nc', row: 2 }
  * excerpt('a\nb\nc\n', 9) // => null
  */
-const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/
-const PRIVATE_KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/
-
 export function excerpt(source: string, line: number): { code: string; row: number } | null {
   const lines = source.split(/\r?\n/)
   // The text after a file's last line break is no line

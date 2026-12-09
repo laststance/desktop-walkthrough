@@ -294,6 +294,7 @@ test('a secret field of several words, and one inside escaped JSON, are masked w
     valueLine({ name: 'payload', value: '"{\\"password\\":\\"a\\\\\\"example\\",\\"n\\":1}"' }),
     valueLine({ name: 'payload', value: '"{\\"password\\":\\"a\\\\\\\\\\",\\"n\\":1}"' }),
     valueLine({ name: 'request', value: 'Object {Cookie: theme=(dark); sid=abc123, Accept: "*/*"}' }),
+    valueLine({ name: 'config', value: '{"db.password":"test-only","db.host":"h"}' }),
   ]
 
   // Assert
@@ -304,6 +305,7 @@ test('a secret field of several words, and one inside escaped JSON, are masked w
     'payload = "{\\"password\\":•••,\\"n\\":1}"',
     'payload = "{\\"password\\":•••,\\"n\\":1}"',
     'request = Object {Cookie: •••, Accept: "*/*"}',
+    'config = {"db.password":•••,"db.host":"h"}',
   ])
 })
 

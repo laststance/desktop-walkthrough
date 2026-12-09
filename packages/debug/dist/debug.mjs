@@ -1101,6 +1101,22 @@ var PROFILE_RUN_FILES = [
 	"DevToolsActivePort"
 ];
 /**
+* Whether a process's command line names the profile folder `profileDir` itself: the flag ends there,
+* or another argument follows. A folder whose name only begins like it (`…localhost_3000` and
+* `…localhost_30001`) is another Chrome's.
+*
+* @example
+* namesProfile('Chrome --user-data-dir=/p/x_3000 --flag', '/p/x_3000') // => true
+* namesProfile('Chrome --user-data-dir=/p/x_30001', '/p/x_3000')       // => false
+*/
+function namesProfile(command, profileDir) {
+	const flag = `--user-data-dir=${profileDir}`;
+	const at = command.indexOf(flag);
+	if (at === -1) return false;
+	const after = command[at + flag.length];
+	return after === void 0 || /\s/.test(after);
+}
+/**
 * The real machine. Only the `--user-data-dir` flag of one process is looked at, and no argument of
 * any process is printed.
 *
@@ -1114,12 +1130,12 @@ function realHost(cachesRoot = path.join(os.homedir(), "Library", "Caches", "Jet
 		isAlive: isProcessAlive,
 		usesProfile: (pid, profileDir) => {
 			try {
-				return execFileSync("ps", [
+				return namesProfile(execFileSync("ps", [
 					"-o",
 					"command=",
 					"-p",
 					String(pid)
-				], { encoding: "utf8" }).includes(`--user-data-dir=${profileDir}`);
+				], { encoding: "utf8" }), profileDir);
 			} catch {
 				return false;
 			}
@@ -2143,6 +2159,9 @@ var LANGUAGES = /* @__PURE__ */ new Set([
 	"java",
 	"kt"
 ]);
+/** The first and the last line of a private key written in a source file. */
+var PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+var PRIVATE_KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
 /**
 * Cuts the lines around a paused line out of its file; {@link pageMarkdown} shows them as the page's code.
 *
@@ -2156,8 +2175,6 @@ var LANGUAGES = /* @__PURE__ */ new Set([
 * excerpt('a\nb\nc\n', 2) // => { code: 'a\nb\nc', row: 2 }
 * excerpt('a\nb\nc\n', 9) // => null
 */
-var PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
-var PRIVATE_KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
 function excerpt(source, line) {
 	const lines = source.split(/\r?\n/);
 	if (lines.at(-1) === "") lines.pop();
@@ -2470,9 +2487,8 @@ var SECRET_SHORT_NAME = /(?:^|[^A-Za-z])(?:pass|auth|PASS|AUTH)(?![A-Za-z])|[a-z
 function soundsSecret(name) {
 	return SECRET_NAME.test(name) || SECRET_SHORT_NAME.test(name);
 }
-/** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
 /** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
-var FIELD_KEY = /((?:\\?["'])?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g;
+var FIELD_KEY = /((?:\\?["'])?)([\w$.-]+)\1\s*(?:=>|[:=])\s*/g;
 /**
 * Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
 * quoted text, a bare word, or a whole `{…}` / `[…]` however deep. A value the debugger cut off
@@ -2540,6 +2556,7 @@ function endOfValue(text, start) {
 	}
 	return text.length;
 }
+/** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
 var SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/;
 /** PHP's superglobals: request data and the environment, never picked unasked. */
 var SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/;

@@ -47,9 +47,8 @@ const SECRET_SHORT_NAME = /(?:^|[^A-Za-z])(?:pass|auth|PASS|AUTH)(?![A-Za-z])|[a
 function soundsSecret(name: string): boolean {
   return SECRET_NAME.test(name) || SECRET_SHORT_NAME.test(name)
 }
-/** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
 /** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
-const FIELD_KEY = /((?:\\?["'])?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g
+const FIELD_KEY = /((?:\\?["'])?)([\w$.-]+)\1\s*(?:=>|[:=])\s*/g
 
 /**
  * Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
@@ -130,6 +129,7 @@ function endOfValue(text: string, start: number): number {
   return text.length
 }
 
+/** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
 const SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/
 /** PHP's superglobals: request data and the environment, never picked unasked. */
 const SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/

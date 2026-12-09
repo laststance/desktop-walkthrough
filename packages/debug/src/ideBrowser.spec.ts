@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
-import { closeLeftoverIdeBrowser, type IdeBrowserHost } from './ideBrowser'
+import { closeLeftoverIdeBrowser, namesProfile, type IdeBrowserHost } from './ideBrowser'
 
 const PROFILE_NAME = 'JavascriptDebugType_dw_debug__http___localhost_3000'
 const RUN_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort']
@@ -195,4 +195,20 @@ test('a Chrome that does not quit is reported, not called closed', async () => {
   expect(String(failure)).toContain('(pid 4242) does not quit')
   expect(host.terminate).toHaveBeenCalledWith(4242)
   expect(runFilesLeft(profileDir)).toEqual(RUN_FILES)
+})
+
+// Value: protects=a process counts as the Chrome of a profile only when its flag names that folder itself;
+//   fails_when=a Chrome on `…localhost_30001` is taken for the one on `…localhost_3000` (a reused pid in a stale lock): the cleanup sends it a signal;
+//   no_claim=a profile path with a space in it (JetBrains' caches folder has none)
+test('a profile is named only by the folder itself, not by one whose name begins like it', () => {
+  // Act
+  const answers = [
+    namesProfile('Google Chrome --user-data-dir=/caches/p_3000 --remote-debugging-port=0', '/caches/p_3000'),
+    namesProfile('Google Chrome --user-data-dir=/caches/p_3000', '/caches/p_3000'),
+    namesProfile('Google Chrome --user-data-dir=/caches/p_30001 --remote-debugging-port=0', '/caches/p_3000'),
+    namesProfile('Google Chrome --remote-debugging-port=0', '/caches/p_3000'),
+  ]
+
+  // Assert
+  expect(answers).toEqual([true, true, false, false])
 })

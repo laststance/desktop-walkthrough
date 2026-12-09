@@ -45,6 +45,23 @@ export type IdeBrowserHost = {
 }
 
 /**
+ * Whether a process's command line names the profile folder `profileDir` itself: the flag ends there,
+ * or another argument follows. A folder whose name only begins like it (`…localhost_3000` and
+ * `…localhost_30001`) is another Chrome's.
+ *
+ * @example
+ * namesProfile('Chrome --user-data-dir=/p/x_3000 --flag', '/p/x_3000') // => true
+ * namesProfile('Chrome --user-data-dir=/p/x_30001', '/p/x_3000')       // => false
+ */
+export function namesProfile(command: string, profileDir: string): boolean {
+  const flag = `--user-data-dir=${profileDir}`
+  const at = command.indexOf(flag)
+  if (at === -1) return false
+  const after = command[at + flag.length]
+  return after === undefined || /\s/.test(after)
+}
+
+/**
  * The real machine. Only the `--user-data-dir` flag of one process is looked at, and no argument of
  * any process is printed.
  *
@@ -61,7 +78,7 @@ export function realHost(
     usesProfile: (pid, profileDir) => {
       try {
         const command = execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
-        return command.includes(`--user-data-dir=${profileDir}`)
+        return namesProfile(command, profileDir)
       } catch {
         return false
       }
