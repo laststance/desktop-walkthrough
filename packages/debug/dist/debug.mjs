@@ -3260,18 +3260,18 @@ function firstOutcome(chains, named) {
 		const stillRunning = [];
 		let ended = null;
 		let failure;
-		for (const chain of chains) chain.then((end) => {
-			if (end.kind === "paused") {
-				resolve({ paused: end.watched });
+		for (const chain of chains) chain.then((chainEnd) => {
+			if (chainEnd.kind === "paused") {
+				resolve({ paused: chainEnd.watched });
 				return;
 			}
-			if (end.kind === "ended" && named) {
-				resolve({ ended: end.watched });
+			if (chainEnd.kind === "ended" && named) {
+				resolve({ ended: chainEnd.watched });
 				return;
 			}
-			if (end.kind === "ended") ended ??= end.watched;
-			else if (end.kind === "running") stillRunning.push(end.watched.name);
-			else if (end.kind === "unreachable") failure ??= end.error;
+			if (chainEnd.kind === "ended") ended ??= chainEnd.watched;
+			else if (chainEnd.kind === "running") stillRunning.push(chainEnd.watched.name);
+			else if (chainEnd.kind === "unreachable") failure ??= chainEnd.error;
 			if (--stillWaited > 0) return;
 			if (stillRunning.length > 0) resolve({ stillRunning });
 			else if (ended !== null) resolve({ ended });
