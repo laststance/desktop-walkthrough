@@ -6832,6 +6832,8 @@ debug_pauses() {
      | .frameValues = "├─ count = 3 {number}\n└─ apiKey = \"\($shaped)\""'
 }
 
+# Set once both stand-ins listen: the cases run only then
+debug_ready=""
 if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
   for case_name in "dw debug prints its subcommands" "dw debug attach" "dw debug attach's hint" "dw debug attach --break" \
     "dw debug attach with a bad --break point" "dw debug attach @chrome over stale lock files" "dw debug attach without a needed tool" \
@@ -6866,10 +6868,13 @@ debug_ide_port="$stand_in_port"
 debug_stand_in bridge
 debug_bridge_port="$stand_in_port"
 # Without a stand-in's port dw debug would fall back to the real IDE's and the real bridge's: the cases
-# would then drive the developer's own editor. Nothing is run in that case
+# would then drive the developer's own editor. None of them runs in that case, and this one line says why
 case "$debug_ide_port:$debug_bridge_port" in
-  *[!0-9:]*|:*|*:) fail "dw debug: a stand-in did not start (IDE port '$debug_ide_port', bridge port '$debug_bridge_port'): none of its cases ran"; debug_ide_url="http://127.0.0.1:9/stream"; debug_bridge_port=9 ;;
+  *[!0-9:]*|:*|*:) fail "dw debug: a stand-in did not start (IDE port '$debug_ide_port', bridge port '$debug_bridge_port'): none of its cases ran" ;;
+  *) debug_ready=1 ;;
 esac
+fi
+if [ -n "$debug_ready" ]; then
 # The debug profiles of the IDEs' own Chromes are looked for in a scratch folder: no case may close a Chrome, or
 # remove a lock file, of a debug session that really runs on this machine
 export DW_DEBUG_JETBRAINS_CACHES="$debug_dir/caches"
