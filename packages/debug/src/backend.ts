@@ -110,7 +110,11 @@ export interface DebuggerBackend {
    * ({@link LeftBreakpointsError}).
    */
   setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]>
-  /** Remove these breakpoints, each only while it still sits at its place: one that moved or is gone is passed over. */
+  /**
+   * Remove these breakpoints, each by the id the IDE gave it: one that moved along with its code keeps
+   * its id and goes too, one that is gone is passed over. When the IDE no longer says a breakpoint is
+   * dw's (after its restart), it goes only while it still sits where dw set it.
+   */
   removeBreakpoints(breakpoints: Breakpoint[]): Promise<void>
   status(sessionId: string): Promise<SessionStatus>
   /** Wait until the session pauses or ends, `timeoutMs` at most: `running` when it did neither in time. */
