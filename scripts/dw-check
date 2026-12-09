@@ -6811,6 +6811,7 @@ debug_pauses() {
 if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
   for case_name in "dw debug prints its subcommands" "dw debug attach" "dw debug attach's hint" "dw debug attach --break" \
     "dw debug break with a take-back that fails" "dw debug wait with an IDE that stops answering" \
+    "dw debug show-markdown after the file changed" \
     "dw debug attach with a bad --break point" "dw debug attach @chrome over stale lock files" "dw debug attach without a needed tool" \
     "dw debug attach refused by the IDE" "dw debug attach with a headers file" "dw debug attach @chrome" "dw debug attach @chrome never listed" \
     "dw debug break with a bad point" "dw debug break on the user's breakpoint" "dw debug wait while running" "dw debug wait at a Pause" \
@@ -8286,6 +8287,34 @@ if [ "$hung_wait" = "75:running s" ] && [ "$hung_wait_seconds" -le 6 ] && [ "$st
 else
   fail "dw debug wait with an IDE that stops answering: wait $hung_wait in ${hung_wait_seconds}s | stop $stopped in ${stopped_seconds}s | first look $code:$out in ${hung_look_seconds}s"
 fi
+
+# Value: protects=issue 55 row 17: the Pause page shows the code as show read it, the values on the paused statement,
+#   even when the file changes while the picture is taken (between show and show-markdown);
+#   fails_when=show-markdown reads the file a second time: a line put in above moves the code, and the values stand on
+#   another statement;
+#   seam=the stand-in IDE's paused session; the file is changed between dw's two calls of packages/debug;
+#   no_claim=how often a file changes during a Pause
+# Arrange
+debug_attached
+debug_pauses
+debug_dw wait
+cp "$debug_web/a.ts" "$debug_dir/a.ts.kept"
+show_scratch="$debug_dir/show-scratch"
+rm -rf "$show_scratch"; mkdir -p "$show_scratch"
+# Act
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_run show s --scratch "$show_scratch"
+{ echo '// a line put in above while the picture is taken'; cat "$debug_dir/a.ts.kept"; } > "$debug_web/a.ts"
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_run show-markdown --scratch "$show_scratch" --title "送信" --meaning "$debug_dir/m.md"
+mv "$debug_dir/a.ts.kept" "$debug_web/a.ts"
+# Assert: the third row of the code is the paused line, and the values stand on row 3
+paused_row=$(awk '/^```ts$/ { inside = 1; next } inside && /^```$/ { exit } inside { rows++; if (rows == 3) print }' "$show_scratch/page.md")
+if [ "$code" = 0 ] && [ "$paused_row" = '  send(count, apiKey)' ] && grep -qx '3: count = 3' "$show_scratch/page.md" \
+  && ! grep -q 'a line put in above' "$show_scratch/page.md"; then
+  pass "dw debug show's page shows the code as show read it, though the file changed before the page was made"
+else
+  fail "dw debug show-markdown after the file changed (exit $code): $out | row 3: $paused_row | page: $(head -20 "$show_scratch/page.md" 2>&1 | tr '\n' '~')"
+fi
+rm -rf "$show_scratch"
 
 # Value: protects=issue 50, criterion 16: with the stop button pressed, dw debug wait ends at dw's gate with exit 130
 #   and the IDE hears nothing;

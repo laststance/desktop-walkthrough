@@ -69,7 +69,7 @@ $DW debug attach fe --ide cursor --project <dir> --config @chrome --break src/Ca
 
 ## Values
 
-The code on the page comes from the session's project only: a Pause in a file elsewhere lists its values under its position.
+The code on the page comes from the session's project only: a Pause in a file elsewhere lists its values under its position. It is the file as `show` read it at the Pause, once: a change to the file while the picture is taken does not move the values to another statement.
 
 `show` puts at most six values on the Note and the page: first each `--values` entry (a name, a dotted path like `cart.items`, or an expression; entries are separated by commas, and a comma inside brackets or quotes belongs to its expression), then the names on the paused line.
 

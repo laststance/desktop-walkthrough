@@ -923,6 +923,8 @@ async function reportPause(context: Context, paused: Watched): Promise<number> {
 /** What `show` keeps for `show-markdown` in the scratch folder: the Pause as read, and the time left to hold it. */
 /** `holdUntil`: when the Hold limit of this Pause is over, in seconds since 1970 (`null` without a limit). */
 type ShownPause = PauseSnapshot & { holdUntil: number | null }
+/** The paused file's text as `show` read it, for the page's code (`null`: it could not be read here). */
+type ShownSource = { source: string | null }
 
 async function show(context: Context, args: string[]): Promise<number> {
   const { values, positionals } = parsed('show', args, {
@@ -957,16 +959,19 @@ async function show(context: Context, args: string[]): Promise<number> {
     // picture and the page took their time
     holdUntil: session.holdLimit === null ? null : pause.since + session.holdLimit,
   }
-  fs.writeFileSync(path.join(scratch, 'pause.json'), JSON.stringify(shown))
+  // The file's text goes along: the page shows the code the values were read on, not a second read
+  // after the picture, when the file may have changed
+  const kept: ShownPause & ShownSource = { ...shown, source }
+  fs.writeFileSync(path.join(scratch, 'pause.json'), JSON.stringify(kept))
   context.print(JSON.stringify(shown))
   return EXIT_DONE
 }
 
 /**
  * The text of the file a session is paused in, for the code on its page and the names on its line;
- * `show` and `show-markdown` both read it here. The path is the debugger's word (a source map can
- * name any file), so only a file of the session's project is read: `null` for one elsewhere, and
- * the Pause then lists its values under its position.
+ * `show` reads it here once and keeps it for `show-markdown`. The path is the debugger's word (a
+ * source map can name any file), so only a file of the session's project is read: `null` for one
+ * elsewhere, and the Pause then lists its values under its position.
  */
 function codeOf(context: Context, paused: { session: string; file: string }): string | null {
   const project = context.state.sessions()[paused.session]?.project
@@ -997,8 +1002,8 @@ function sourceOf(file: string): string | null {
   }
 }
 
-/** The Pause `show` left in the scratch folder. */
-function shownPause(scratch: string): PauseSnapshot {
+/** The Pause `show` left in the scratch folder, with the file's text as it read it. */
+function shownPause(scratch: string): PauseSnapshot & ShownSource {
   let stored: unknown
   try {
     stored = JSON.parse(fs.readFileSync(path.join(scratch, 'pause.json'), 'utf8'))
@@ -1029,6 +1034,7 @@ function shownPause(scratch: string): PauseSnapshot {
     line,
     label: readString(record, 'label') ?? '',
     valueLines: Array.isArray(valueLines) ? valueLines.filter((entry) => typeof entry === 'string') : [],
+    source: readString(record, 'source') ?? null,
   }
 }
 
@@ -1041,7 +1047,7 @@ async function showMarkdown(context: Context, args: string[]): Promise<number> {
   })
   const scratch = requiredOption('show', values, 'scratch')
   const meaningFile = requiredOption('show', values, 'meaning')
-  const snapshot = shownPause(scratch)
+  const { source, ...snapshot } = shownPause(scratch)
   const meaning = fs.readFileSync(meaningFile, 'utf8')
   const page = path.join(scratch, 'page.md')
   const note = path.join(scratch, 'note.md')
@@ -1051,7 +1057,7 @@ async function showMarkdown(context: Context, args: string[]): Promise<number> {
       meaning,
       title: requiredOption('show', values, 'title'),
       snapshot,
-      source: codeOf(context, snapshot),
+      source,
       picture: textOption(values, 'picture') ?? null,
     }),
   )
