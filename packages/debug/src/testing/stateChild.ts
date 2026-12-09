@@ -23,6 +23,7 @@ const RECORD: SessionRecord = {
   config: 'X',
   wroteConfig: null,
   ideBrowserProfile: null,
+  ideBrowser: null,
   pageUrl: null,
   holdLimit: null,
   breakpoints: [],

@@ -1,7 +1,7 @@
 /**
  * What `dw debug` keeps between two commands, under `$DW_HOME/debug` (folder 0700, files 0600):
- * `browser.json` (the Debug browser), `sessions.json` (the Debug sessions, their own breakpoints and
- * the Pause each is at), `counter.json` (how many Pauses so far) and `layout.json` (the frames of
+ * `browser.json` (the Debug browser: the last one recorded), `sessions.json` (the Debug sessions, their
+ * own breakpoints, the Chrome each one's IDE opened and the Pause each is at), `counter.json` (how many Pauses so far) and `layout.json` (the frames of
  * `dw debug layout`).
  *
  * Every file is read whole, checked, and replaced by a rename, so a command that stops halfway
@@ -50,6 +50,12 @@ export type SessionRecord = {
   wroteConfig: string | null
   /** For a session whose IDE opens a Chrome of its own: the last folder of that Chrome's profile, from the attach's first write on. */
   ideBrowserProfile: string | null
+  /**
+   * The Chrome this session's IDE opened, once `scripts/dw` found it (`profile` is the folder's full
+   * path): `dw debug cookie` sends a cookie for this session's page there, whichever Chrome
+   * `browser.json` names.
+   */
+  ideBrowser: Pick<BrowserRecord, 'pid' | 'port' | 'profile'> | null
   /** For a session on a page (`--config @chrome`): the page's address. */
   pageUrl: string | null
   /** The longest this session may stay paused, in seconds. */
@@ -462,6 +468,7 @@ function readStoredSession(entry: Record<string, unknown>): StoredSession | null
     config,
     wroteConfig: readString(entry, 'wroteConfig') ?? null,
     ideBrowserProfile: readString(entry, 'ideBrowserProfile') ?? null,
+    ideBrowser: isRecord(entry['ideBrowser']) ? chromeOf(entry['ideBrowser']) : null,
     pageUrl: readString(entry, 'pageUrl') ?? null,
     holdLimit: readNumber(entry, 'holdLimit') ?? null,
     breakpoints: readRecords(entry, 'breakpoints').flatMap((breakpoint) => {
@@ -472,6 +479,20 @@ function readStoredSession(entry: Record<string, unknown>): StoredSession | null
     }),
     pause: isRecord(pause) ? pauseRecord(pause) : null,
   }
+}
+
+/**
+ * A Chrome as a session's record names it (its process, its debugging port, its profile), or `null`
+ * for an entry that is not one; `readStoredSession` reads `ideBrowser` through it.
+ *
+ * @example
+ * chromeOf({ pid: 4301, port: 41234, profile: '/caches/p' }) // => { pid: 4301, port: 41234, profile: '/caches/p' }
+ */
+function chromeOf(entry: Record<string, unknown>): SessionRecord['ideBrowser'] {
+  const pid = readNumber(entry, 'pid')
+  const port = readNumber(entry, 'port')
+  const profile = readString(entry, 'profile')
+  return pid === undefined || port === undefined || profile === undefined ? null : { pid, port, profile }
 }
 
 function pauseRecord(entry: Record<string, unknown>): PauseRecord | null {

@@ -59,8 +59,9 @@
 #   debug browser <url> [--port N] [--chrome <path to .app>]
 #                                  open the Debug browser: a Chrome window with a profile of its own and a debugging
 #                                  port, for Cursor or VS Code to attach to (prints its w-ID, pid and port)
-#   debug cookie <name>=<value> --url <url>
-#                                  set one cookie in the Debug browser (Xdebug's trigger cookie)
+#   debug cookie <name>=<value> --url <url> [--session <name>]
+#                                  set one cookie in the Debug browser of the page it is for (Xdebug's trigger cookie):
+#                                  the Chrome of the session whose page has the origin of --url, or of --session
 #   debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]
 #                                  Debug browser left, IDE right, a free strip under the browser for the Note
 #   debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]
@@ -3247,12 +3248,15 @@ debug_browser_listener() {
   return 1
 }
 
-# Whether the recorded Debug browser still is what dw recorded: its pid listens on its debugging port and
-# is a Chrome on its profile (a pid is used again, and so is a port)
+# Whether a browser dw recorded still is what dw recorded: pid PID listens on debugging port PORT and is a
+# Chrome on profile PROFILE (a pid is used again, and so is a port). Without arguments: the Debug browser
+# browser.json records
 debug_browser_is_live() {
-  local pid port profile
-  pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
-  profile=$(jq -r '.profile // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+  local pid="${1:-}" port="${2:-}" profile="${3:-}"
+  if [ $# -eq 0 ]; then
+    pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); port=$(jq -r '.port // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+    profile=$(jq -r '.profile // empty' "$DEBUG_HOME/browser.json" 2>/dev/null)
+  fi
   [ -n "$pid" ] && [ -n "$port" ] && [ "$(debug_browser_listener "$port" "$profile")" = "$pid" ]
 }
 
@@ -3347,7 +3351,8 @@ debug_attach() {
   pid=${found%%$'\t'*}; dir=${found#*$'\t'}
   port=$(head -n 1 "$dir/DevToolsActivePort" 2>/dev/null)
   url=$(jq -r --arg name "$name" '.[$name].pageUrl // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
-  debug_run browser-record --pid "$pid" --port "$port" --url "${url:-about:blank}" --owner ide --profile "$dir" || return 1
+  # Recorded with its session too: a cookie for this session's page goes to it, whichever Chrome is recorded last
+  debug_run browser-record --pid "$pid" --port "$port" --url "${url:-about:blank}" --owner ide --profile "$dir" --session "$name" || return 1
   echo "debug browser: $(debug_window_of "$pid" | grep . || echo 'w-?') pid $pid port $port (opened by the IDE)"
 }
 
@@ -3374,18 +3379,34 @@ debug_ide_browser() {
     done
 }
 
-# Set one cookie in the Debug browser. The journal names the cookie, never its value
+# Set one cookie in the browser of the page it is for: the Chrome of the session whose page has the origin of
+# --url (or of --session), else the one Debug browser there is. The journal names the cookie, never its value
 debug_cookie() {
-  local pair="${1:-}"
-  case "$pair" in ?*=*) ;; *) die 'usage: dw debug cookie <name>=<value> --url <url>' ;; esac
+  local usage='usage: dw debug cookie <name>=<value> --url <url> [--session <name>]'
+  local pair="" url="" session="" target pid port profile
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --url)       url="${2:?--url needs an address}"; shift 2 ;;
+      --url=*)     url="${1#--url=}"; shift ;;
+      --session)   session="${2:?--session needs a session name}"; shift 2 ;;
+      --session=*) session="${1#--session=}"; shift ;;
+      -*)          die "dw debug cookie: no such option: $1" ;;
+      *)           [ -z "$pair" ] || die "$usage"; pair="$1"; shift ;;
+    esac
+  done
+  case "$pair" in ?*=*) ;; *) die "$usage" ;; esac
+  [ -n "$url" ] || die "$usage"
   gate; note_owner
-  # The cookie may be a credential: it goes to the Debug browser only while that process still owns the
-  # debugging port dw recorded for it (a pid is used again, and so is a port)
-  if [ -f "$DEBUG_HOME/browser.json" ] && ! debug_browser_is_live; then
-    echo "dw: DEBUG_BROWSER the Debug browser no longer runs on port $(jq -r '.port // "?"' "$DEBUG_HOME/browser.json" 2>/dev/null): open it again (dw debug browser <url>, or dw debug attach for PhpStorm), then set the cookie" >&2
+  # One read, one target: Node names the browser once (pid, port, profile). The cookie may be a credential:
+  # it goes to that port alone, and only while that pid listens there as a Chrome on that profile (a pid is
+  # used again, and so is a port)
+  target=$(debug_run cookie-target --url "$url" ${session:+--session "$session"}) || return 1
+  pid=$(jq -r '.pid' <<< "$target"); port=$(jq -r '.port' <<< "$target"); profile=$(jq -r '.profile' <<< "$target")
+  if ! debug_browser_is_live "$pid" "$port" "$profile"; then
+    echo "dw: DEBUG_BROWSER the Debug browser no longer runs on port $port: open it again (dw debug browser <url>, or dw debug attach for PhpStorm), then set the cookie" >&2
     return 1
   fi
-  debug_run cookie "$@" || return 1
+  debug_run cookie "$pair" --url "$url" --port "$port" || return 1
   journal "🍪 デバッグブラウザに cookie「${pair%%=*}」を設定"
 }
 

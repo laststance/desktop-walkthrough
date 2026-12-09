@@ -6832,7 +6832,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
     "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start" \
     "dw debug end with a run configuration file that cannot be deleted" "dw debug end with an IDE that hangs after it connected" \
-    "dw debug attach refused after the page's address was changed by hand"; do
+    "dw debug attach refused after the page's address was changed by hand" \
+    "a cookie with page sessions on two origins"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -6862,7 +6863,7 @@ printf '%s' "$debug_record" > "$debug_home/record_dir"
 debug_dw
 # Assert
 expected='dw debug browser <url> [--port N] [--chrome <path to .app>]
-dw debug cookie <name>=<value> --url <url>
+dw debug cookie <name>=<value> --url <url> [--session <name>]
 dw debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]
 dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]
 dw debug break <name> <file>:<line> [<file>:<line>...]
@@ -8467,6 +8468,95 @@ if [ "$code" = 0 ] && [ "$out" = "debug cookie: XDEBUG_SESSION set for http://lo
 else
   fail "dw debug cookie (exit $code): $out | $(cat "$debug_dir/chrome/requests.jsonl" 2>&1)"
 fi
+
+# lsof and ps as $debug_dir/listeners says (one line per Chrome: its port, its pid and its profile, by tabs): lsof names
+# the pid of the port it is asked for, ps -p prints that pid as a Chrome on its profile; ps -ax lists $debug_dir/processes
+debug_with_listeners() {
+  lsof() {
+    local asked
+    asked=$(printf '%s\n' "$@" | sed -n 's/^-iTCP:\([0-9]*\)$/\1/p')
+    awk -F '\t' -v port="$asked" '$1 == port { print $2 }' "$debug_dir/listeners"
+  }
+  ps() {
+    case " $* " in
+      *" -p "*) awk -F '\t' -v pid="${*: -1}" '$2 == pid { printf "Google Chrome --user-data-dir=%s --remote-debugging-port=%s\n", $3, $1 }' "$debug_dir/listeners" ;;
+      *) cat "$debug_dir/processes" 2>/dev/null ;;
+    esac
+  }
+  "$@"
+}
+debug_dw_listeners() {
+  DW_DEBUG_MCP_URL="$debug_ide_url" VSCODE_DEBUG_PORT="$debug_bridge_port" DW_HOME="$debug_home" in_dw debug_stand_ins debug_with_listeners cmd_debug "$@"
+}
+# A stand-in Chrome of its own in $debug_dir/chrome-SIDE (its scene, its log, its port); its pid is in $stand_in_pid
+debug_side_chrome() {
+  local side="$1" waited=0
+  mkdir -p "$debug_dir/chrome-$side"
+  printf '{}' > "$debug_dir/chrome-$side/scene.json"; : > "$debug_dir/chrome-$side/requests.jsonl"; rm -f "$debug_dir/chrome-$side/port"
+  node fixtures/debug/stand-in-chrome.mjs --scene "$debug_dir/chrome-$side/scene.json" --requests "$debug_dir/chrome-$side/requests.jsonl" \
+    --port-file "$debug_dir/chrome-$side/port" > /dev/null 2>&1 &
+  stand_in_pid=$!
+  debug_pids="$debug_pids $stand_in_pid"
+  disown "$stand_in_pid"
+  until [ -s "$debug_dir/chrome-$side/port" ] || [ "$waited" -ge 200 ]; do sleep 0.05; waited=$((waited + 1)); done
+  stand_in_port=$(tr -d '\n' < "$debug_dir/chrome-$side/port" 2>/dev/null)
+}
+
+# Value: protects=#55 rows 3 and 26: with page sessions in two projects on two origins, a cookie (it may be a credential)
+#   goes to the Chrome of the session whose page has the cookie's origin, and to no other; an address of neither origin
+#   without --session is refused with both sessions and their origins named, and --session names the browser; dw debug
+#   end of the session whose Chrome is the Debug browser makes the other session's Chrome, which still runs, the Debug
+#   browser, and the end of that one leaves none;
+#   fails_when=the cookie goes to the browser of the session attached last (browser.json), or to the first one found, or
+#   the Debug browser is forgotten while another session's Chrome runs;
+#   seam=the stand-in IDE starts both sessions; two stand-in Chromes stand in for the Chromes the IDE opened (their pids are
+#   live processes); ps lists them on their profiles and lsof names each as the listener of its port;
+#   no_claim=that PhpStorm opens one Chrome per origin on these profiles (live check L2)
+# Arrange
+debug_fresh
+debug_scene ide '{}'
+debug_web2="$debug_dir/web2"
+rm -rf "$debug_web2"; mkdir -p "$debug_web2"
+debug_side_chrome a; chrome_a_pid=$stand_in_pid; chrome_a_port=$stand_in_port
+debug_side_chrome b; chrome_b_pid=$stand_in_pid; chrome_b_port=$stand_in_port
+profile_a="$debug_dir/ide-chromes/a/JavascriptDebugType_dw_debug__http___localhost_3457"
+profile_b="$debug_dir/ide-chromes/b/JavascriptDebugType_dw_debug__http___localhost_3458"
+mkdir -p "$profile_a" "$profile_b"
+printf '%s\n/devtools/browser/a\n' "$chrome_a_port" > "$profile_a/DevToolsActivePort"
+printf '%s\n/devtools/browser/b\n' "$chrome_b_port" > "$profile_b/DevToolsActivePort"
+printf '%s\n' " $chrome_a_pid /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$profile_a --remote-debugging-port=0 http://localhost:3457/" \
+  " $chrome_b_pid /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$profile_b --remote-debugging-port=0 http://localhost:3458/" > "$debug_dir/processes"
+printf '%s\t%s\t%s\n' "$chrome_a_port" "$chrome_a_pid" "$profile_a" "$chrome_b_port" "$chrome_b_pid" "$profile_b" > "$debug_dir/listeners"
+debug_dw_listeners attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+attached="$code"
+debug_dw_listeners attach fe2 --ide phpstorm --project "$debug_web2" --config @chrome --url http://localhost:3458/
+attached="$attached:$code"
+# Act
+debug_dw_listeners cookie SID=value-a1 --url http://localhost:3457/login
+to_first="$code:$out"
+debug_dw_listeners cookie XDEBUG_SESSION=value-x2 --url http://localhost:8080
+refused="$code:$out"
+debug_dw_listeners cookie XDEBUG_SESSION=value-x3 --url http://localhost:8080 --session fe2
+to_named="$code:$out"
+debug_dw_listeners end fe2
+after_one="$code:$(jq -c '[.pid, .port, .url, .owner]' "$debug_home/debug/browser.json" 2>&1)"
+debug_dw_listeners end fe
+after_both="$code:$([ -e "$debug_home/debug/browser.json" ] && echo kept || echo gone)"
+# Assert
+if [ "$attached" = 0:0 ] && [ "$to_first" = "0:debug cookie: SID set for http://localhost:3457" ] \
+  && [ "$(jq -c '[.method, .params.cookies[0]]' "$debug_dir/chrome-a/requests.jsonl")" = '["Storage.setCookies",{"name":"SID","value":"value-a1","url":"http://localhost:3457/login"}]' ] \
+  && [ "$to_named" = "0:debug cookie: XDEBUG_SESSION set for http://localhost:8080" ] \
+  && [ "$(jq -c '[.method, .params.cookies[0]]' "$debug_dir/chrome-b/requests.jsonl")" = '["Storage.setCookies",{"name":"XDEBUG_SESSION","value":"value-x3","url":"http://localhost:8080"}]' ] \
+  && [ "$after_one" = "0:[$chrome_a_pid,$chrome_a_port,\"http://localhost:3457/\",\"ide\"]" ] && [ "$after_both" = 0:gone ]; then
+  case "$refused" in
+    1:"dw: DEBUG_BROWSER http://localhost:8080 is the page of none of the 2 Debug browsers: fe (http://localhost:3457), fe2 (http://localhost:3458): name the session the cookie is for with --session <name>")
+      pass "a cookie goes to the Chrome of the session whose page has its origin, an address of neither origin needs --session, and the Debug browser passes to the other session's Chrome" ;;
+    *) fail "a cookie for an address of neither of two sessions' origins was not refused with both named (exit and output: $refused)" ;;
+  esac
+else
+  fail "a cookie with page sessions on two origins: attach $attached | to the first $to_first | named $to_named | Chrome a: $(cat "$debug_dir/chrome-a/requests.jsonl" 2>&1) | Chrome b: $(cat "$debug_dir/chrome-b/requests.jsonl" 2>&1) | after end fe2 $after_one | after end fe $after_both"
+fi
+rm -rf "$debug_web2" "$debug_dir/listeners"
 
 # Value: protects=a Chrome dw started and then could not record is quit again: nothing would name its pid afterwards;
 #   fails_when=the record's write fails (a full disk, a state folder that cannot be written) and the Chrome runs on with

@@ -265,14 +265,28 @@ async function browserRecord(context: Context, args: string[]): Promise<number> 
     url: { type: 'string' },
     owner: { type: 'string' },
     profile: { type: 'string' },
+    session: { type: 'string' },
   })
-  context.state.saveBrowser({
+  const browser: BrowserRecord = {
     pid: numberOption('browser', values, 'pid', { least: 1, most: Number.MAX_SAFE_INTEGER }),
     port: numberOption('browser', values, 'port', { least: 1, most: 65535 }),
     // A Chrome an IDE opened has a profile of the IDE's; the one dw opens has dw's
     profile: textOption(values, 'profile') ?? context.state.profileDir,
     url: requiredOption('browser', values, 'url'),
     owner: textOption(values, 'owner') === 'ide' ? 'ide' : 'dw',
+  }
+  const session = textOption(values, 'session')
+  if (browser.owner === 'ide' && session === undefined)
+    throw new UsageError('debug browser-record: --owner ide needs --session <name>')
+  context.state.locked(() => {
+    if (session !== undefined) {
+      // The Chrome an IDE opened belongs to its session: a cookie for that session's page goes there
+      const stored = context.state.storedSession(session)
+      const { pid, port, profile } = browser
+      context.state.updateSession(session, () => ({ ...stored, ideBrowser: { pid, port, profile } }))
+    }
+    // browser.json stays the Debug browser: the one recorded last
+    context.state.saveBrowser(browser)
   })
   return EXIT_DONE
 }
@@ -286,17 +300,131 @@ async function browserWait(_context: Context, args: string[]): Promise<number> {
   return EXIT_DONE
 }
 
+/**
+ * `cookie-target --url <url> [--session <name>]`: prints, once, the browser a cookie for `url` goes to
+ * (`{"pid":…,"port":…,"profile":"…"}`). `scripts/dw` (`debug_cookie`) checks that this process still
+ * listens on that port as a Chrome on that profile, then has {@link cookie} send to that port alone.
+ *
+ * @example
+ * ```sh
+ * node debug.mjs cookie-target --url http://localhost:3457/login   # {"pid":4301,"port":41234,"profile":"…"}
+ * ```
+ */
+async function cookieTarget(context: Context, args: string[]): Promise<number> {
+  const { values } = parsed('cookie', args, { url: { type: 'string' }, session: { type: 'string' } })
+  const { pid, port, profile } = cookieBrowser(
+    context,
+    requiredOption('cookie', values, 'url'),
+    textOption(values, 'session'),
+  )
+  context.print(JSON.stringify({ pid, port, profile }))
+  return EXIT_DONE
+}
+
+/** A browser a cookie can go to: the Chrome a session's IDE opened, or the Debug browser dw opened (`name: null`). */
+type CookieCandidate = {
+  name: string | null
+  origin: string | null
+  browser: Pick<BrowserRecord, 'pid' | 'port' | 'profile'>
+}
+
+/**
+ * The browser of the app a cookie is for. With page sessions in two projects there are two such
+ * Chromes, and `browser.json` names only the one recorded last: a cookie (it may be a credential)
+ * must not go to the other app's.
+ *
+ * @param url - The cookie's address: its origin picks the session whose page has that origin.
+ * @param sessionName - `--session`: that session's browser, whatever the address.
+ * @returns The chosen browser: the named session's; else the one candidate whose page has the
+ *   origin of `url`; else the only candidate.
+ * @throws {@link DebugError} `DEBUG_BROWSER` when no browser is known, when the named session has
+ *   none, or when several are and none or more than one has the origin of `url` (the message lists
+ *   each with its origin and asks for `--session <name>`); `DEBUG_STATE` for an unknown session.
+ * @example
+ * ```ts
+ * cookieBrowser(context, 'http://localhost:3457/login', undefined) // the Chrome of the session on http://localhost:3457
+ * ```
+ */
+function cookieBrowser(
+  context: Context,
+  url: string,
+  sessionName: string | undefined,
+): Pick<BrowserRecord, 'pid' | 'port' | 'profile'> {
+  const recorded = context.state.browser()
+  const dwBrowser = recorded?.owner === 'dw' ? recorded : null
+  if (sessionName !== undefined) {
+    const session = context.state.attachedSession(sessionName)
+    if (session.ideBrowser !== null) return session.ideBrowser
+    // Cursor and VS Code debug their page in the Debug browser dw opened
+    if (session.backend === 'vscode-bridge' && session.pageUrl !== null && dwBrowser !== null)
+      return dwBrowser
+    throw new DebugError(
+      'DEBUG_BROWSER',
+      `session "${sessionName}" has no browser dw knows of: name the session of the page the cookie is for`,
+    )
+  }
+  const candidates: CookieCandidate[] = [
+    ...Object.entries(context.state.sessions()).flatMap(([name, session]) =>
+      session.ideBrowser === null
+        ? []
+        : [{ name, origin: webOrigin(session.pageUrl), browser: session.ideBrowser }],
+    ),
+    ...(dwBrowser === null ? [] : [{ name: null, origin: webOrigin(dwBrowser.url), browser: dwBrowser }]),
+  ]
+  const asked = webOrigin(url)
+  const matching = candidates.filter((candidate) => candidate.origin !== null && candidate.origin === asked)
+  // The browser of the app the address belongs to; else the one browser there is
+  const chosen = matching.length === 1 ? matching[0] : candidates.length === 1 ? candidates[0] : undefined
+  if (chosen !== undefined) return chosen.browser
+  if (candidates.length === 0) {
+    throw new DebugError(
+      'DEBUG_BROWSER',
+      'no Debug browser runs: dw debug browser <url> first (for PhpStorm, dw debug attach a page session: the Chrome it opens is one)',
+    )
+  }
+  // The origins alone: an address may carry a token in its query
+  const listed = candidates
+    .map(
+      (candidate) =>
+        `${candidate.name ?? 'the Debug browser dw opened'} (${candidate.origin ?? 'no web address'})`,
+    )
+    .join(', ')
+  throw new DebugError(
+    'DEBUG_BROWSER',
+    `${asked ?? 'that address'} is the page of ${matching.length === 0 ? 'none' : 'more than one'} of the ${candidates.length} Debug browsers: ${listed}: name the session the cookie is for with --session <name>`,
+  )
+}
+
+/**
+ * The origin of a web address, for {@link cookieBrowser}: the origins it compares and the only part of
+ * an address it prints.
+ *
+ * @returns The origin; `null` for no address or one that is no http(s) address.
+ * @example
+ * webOrigin('http://localhost:3457/login?next=/cart') // => 'http://localhost:3457'
+ * webOrigin('about:blank')                            // => null
+ */
+function webOrigin(address: string | null): string | null {
+  return address !== null && isWebAddress(address) ? new URL(address).origin : null
+}
+
+/**
+ * `cookie <name>=<value> --url <url> --port <port>`: sets one cookie in the Chrome on `port`, the one
+ * `scripts/dw` checked after {@link cookieTarget} named it. No record is read again here.
+ */
 async function cookie(context: Context, args: string[]): Promise<number> {
-  const { values, positionals } = parsed('cookie', args, { url: { type: 'string' } })
+  const { values, positionals } = parsed('cookie', args, {
+    url: { type: 'string' },
+    port: { type: 'string' },
+  })
   const pair = positionals[0] ?? ''
   const separator = pair.indexOf('=')
-  if (separator < 1) throw new UsageError('usage: dw debug cookie <name>=<value> --url <url>')
+  if (separator < 1)
+    throw new UsageError('usage: dw debug cookie <name>=<value> --url <url> [--session <name>]')
   const url = requiredOption('cookie', values, 'url')
-  const browser = runningBrowser(context)
-  if (browser === null)
-    throw new DebugError('DEBUG_BROWSER', 'no Debug browser runs: dw debug browser <url> first')
+  const port = numberOption('cookie', values, 'port', { least: 1, most: 65535 })
   const name = pair.slice(0, separator)
-  await setCookie(browser.port, { name, value: pair.slice(separator + 1), url })
+  await setCookie(port, { name, value: pair.slice(separator + 1), url })
   // The value is never printed: it may be a credential
   context.print(`debug cookie: ${name} set for ${URL.canParse(url) ? new URL(url).origin : 'that address'}`)
   return EXIT_DONE
@@ -383,6 +511,7 @@ async function attach(context: Context, args: string[]): Promise<number> {
     config: pageRuns ?? config,
     wroteConfig: pageRuns === null ? null : pageRunConfigFile(project),
     ideBrowserProfile: pageRuns === null ? null : ideBrowserProfileName(pageRuns),
+    ideBrowser: null,
     pageUrl: page?.url ?? null,
     holdLimit,
     breakpoints: [],
@@ -1336,6 +1465,7 @@ async function endSession(
             breakpoints: [],
             pause: null,
             ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
+            ideBrowser: isChromeLeft ? stored.ideBrowser : null,
             wroteConfig: isConfigLeft ? stored.wroteConfig : null,
           },
     )
@@ -1354,16 +1484,21 @@ async function endSession(
     // Forgotten with its file in the project: named here, the last time dw can
     failures.push(`DEBUG_CONFIG ${name}: ${session.wroteConfig} could not be deleted: delete it by hand`)
   }
-  // The Chrome an IDE opened for this session closes with it: it is no longer the Debug browser
-  const browser = context.state.browser()
-  if (
-    session.ideBrowserProfile !== null &&
-    browser?.owner === 'ide' &&
-    path.basename(browser.profile) === session.ideBrowserProfile
-  ) {
-    context.state.forgetBrowser()
-  }
-  context.state.updateSession(name, () => null)
+  context.state.locked(() => {
+    // The Chrome an IDE opened for this session closes with it: it is no longer the Debug browser, and
+    // another session's Chrome that still runs is
+    const browser = context.state.browser()
+    if (browser?.owner === 'ide' && isIdeBrowserOf(session, browser)) {
+      const next = Object.entries(context.state.sessions()).flatMap(([other, record]) =>
+        other !== name && record.ideBrowser !== null && isProcessAlive(record.ideBrowser.pid)
+          ? [{ ...record.ideBrowser, url: record.pageUrl ?? 'about:blank', owner: 'ide' as const }]
+          : [],
+      )[0]
+      if (next === undefined) context.state.forgetBrowser()
+      else context.state.saveBrowser(next)
+    }
+    context.state.updateSession(name, () => null)
+  })
   print(
     !isEnded
       ? `debug end: ${name} forgotten (it was not ended)`
@@ -1388,6 +1523,20 @@ async function removePageConfig(
   if (written !== null && !isPageRunConfigOf(written, config)) return 'kept'
   fs.rmSync(file, { force: true })
   return 'removed'
+}
+
+/**
+ * Whether the Debug browser `browser.json` names is the Chrome this session's IDE opened: the one
+ * recorded with the session, or, for a record that names none, a Chrome on its profile's folder.
+ * `endSession` asks it before it drops the session's record.
+ *
+ * @example
+ * isIdeBrowserOf(session, context.state.browser()) // => true when browser.json names session.ideBrowser
+ */
+function isIdeBrowserOf(session: StoredSession, browser: BrowserRecord): boolean {
+  if (session.ideBrowser !== null)
+    return session.ideBrowser.pid === browser.pid && session.ideBrowser.profile === browser.profile
+  return session.ideBrowserProfile !== null && path.basename(browser.profile) === session.ideBrowserProfile
 }
 
 // ---- doctor, tools ---------------------------------------------------------------------------
@@ -1466,6 +1615,7 @@ const COMMANDS: Record<string, (context: Context, args: string[]) => Promise<num
   'browser-plan': browserPlan,
   'browser-wait': browserWait,
   'browser-record': browserRecord,
+  'cookie-target': cookieTarget,
   cookie,
   layout,
   attach,
