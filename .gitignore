@@ -13,3 +13,7 @@ coverage/
 !.claude/
 .claude/worktrees/
 .claude/settings.local.json
+
+# Commit CLAUDE.md and its AGENTS.md symlink even when global gitignore excludes them
+!CLAUDE.md
+!AGENTS.md

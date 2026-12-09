@@ -5103,18 +5103,18 @@ else
 fi
 rm -rf "${DW_HOME:?}/bin" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$RECORDS/hanging-hud-check"
 
-echo "== README.md: Default Layout way back copies before removing and stops on copy failure"
-# Value: protects=issue 22: the sh command under ## Default Layout in README.md copies kept files before
+echo "== CLAUDE.md: Default Layout way back copies before removing and stops on copy failure"
+# Value: protects=issue 22: the sh command under ## Default Layout in CLAUDE.md copies kept files before
 #   removing current ones, stops non-zero without removing current files if a copy fails, handles an empty
 #   layout-before/ cleanly, and does nothing without .kept;
 #   fails_when=rm runs before cp, find -exec swallows cp failure, or empty layout-before/ fails;
-#   seam=extracted directly from README.md and executed via /bin/sh with HOME pointing at scratch folders
+#   seam=extracted directly from CLAUDE.md and executed via /bin/sh with HOME pointing at scratch folders
 readme_way_back=$(awk '
   /^## Default Layout$/ { in_sec = 1; next }
   in_sec && /^```sh$/ { in_code = 1; next }
   in_code && /^```$/ { exit }
   in_code { print }
-' README.md)
+' CLAUDE.md)
 # Case A: copy failure stops before removing current files
 wb_fail="$scratch/wayback-fail"
 mkdir -p "$wb_fail/.local/state/desktop-walkthrough/layout-before"
@@ -5144,9 +5144,9 @@ wb_empty_code=$?
 if [ -n "$readme_way_back" ] && [ "$wb_fail_code" != 0 ] \
   && [ -f "$wb_dir/hud-width" ] && [ -f "$wb_dir/hud-height" ] && [ -f "$wb_dir/hud-layout" ] \
   && [ "$wb_empty_code" = 0 ] && [ ! -e "$wb_edir/hud-position" ] && [ ! -e "$wb_edir/hud-width" ] && [ ! -e "$wb_edir/hud-layout" ]; then
-  pass "README.md's way back copies kept files before removing current ones, stops on copy failure, and handles an empty layout-before/"
+  pass "CLAUDE.md's way back copies kept files before removing current ones, stops on copy failure, and handles an empty layout-before/"
 else
-  fail "README way back: fail_code=$wb_fail_code width_kept=$([ -f "$wb_dir/hud-width" ] && echo yes || echo no) empty_code=$wb_empty_code"
+  fail "CLAUDE.md way back: fail_code=$wb_fail_code width_kept=$([ -f "$wb_dir/hud-width" ] && echo yes || echo no) empty_code=$wb_empty_code"
 fi
 
 echo "== scripts/check: HUD.usableFrame is the one reader of a screen's visible frame"

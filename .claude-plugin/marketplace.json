@@ -1,0 +1,17 @@
+{
+  "name": "desktop-walkthrough",
+  "owner": {
+    "name": "Ryota Murakami"
+  },
+  "description": "Narrated macOS desktop walkthrough plugin for Claude Code and Antigravity (Gemini)",
+  "metadata": {
+    "description": "Narrated macOS desktop walkthrough plugin for Claude Code and Antigravity (Gemini)"
+  },
+  "plugins": [
+    {
+      "name": "desktop-walkthrough",
+      "source": "./",
+      "description": "Narrated macOS desktop walkthroughs: operates real apps with an on-screen HUD, Explainer, Code preview, Handout export, and session bridge"
+    }
+  ]
+}

@@ -4,15 +4,21 @@
 
 ## Install in Antigravity
 
-Link this repository into Antigravity's global plugins directory (live edits apply immediately; start a new conversation after changing `hooks.json`):
+Install directly from GitHub:
+
+```sh
+agy plugin install https://github.com/ryota-murakami/desktop-walkthrough
+agy plugin enable desktop-walkthrough
+```
+
+For local development (live edits apply immediately; start a new conversation after changing `hooks.json`):
 
 ```sh
 mkdir -p ~/.gemini/config/plugins
 ln -s ~/repository/desktop-walkthrough ~/.gemini/config/plugins/desktop-walkthrough
 agy plugin validate ~/.gemini/config/plugins/desktop-walkthrough
+agy plugin enable desktop-walkthrough
 ```
-
-Enable `desktop-walkthrough` in Antigravity's Plugins Manager (or via `agy plugin enable desktop-walkthrough`).
 
 ## How the Antigravity bridge works
 
