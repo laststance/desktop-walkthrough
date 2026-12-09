@@ -3415,7 +3415,7 @@ debug_place() {
 # The Debug browser on the left, the IDE's windows on the right, and under the browser a free strip
 # where dw debug show puts the Note. Like dw stage: under the Status bar in Default Layout, above the Dock
 debug_layout() {
-  local browser="" ides="" browser_pct="" note_pct="" displays w h top dock frames id placed=0
+  local browser="" ides="" browser_pct="" note_pct="" displays w h top dock screen frames id placed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --browser) browser_pct="${2:?--browser needs a percent}"; shift 2 ;;
@@ -3431,17 +3431,21 @@ debug_layout() {
   [ -n "$w" ] && [ "$w" != null ] && [ -n "$h" ] && [ "$h" != null ] || die "could not read the display size"
   top=$(layout_top "$h") || true
   dock=$(dock_room)
-  frames=$(debug_run layout --width "$w" --height "$h" --top "$top" --dock "$dock" \
-    ${browser_pct:+--browser "$browser_pct"} ${note_pct:+--note "$note_pct"}) || return 1
+  # The same screen plans the frames and, once the windows took them, records them
+  screen=(--width "$w" --height "$h" --top "$top" --dock "$dock" ${browser_pct:+--browser "$browser_pct"} ${note_pct:+--note "$note_pct"})
+  frames=$(debug_run layout "${screen[@]}") || return 1
   yield_to_user
   mark_action
   # The window the page is debugged in: dw debug show pictures this one
-  ( umask 077; printf '%s\n' "$browser" > "$DEBUG_HOME/browser-window" )
+  ( umask 077; mkdir -p "$DEBUG_HOME" && printf '%s\n' "$browser" > "$DEBUG_HOME/browser-window" )
   debug_place "$browser" "$(jq -r '.browser | map(tostring) | join(" ")' <<< "$frames")" || placed=1
   # The window ids are single words: the list is split on purpose
   for id in $ides; do
     debug_place "$id" "$(jq -r '.ide | map(tostring) | join(" ")' <<< "$frames")" || placed=1
   done
+  # The Note's place (layout.json) is kept only for windows that took their frames: a window that kept a
+  # size of its own, or the gate ending the command above, leaves the place of the layout before
+  if [ "$placed" = 0 ]; then debug_run layout "${screen[@]}" --record || return 1; fi
   jq -r '.line' <<< "$frames"
   # 1: a window kept a size of its own (said above): the Note's strip may be covered
   return "$placed"

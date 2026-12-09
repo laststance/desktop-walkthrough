@@ -6830,7 +6830,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug wait's seconds and ended sessions" "dw debug resume with two names" "dw debug show for a Pause outside the project" \
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
     "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
-    "dw end and the bridge lock"; do
+    "dw end and the bridge lock" "dw debug layout ended by the gate"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -7801,24 +7801,51 @@ debug_dw layout w-7 w-9
 # Assert
 if [ "$code" = 0 ] && [ "$out" = "debug layout: browser 725x694 | note under it | ide 1003x1084" ] \
   && [ "$(tr '\n' ';' < "$debug_dir/moves")" = "move-window --window-id w-7 --x 0 --y 33;resize-window --window-id w-7 --width 725 --height 694;move-window --window-id w-9 --x 725 --y 33;resize-window --window-id w-9 --width 1003 --height 1084;" ] \
-  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ]; then
+  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ] \
+  && [ "$(cat "$debug_home/debug/browser-window" 2>/dev/null)" = w-7 ]; then
   pass "dw debug layout places the Debug browser and the IDE side by side and keeps the Note's place under the browser"
 else
   fail "dw debug layout (exit $code): $out | $(tr '\n' ';' < "$debug_dir/moves" 2>&1) | $(jq -c . "$debug_home/debug/layout.json" 2>&1)"
 fi
 
 # Value: protects=dw debug layout remembers the browser's window for the Pause's picture, and exits 1 when a window did
-#   not take its size (the Note's strip may then be covered);
-#   fails_when=the layout says done with a window that kept its own size, or show later pictures another window of
-#   the browser's process;
+#   not take its size (the Note's strip may then be covered), keeping the Note's place of the layout before;
+#   fails_when=the layout says done with a window that kept its own size, show later pictures another window of
+#   the browser's process, or the Note goes under a browser frame no window took (#55 row 19, #53 row 4);
 #   seam=agent-desktop's stand-in never changes a window's size; no_claim=a real app's minimum size
 # Act: the stand-in's windows keep their sizes, so no placement takes
 DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins cmd_debug layout w-7 w-9 --browser 50
 # Assert
-if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q 'the app did not take that size' && [ "$(cat "$debug_home/debug/browser-window" 2>/dev/null)" = w-7 ]; then
-  pass "dw debug layout exits 1 when a window kept its own size, and remembers the browser's window"
+if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q 'the app did not take that size' && [ "$(cat "$debug_home/debug/browser-window" 2>/dev/null)" = w-7 ] \
+  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ]; then
+  pass "dw debug layout exits 1 when a window kept its own size, remembers the browser's window and keeps the Note's place"
 else
-  fail "dw debug layout with windows that keep their size (exit $code): $out | window: $(cat "$debug_home/debug/browser-window" 2>&1)"
+  fail "dw debug layout with windows that keep their size (exit $code): $out | window: $(cat "$debug_home/debug/browser-window" 2>&1) | layout: $(jq -c . "$debug_home/debug/layout.json" 2>&1)"
+fi
+
+# Value: protects=a dw debug layout that the gate ends while it moves the windows keeps the Note's place of the layout
+#   before (#55 row 19, #53 row 4);
+#   fails_when=the new layout's anchor is kept although its windows were never placed, and the next Note goes under
+#   a browser frame no window has;
+#   seam=agent-desktop's stand-in turns the stop flag on as it moves the browser; dw's own yield_to_user reads it;
+#   no_claim=the HUD's stop button itself
+# Arrange
+stop_pressed_while_moving() {
+  eval "$(declare -f ad | sed '1s/^ad/dw_check_ad/')"
+  ad() { if [ "$1" = move-window ]; then printf 'on' > "$BRIDGE/stop"; fi; dw_check_ad "$@"; }
+  "$@"
+}
+mkdir -p "$debug_home/bridge"
+rm -f "$debug_dir/moves"
+# Act
+DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins stop_pressed_while_moving cmd_debug layout w-7 w-9 --browser 50
+rm -f "$debug_home/bridge/stop"
+# Assert
+if [ "$code" = 130 ] && [ "$(cat "$debug_dir/moves")" = "move-window --window-id w-7 --x 0 --y 33" ] \
+  && [ "$(jq -c . "$debug_home/debug/layout.json")" = '{"browser":[0,33,725,694],"ide":[725,33,1003,1084],"note":{"anchor":[0,735,1,1],"width":703}}' ]; then
+  pass "dw debug layout ended by the gate while it moves the windows keeps the Note's place of the layout before"
+else
+  fail "dw debug layout ended by the gate (exit $code): $out | moves: $(tr '\n' ';' < "$debug_dir/moves" 2>&1) | layout: $(jq -c . "$debug_home/debug/layout.json" 2>&1)"
 fi
 
 # Value: protects=issue 50, criterion 12: resume lets the session run on without waiting for its next pause (RESUME,

@@ -89,7 +89,7 @@ A paused server holds its request, and something in front of it gives up after a
 
 A click sent through accessibility (`dw ad click` by ref) on a page's button returned at once although its handler paused at a breakpoint (Chrome 159). Should one not return, send that click with `dw click-xy`.
 
-`dw debug layout` reads each window's size back and places it again when the app dropped the resize (PhpStorm does, right after a move); a window that still has another size is named on standard error, and the command exits 1 (the Note's strip may be covered: try another `--browser` percent).
+`dw debug layout` reads each window's size back and places it again when the app dropped the resize (PhpStorm does, right after a move); a window that still has another size is named on standard error, and the command exits 1 (the Note's strip may be covered: try another `--browser` percent). The Note's place changes only once every window took its frame: after a window that kept its own size, or a layout the gate ended, the Note goes where the layout before put it (nowhere in particular when there was none).
 
 ## Exit statuses and error codes
 
