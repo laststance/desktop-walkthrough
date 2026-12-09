@@ -87,7 +87,7 @@ export type JetBrainsOptions = {
  *
  * @example
  * ```ts
- * const backend = new JetBrainsBackend({ ide: 'phpstorm', project: '/abs/web', endpoint: 'http://127.0.0.1:64342/stream' })
+ * const backend = new JetBrainsBackend({ ide: 'phpstorm', project: '/abs/web', endpoint: 'http://127.0.0.1:64442/stream' })
  * await backend.connect()
  * const started = await backend.start('dw debug: Chrome 9222')
  * ```

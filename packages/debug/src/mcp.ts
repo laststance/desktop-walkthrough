@@ -49,7 +49,7 @@ export const MCP_AUTH_HELP =
  *
  * @example
  * ```ts
- * const client = new McpClient({ url: 'http://127.0.0.1:64342/stream' })
+ * const client = new McpClient({ url: 'http://127.0.0.1:64442/stream' })
  * await client.initialize()
  * const tools = await client.listTools()
  * const status = await client.callTool('xdebug_get_debugger_status', {})

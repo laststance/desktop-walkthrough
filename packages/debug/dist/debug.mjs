@@ -983,7 +983,7 @@ var MCP_AUTH_HELP = "the IDE's MCP server refused the connection: in the IDE, Se
 *
 * @example
 * ```ts
-* const client = new McpClient({ url: 'http://127.0.0.1:64342/stream' })
+* const client = new McpClient({ url: 'http://127.0.0.1:64442/stream' })
 * await client.initialize()
 * const tools = await client.listTools()
 * const status = await client.callTool('xdebug_get_debugger_status', {})
@@ -1234,7 +1234,7 @@ var STOP_TIMEOUT_MS = 5e3;
 *
 * @example
 * ```ts
-* const backend = new JetBrainsBackend({ ide: 'phpstorm', project: '/abs/web', endpoint: 'http://127.0.0.1:64342/stream' })
+* const backend = new JetBrainsBackend({ ide: 'phpstorm', project: '/abs/web', endpoint: 'http://127.0.0.1:64442/stream' })
 * await backend.connect()
 * const started = await backend.start('dw debug: Chrome 9222')
 * ```
