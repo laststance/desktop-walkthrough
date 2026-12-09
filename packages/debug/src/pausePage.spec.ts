@@ -53,6 +53,30 @@ test('the excerpt and the row of the paused line at the start, the middle and th
   expect(pastEnd).toBeNull()
 })
 
+// Value: protects=a frame's label reaches the page as the debugger wrote it: PHP's `__invoke` and `{closure}` are code, not Markdown, and a frame without a label leaves no empty mark;
+//   fails_when=the label is written as plain text (`__invoke` turns bold and loses its underscores), or an empty label leaves `（・be）`;
+//   no_claim=that the HUD draws inline code this way (the page template has its own tests in packages/codepreview)
+test('the position line keeps a frame label as code, and leaves an empty one out', () => {
+  // Arrange
+  const phpFrame = {
+    ...snapshot,
+    session: 'be',
+    label: 'CartController.php:42, App\\Http\\CartController->__invoke()',
+  }
+  const noLabel = { ...snapshot, session: 'be', label: '' }
+  const page = { meaning: '', title: 't', source: null, picture: null }
+
+  // Act
+  const withLabel = pageMarkdown({ ...page, snapshot: { ...phpFrame, valueLines: [] } })
+  const withoutLabel = pageMarkdown({ ...page, snapshot: { ...noLabel, valueLines: [] } })
+
+  // Assert
+  expect(withLabel).toBe(
+    '**止まった位置** `src/CartForm.tsx:10`（`CartController.php:42, App\\Http\\CartController->__invoke()`・be）\n',
+  )
+  expect(withoutLabel).toBe('**止まった位置** `src/CartForm.tsx:10`（be）\n')
+})
+
 // Value: protects=a Pause page is valid for dw explain: the meaning, the paused position, the code in its language, a values fence (source: run) whose rows are the paused line's, and the picture;
 //   fails_when=the values sit on another row than the paused line, the fence lacks `source: run`, or the image path is not ../images/;
 //   no_claim=that the HUD draws it (the page template has its own tests in packages/codepreview)
@@ -74,7 +98,7 @@ test('a page holds the meaning, the position, the code with its values on the pa
     [
       'カートの中身をサーバーに送る。',
       '',
-      '**止まった位置** `src/CartForm.tsx:10`（onSubmit (CartForm.tsx:10)・fe）',
+      '**止まった位置** `src/CartForm.tsx:10`（`onSubmit (CartForm.tsx:10)`・fe）',
       '',
       '```tsx',
       'line 4',
@@ -141,7 +165,7 @@ test('a page for a file that cannot be read lists the values under the position'
     [
       'サーバー側の処理。',
       '',
-      '**止まった位置** `src/CartForm.tsx:10`（onSubmit (CartForm.tsx:10)・fe）',
+      '**止まった位置** `src/CartForm.tsx:10`（`onSubmit (CartForm.tsx:10)`・fe）',
       '',
       '- `count = 3`',
       '- `coupon = "WELCOME10"`',
@@ -174,7 +198,8 @@ test('code with a fence in it, a label with angle brackets and a title with quot
   const markdown = pageMarkdown(page)
 
   // Assert
-  expect(markdown).toContain('（&lt;anonymous&gt;・fe）')
+  // Inside inline code the angle brackets are text as they are
+  expect(markdown).toContain('（`<anonymous>`・fe）')
   expect(markdown).toContain('````\nintro\n```js\nconst x = 1\n```\n````')
   expect(markdown).toContain('alt="&quot;引用&quot; &lt;b&gt; のときのブラウザ"')
 })

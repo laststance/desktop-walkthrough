@@ -80,7 +80,8 @@ export function pageMarkdown(page: {
   const { snapshot } = page
   const blocks = [
     page.meaning.trim(),
-    `**止まった位置** ${inlineCode(`${snapshot.shownFile}:${snapshot.line}`)}（${escapeHtml(snapshot.label)}・${escapeHtml(snapshot.session)}）`,
+    // The frame's label is code too: as plain text, PHP's `__invoke` or `{closure}` would be read as Markdown
+    `**止まった位置** ${inlineCode(`${snapshot.shownFile}:${snapshot.line}`)}（${snapshot.label === '' ? '' : `${inlineCode(snapshot.label)}・`}${escapeHtml(snapshot.session)}）`,
   ]
   const around = page.source === null ? null : excerpt(page.source, snapshot.line)
   if (around === null) {

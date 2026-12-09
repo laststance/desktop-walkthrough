@@ -1782,7 +1782,7 @@ function excerpt(source, line) {
 */
 function pageMarkdown(page) {
 	const { snapshot } = page;
-	const blocks = [page.meaning.trim(), `**止まった位置** ${inlineCode(`${snapshot.shownFile}:${snapshot.line}`)}（${escapeHtml(snapshot.label)}・${escapeHtml(snapshot.session)}）`];
+	const blocks = [page.meaning.trim(), `**止まった位置** ${inlineCode(`${snapshot.shownFile}:${snapshot.line}`)}（${snapshot.label === "" ? "" : `${inlineCode(snapshot.label)}・`}${escapeHtml(snapshot.session)}）`];
 	const around = page.source === null ? null : excerpt(page.source, snapshot.line);
 	if (around === null) {
 		if (snapshot.valueLines.length > 0) blocks.push(valueList(snapshot.valueLines));
