@@ -82,6 +82,12 @@ PhpStorm 2026.3.1, as it behaved:
 - A run configuration file written to disk is listed only after "Reload All from Disk"; one written with the IDE's `create_new_file` at once.
 - `xdebug_get_frame_values` is empty for a JavaScript frame (values come from `xdebug_evaluate_expression`) and a text tree for a PHP frame.
 - Requests to other ports of the IDE can break it: a POST to its embedded browser's port ended that browser until the IDE was restarted.
+- A breakpoint the IDE knows when a page session starts pauses for certain. One added later paused in code that loaded afterwards, and did not pause in code the page had loaded already (the first lines of a click handler; a line after an `await` sometimes did). Hence `dw debug attach --break`.
+- `STOP` does not always close the Chrome the IDE opened (three of six runs left it). The next start of that configuration then stops at a dialog, "Another Browser Process Is Already Running", and the MCP server answers nothing until it is closed; so does a start over the `SingletonLock` a killed Chrome left in the profile. `Browser.close` on that Chrome's debugging port ends it and takes the lock files with it.
+- The "Confirm Command Execution" dialog is in the accessibility tree only while PhpStorm is on the current desktop and not hidden: `dw front <its window>` before `attach`.
+- A project is opened in a running PhpStorm with its launcher (`phpstorm <dir>`); `open -a PhpStorm --args <dir>` reaches only one that is not running.
+- Right after a move, PhpStorm drops a resize (its window kept the old size once in two layouts); a second resize takes.
+- agent-desktop lists, for Chrome and for PhpStorm, a 500 x 500 pt window that is not on screen before the real one (`visible: false`).
 
 ## Obsidian (1.15) and Grok Bot (1.2.3)
 
