@@ -175,6 +175,64 @@ test('a sessions file that holds a list fails the command and is left alone', ()
   expect(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8')).toBe(stored)
 })
 
+// Value: protects=a record without a debugger session (an attach that was killed while it waited at the IDE) is kept
+//   and read back as such, and a wait on every session passes it over;
+//   fails_when=the record fails every command as unreadable, or is taken for a session and its null id is sent to the IDE;
+//   no_claim=what `dw debug end` does with it (scripts/dw-check)
+test('a record without a debugger session is kept, and left out of the sessions a wait looks at', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  const pending = { ...SESSION, sessionId: null, config: 'dw debug: http://localhost:3457' }
+
+  // Act
+  state.updateSession('fe', () => pending)
+  state.updateSession('be', () => SESSION)
+
+  // Assert
+  expect(state.records()['fe']).toEqual(pending)
+  expect(Object.keys(state.sessions())).toEqual(['be'])
+})
+
+// Value: protects=break, wait <name>, show and resume refuse a session whose record has no debugger session, and tell
+//   the user what cleans it up;
+//   fails_when=the command asks the IDE about a session id that is null, or says the name is unknown although
+//   `dw debug status` lists it;
+//   no_claim=none beyond protects
+test('a command on a session without a debugger session is refused and told to run dw debug end', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  state.updateSession('fe', () => ({ ...SESSION, sessionId: null }))
+
+  // Act
+  let failure: unknown
+  try {
+    state.attachedSession('fe')
+  } catch (error) {
+    failure = error
+  }
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
+  expect(String(failure)).toContain('"fe" has no debugger session')
+  expect(String(failure)).toContain('run dw debug end fe')
+})
+
+// Value: protects=an attach that claimed its name and then failed leaves nothing behind: with its record dropped and no
+//   other session, sessions.json goes (dw end then has no Debug session to end);
+//   fails_when=an empty sessions file stays, and the next dw end runs dw debug end for nothing;
+//   no_claim=none beyond protects
+test('the sessions file goes with its last record', () => {
+  // Arrange
+  const state = new DebugState(dir)
+  state.updateSession('fe', () => ({ ...SESSION, sessionId: null }))
+
+  // Act
+  state.updateSession('fe', () => null)
+
+  // Assert
+  expect(fs.existsSync(path.join(dir, 'sessions.json'))).toBe(false)
+})
+
 // Value: protects=two dw debug commands that count Pauses at the same moment (a `wait` and a `show` on two sessions)
 //   give every Pause its own number: the counter is read, raised and written under one lock;
 //   fails_when=both read the same count and write the same next one: two Pause pages carry one number;

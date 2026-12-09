@@ -6829,7 +6829,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug attach failed to start" "dw debug attach beside a running configuration" "dw debug break after its breakpoint moved" \
     "dw debug wait's seconds and ended sessions" "dw debug resume with two names" "dw debug show for a Pause outside the project" \
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
-    "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address"; do
+    "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
+    "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -7634,6 +7635,76 @@ else
   fail "dw debug attach's refusals: used name $used_name | no folder $no_folder | no url $code:$out"
 fi
 
+# Value: protects=two attaches under one name at the same moment: one starts its session, the other is refused before
+#   the IDE hears of it, and one record stays (the name is taken in one locked step before the IDE is asked);
+#   fails_when=both pass the check and both start a session, and the later record replaces the first: that session can
+#   then never be ended by dw;
+#   seam=the stand-in IDE holds each start 300 ms, so that both attaches would be in their IDE calls at once;
+#   no_claim=none beyond protects
+# Arrange
+debug_fresh
+debug_scene ide '{"runConfigurations":["X"],"holdTools":{"xdebug_start_debugger_session":300}}'
+# Act
+( debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+  printf '%s:%s\n' "$code" "$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE a session named "s" exists')" > "$debug_dir/attach-1" ) &
+first_attach=$!
+( debug_dw attach s --ide phpstorm --project "$debug_web" --config X
+  printf '%s:%s\n' "$code" "$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE a session named "s" exists')" > "$debug_dir/attach-2" ) &
+second_attach=$!
+wait "$first_attach" "$second_attach"
+# Assert
+outcomes=$(sort "$debug_dir/attach-1" "$debug_dir/attach-2" | tr '\n' ' ')
+if [ "$outcomes" = "0:0 1:1 " ] && [ "$(debug_calls xdebug_start_debugger_session | wc -l | tr -d ' ')" = 1 ] \
+  && [ "$(jq -c '[keys, .s.sessionId]' "$debug_home/debug/sessions.json")" = '[["s"],"sess-1"]' ]; then
+  pass "dw debug attach twice under one name at once: one starts its session, the other is refused before the IDE hears of it"
+else
+  fail "dw debug attach twice under one name at once: exit:refused $outcomes | starts $(debug_calls xdebug_start_debugger_session | wc -l | tr -d ' ') | record $(cat "$debug_home/debug/sessions.json" 2>&1)"
+fi
+
+# Value: protects=an attach killed while the IDE holds its start (its dialog not answered yet) leaves a record without
+#   a debugger session: status says so, break refuses it, and dw debug end removes the breakpoints it set and the run
+#   configuration file it wrote, sends no STOP and drops the record; when the IDE runs the configuration by then, end
+#   says to stop it there;
+#   fails_when=a killed attach's breakpoints and dw_debug_page.xml stay in the IDE and the project with no record of
+#   them (later taken for the user's own), or end stops a session it does not know;
+#   seam=the stand-in IDE holds the start for 60 s and drops it once its client is gone; the attach is the Node side run
+#   directly, so that its own pid is killed; no_claim=what PhpStorm does with a start whose client is gone
+# Arrange
+debug_page_config="$debug_web/.idea/runConfigurations/dw_debug_page.xml"
+debug_killed_attach() {
+  local attach_pid waited=0
+  debug_fresh
+  debug_scene ide '{"holdTools":{"xdebug_start_debugger_session":60000}}'
+  DW_DEBUG_STATE_DIR="$debug_home/debug" DW_DEBUG_MCP_URL="$debug_ide_url" node packages/debug/dist/debug.mjs \
+    attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/ --break a.ts:3 > /dev/null 2>&1 &
+  attach_pid=$!
+  until [ -n "$(debug_calls xdebug_start_debugger_session)" ] || [ "$waited" -ge 200 ]; do sleep 0.05; waited=$((waited + 1)); done
+  kill -9 "$attach_pid" 2>/dev/null
+  { wait "$attach_pid"; } 2>/dev/null
+}
+debug_killed_attach
+left="$(jq -c '.fe | [.sessionId, (.breakpoints | length), .wroteConfig, .ideBrowserProfile]' "$debug_home/debug/sessions.json" 2>&1):$([ -e "$debug_page_config" ] && echo file):$(jq -c '.breakpoints | length' "$debug_dir/ide/scene.json")"
+debug_dw status
+listed="$code:$out"
+debug_dw break fe a.ts:4
+refused="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE "fe" has no debugger session (its attach did not finish, or dw debug end stopped it and left something to clean up): run dw debug end fe$')"
+: > "$debug_dir/ide/requests.jsonl"
+# Act
+debug_dw end fe
+ended="$code:$(printf '%s\n' "$out" | grep -c '^debug end: fe cleaned up (it had no debugger session)$'):$([ -e "$debug_page_config" ] && echo file):$([ -e "$debug_home/debug/sessions.json" ] && echo record):$(jq -c '.breakpoints' "$debug_dir/ide/scene.json"):$(debug_calls xdebug_control_session | wc -l | tr -d ' ')"
+debug_killed_attach
+debug_scene_change ide '.sessions = {"sess-late": {state: "running", position: null, config: "dw debug: http://localhost:3457"}}'
+debug_dw end fe
+runs="$code:$(printf '%s\n' "$out" | grep -c '^debug end: fe: "dw debug: http://localhost:3457" runs in the IDE, and dw knows no debugger session of it: stop it there$'):$([ -e "$debug_home/debug/sessions.json" ] && echo record):$(debug_calls xdebug_control_session | wc -l | tr -d ' ')"
+# Assert
+if [ "$left" = "[null,1,\"$debug_page_config\",\"JavascriptDebugType_dw_debug__http___localhost_3457\"]:file:1" ] \
+  && [ "$listed" = '0:fe without a debugger session phpstorm "dw debug: http://localhost:3457" breakpoints 1 (its attach did not finish, or its end left something behind: dw debug end fe removes it)' ] \
+  && [ "$refused" = 1:1 ] && [ "$ended" = '0:1:::[]:0' ] && [ "$runs" = '0:1::0' ]; then
+  pass "dw debug attach killed while the IDE holds its start leaves a record that dw debug end cleans up after, without a STOP"
+else
+  fail "dw debug attach killed while the IDE holds its start: left $left | status $listed | break $refused | end $ended | end while it runs $runs"
+fi
+
 # Value: protects=issue 50, criterion 7: wait says `running` (exit 75) while the session runs; once it pauses it prints
 #   `paused <name> <file>:<line> <frame>` (exit 0) and counts one Pause; a second wait on the same Pause prints the same
 #   line and counts nothing; after a resume the next Pause is number 2;
@@ -8052,7 +8123,7 @@ debug_forgets_page_session() {
 }
 # Act
 debug_forgets_page_session
-as_written="$code:$([ -e "$debug_web/.idea/runConfigurations/dw_debug_page.xml" ] && echo stays):$(jq -c 'keys' "$debug_home/debug/sessions.json" 2>/dev/null)"
+as_written="$code:$([ -e "$debug_web/.idea/runConfigurations/dw_debug_page.xml" ] && echo stays):$(jq -c 'keys' "$debug_home/debug/sessions.json" 2>/dev/null || echo '[]')"
 debug_forgets_page_session '<!-- a mapping the user added -->'
 changed="$code:$([ -e "$debug_web/.idea/runConfigurations/dw_debug_page.xml" ] && echo stays):$(printf '%s\n' "$out" | grep -c 'dw_debug_page.xml stays (it was changed in the IDE since dw wrote it)')"
 debug_fresh
@@ -8067,7 +8138,7 @@ debug_dw end b --forget
 # Assert
 if [ "$as_written" = '1::[]' ] && [ "$changed" = "1:stays:1" ] && [ "$code" = 1 ] \
   && printf '%s\n' "$out" | grep -q '^dw: DEBUG_BREAKPOINT b: the breakpoints dw set may still be in the IDE, remove them there: a.ts:3$' \
-  && [ "$(jq -c 'keys' "$debug_home/debug/sessions.json" 2>/dev/null)" = '[]' ]; then
+  && [ "$(jq -c 'keys' "$debug_home/debug/sessions.json" 2>/dev/null || echo '[]')" = '[]' ]; then
   pass "dw debug end --forget drops a page session (its own file goes, a changed one stays) and a bridge session (its breakpoints named)"
 else
   fail "dw debug end --forget: file as written $as_written | changed $changed | bridge $code:$out"

@@ -36,6 +36,7 @@ export type BrowserRecord = {
 export type PauseRecord = { n: number; since: number; file: string; line: number }
 /** A breakpoint dw set itself: the only kind `--clear` and `dw debug end` remove. */
 export type OwnBreakpoint = { id: string; file: string; line: number }
+/** The record of a Debug session whose debugger session is known: what `break`, `wait`, `show` and `resume` work on. */
 export type SessionRecord = {
   ide: IdeName
   backend: BackendName
@@ -43,9 +44,12 @@ export type SessionRecord = {
   endpoint: string
   sessionId: string
   config: string
-  /** The run configuration file dw wrote for this session, removed again at its end. */
+  /**
+   * The page run configuration file dw has the IDE write for this session, named from the attach's
+   * first write on (a killed attach's file is found too); removed at its end while it is as dw wrote it.
+   */
   wroteConfig: string | null
-  /** For a session whose IDE opened a Chrome of its own: the last folder of that Chrome's profile. */
+  /** For a session whose IDE opens a Chrome of its own: the last folder of that Chrome's profile, from the attach's first write on. */
   ideBrowserProfile: string | null
   /** For a session on a page (`--config @chrome`): the page's address. */
   pageUrl: string | null
@@ -54,7 +58,15 @@ export type SessionRecord = {
   breakpoints: OwnBreakpoint[]
   pause: PauseRecord | null
 }
+/**
+ * A session's record as `sessions.json` holds it. `sessionId: null`: no debugger session is known for
+ * it. Its attach waits at the IDE or was killed there, or `dw debug end` stopped the debugger and left
+ * something to clean up; `dw debug end <name>` removes what the record names, and no other command
+ * works on it.
+ */
+export type StoredSession = Omit<SessionRecord, 'sessionId'> & { sessionId: string | null }
 export type Sessions = Record<string, SessionRecord>
+export type StoredSessions = Record<string, StoredSession>
 
 const STATE_FILES = ['browser.json', 'sessions.json', 'counter.json', 'layout.json'] as const
 type StateFile = (typeof STATE_FILES)[number]
@@ -88,8 +100,8 @@ export class DebugState {
    * two `dw debug` commands at once never write over each other's change.
    *
    * Every other command waits while it is held: hold it around file reads and writes only, never
-   * across a call to an IDE. `updateSession`, `nextPauseNumber` and `end`'s removal of the last state
-   * files run under it.
+   * across a call to an IDE. `updateSession`, `nextPauseNumber`, `attach`'s claim of its name and
+   * `end`'s removal of the last state files run under it.
    *
    * @param step - The reads, the change and the writes. It may call `locked` again.
    * @returns What `step` returns.
@@ -147,10 +159,77 @@ export class DebugState {
     fs.rmSync(path.join(this.dir, 'browser.json'), { force: true })
   }
 
+  /**
+   * The Debug sessions: the records whose debugger session is known. A record without one is left out
+   * ({@link DebugState.records} has it), so a `wait` on every session passes it over.
+   */
   sessions(): Sessions {
-    const stored = this.read('sessions.json')
     // No prototype: a session may be named `constructor` or `toString` like any other
     const sessions = Object.create(null) as Sessions
+    for (const [name, stored] of Object.entries(this.records())) {
+      const session = withDebuggerSession(stored)
+      // A record without a debugger session is for `dw debug end` alone
+      if (session !== null) sessions[name] = session
+    }
+    return sessions
+  }
+
+  /**
+   * The record named `name`, for a command that works on its debugger session (`break`, `wait <name>`,
+   * `show`, `resume`).
+   *
+   * @throws {@link DebugError} `DEBUG_STATE` when no session has that name, or when its record has no
+   *   debugger session (the message says to run `dw debug end <name>`).
+   * @example
+   * ```ts
+   * const session = state.attachedSession('fe') // session.sessionId is the debugger session's id
+   * ```
+   */
+  attachedSession(name: string): SessionRecord {
+    const session = withDebuggerSession(this.storedSession(name))
+    if (session === null) {
+      throw new DebugError(
+        'DEBUG_STATE',
+        `"${name}" has no debugger session (its attach did not finish, or dw debug end stopped it and left something to clean up): run dw debug end ${name}`,
+      )
+    }
+    return session
+  }
+
+  /**
+   * The record named `name`, with or without a debugger session: what `dw debug end <name>` cleans up.
+   *
+   * @throws {@link DebugError} `DEBUG_STATE` when no session has that name.
+   * @example
+   * ```ts
+   * const stored = state.storedSession('fe') // stored.sessionId is null when no debugger session is known
+   * ```
+   */
+  storedSession(name: string): StoredSession {
+    const stored = this.records()[name]
+    if (stored === undefined) {
+      throw new DebugError(
+        'DEBUG_STATE',
+        `no session named "${name}": dw debug status lists them, dw debug attach starts one`,
+      )
+    }
+    return stored
+  }
+
+  /**
+   * Every record of `sessions.json`, also those without a debugger session: `attach` reads them for its
+   * refusals, `status` and `end` for what they list and clean up.
+   *
+   * @throws {@link DebugError} `DEBUG_STATE` when the file, or a record in it, cannot be read.
+   * @example
+   * ```ts
+   * Object.keys(state.records()) // ['fe', 'be']
+   * ```
+   */
+  records(): StoredSessions {
+    const stored = this.read('sessions.json')
+    // No prototype: a session may be named `constructor` or `toString` like any other
+    const sessions = Object.create(null) as StoredSessions
     // No file yet: no sessions
     if (stored === null) return sessions
     if (!isRecord(stored)) {
@@ -161,7 +240,7 @@ export class DebugState {
       )
     }
     for (const [name, entry] of Object.entries(stored)) {
-      const session = isRecord(entry) ? sessionRecord(entry) : null
+      const session = isRecord(entry) ? readStoredSession(entry) : null
       if (session === null) {
         // Passed over, it would be gone at the next write, and with it the only handle on its session
         throw new DebugError(
@@ -175,21 +254,23 @@ export class DebugState {
   }
 
   /**
-   * Changes one session's record, or drops it.
+   * Changes one session's record, or drops it. With no record left, `sessions.json` goes.
    *
    * @param name - The session's name.
-   * @param change - Given the record as stored now (`undefined` for a new session), returns the one
-   *   to store, or `null` to drop the session.
+   * @param change - Given the record as stored now (`undefined` for a new session; a record without a
+   *   debugger session too), returns the one to store, or `null` to drop the session.
    * @example
    * state.updateSession('fe', (session) => (session === undefined ? null : { ...session, pause: null }))
    */
-  updateSession(name: string, change: (session: SessionRecord | undefined) => SessionRecord | null): void {
+  updateSession(name: string, change: (session: StoredSession | undefined) => StoredSession | null): void {
     this.locked(() => {
-      const sessions = this.sessions()
+      const sessions = this.records()
       const changed = change(sessions[name])
       if (changed === null) delete sessions[name]
       else sessions[name] = changed
-      this.write('sessions.json', sessions)
+      // No sessions, no file: a failed attach leaves nothing behind
+      if (Object.keys(sessions).length === 0) fs.rmSync(path.join(this.dir, 'sessions.json'), { force: true })
+      else this.write('sessions.json', sessions)
     })
   }
 
@@ -356,12 +437,27 @@ function sleepFor(milliseconds: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)
 }
 
+/**
+ * A record as the Debug session's whose debugger session it names; `null` for a record without one.
+ * `DebugState` reads the sessions through it, and so do `status` and `end` for a record they hold.
+ *
+ * @example
+ * ```ts
+ * withDebuggerSession({ ...stored, sessionId: null }) // => null
+ * ```
+ */
+export function withDebuggerSession(stored: StoredSession): SessionRecord | null {
+  const { sessionId } = stored
+  return sessionId === null ? null : { ...stored, sessionId }
+}
+
 /** A session as `sessions.json` holds it, or `null` for an entry that is not one. */
-function sessionRecord(entry: Record<string, unknown>): SessionRecord | null {
+function readStoredSession(entry: Record<string, unknown>): StoredSession | null {
   const ide = readString(entry, 'ide')
   const project = readString(entry, 'project')
   const endpoint = readString(entry, 'endpoint')
-  const sessionId = readString(entry, 'sessionId')
+  // `null`: no debugger session is known for the record; a record without the field is no record of dw's
+  const sessionId = entry['sessionId'] === null ? null : readString(entry, 'sessionId')
   const config = readString(entry, 'config')
   if (ide === undefined || !isIdeName(ide)) return null
   if (project === undefined || endpoint === undefined || sessionId === undefined || config === undefined)
