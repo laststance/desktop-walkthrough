@@ -1149,8 +1149,11 @@ async function end(context: Context, args: string[]): Promise<number> {
     context.print(isEnded ? `debug end: ${name} ended` : `debug end: ${name} forgotten (it was not ended)`)
   }
   if (endsAll) {
-    // The other state files go with the last session: one that could not be ended keeps them
-    if (Object.keys(context.state.sessions()).length === 0) context.state.clear()
+    // The other state files go with the last session: one that could not be ended keeps them, and so
+    // does a session another command records meanwhile (the look and the removal are one locked step)
+    context.state.locked(() => {
+      if (Object.keys(context.state.sessions()).length === 0) context.state.clear()
+    })
     if (targets.length === 0) context.print('debug end: no sessions')
   }
   for (const failure of failures) context.warn(`dw: ${failure}`)

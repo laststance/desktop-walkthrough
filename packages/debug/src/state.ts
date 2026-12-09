@@ -5,15 +5,18 @@
  * `dw debug layout`).
  *
  * Every file is read whole, checked, and replaced by a rename, so a command that stops halfway
- * leaves the file as it was.
+ * leaves the file as it was. A read, change and write runs while the command holds the folder
+ * `state.lock` ({@link DebugState.locked}), so two commands at once never write over each other.
  */
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { IDE_BACKENDS, isIdeName, type BackendName, type IdeName } from './configs'
 import { DebugError } from './backend'
-import { STATE_DIR_MODE, STATE_FILE_MODE } from './constants'
+import { STATE_DIR_MODE, STATE_FILE_MODE, STATE_LOCK_POLL_MS, STATE_LOCK_WAIT_MS } from './constants'
 import type { DebugLayout, Frame4 } from './layout'
+import { isProcessAlive } from './utils/isProcessAlive'
 import { isRecord } from './utils/isRecord'
 import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
@@ -56,6 +59,13 @@ export type Sessions = Record<string, SessionRecord>
 const STATE_FILES = ['browser.json', 'sessions.json', 'counter.json', 'layout.json'] as const
 type StateFile = (typeof STATE_FILES)[number]
 
+/** The lock folder: held by one command at a time, around a read, change and write of the state files. */
+const LOCK = 'state.lock'
+/** Held for an instant by the one command that takes over a lock whose owner is gone. */
+const LOCK_BREAKER = 'state.lock.break'
+/** The file in a lock folder that names its owner's pid. */
+const LOCK_OWNER_FILE = 'pid'
+
 /**
  * The state folder of `dw debug`.
  *
@@ -68,7 +78,41 @@ type StateFile = (typeof STATE_FILES)[number]
  * ```
  */
 export class DebugState {
+  /** How many {@link DebugState.locked} steps of this process run now: a step inside a step does not take the lock again. */
+  private lockDepth = 0
+
   constructor(readonly dir: string) {}
+
+  /**
+   * Runs one read, change and write of the state files while this command holds `state.lock`, so
+   * two `dw debug` commands at once never write over each other's change.
+   *
+   * Every other command waits while it is held: hold it around file reads and writes only, never
+   * across a call to an IDE. `updateSession`, `nextPauseNumber` and `end`'s removal of the last state
+   * files run under it.
+   *
+   * @param step - The reads, the change and the writes. It may call `locked` again.
+   * @returns What `step` returns.
+   * @throws {@link DebugError} `DEBUG_STATE` when another command holds the lock for longer than
+   *   {@link STATE_LOCK_WAIT_MS}, naming the lock folder and that command's pid.
+   * @example
+   * ```ts
+   * state.locked(() => {
+   *   if (state.sessions()['fe'] === undefined) state.updateSession('fe', () => record)
+   * })
+   * ```
+   */
+  locked<T>(step: () => T): T {
+    const isOutermost = this.lockDepth === 0
+    if (isOutermost) this.takeLock()
+    this.lockDepth += 1
+    try {
+      return step()
+    } finally {
+      this.lockDepth -= 1
+      if (isOutermost) removeLockFolder(path.join(this.dir, LOCK))
+    }
+  }
 
   /** The Chrome profile of the Debug browser: it holds the app's login, so `dw debug end` keeps it. */
   get profileDir(): string {
@@ -140,19 +184,23 @@ export class DebugState {
    * state.updateSession('fe', (session) => (session === undefined ? null : { ...session, pause: null }))
    */
   updateSession(name: string, change: (session: SessionRecord | undefined) => SessionRecord | null): void {
-    const sessions = this.sessions()
-    const changed = change(sessions[name])
-    if (changed === null) delete sessions[name]
-    else sessions[name] = changed
-    this.write('sessions.json', sessions)
+    this.locked(() => {
+      const sessions = this.sessions()
+      const changed = change(sessions[name])
+      if (changed === null) delete sessions[name]
+      else sessions[name] = changed
+      this.write('sessions.json', sessions)
+    })
   }
 
   /** Counts one more Pause and returns its number (1 for the first). */
   nextPauseNumber(): number {
-    const stored = this.read('counter.json')
-    const pauses = (isRecord(stored) ? (readNumber(stored, 'pauses') ?? 0) : 0) + 1
-    this.write('counter.json', { pauses })
-    return pauses
+    return this.locked(() => {
+      const stored = this.read('counter.json')
+      const pauses = (isRecord(stored) ? (readNumber(stored, 'pauses') ?? 0) : 0) + 1
+      this.write('counter.json', { pauses })
+      return pauses
+    })
   }
 
   layout(): DebugLayout | null {
@@ -207,6 +255,105 @@ export class DebugState {
     fs.writeFileSync(staged, `${JSON.stringify(content, null, 2)}\n`, { mode: STATE_FILE_MODE })
     fs.renameSync(staged, target)
   }
+
+  /** Waits for `state.lock` and takes it; a lock whose owner is gone is taken over. */
+  private takeLock(): void {
+    fs.mkdirSync(this.dir, { recursive: true, mode: STATE_DIR_MODE })
+    const lock = path.join(this.dir, LOCK)
+    const deadline = Date.now() + STATE_LOCK_WAIT_MS
+    for (;;) {
+      if (placeLockFolder(lock)) return
+      const owner = lockOwner(lock)
+      // Its owner is gone (a command that was killed while it held it): taken over, by one command at a time
+      if (owner !== null && !isProcessAlive(owner) && this.breakLock(lock)) continue
+      if (Date.now() >= deadline) throw this.lockTimeout(lock)
+      sleepFor(STATE_LOCK_POLL_MS)
+    }
+  }
+
+  /**
+   * Removes a lock whose owner is gone, while this command holds the breaker. Under the breaker the
+   * lock cannot change (its owner is gone, and no other command breaks it), so two commands that saw
+   * the same dead owner never both take the lock.
+   *
+   * @returns `false` when another command holds the breaker right now.
+   */
+  private breakLock(lock: string): boolean {
+    const breaker = path.join(this.dir, LOCK_BREAKER)
+    if (!placeLockFolder(breaker)) return false
+    try {
+      const owner = lockOwner(lock)
+      if (owner !== null && !isProcessAlive(owner)) removeLockFolder(lock)
+    } finally {
+      removeLockFolder(breaker)
+    }
+    return true
+  }
+
+  /** The failure of a command that waited for the lock in vain, naming the folder in its way and that folder's owner. */
+  private lockTimeout(lock: string): DebugError {
+    const breaker = path.join(this.dir, LOCK_BREAKER)
+    const breakerOwner = lockOwner(breaker)
+    // A command that died while it took over a lock left the breaker: nothing frees that one but a person
+    const isBreakerLeft = breakerOwner !== null && !isProcessAlive(breakerOwner)
+    const folder = isBreakerLeft ? breaker : lock
+    const owner = isBreakerLeft ? breakerOwner : lockOwner(lock)
+    return new DebugError(
+      'DEBUG_STATE',
+      `${folder} is held by pid ${owner ?? '(none named)'} and was not let go within ${STATE_LOCK_WAIT_MS / 1000} s: run this command again once that dw debug command is done (if no dw debug command runs, remove ${folder})`,
+    )
+  }
+}
+
+/**
+ * Makes the lock folder `target` holding this process's pid, unless it exists. The folder is made
+ * whole under another name and renamed into place, so no command ever sees it without its owner.
+ *
+ * @returns `false` when the folder exists (another command holds it).
+ */
+function placeLockFolder(target: string): boolean {
+  const staged = fs.mkdtempSync(`${target}.new-`)
+  fs.writeFileSync(path.join(staged, LOCK_OWNER_FILE), `${process.pid}\n`, { mode: STATE_FILE_MODE })
+  try {
+    fs.renameSync(staged, target)
+    return true
+  } catch (error) {
+    fs.rmSync(staged, { recursive: true, force: true })
+    // A folder with something in it is never replaced by a rename
+    if (isRecord(error) && (error['code'] === 'ENOTEMPTY' || error['code'] === 'EEXIST')) return false
+    throw error
+  }
+}
+
+/** The pid a lock folder names; `null` when the folder is gone or names none that can be read. */
+function lockOwner(folder: string): number | null {
+  try {
+    const pid = Number(fs.readFileSync(path.join(folder, LOCK_OWNER_FILE), 'utf8').trim())
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Removes a lock folder. It is moved away in one step first: removed in place, it would be an empty
+ * folder for a moment, and a rename by another command could replace it and then lose its own.
+ */
+function removeLockFolder(folder: string): void {
+  const away = `${folder}.gone-${randomUUID()}`
+  try {
+    fs.renameSync(folder, away)
+  } catch (error) {
+    // Gone already: nothing to remove
+    if (isRecord(error) && error['code'] === 'ENOENT') return
+    throw error
+  }
+  fs.rmSync(away, { recursive: true, force: true })
+}
+
+/** Blocks this process for `milliseconds`: the state's methods are synchronous, and so is their wait for the lock. */
+function sleepFor(milliseconds: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)
 }
 
 /** A session as `sessions.json` holds it, or `null` for an entry that is not one. */
