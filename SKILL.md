@@ -1,9 +1,6 @@
 ---
 name: desktop-walkthrough
-description: |
-  Perform a task on the user's Mac the way a person would (real apps, visible clicks, typing and commands) while an on-screen HUD says what is happening and why, so the user learns by watching.
-  Use when: the user wants a tutorial carried out in front of them, an app's setup steps shown, a tool demonstrated, or asks to "do it like a human while explaining".
-  Keywords: walkthrough, live demo, narrated GUI automation, follow this tutorial for me, 実演して, 操作しながら解説, 人間が行うように, チュートリアルを進めて, 画面で見せて, デモして.
+description: Only Work with Claude Code and Antigravity.
 argument-hint: "[task, tutorial URL or app to demonstrate | clear]"
 ---
 
