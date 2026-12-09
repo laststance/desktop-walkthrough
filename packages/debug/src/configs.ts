@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { DebugError, type BrowserTarget } from './backend'
-import { BRIDGE_DEFAULT_PORT, JETBRAINS_DEFAULT_MCP_PORT, STATE_FILE_MODE } from './constants'
+import { BRIDGE_DEFAULT_PORT, JETBRAINS_DEFAULT_MCP_PORTS, STATE_FILE_MODE } from './constants'
 import { isRecord } from './utils/isRecord'
 
 export const IDE_BACKENDS = {
@@ -51,9 +51,9 @@ export function isIdeName(name: string): name is IdeName {
  * @returns
  * - `DW_DEBUG_MCP_URL` when it is set
  * - Else `http://127.0.0.1:<port>/stream`, the port being `mcpServerPort` of the newest version's
- *   `options/mcpServer.xml`, or 64342 when that file names none
+ *   `options/mcpServer.xml`, or that IDE's own default when the file names none
  * @example
- * jetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64342/stream'
+ * jetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64442/stream'
  */
 export function jetbrainsEndpoint(
   ide: JetBrainsIde,
@@ -62,7 +62,7 @@ export function jetbrainsEndpoint(
 ): string {
   const override = env['DW_DEBUG_MCP_URL']
   if (override !== undefined && override !== '') return override
-  return `http://127.0.0.1:${configuredMcpPort(ide, settingsRoot) ?? JETBRAINS_DEFAULT_MCP_PORT}/stream`
+  return `http://127.0.0.1:${configuredMcpPort(ide, settingsRoot) ?? JETBRAINS_DEFAULT_MCP_PORTS[ide]}/stream`
 }
 
 /** The `mcpServerPort` of the newest settings folder of `ide`, or `null` when none names one. */

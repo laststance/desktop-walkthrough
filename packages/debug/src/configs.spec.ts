@@ -105,10 +105,10 @@ test('the endpoint uses the port of the newest settings folder of that IDE', () 
   expect(endpoint).toBe('http://127.0.0.1:62222/stream')
 })
 
-// Value: protects=without a port in the settings the endpoint is JetBrains' default (64342), DW_DEBUG_MCP_URL overrides everything, and the bridge is at 7779 unless VSCODE_DEBUG_PORT names another port;
-//   fails_when=a settings file without a port breaks the lookup, or an override is ignored;
-//   no_claim=the port a real IDE listens on when its settings name none (unknown U4): live check L1
-test('the endpoint falls back to 64342, and the environment overrides it', () => {
+// Value: protects=without a port in the settings the endpoint is the IDE's own default (PhpStorm 64442, WebStorm 64542), DW_DEBUG_MCP_URL overrides everything, and the bridge is at 7779 unless VSCODE_DEBUG_PORT names another port;
+//   fails_when=a settings file without a port breaks the lookup, every JetBrains IDE is looked for on one port, or an override is ignored;
+//   no_claim=another IDE version's defaults (these are read from the 2026.3.1 jar; PhpStorm's was seen live on 2026-12-09), or a default port that was taken when the IDE started
+test("the endpoint falls back to the IDE's own default port, and the environment overrides it", () => {
   // Arrange: the settings of this Mac's PhpStorm, which name no port
   settingsFolder(
     'PhpStorm2026.3',
@@ -127,8 +127,8 @@ test('the endpoint falls back to 64342, and the environment overrides it', () =>
   const bridgeOnOtherPort = bridgeEndpoint({ VSCODE_DEBUG_PORT: '7800' })
 
   // Assert
-  expect(fromDefault).toBe('http://127.0.0.1:64342/stream')
-  expect(withoutSettings).toBe('http://127.0.0.1:64342/stream')
+  expect(fromDefault).toBe('http://127.0.0.1:64442/stream')
+  expect(withoutSettings).toBe('http://127.0.0.1:64542/stream')
   expect(fromEnvironment).toBe('http://127.0.0.1:5000/mcp')
   expect(bridge).toBe('http://127.0.0.1:7779')
   expect(bridgeOnOtherPort).toBe('http://127.0.0.1:7800')

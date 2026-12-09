@@ -232,6 +232,15 @@ var IDE_CALL_TIMEOUT_MS = 3e4;
 var IDE_WAIT_GRACE_MS = 15e3;
 /** How long `xdebug_start_debugger_session` may wait for the session. */
 var SESSION_START_TIMEOUT_MS = 6e4;
+/**
+* The built-in MCP server's port when the IDE's settings file names none: 64342 plus an offset of the
+* IDE's own (`getPortOffset` in intellij.mcpserver.jar of the 2026.3.1 builds; PhpStorm's answered
+* there on the owner's Mac on 2026-12-09).
+*/
+var JETBRAINS_DEFAULT_MCP_PORTS = {
+	phpstorm: 64442,
+	webstorm: 64542
+};
 /** The Debug MCP Bridge's port when `VSCODE_DEBUG_PORT` is not set. */
 var BRIDGE_DEFAULT_PORT = 7779;
 /** The bridge tracks one debug session per editor window: this is its id. */
@@ -306,14 +315,14 @@ function isIdeName(name) {
 * @returns
 * - `DW_DEBUG_MCP_URL` when it is set
 * - Else `http://127.0.0.1:<port>/stream`, the port being `mcpServerPort` of the newest version's
-*   `options/mcpServer.xml`, or 64342 when that file names none
+*   `options/mcpServer.xml`, or that IDE's own default when the file names none
 * @example
-* jetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64342/stream'
+* jetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64442/stream'
 */
 function jetbrainsEndpoint(ide, env, settingsRoot = path.join(os.homedir(), "Library", "Application Support", "JetBrains")) {
 	const override = env["DW_DEBUG_MCP_URL"];
 	if (override !== void 0 && override !== "") return override;
-	return `http://127.0.0.1:${configuredMcpPort(ide, settingsRoot) ?? 64342}/stream`;
+	return `http://127.0.0.1:${configuredMcpPort(ide, settingsRoot) ?? JETBRAINS_DEFAULT_MCP_PORTS[ide]}/stream`;
 }
 /** The `mcpServerPort` of the newest settings folder of `ide`, or `null` when none names one. */
 function configuredMcpPort(ide, settingsRoot) {

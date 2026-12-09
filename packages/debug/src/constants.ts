@@ -8,8 +8,12 @@ export const IDE_CALL_TIMEOUT_MS = 30_000
 export const IDE_WAIT_GRACE_MS = 15_000
 /** How long `xdebug_start_debugger_session` may wait for the session. */
 export const SESSION_START_TIMEOUT_MS = 60_000
-/** The built-in MCP server's port when the IDE's settings file names none. */
-export const JETBRAINS_DEFAULT_MCP_PORT = 64342
+/**
+ * The built-in MCP server's port when the IDE's settings file names none: 64342 plus an offset of the
+ * IDE's own (`getPortOffset` in intellij.mcpserver.jar of the 2026.3.1 builds; PhpStorm's answered
+ * there on the owner's Mac on 2026-12-09).
+ */
+export const JETBRAINS_DEFAULT_MCP_PORTS = { phpstorm: 64442, webstorm: 64542 } as const
 /** The Debug MCP Bridge's port when `VSCODE_DEBUG_PORT` is not set. */
 export const BRIDGE_DEFAULT_PORT = 7779
 /** How often the bridge backend asks `/state` while it waits for a pause. */
