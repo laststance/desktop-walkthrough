@@ -15,7 +15,7 @@ It needs Node 22 or newer (`dw doctor` says whether it is there, and whether an 
 5. `dw say` where to look, then `dw wait-user "<what to read>" --ok "次へ"`.
 6. `dw debug resume <name>`, then step 2.
 
-`dw debug end` (or `dw end`) ends every session, so no program stays paused. `dw end` ends the walkthrough even when a session could not be ended, and then exits 1. A session whose IDE did not answer is not forgotten: its record stays and the command fails, so run `dw debug end <name>` again once the IDE answers (the program may still sit paused there). `dw debug end <name> --forget` drops the record as it is and names the breakpoints that may be left in the IDE.
+`dw debug end` (or `dw end`) ends every session, so no program stays paused. `dw end` ends the walkthrough even when a session could not be ended, and then exits 1. When another dw command holds the walkthrough's lock longer than dw waits for it, `dw end` fails before it ends a session (`… is being changed by another dw`): run it again. A session whose IDE did not answer is not forgotten: its record stays and the command fails, so run `dw debug end <name>` again once the IDE answers (the program may still sit paused there). `dw debug end <name> --forget` drops the record as it is and names the breakpoints that may be left in the IDE.
 
 ## Preparing a session
 

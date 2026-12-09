@@ -4070,17 +4070,26 @@ cmd_resume() {
 }
 
 cmd_end() {
-  local i debug_left=0
+  local i debug_left=0 debug_ended=""
+  mkdir -p "$BRIDGE"
   # A program left paused would hang its page or its request after the walkthrough: the Debug sessions
   # and the Debug browser end first. What could not be ended is said, the walkthrough ends all the same,
   # and the exit status (1) says that something of dw debug is still there
   if [ -f "$DEBUG_HOME/sessions.json" ] || [ -f "$DEBUG_HOME/browser.json" ]; then
+    # Taken and let go before anything ends, so a lock another dw holds fails dw end here; held across the
+    # IDE's calls (minutes at worst), it would keep every other dw command and the HUD's hooks waiting
+    hold_lock "$BRIDGE/bridge.lock" 6 || return 1
+    release_lock 6
     debug_end || { debug_left=1; echo "dw: dw debug end could not end everything (see above): the walkthrough ends all the same; run dw debug end again" >&2; }
+    debug_ended=1
   fi
   # Acquire bridge.lock (fd 6) before dismantling the HUD or removing ownership files so a concurrent
   # cmd_start cannot have its new harness/watch.gen deleted out from under it.
-  mkdir -p "$BRIDGE"
-  hold_lock "$BRIDGE/bridge.lock" 6 || return 1
+  if ! hold_lock "$BRIDGE/bridge.lock" 6; then
+    # Another dw took the lock while the sessions ended: dw debug end did run, the rest did not
+    [ -z "$debug_ended" ] || echo "dw: dw debug end ran (see above), but the walkthrough was not ended: run dw end again" >&2
+    return 1
+  fi
   journal "■ ウォークスルーを終了"
   rm -f "$DW_HOME/record_dir"
   if hud_alive; then

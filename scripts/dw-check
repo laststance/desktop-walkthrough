@@ -6829,7 +6829,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug attach failed to start" "dw debug attach beside a running configuration" "dw debug break after its breakpoint moved" \
     "dw debug wait's seconds and ended sessions" "dw debug resume with two names" "dw debug show for a Pause outside the project" \
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
-    "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address"; do
+    "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
+    "dw end and the bridge lock"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -8171,6 +8172,44 @@ if [ "$code" = 1 ] && printf '%s\n' "$out" | grep -q 'the walkthrough ends all t
   pass "dw end ends the walkthrough when a Debug session could not be ended, keeps its record and exits 1"
 else
   fail "dw end with a Debug session that cannot be ended (exit $code): $out"
+fi
+printf '%s' "$debug_record" > "$debug_home/record_dir"
+
+# Value: protects=dw end with another dw command holding the bridge lock (DW_LOCK_WAIT=0) fails before it ends anything,
+#   and without that command it lets the lock go while the Debug sessions end (the IDE's calls can take minutes);
+#   fails_when=dw end stops the Debug sessions and only then fails at the lock, so the walkthrough goes on without
+#   them (#55 row 8), or it holds the lock across the IDE's calls and every other dw command and hook waits;
+#   seam=the stand-in IDE; a perl process holds the lock as another dw would; debug_end looks at the lock first;
+#   no HUD runs; no_claim=another dw command that takes the lock while the sessions end (dw end then fails after them)
+# Arrange
+debug_attached
+mkdir -p "$debug_home/bridge"
+holder=$(hold_like_another_dw "$debug_home/bridge/bridge.lock")
+# Act
+DW_LOCK_WAIT=0 DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins cmd_end
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+held="$code:$(debug_calls xdebug_control_session | wc -l | tr -d ' '):$(jq -c 'keys' "$debug_home/debug/sessions.json" 2>&1):$([ -e "$debug_home/record_dir" ] && echo open)"
+held_out=$out
+debug_end_looking_at_the_lock() {
+  eval "$(declare -f debug_end | sed '1s/^debug_end/dw_debug_end/')"
+  debug_end() {
+    perl -MFcntl=:flock -e 'open(my $lock, ">>", $ARGV[0]) or exit 2; flock($lock, LOCK_EX | LOCK_NB) or exit 1; exit 0' "$BRIDGE/bridge.lock"
+    printf '%s' "$?" > "$debug_dir/lock-while-ending"
+    dw_debug_end "$@"
+  }
+  "$@"
+}
+rm -f "$debug_dir/lock-while-ending"
+: > "$debug_dir/ide/requests.jsonl"
+DW_LOCK_WAIT=0 DW_DEBUG_MCP_URL="$debug_ide_url" DW_HOME="$debug_home" in_dw debug_stand_ins debug_end_looking_at_the_lock cmd_end
+# Assert
+if [ "$held" = '1:0:["s"]:open' ] && printf '%s\n' "$held_out" | grep -q 'is being changed by another dw: nothing changed' \
+  && [ "$code" = 0 ] && [ "$(cat "$debug_dir/lock-while-ending" 2>/dev/null)" = 0 ] \
+  && [ "$(debug_calls xdebug_control_session | jq -c '[.sessionId, .action]')" = '["sess-1","STOP"]' ]; then
+  pass "dw end fails before it ends a Debug session while another dw holds the bridge lock, and holds no lock while they end"
+else
+  fail "dw end and the bridge lock: held by another dw $held: $held_out | free: exit $code, lock while ending '$(cat "$debug_dir/lock-while-ending" 2>&1)': $out"
 fi
 printf '%s' "$debug_record" > "$debug_home/record_dir"
 
