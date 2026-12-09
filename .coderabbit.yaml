@@ -1,0 +1,215 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# How CodeRabbit reviews this repository.
+#
+# CodeRabbit reads CLAUDE.md (AGENTS.md is its symlink) as a coding guideline without being told.
+# This file adds what a reviewer cannot see in a diff: what each part of the plugin is, where it
+# runs, and the rules that part must keep.
+
+language: en-US
+
+tone_instructions: >-
+  Write short, plain sentences in the active voice. No metaphors and no praise.
+  Say which file and which command, and what the user sees go wrong.
+  Use the names in GLOSSARY.md and do not coin a second name for a thing.
+
+reviews:
+  profile: chill
+
+  merge_risk_instructions: >-
+    High risk: scripts/dw (every command of the walkthrough runs through it, on macOS's bash 3.2),
+    hooks/ (it runs inside the user's Claude Code session), hooks/secrets.ts (what it lets through
+    is shown on screen and written to records), the lock code (hold_lock, release_lock) and
+    anything that quits a process or deletes a file outside dw's own state folder.
+    Low risk: changes to documents only, to tests only, and to fixtures only.
+
+  security_risk_instructions: >-
+    The tool runs on one Mac for one user and offers no network service. Its HUD shows the
+    agent's conversation on screen, and walkthrough records and Handouts are files a user may
+    share: a secret that passes the masker (hooks/secrets.ts) is the main risk. dw debug talks to
+    an IDE's MCP server and to a Chrome debugging port on 127.0.0.1 only; the headers file it
+    sends to the IDE is a credential. dw debug's state and the cached code files are kept at
+    modes 0700 and 0600. A change that prints another process's arguments, sends a header to
+    another address, or widens a file mode is high risk.
+
+  # Built output is committed on purpose (end users install no node_modules) and is not reviewed.
+  # CI checks that each bundle is the build of its sources.
+  path_filters:
+    - '!**/dist/**'
+    - '!**/pnpm-lock.yaml'
+
+  path_instructions:
+    - path: '**'
+      instructions: |
+        This repository is desktop-walkthrough: a plugin for Claude Code and for Antigravity that
+        lets an agent show its work on a Mac. Its parts:
+        - SKILL.md: the manual the agent follows. For this product it is code.
+        - scripts/dw: the `dw` CLI the agent calls (bash).
+        - hud/: the native HUD the user sees (Swift, AppKit).
+        - hooks/: TypeScript that runs inside Claude Code and mirrors the conversation to the HUD.
+        - packages/: TypeScript whose built bundles (packages/*/dist) are committed.
+
+        How it runs: one agent drives `dw`, one command after another, for one user on one Mac.
+        The HUD, the hooks and another session's `dw start` can run beside a command;
+        `bridge.lock` guards those. For a race, name the two actors and how they come to run at
+        the same time. A race that needs the same agent to run two `dw` commands at the same
+        moment is Minor, unless it shows a secret or deletes a file of the user's.
+
+        Before you report a finding, read the function and its callers, and say which command in
+        which state reaches it. Do not report what an earlier check on that path already stops.
+
+        Names: GLOSSARY.md gives one name to each thing (Pause, Note, Explainer, Handout, Mirror,
+        Hold limit and so on). Flag a second name for the same thing in code, comments,
+        messages or documents.
+
+        Secrets: every text that reaches the HUD, a record, a Note or a Handout must pass
+        `maskSecrets` (hooks/secrets.ts). Flag a path that skips it. Flag a credential-shaped
+        literal in any file, also in a test: tests build such values at run time
+        (`'a1B2c3D4'.repeat(2)`).
+
+        Tests: many tests carry a `Value:` comment with `protects=`, `fails_when=` and
+        `no_claim=`. It is wanted: do not ask to shorten or remove it. Where a test has one, check
+        it against the test: flag a test that would still pass on the failure `fails_when` names.
+        Flag a change in behavior that comes with no test and no case in scripts/dw-check.
+
+        Functions carry a docstring that says why the function exists and what calls it. Flag a
+        docstring or a comment that the change made untrue.
+
+        Not findings here: the committed bundles in packages/*/dist; Japanese text in what the
+        HUD, a Note or a record shows (the product's own texts are Japanese).
+
+    - path: 'scripts/**'
+      instructions: |
+        These are bash scripts that run on macOS's own /bin/bash 3.2 under `set -u`.
+        - Flag bash 4 features: `declare -A`, `mapfile`, `readarray`, `${var,,}`, `${var^^}`,
+          `&>>`, `|&`, `coproc`, `wait -n`, a negative array index.
+        - Flag an expansion that fails under `set -u` in bash 3.2: an unset variable without a
+          default (`$1` where `${1:-}` is meant), and an empty array as `"${list[@]}"`.
+        - Flag GNU-only tools and flags: `readlink -f`, `date -d`, `sed -r`, `sed -i` without
+          its suffix argument, `grep -P`, `timeout`, `stat -c`. macOS has the BSD tools.
+        - `hold_lock` and `release_lock` hold `bridge.lock` on file descriptor 6. Flag a process
+          that outlives the command and inherits it (it needs `6>&-`), and a slow call (an IDE, the
+          network) made while the lock is held.
+        - Flag a command that prints the arguments of another process: they can hold tokens.
+        - A new or changed `dw` subcommand needs a case in scripts/dw-check, and SKILL.md or a
+          file in references/ must describe it as it now works.
+        - A change to `cmd_explain`, `explain_build`, `record_page`, `record_clear`, `hold_lock`
+          or `release_lock` must pass `.claude/skills/verify-dw-explain-protocol/check.sh`. You
+          cannot run it: ask whether it ran when the pull request does not say so.
+        - scripts/dw-check runs dw's functions against stand-ins. Flag a case that can reach the
+          developer's real IDE, real Chrome or real screen, and a case that leaves a process
+          running or a file outside its scratch folder.
+
+    - path: '{hud,handout}/**/*.swift'
+      instructions: |
+        The HUD and the Handout renderer are built with `swiftc` from the Xcode Command Line
+        Tools: no Swift package, no Xcode project. They must run on macOS 15 and later.
+        - `NSGlassEffectView` is reached by a class lookup at run time only. Flag a direct
+          reference: the binary would not start on macOS 15.
+        - `HUD.usableFrame(of:)` is the only reader of `screen.visibleFrame`. Flag another one.
+        - A new `hud/*Rules.swift` must be listed in scripts/hud-unit and in both lists of
+          `*Rules.swift` in scripts/dw-check.
+        - The HUD's own windows must not take keyboard focus from the app the user works in:
+          its panels are non-activating. Flag a window of the HUD that can become key or main
+          without a reason given in the code.
+        - Flag AppKit calls made off the main thread.
+
+    - path: 'hud-tests/**'
+      instructions: |
+        Test IDs are how references/developing.md and failure messages name a test. `U` and `V`
+        IDs must be unique in hud-tests/unit/, and `W` IDs unique within each suite in
+        hud-tests/acting/ and hud-tests/preview/. Flag a reused ID.
+        Suites that need the screen run in a macOS VM or in CI, never on the developer's desktop:
+        flag a unit test (hud-tests/unit/) that needs a screen.
+
+    - path: 'hooks/**'
+      instructions: |
+        These files load inside the user's Claude Code session. A throw, a rejection nobody
+        handles or a slow call here breaks or stalls that session.
+        - Flag an error path that can escape a hook, a synchronous read of a file of unbounded
+          size, and a wait without a limit.
+        - A hooks module may import only files in hooks/. Flag an import from packages/ or
+          from node_modules.
+        - hooks/secrets.ts is the one masker for the HUD, the records and the Handout, and it is
+          bundled into packages/handout/dist and packages/debug/dist: a change needs `pnpm build`
+          in the same pull request. Its patterns must read a long text once: flag a pattern that
+          reads the rest of a long run again from each of its characters. For a new pattern, name
+          a harmless text it would mask and a secret it would miss.
+
+    - path: 'packages/**'
+      instructions: |
+        TypeScript, ESM, strict. End users have no node_modules: what ships is the committed
+        bundle of each package (packages/mirror/dist/index.html, packages/handout/dist/*,
+        packages/agy-bridge/dist/bridge.mjs, packages/debug/dist/debug.mjs).
+        - A change to the sources of packages/mirror, packages/handout, packages/agy-bridge,
+          packages/debug or packages/protocol must come with the rebuilt bundle. The bundles are
+          filtered from this review: look at the pull request's list of changed files, and flag a
+          source change with no bundle change.
+        - The bundles of agy-bridge and debug run on Node 22 with nothing installed. Flag an
+          import that the bundler leaves for run time.
+
+    - path: 'packages/debug/**'
+      instructions: |
+        This is the IDE side of `dw debug`; references/debug.md describes how it must behave.
+        - The CLI (cli.ts) talks to a debugger through the `DebuggerBackend` interface only.
+          Flag a call to an IDE's tool or route from outside its backend file.
+        - Every failure a user can meet ends with a `DEBUG_*` code and says what to do next.
+          Flag a raw Node error that can reach the user.
+        - It talks to 127.0.0.1 only. The content of the headers file is a credential: flag
+          code that prints it, logs it, or sends it to an address other than the IDE's.
+        - A record of a session is the only handle on a paused program. Flag a path that drops
+          a session's record or a breakpoint dw set while the IDE may still hold it.
+        - Values shown at a Pause go through `valueLine`: flag a path that shows a value, a
+          source line or the user's explanation without masking.
+        - Tests run against the stand-ins in fixtures/debug/. Flag a test that needs a real
+          IDE, a real Chrome or a fixed port.
+
+    - path: 'fixtures/debug/**'
+      instructions: |
+        Stand-ins for an IDE's MCP server, the debug bridge and Chrome, used by the tests of
+        packages/debug and by scripts/dw-check. Review them as test code. They must listen on
+        127.0.0.1 only, and answer as the real thing was seen to answer: ask what was observed
+        when a stand-in's answer is new.
+
+    - path: '{SKILL.md,skills/**}'
+      instructions: |
+        SKILL.md is the manual an agent follows in Claude Code and in Antigravity
+        (skills/desktop-walkthrough/SKILL.md is its symlink). Review it as code.
+        - It must stay at or under 24,000 bytes: Antigravity refuses a longer one. When a change
+          adds text, say what could move to a file in references/.
+        - Every command, flag and file it names must exist as written in scripts/dw.
+        - It is written to an agent: flag a step the agent cannot carry out, a step that
+          depends on something the manual does not say, and two steps that contradict each other.
+
+    - path: '{references/**,README.md,GLOSSARY.md,CLAUDE.md}'
+      instructions: |
+        These documents are read by agents and by people. Check them against the code in the
+        same pull request: flag a command, a flag, a file path or an error code the code does not
+        have, and a behavior the code no longer shows. Do not ask for more words. Skip
+        references/this-mac.md and references/pitfalls.md except for facts the diff changes:
+        they are dated notes of what was seen.
+
+    - path: '{.claude-plugin/**,.antigravity-plugin/**,hooks.json}'
+      instructions: |
+        Plugin manifests for Claude Code and Antigravity. Every path a manifest names must exist
+        in the repository. A hook added here runs on every matching event of the user's session:
+        say what it costs when it does nothing.
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - '**/CLAUDE.md'
+      - GLOSSARY.md
+      - files: references/developing.md
+        applyTo: hud/**,hud-tests/**,hooks/**,scripts/**,handout/**,explainer/**
+      - files: references/debug.md
+        applyTo: packages/debug/**,fixtures/debug/**,scripts/dw,scripts/dw-check
+      - files: references/handout.md
+        applyTo: packages/handout/**,handout/**,scripts/handout-check
+      - files: references/explainer-markup.md
+        applyTo: explainer/**,packages/codepreview/**,scripts/dw
+      - files: references/antigravity.md
+        applyTo: packages/agy-bridge/**,scripts/agy-hook,hooks.json,.antigravity-plugin/**
+      - files: references/records.md
+        applyTo: scripts/dw,scripts/dw-check
