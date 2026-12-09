@@ -225,7 +225,17 @@ export class BridgeBackend implements DebuggerBackend {
   }
 
   private async launch(body: Record<string, unknown>): Promise<Started> {
-    const answer = await this.http('POST', '/debug/launch', body)
+    let answer: Record<string, unknown>
+    try {
+      answer = await this.http('POST', '/debug/launch', body)
+    } catch (error) {
+      if (!(error instanceof BridgeNoAnswerError)) throw error
+      // No answer in time is no verdict (Cursor 3.34.3 left a launch unanswered): a session that runs
+      // now is the one this launch started; with none, the hung request is what the user is told
+      const now = await this.status(BRIDGE_SESSION_ID).catch(() => null)
+      if (now === null || now.state === 'stopped') throw error
+      return { sessionId: BRIDGE_SESSION_ID, state: now.state }
+    }
     if (answer['success'] !== true) {
       return {
         sessionId: BRIDGE_SESSION_ID,
@@ -298,8 +308,7 @@ export class BridgeBackend implements DebuggerBackend {
       // A bridge that took the request and never answered does run: its editor waits for something
       // (seen with Cursor 3.34.3: /debug/launch for an attach gave no answer for 40 s)
       if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new DebugError(
-          'DEBUG_IDE',
+        throw new BridgeNoAnswerError(
           `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(this.callTimeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
         )
       }
@@ -325,6 +334,18 @@ export class BridgeBackend implements DebuggerBackend {
   /** A path of the bridge's as a plain absolute path. */
   private localPath(filePath: string): string {
     return path.resolve(this.options.project, plainPath(filePath))
+  }
+}
+
+/**
+ * `DEBUG_IDE` for a request the bridge took and did not answer in time, as opposed to a bridge that
+ * refused it or is not there. `launch` looks at the bridge's state after one, since the editor may
+ * have started the session all the same.
+ */
+class BridgeNoAnswerError extends DebugError {
+  constructor(message: string) {
+    super('DEBUG_IDE', message)
+    this.name = 'BridgeNoAnswerError'
   }
 }
 

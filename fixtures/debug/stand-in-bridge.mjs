@@ -11,6 +11,8 @@
  *
  *   state            "inactive" | "running" | "stopped" (the bridge says "stopped" for a paused session)
  *   launchFails      true: /debug/launch answers { success: false }
+ *   launchHangs      "started": /debug/launch starts the session and never answers (as Cursor 3.34.3 was seen not to);
+ *                    "nothing": it never answers and starts nothing
  *   stopFails        true: /debug/stop answers { success: false } and the session stays as it is
  *   stateFails       true: GET /state is answered HTTP 500 (a bridge that took a launch and then fails)
  *   breakpoints      [{ file, line, enabled }]
@@ -78,11 +80,12 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
         return { breakpoints: scene.breakpoints ?? [] }
       case 'POST /debug/launch':
         if (scene.launchFails) return { success: false, error: 'Error: configuration not found' }
+        if (scene.launchHangs === 'nothing') return { hangs: true }
         if ((scene.state ?? 'inactive') === 'inactive') {
           scene.state = 'running'
           writeScene(scene)
         }
-        return { success: true }
+        return scene.launchHangs === 'started' ? { hangs: true } : { success: true }
       case 'POST /debug/continue':
         scene.state = 'running'
         writeScene(scene)
@@ -128,6 +131,8 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
         .end(JSON.stringify({ error: `Unknown route: ${request.method} ${request.url}` }))
       return
     }
+    // A request the bridge took and never answers: the connection stays open until the client gives up
+    if (answer.hangs) return
     if (answer.httpStatus !== undefined) {
       response.writeHead(answer.httpStatus).end(JSON.stringify({ error: 'Internal error' }))
       return

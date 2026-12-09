@@ -65,7 +65,7 @@ $DW debug attach fe --ide cursor --project <dir> --config @chrome --break src/Ca
 - The editor needs the extension `laststance.vscode-debug-mcp-bridge` and its server running: "Debug MCP Bridge: Start Server" in the Command Palette (`DEBUG_IDE` says so when it does not answer).
 - The bridge tracks one debug session per editor window: a second `attach` with a bridge IDE is refused (`DEBUG_STATE`).
 - `--config <name>` starts a configuration of `launch.json` by its name.
-- A launch the bridge took is a session: `attach` records it and keeps its breakpoints even when a look at the bridge's state right after fails, and the next `dw debug wait` says what it does.
+- A launch the bridge took is a session: `attach` records it and keeps its breakpoints even when a look at the bridge's state right after fails, and the next `dw debug wait` says what it does. A launch it did not answer within 30 s is looked at in the bridge's state: a session that runs there is the one it started; with none, `attach` fails with `DEBUG_IDE` naming the request that hung.
 
 ## Values
 

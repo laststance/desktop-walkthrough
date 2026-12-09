@@ -152,6 +152,36 @@ test('a launch the bridge took is a started session even when its state cannot b
   expect(received().map(([route]) => route)).toEqual(['POST /debug/launch', 'GET /state'])
 })
 
+// Value: protects=a launch that gets no answer in time is no verdict: a session that runs in the bridge's /state afterwards is the one it started; only when none runs is it the failure that names the hung request;
+//   fails_when=a launch that started the session but never answered (seen with Cursor 3.34.3, issue 51) is reported as failed: attach removes the breakpoints and records nothing while the session runs;
+//   no_claim=why a real editor leaves the launch unanswered (issue 51: not found)
+test('a launch without an answer is a started session when the bridge then shows one running', async () => {
+  // Arrange
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({ state: 'inactive', launchHangs: 'started' })
+
+  // Act
+  const started = await backend.start('Listen for Xdebug')
+  scratch.arrange({ state: 'inactive', launchHangs: 'nothing' })
+  const failure: unknown = await backend.start('Listen for Xdebug').catch((error: unknown) => error)
+
+  // Assert
+  expect(started).toEqual({ sessionId: 'active', state: 'running' })
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('took POST /debug/launch and did not answer within 0 s')
+  expect(received().map(([route]) => route)).toEqual([
+    'POST /debug/launch',
+    'GET /state',
+    'POST /debug/launch',
+    'GET /state',
+  ])
+})
+
 // Value: protects=breakpoints are set one POST /breakpoint per point and get the id <file>:<line>; they are listed from /breakpoints; removing sends one DELETE /breakpoint per breakpoint, with its file and line;
 //   fails_when=a wrong path or verb, or a removal that names another place than the breakpoint's;
 //   no_claim=that the real extension answers this way: live check L6
