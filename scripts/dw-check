@@ -7486,25 +7486,36 @@ fi
 
 # Value: protects=a page session is refused while its run configuration already runs in the IDE (the user started it
 #   there), before anything is closed: the Chrome on that configuration's profile is the one they debug in;
-#   fails_when=attach closes that Chrome as a leftover and only then learns that the configuration runs;
-#   seam=the stand-in IDE lists a live session of the configuration; a profile with a live lock in the scratch caches;
-#   kill is a stand-in; no_claim=what the real IDE does with a second start
+#   fails_when=attach closes that Chrome as a leftover and only then learns that the configuration runs (the case
+#   passed then too while no Chrome ran on that profile: #55 row 23);
+#   seam=the stand-in IDE lists a live session of the configuration; a stand-in Chrome (a perl process whose command
+#   line names the profile) holds that profile's lock in the scratch caches; kill is a stand-in;
+#   no_claim=what the real IDE does with a second start
 # Arrange
 debug_fresh
 debug_scene ide '{"sessions":{"sess-user":{"state":"running","position":null,"config":"dw debug: http://localhost:3457"}}}'
+users_profile="$debug_dir/caches/PhpStorm2026.3/JavaScriptDebugger/chrome-profiles/17301dde/JavascriptDebugType_dw_debug__http___localhost_3457"
+mkdir -p "$users_profile"
+perl -e 'sleep 60' -- --user-data-dir="$users_profile" > /dev/null 2>&1 &
+users_chrome=$!
+debug_pids="$debug_pids $users_chrome"
+disown "$users_chrome"
+ln -s "my-mac.local-$users_chrome" "$users_profile/SingletonLock"
 rm -f "$debug_dir/kills"
 # Act
 debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
 # Assert
 case "$code:$out" in
   1:'dw: DEBUG_STATE "dw debug: http://localhost:3457" runs in the IDE already: stop it there'*)
-    if [ -z "$(debug_calls create_new_file)" ] && [ -z "$(debug_calls xdebug_start_debugger_session)" ] && [ ! -s "$debug_dir/kills" ]; then
+    if [ -z "$(debug_calls create_new_file)" ] && [ -z "$(debug_calls xdebug_start_debugger_session)" ] && [ ! -s "$debug_dir/kills" ] \
+      && kill -0 "$users_chrome" 2>/dev/null && [ -L "$users_profile/SingletonLock" ]; then
       pass "dw debug attach refuses a page whose run configuration already runs in the IDE, before it closes or writes anything"
     else
-      fail "dw debug attach beside a running configuration reached the IDE or a process: $(jq -c '.tool' "$debug_dir/ide/requests.jsonl" | tr '\n' ' ')"
+      fail "dw debug attach beside a running configuration reached the IDE or a process: $(jq -c '.tool' "$debug_dir/ide/requests.jsonl" | tr '\n' ' ') | the Chrome on its profile: $(kill -0 "$users_chrome" 2>/dev/null && echo runs || echo gone), lock $([ -L "$users_profile/SingletonLock" ] && echo kept || echo removed)"
     fi ;;
   *) fail "dw debug attach beside a running configuration (exit $code): $out" ;;
 esac
+kill "$users_chrome" 2>/dev/null
 
 # Value: protects=a breakpoint dw set that moved with its code (the IDE lists its id at another line) is still dw's:
 #   asked for at its old line again, a new one is set there and both are on record, so --clear removes both;
