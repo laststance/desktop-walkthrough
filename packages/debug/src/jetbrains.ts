@@ -56,7 +56,11 @@ export const SENT_PROPERTIES = {
   xdebug_list_breakpoints: [],
   get_run_configurations: [],
 } as const satisfies Record<string, readonly string[]>
-type ToolName = keyof typeof SENT_PROPERTIES
+/** What an attach to the Debug browser sends besides: the run configuration is written through the IDE. */
+export const CHROME_ATTACH_PROPERTIES = {
+  create_new_file: ['pathInProject', 'text', 'overwrite'],
+} as const satisfies Record<string, readonly string[]>
+type ToolName = keyof typeof SENT_PROPERTIES | keyof typeof CHROME_ATTACH_PROPERTIES
 
 /** How long the IDE gets to end a session before `STOP` returns. */
 const STOP_TIMEOUT_MS = 5_000
@@ -89,6 +93,7 @@ export type JetBrainsOptions = {
 export class JetBrainsBackend implements DebuggerBackend {
   private readonly client: McpClient
   private readonly sleep: (milliseconds: number) => Promise<void>
+  private tools: McpTool[] = []
   private schemas = new Map<string, Record<string, unknown>>()
 
   constructor(private readonly options: JetBrainsOptions) {
@@ -102,41 +107,71 @@ export class JetBrainsBackend implements DebuggerBackend {
 
   async connect(): Promise<{ ide: string; tools: string[] }> {
     await this.client.initialize()
-    const tools = await this.client.listTools()
-    this.schemas = new Map(tools.map((tool) => [tool.name, tool.inputSchema ?? {}]))
-    const missing = missingFromToolset(tools)
+    this.tools = await this.client.listTools()
+    this.schemas = new Map(this.tools.map((tool) => [tool.name, tool.inputSchema ?? {}]))
+    const missing = missingFromToolset(this.tools)
     if (missing !== null) {
       throw new DebugError(
         'DEBUG_IDE',
         `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`,
       )
     }
-    return { ide: this.options.ide, tools: tools.map((tool) => tool.name) }
+    return { ide: this.options.ide, tools: this.tools.map((tool) => tool.name) }
   }
 
   async start(config: string): Promise<Started> {
-    const result = await this.call(
-      'xdebug_start_debugger_session',
-      { configurationName: config, timeout: SESSION_START_TIMEOUT_MS },
-      'DEBUG_CONFIG',
-      SESSION_START_TIMEOUT_MS + IDE_WAIT_GRACE_MS,
-    )
-    const answer = isRecord(result) ? result : {}
+    let answer: Record<string, unknown> = {}
+    try {
+      const result = await this.callTool(
+        'xdebug_start_debugger_session',
+        { configurationName: config, timeout: SESSION_START_TIMEOUT_MS },
+        SESSION_START_TIMEOUT_MS + IDE_WAIT_GRACE_MS,
+      )
+      if (isRecord(result)) answer = result
+    } catch (error) {
+      if (error instanceof McpToolError) throw toolFailure(error, 'DEBUG_CONFIG')
+      // No answer in time is no verdict yet: the IDE asks its user in a dialog before it runs a
+      // configuration for an MCP client, and the call waits for that answer
+      if (!(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
+    }
     const sessionId = readString(answer, 'sessionId')
     const output = readString(answer, 'output')
-    const state =
-      sessionState(readString(answer, 'state')) ?? (sessionId === undefined ? 'failed_to_start' : 'running')
-    return { sessionId: sessionId ?? '', state, ...(output === undefined ? {} : { output }) }
+    const state = sessionState(readString(answer, 'state'))
+    if (sessionId !== undefined || state === 'failed_to_start') {
+      return {
+        sessionId: sessionId ?? '',
+        state: state ?? 'running',
+        ...(output === undefined ? {} : { output }),
+      }
+    }
+    // An answer without a session: the session may have started all the same (the dialog was answered late)
+    const started = await this.sessionOf(config)
+    if (started !== null) return started
+    throw new DebugError(
+      'DEBUG_CONFIG',
+      `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. Press Allow there and run this command again, or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`,
+    )
   }
 
   async startChromeAttach(browser: BrowserTarget, project: string): Promise<ChromeAttach> {
     const config = chromeConfigName(browser.port)
     let wroteConfig: string | null = null
     if (!(await this.runConfigurationNames()).includes(config)) {
+      const missing = missingFromToolset(this.tools, CHROME_ATTACH_PROPERTIES)
+      if (missing !== null) {
+        throw new DebugError(
+          'DEBUG_IDE',
+          `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`,
+        )
+      }
       wroteConfig = chromeRunConfigFile(project, browser.port)
-      fs.mkdirSync(path.dirname(wroteConfig), { recursive: true })
-      fs.writeFileSync(wroteConfig, chromeRunConfigXml(browser.port))
-      // The IDE reads the new project file by itself: it is asked until it lists the name
+      // Written through the IDE: it lists a file of its own making within seconds, and one that only
+      // appeared on disk not for a long while (seen on PhpStorm 2026.3.1)
+      await this.call('create_new_file', {
+        pathInProject: path.relative(project, wroteConfig),
+        text: chromeRunConfigXml(browser.port),
+        overwrite: true,
+      })
       if (!(await this.listsRunConfiguration(config))) {
         fs.rmSync(wroteConfig, { force: true })
         throw new DebugError(
@@ -266,6 +301,22 @@ export class JetBrainsBackend implements DebuggerBackend {
     }
   }
 
+  /** The live session of run configuration `config`, or `null` when the IDE runs none. */
+  private async sessionOf(config: string): Promise<Started | null> {
+    const result = await this.call('xdebug_get_debugger_status', {})
+    const sessions = isRecord(result) ? readRecords(result, 'sessions') : []
+    for (const session of sessions) {
+      const sessionId = readString(session, 'sessionId')
+      const state = sessionState(readString(session, 'state'))
+      const ofConfig = [readString(session, 'runConfigurationName'), readString(session, 'name')].includes(
+        config,
+      )
+      if (sessionId !== undefined && ofConfig && (state === 'running' || state === 'paused'))
+        return { sessionId, state }
+    }
+    return null
+  }
+
   /** The names of the project's run configurations, as `get_run_configurations` lists them. */
   private async runConfigurationNames(): Promise<string[]> {
     return namesIn(await this.call('get_run_configurations', {}))
@@ -342,20 +393,24 @@ function toolFailure(error: McpToolError, code: DebugCode): DebugError {
  * on the answer to `tools/list`.
  *
  * @param tools - The tools the IDE's MCP server lists.
+ * @param sent - The tools to look for, each with the properties sent to it ({@link SENT_PROPERTIES} unless given).
  * @returns
- * - `null` when every tool of {@link SENT_PROPERTIES} is there with every property sent to it
+ * - `null` when every tool of `sent` is there with every property sent to it
  * - Else the reason, naming the missing tools or the first tool and property that is missing
  * @example
  * missingFromToolset([]) // => 'has no tool xdebug_start_debugger_session, …: dw debug needs the Debugger MCP Toolset …'
  */
-export function missingFromToolset(tools: McpTool[]): string | null {
+export function missingFromToolset(
+  tools: McpTool[],
+  sent: Record<string, readonly string[]> = SENT_PROPERTIES,
+): string | null {
   const schemas = new Map(tools.map((tool) => [tool.name, tool.inputSchema ?? {}]))
-  const missingTools = Object.keys(SENT_PROPERTIES).filter((tool) => !schemas.has(tool))
+  const missingTools = Object.keys(sent).filter((tool) => !schemas.has(tool))
   if (missingTools.length > 0) {
     return `has no tool ${missingTools.join(', ')}: dw debug needs the Debugger MCP Toolset (PhpStorm has it, WebStorm does not)`
   }
-  for (const [tool, sent] of Object.entries(SENT_PROPERTIES)) {
-    for (const property of sent) {
+  for (const [tool, properties] of Object.entries(sent)) {
+    for (const property of properties) {
       if (!schemaLists(schemas.get(tool), property)) {
         return `lists no property "${property}" for its tool ${tool}: this version's Debugger MCP Toolset differs from the one dw debug was written for`
       }

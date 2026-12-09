@@ -14,6 +14,8 @@ export const SESSION_START_TIMEOUT_MS = 60_000
  * there on the owner's Mac on 2026-12-09).
  */
 export const JETBRAINS_DEFAULT_MCP_PORTS = { phpstorm: 64442, webstorm: 64542 } as const
+/** How long one look for an IDE's MCP server on a port may take. */
+export const ENDPOINT_PROBE_TIMEOUT_MS = 1_500
 /** The Debug MCP Bridge's port when `VSCODE_DEBUG_PORT` is not set. */
 export const BRIDGE_DEFAULT_PORT = 7779
 /** How often the bridge backend asks `/state` while it waits for a pause. */

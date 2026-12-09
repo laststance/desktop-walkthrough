@@ -22,7 +22,7 @@ afterEach(async () => {
   scratch.remove()
 })
 
-// Value: protects=opening a session is initialize followed by notifications/initialized, the notification already inside the session;
+// Value: protects=opening a session is initialize followed by notifications/initialized, the notification already inside the session, and the server's own name is kept (dw finds the right IDE by it);
 //   fails_when=the notification is not sent (a strict server then refuses every call) or goes out without the session id;
 //   no_claim=that a real IDE insists on the notification (the stand-in is node:http): live check L1
 test('opening a session announces it to the server', async () => {
@@ -33,6 +33,7 @@ test('opening a session announces it to the server', async () => {
   await client.initialize()
 
   // Assert
+  expect(client.server).toBe('PhpStorm MCP Server')
   expect(scratch.requests().map((request) => [request['method'], request['sessionHeader']])).toEqual([
     ['initialize', null],
     ['notifications/initialized', 'stand-in-1'],

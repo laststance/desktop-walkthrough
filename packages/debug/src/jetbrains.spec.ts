@@ -55,7 +55,7 @@ test('connecting to an IDE with the Debugger MCP Toolset succeeds', async () => 
 
   // Assert
   expect(connected.ide).toBe('phpstorm')
-  expect(connected.tools).toHaveLength(17)
+  expect(connected.tools).toHaveLength(18)
 })
 
 // Value: protects=an IDE without a tool dw debug needs is refused at connect, by the tool's name (WebStorm has no Debugger MCP Toolset);
@@ -140,10 +140,10 @@ test('starting a run configuration the IDE does not have fails with DEBUG_CONFIG
   expect(String(failure)).toContain("Run configuration 'Nope' not found")
 })
 
-// Value: protects=attaching to the Debug browser writes the run configuration as a project file when the IDE lists none, then starts it by name;
-//   fails_when=no file is written, the file names another port, or the session is started under another name;
-//   no_claim=that PhpStorm accepts this XML (unknown U5): live check L2
-test('attaching to the Debug browser writes the run configuration and starts it', async () => {
+// Value: protects=attaching to the Debug browser writes the run configuration as a project file through the IDE's own create_new_file when the IDE lists none, then starts it by name;
+//   fails_when=the file is written past the IDE (PhpStorm 2026.3.1 did not list such a file within 10 s), names another port, or the session is started under another name;
+//   no_claim=how long a real IDE takes to list the file it wrote (2 s were seen on 2026-12-09): live check L2
+test('attaching to the Debug browser writes the run configuration through the IDE and starts it', async () => {
   // Arrange
   const backend = backendFor()
   await backend.connect()
@@ -154,11 +154,39 @@ test('attaching to the Debug browser writes the run configuration and starts it'
   // Assert
   const written = path.join(project, '.idea', 'runConfigurations', 'dw_debug_chrome_9222.xml')
   expect(attached).toMatchObject({ config: 'dw debug: Chrome 9222', wroteConfig: written, state: 'running' })
+  expect(callsOf('create_new_file')).toEqual([
+    {
+      pathInProject: '.idea/runConfigurations/dw_debug_chrome_9222.xml',
+      text: fs.readFileSync(written, 'utf8'),
+      overwrite: true,
+      projectPath: project,
+    },
+  ])
   expect(fs.readFileSync(written, 'utf8')).toContain('type="ChromiumRemoteDebugType"')
   expect(fs.readFileSync(written, 'utf8')).toContain('port="9222"')
   expect(callsOf('xdebug_start_debugger_session')).toEqual([
     { configurationName: 'dw debug: Chrome 9222', timeout: 60000, projectPath: project },
   ])
+})
+
+// Value: protects=an IDE that cannot write a file for dw (no create_new_file) is refused before anything is written, by the tool's name;
+//   fails_when=the attach goes on and waits for a configuration nobody wrote;
+//   no_claim=none beyond protects
+test('attaching to the Debug browser on an IDE without create_new_file fails with DEBUG_IDE and names the tool', async () => {
+  // Arrange
+  scratch.arrange({ withoutTools: ['create_new_file'] })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const failure = await backend
+    .startChromeAttach({ port: 9222, url: 'http://localhost:3000/' }, project)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('has no tool create_new_file')
+  expect(fs.existsSync(path.join(project, '.idea'))).toBe(false)
 })
 
 // Value: protects=when the IDE never lists the configuration dw wrote, the attach ends with DEBUG_CONFIG and the steps to create it by hand, and the file is gone again;
@@ -182,6 +210,40 @@ test('attaching to the Debug browser fails with DEBUG_CONFIG when the IDE never 
     false,
   )
   expect(callsOf('xdebug_start_debugger_session')).toEqual([])
+})
+
+// Value: protects=a start the IDE answers with nothing (its "Confirm Command Execution" dialog was answered late) still finds the session it started, by the configuration's name;
+//   fails_when=an empty answer is taken for a failed start although the session runs (the user allowed it and dw says it failed);
+//   no_claim=how PhpStorm really answers after a late Allow (an empty body was seen once, on 2026-12-09)
+test('a start that is answered with nothing still returns the session the IDE started', async () => {
+  // Arrange
+  scratch.arrange({ runConfigurations: ['X'], start: { state: 'running', silent: true } })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const started = await backend.start('X')
+
+  // Assert
+  expect(started).toEqual({ sessionId: 'sess-1', state: 'running' })
+})
+
+// Value: protects=a start nobody allowed in the IDE ends with DEBUG_CONFIG and names the dialog and the brave mode switch;
+//   fails_when=the command reports an unreachable IDE, or a session that does not exist;
+//   no_claim=the dialog's wording in other IDE versions
+test('a start that is answered with nothing and started no session fails with DEBUG_CONFIG and names the dialog', async () => {
+  // Arrange
+  scratch.arrange({ runConfigurations: ['X'], startsNothing: true })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const failure = await backend.start('X').catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
+  expect(String(failure)).toContain('"Confirm Command Execution"')
+  expect(String(failure)).toContain('brave mode')
 })
 
 // Value: protects=setting breakpoints returns the IDE's id for each point; listing reads every breakpoint with a plain path; removing sends exactly the ids given;

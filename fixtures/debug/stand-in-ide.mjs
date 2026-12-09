@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Stand-in IDE: a local HTTP server that answers like the built-in MCP server of PhpStorm with its
- * Debugger MCP Toolset (Streamable HTTP, the 16 `xdebug_*` tools and `get_run_configurations`).
+ * Debugger MCP Toolset (Streamable HTTP, the 16 `xdebug_*` tools, `get_run_configurations` and
+ * `create_new_file`).
  *
  * Why it exists: `scripts/dw-check` and the unit tests of `packages/debug` run `dw debug` against it,
  * so no IDE has to run. What it stands in for and what it does not is said in each test's card.
@@ -14,14 +15,19 @@
  *   withoutTools         tool names left out of tools/list
  *   runConfigurations    names get_run_configurations lists
  *   readsProjectFiles    false: do not list the configurations in <projectPath>/.idea/runConfigurations
- *   start                { state, output }: what xdebug_start_debugger_session answers (default running)
- *   sessions             { <sessionId>: { state, position: { filePath, line } } }
+ *   start                { state, output, silent }: what xdebug_start_debugger_session answers (default
+ *                        running); silent: the session starts, but the call is answered with an empty body
+ *                        (as the IDE does when its "Confirm Command Execution" dialog is answered late)
+ *   startsNothing        true: xdebug_start_debugger_session is answered with an empty body and no session
+ *                        starts (nobody answered the dialog)
+ *   sessions             { <sessionId>: { state, position: { filePath, line }, config } }
  *   breakpoints          [{ id, file, line, owner }]
  *   refuseBreakpointsAt  lines the IDE sets no breakpoint on
  *   frames               the paused session's stack (presentation, index, file, line, isCurrent)
  *   frameValues          the text xdebug_get_frame_values answers
  *   values               { "<path joined by .>": text } for xdebug_get_value_by_path
  *   evaluations          { "<expression>": text } for xdebug_evaluate_expression
+ *   serverName           the name it gives itself at initialize (default "PhpStorm MCP Server")
  *   waitTimeoutIsError   true: a WAIT_FOR_PAUSE that runs out is a tool error, not a `running` result
  *
  * Every JSON-RPC message it receives is one line of the requests file:
@@ -76,6 +82,14 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
         }
         return { value: { configurations: names.map((configurationName) => ({ name: configurationName })) } }
       }
+      case 'create_new_file': {
+        const file = path.join(args.projectPath ?? '', args.pathInProject)
+        if (fs.existsSync(file) && args.overwrite !== true)
+          return { error: `File already exists: ${args.pathInProject}` }
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, args.text ?? '')
+        return { text: `[success]` }
+      }
       case 'xdebug_start_debugger_session': {
         const listed = await callTool('get_run_configurations', args)
         if (
@@ -84,14 +98,19 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
           return { error: `Run configuration '${args.configurationName}' not found` }
         }
         const start = scene.start ?? { state: 'running' }
+        if (scene.startsNothing) return { silent: true }
         if (start.state === 'failed_to_start') {
           return {
             value: { name: args.configurationName, state: 'failed_to_start', output: start.output ?? '' },
           }
         }
         const sessionId = `sess-${Object.keys(scene.sessions ?? {}).length + 1}`
-        scene.sessions = { ...scene.sessions, [sessionId]: { state: start.state, position: null } }
+        scene.sessions = {
+          ...scene.sessions,
+          [sessionId]: { state: start.state, position: null, config: args.configurationName },
+        }
         writeScene(scene)
+        if (start.silent) return { silent: true }
         return {
           value: {
             sessionId,
@@ -109,8 +128,9 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
           .filter(([sessionId]) => args.sessionId === undefined || sessionId === args.sessionId)
           .map(([sessionId, entry]) => ({
             sessionId,
-            name: sessionId,
+            name: entry.config ?? sessionId,
             state: entry.state,
+            ...(entry.config ? { runConfigurationName: entry.config } : {}),
             ...(entry.position ? { currentPosition: entry.position } : {}),
           }))
         return { value: { sessions, activeSessionId: sessions[0]?.sessionId ?? null } }
@@ -208,7 +228,7 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       return {
         protocolVersion: message.params?.protocolVersion ?? '2025-06-18',
         capabilities: { tools: {} },
-        serverInfo: { name: 'stand-in IDE', version: '1' },
+        serverInfo: { name: scene.serverName ?? 'PhpStorm MCP Server', version: 'stand-in' },
       }
     }
     if (message.method === 'tools/list') {
@@ -220,6 +240,7 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
         return { rpcError: { code: -32602, message: `Unknown tool: ${name}` } }
       }
       const answer = await callTool(name, args)
+      if (answer.silent) return { silent: true }
       if (answer.error !== undefined)
         return { content: [{ type: 'text', text: answer.error }], isError: true }
       if (answer.text !== undefined) return { content: [{ type: 'text', text: answer.text }] }
@@ -276,6 +297,11 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       return
     }
     const result = await answerTo(message)
+    if (result.silent) {
+      // An answer with nothing in it
+      response.writeHead(200, { ...sessionHeaders, 'content-type': 'application/json' }).end()
+      return
+    }
     const reply =
       result.rpcError === undefined
         ? { jsonrpc: '2.0', id: message.id, result }

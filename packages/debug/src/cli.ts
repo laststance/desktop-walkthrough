@@ -25,9 +25,9 @@ import { BridgeBackend, refuseSecondBridgeSession } from './bridge'
 import { browserSocket, firstFreePort, isPortFree, setCookie, waitForBrowser } from './cdp'
 import {
   bridgeEndpoint,
+  findJetbrainsEndpoint,
   IDE_BACKENDS,
   isIdeName,
-  jetbrainsEndpoint,
   mcpHeaders,
   type IdeName,
 } from './configs'
@@ -145,8 +145,10 @@ async function connectedBackend(
   return backend
 }
 
-function endpointOf(ide: IdeName, env: Context['env']): string {
-  return ide === 'phpstorm' || ide === 'webstorm' ? jetbrainsEndpoint(ide, env) : bridgeEndpoint(env)
+function endpointOf(ide: IdeName, env: Context['env']): Promise<string> {
+  return ide === 'phpstorm' || ide === 'webstorm'
+    ? findJetbrainsEndpoint(ide, env)
+    : Promise.resolve(bridgeEndpoint(env))
 }
 
 /** A file as the commands print it: relative to the project where it lies inside it. */
@@ -344,8 +346,14 @@ async function attach(context: Context, args: string[]): Promise<number> {
   if (config === '@chrome' && browser === null) {
     throw new DebugError('DEBUG_BROWSER', 'no Debug browser runs: dw debug browser <url> first')
   }
-  const target = { ide, project, endpoint: endpointOf(ide, context.env) }
+  const target = { ide, project, endpoint: await endpointOf(ide, context.env) }
   const backend = await connectedBackend(target, context.env)
+  if (IDE_BACKENDS[ide] === 'jetbrains') {
+    // The tool call waits for a person when the IDE asks: said before the wait, so the agent can say it on
+    context.warn(
+      'debug attach: the IDE may ask in a dialog ("Confirm Command Execution") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)',
+    )
+  }
   const started =
     browser === null
       ? { ...(await backend.start(config)), config, wroteConfig: null }
@@ -768,7 +776,7 @@ async function end(context: Context, args: string[]): Promise<number> {
 
 async function doctor(context: Context, args: string[]): Promise<number> {
   parsed('doctor', args, {})
-  const endpoint = jetbrainsEndpoint('phpstorm', context.env)
+  const endpoint = await findJetbrainsEndpoint('phpstorm', context.env)
   try {
     const client = new McpClient({
       url: endpoint,
@@ -811,7 +819,7 @@ async function listIdeTools(context: Context, args: string[]): Promise<number> {
   const ide = textOption(values, 'ide') ?? 'phpstorm'
   if (ide !== 'phpstorm' && ide !== 'webstorm')
     throw new UsageError('usage: debug.mjs tools --ide phpstorm|webstorm [--raw]')
-  const endpoint = jetbrainsEndpoint(ide, context.env)
+  const endpoint = await findJetbrainsEndpoint(ide, context.env)
   const client = new McpClient({ url: endpoint, headers: mcpHeaders(context.env) })
   await client.initialize()
   const listed = await client.listTools()

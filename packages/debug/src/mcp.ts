@@ -61,6 +61,7 @@ export class McpClient {
   private readonly callTimeoutMs: number
   private sessionId: string | null = null
   private protocolVersion: string | null = null
+  private serverName: string | null = null
   private nextRequestId = 1
 
   constructor(options: McpClientOptions) {
@@ -83,7 +84,14 @@ export class McpClient {
       clientInfo: { name: 'dw-debug', version: '1' },
     })
     this.protocolVersion = (isRecord(result) && readString(result, 'protocolVersion')) || MCP_PROTOCOL_VERSION
+    const serverInfo = isRecord(result) ? result['serverInfo'] : undefined
+    this.serverName = isRecord(serverInfo) ? (readString(serverInfo, 'name') ?? null) : null
     await this.post({ jsonrpc: '2.0', method: 'notifications/initialized' }, this.callTimeoutMs)
+  }
+
+  /** The name the server gave itself at `initialize` (`PhpStorm MCP Server`), or `null` before it or without one. */
+  get server(): string | null {
+    return this.serverName
   }
 
   /**

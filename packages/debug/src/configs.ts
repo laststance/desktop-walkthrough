@@ -3,12 +3,19 @@
  * the endpoint of the built-in MCP server (PhpStorm, WebStorm), its extra headers, the run
  * configuration dw writes for PhpStorm, and the launch configuration it posts to the bridge.
  */
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
 import { DebugError, type BrowserTarget } from './backend'
-import { BRIDGE_DEFAULT_PORT, JETBRAINS_DEFAULT_MCP_PORTS, STATE_FILE_MODE } from './constants'
+import {
+  BRIDGE_DEFAULT_PORT,
+  ENDPOINT_PROBE_TIMEOUT_MS,
+  JETBRAINS_DEFAULT_MCP_PORTS,
+  STATE_FILE_MODE,
+} from './constants'
+import { McpClient } from './mcp'
 import { isRecord } from './utils/isRecord'
 
 export const IDE_BACKENDS = {
@@ -41,9 +48,22 @@ export function isIdeName(name: string): name is IdeName {
   return Object.hasOwn(IDE_BACKENDS, name)
 }
 
+/** The name each IDE's MCP server gives itself at `initialize`, and its process's name as `lsof` lists it. */
+const JETBRAINS_SERVER_NAMES = { phpstorm: 'PhpStorm MCP Server', webstorm: 'WebStorm MCP Server' } as const
+const JETBRAINS_PROCESS_NAMES = { phpstorm: 'phpstorm', webstorm: 'webstorm' } as const
+
+const DEFAULT_SETTINGS_ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'JetBrains')
+
+/** How {@link findJetbrainsEndpoint} looks at this Mac: the tests pass their own. */
+export type EndpointProbes = {
+  /** The name the MCP server at `url` gives itself, or `null` when none answers there. */
+  serverNameAt: (url: string) => Promise<string | null>
+  /** The TCP ports the processes named `processName` listen on. */
+  listeningPorts: (processName: string) => Promise<number[]>
+}
+
 /**
- * Finds the Streamable HTTP endpoint of a JetBrains IDE's built-in MCP server; `dw debug attach` and
- * `dw doctor` call it before they connect.
+ * Names the Streamable HTTP endpoint a JetBrains IDE's MCP server should be at, without looking for it.
  *
  * @param ide - `phpstorm` or `webstorm`.
  * @param env - The environment (`DW_DEBUG_MCP_URL` overrides everything).
@@ -58,11 +78,92 @@ export function isIdeName(name: string): name is IdeName {
 export function jetbrainsEndpoint(
   ide: JetBrainsIde,
   env: Environment,
-  settingsRoot: string = path.join(os.homedir(), 'Library', 'Application Support', 'JetBrains'),
+  settingsRoot: string = DEFAULT_SETTINGS_ROOT,
 ): string {
+  return pinnedEndpoint(ide, env, settingsRoot) ?? streamUrl(JETBRAINS_DEFAULT_MCP_PORTS[ide])
+}
+
+/**
+ * Finds the Streamable HTTP endpoint of a running JetBrains IDE's MCP server; `dw debug attach` and
+ * `dw doctor` call it before they connect, so no port has to be told.
+ *
+ * @param ide - `phpstorm` or `webstorm`.
+ * @param env - The environment.
+ * @param probes - How this Mac is looked at.
+ * @param settingsRoot - Where JetBrains IDEs keep their settings folders.
+ * @returns
+ * - The endpoint `DW_DEBUG_MCP_URL` or the IDE's settings name, when one does
+ * - Else the IDE's default port when that IDE's MCP server answers there
+ * - Else the port of the IDE's process that answers as that IDE's MCP server
+ * - Else the default port's endpoint (nothing answers: the connect then says so)
+ * @example
+ * await findJetbrainsEndpoint('phpstorm', {}) // => 'http://127.0.0.1:64442/stream'
+ */
+export async function findJetbrainsEndpoint(
+  ide: JetBrainsIde,
+  env: Environment,
+  probes: EndpointProbes = MAC_PROBES,
+  settingsRoot: string = DEFAULT_SETTINGS_ROOT,
+): Promise<string> {
+  const pinned = pinnedEndpoint(ide, env, settingsRoot)
+  if (pinned !== null) return pinned
+  const byDefault = streamUrl(JETBRAINS_DEFAULT_MCP_PORTS[ide])
+  if ((await probes.serverNameAt(byDefault)) === JETBRAINS_SERVER_NAMES[ide]) return byDefault
+  // The default port was taken when the IDE started, or this version counts differently: ask its process
+  for (const port of await probes.listeningPorts(JETBRAINS_PROCESS_NAMES[ide])) {
+    const candidate = streamUrl(port)
+    if (candidate !== byDefault && (await probes.serverNameAt(candidate)) === JETBRAINS_SERVER_NAMES[ide]) {
+      return candidate
+    }
+  }
+  return byDefault
+}
+
+function streamUrl(port: number): `http://127.0.0.1:${number}/stream` {
+  return `http://127.0.0.1:${port}/stream`
+}
+
+/** The endpoint the environment or the IDE's settings name, or `null` when neither does. */
+function pinnedEndpoint(ide: JetBrainsIde, env: Environment, settingsRoot: string): string | null {
   const override = env['DW_DEBUG_MCP_URL']
   if (override !== undefined && override !== '') return override
-  return `http://127.0.0.1:${configuredMcpPort(ide, settingsRoot) ?? JETBRAINS_DEFAULT_MCP_PORTS[ide]}/stream`
+  const configured = configuredMcpPort(ide, settingsRoot)
+  return configured === null ? null : streamUrl(configured)
+}
+
+/** The real probes: an MCP `initialize`, and `lsof` for the ports a process listens on. */
+const MAC_PROBES: EndpointProbes = {
+  serverNameAt: async (url) => {
+    const client = new McpClient({ url, callTimeoutMs: ENDPOINT_PROBE_TIMEOUT_MS })
+    try {
+      await client.initialize()
+      return client.server
+    } catch {
+      // Nothing there, or a listener that is no open MCP server (the IDE's restricted one answers 401)
+      return null
+    }
+  },
+  listeningPorts: (processName) =>
+    new Promise((resolve) => {
+      execFile(
+        'lsof',
+        ['-nP', '-iTCP', '-sTCP:LISTEN'],
+        { timeout: ENDPOINT_PROBE_TIMEOUT_MS * 3 },
+        (error, stdout) => {
+          if (error !== null) {
+            resolve([])
+            return
+          }
+          const ports = stdout.split('\n').flatMap((line) => {
+            const port = /:(\d+) \(LISTEN\)$/.exec(line)
+            return line.split(/\s+/)[0]?.toLowerCase() === processName && port !== null
+              ? [Number(port[1])]
+              : []
+          })
+          resolve([...new Set(ports)].toSorted((left, right) => left - right))
+        },
+      )
+    }),
 }
 
 /** The `mcpServerPort` of the newest settings folder of `ide`, or `null` when none names one. */

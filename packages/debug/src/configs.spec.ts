@@ -8,8 +8,10 @@ import {
   bridgeChromeAttachConfig,
   bridgeEndpoint,
   chromeRunConfigXml,
+  findJetbrainsEndpoint,
   jetbrainsEndpoint,
   mcpHeaders,
+  type EndpointProbes,
 } from './configs'
 
 let folder: string
@@ -132,6 +134,54 @@ test("the endpoint falls back to the IDE's own default port, and the environment
   expect(fromEnvironment).toBe('http://127.0.0.1:5000/mcp')
   expect(bridge).toBe('http://127.0.0.1:7779')
   expect(bridgeOnOtherPort).toBe('http://127.0.0.1:7800')
+})
+
+// Value: protects=the IDE's MCP server is found with no manual step: on the IDE's default port when it answers there as that IDE, else on the port of the IDE's process that does; a port the settings or the environment name is taken unasked;
+//   fails_when=another IDE's server on a port is taken for this one (two JetBrains IDEs run), a port that does not answer is returned although the IDE listens elsewhere, or a named port is probed;
+//   no_claim=the real probes (an MCP initialize and lsof stand behind `probes`): live check L1
+test("the IDE's MCP server is found on its default port, else among the ports its process listens on", async () => {
+  // Arrange: which server answers on which port, and what the IDE's process listens on
+  const probed: string[] = []
+  const probesWith = (servers: Record<number, string>): EndpointProbes => ({
+    serverNameAt: (url) => {
+      probed.push(url)
+      return Promise.resolve(servers[Number(new URL(url).port)] ?? null)
+    },
+    listeningPorts: () => Promise.resolve([21972, 63342, 64999]),
+  })
+
+  // Act
+  const onDefault = await findJetbrainsEndpoint(
+    'phpstorm',
+    {},
+    probesWith({ 64442: 'PhpStorm MCP Server' }),
+    folder,
+  )
+  const onAnotherPort = await findJetbrainsEndpoint(
+    'phpstorm',
+    {},
+    probesWith({
+      64442: 'IntelliJ IDEA MCP Server',
+      63342: 'WebStorm MCP Server',
+      64999: 'PhpStorm MCP Server',
+    }),
+    folder,
+  )
+  const nowhere = await findJetbrainsEndpoint('phpstorm', {}, probesWith({}), folder)
+  probed.length = 0
+  const named = await findJetbrainsEndpoint(
+    'phpstorm',
+    { DW_DEBUG_MCP_URL: 'http://127.0.0.1:5000/mcp' },
+    probesWith({}),
+    folder,
+  )
+
+  // Assert
+  expect(onDefault).toBe('http://127.0.0.1:64442/stream')
+  expect(onAnotherPort).toBe('http://127.0.0.1:64999/stream')
+  expect(nowhere).toBe('http://127.0.0.1:64442/stream')
+  expect(named).toBe('http://127.0.0.1:5000/mcp')
+  expect(probed).toEqual([])
 })
 
 // Value: protects=the headers file is read only when it is readable by its owner alone, and nothing of its content is ever in a message;
