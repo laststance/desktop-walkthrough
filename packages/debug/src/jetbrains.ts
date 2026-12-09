@@ -386,15 +386,17 @@ export class JetBrainsBackend implements DebuggerBackend {
       : waited
   }
 
-  /** {@link JetBrainsBackend.status} with a request that may take `timeoutMs` at most. */
+  /** {@link JetBrainsBackend.status} with requests that may take `timeoutMs` at most each. */
   private async statusWithin(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
     let result: unknown
     try {
       result = await this.callTool('xdebug_get_debugger_status', { sessionId }, timeoutMs)
     } catch (error) {
-      // A session the IDE no longer knows has ended
-      if (error instanceof McpToolError) return { state: 'stopped' }
-      throw error
+      if (!(error instanceof McpToolError)) throw error
+      // A refusal alone does not say that the session ended (the IDE may be busy for a moment): the
+      // IDE's list of sessions does. Read as an end, a refusal would drop the record of a live session
+      if (await this.isListed(sessionId, timeoutMs)) throw toolFailure(error, 'DEBUG_IDE')
+      return { state: 'stopped' }
     }
     const sessions = isRecord(result) ? readRecords(result, 'sessions') : []
     const session = sessions.find((entry) => readString(entry, 'sessionId') === sessionId)
@@ -474,6 +476,30 @@ export class JetBrainsBackend implements DebuggerBackend {
     // Gone already, or changed since: nothing of this call's to delete
     if (text !== written) return
     await this.removeConfig(file, config).catch(() => undefined)
+  }
+
+  /**
+   * Whether the IDE's list of debugger sessions still has `sessionId` as a live one (running or paused).
+   *
+   * Why it exists: the status call for a session can be refused for a reason that has nothing to do
+   * with the session, and only a session the IDE no longer lists has ended. Asked by
+   * {@link JetBrainsBackend.statusWithin} after such a refusal.
+   *
+   * @param sessionId - The debugger session's id.
+   * @param timeoutMs - How long the request may take.
+   * @returns `false` when the list has no such session, or lists it as stopped.
+   * @throws {@link DebugError} `DEBUG_IDE` when the IDE refuses the list too.
+   * @example
+   * ```ts
+   * await this.isListed('sess-1', 30_000) // => true while sess-1 runs or sits paused
+   * ```
+   */
+  private async isListed(sessionId: string, timeoutMs: number): Promise<boolean> {
+    const result = await this.call('xdebug_get_debugger_status', {}, 'DEBUG_IDE', timeoutMs)
+    return (isRecord(result) ? readRecords(result, 'sessions') : []).some((session) => {
+      const state = sessionState(readString(session, 'state'))
+      return readString(session, 'sessionId') === sessionId && (state === 'running' || state === 'paused')
+    })
   }
 
   /** The live sessions (running or paused) of run configuration `config`, in the IDE's order. */

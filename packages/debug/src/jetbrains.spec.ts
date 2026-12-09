@@ -749,10 +749,34 @@ test('status says where a session is paused, and that an unknown session has end
     position: { filePath: path.join(project, 'src/a.ts'), line: 3 },
   })
   expect(gone).toEqual({ state: 'stopped' })
+  // The refusal for sess-9 is checked against the IDE's list of sessions
   expect(callsOf('xdebug_get_debugger_status')).toEqual([
     { sessionId: 'sess-1', projectPath: project },
     { sessionId: 'sess-9', projectPath: project },
+    { projectPath: project },
   ])
+})
+
+// Value: protects=a status call the IDE refuses is not read as the session's end while the IDE still lists the session: the command fails with DEBUG_IDE and the record stays;
+//   fails_when=a short-lived refusal of the IDE reports a live session as ended, and dw debug end drops the record of a program that still sits paused;
+//   no_claim=the words PhpStorm uses for a session id it does not know (its list of sessions decides, not the text)
+test('a status call the IDE refuses does not end a session the IDE still lists', async () => {
+  // Arrange
+  scratch.arrange({
+    sessions: { 'sess-1': { state: 'paused', position: { filePath: 'src/a.ts', line: 3 } } },
+    failsStatusOf: 'sess-1',
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const status = backend.status('sess-1')
+
+  // Assert
+  await expect(status).rejects.toMatchObject({
+    code: 'DEBUG_IDE',
+    message: 'xdebug_get_debugger_status: The IDE is busy, try again',
+  })
 })
 
 // Value: protects=waiting returns the pause with its place once the session pauses, and `running` when it does not in time, however the IDE words a wait that ran out;

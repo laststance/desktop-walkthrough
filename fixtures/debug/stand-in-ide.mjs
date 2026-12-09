@@ -40,6 +40,8 @@
  *   evaluations          { "<expression>": text } for xdebug_evaluate_expression
  *   serverName           the name it gives itself at initialize (default "PhpStorm MCP Server")
  *   waitTimeoutIsError   true: a WAIT_FOR_PAUSE that runs out is a tool error, not a `running` result
+ *   failsStatusOf        a session id: an xdebug_get_debugger_status call that names it is a tool error although the
+ *                        session is there (an IDE that is busy for a moment); the call without an id lists it
  *   hangs                JSON-RPC methods and tool names it takes and never answers (an IDE that stops answering)
  *
  * Every JSON-RPC message it receives is one line of the requests file:
@@ -164,6 +166,8 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       case 'xdebug_get_debugger_status': {
         if (args.sessionId !== undefined && session === undefined)
           return { error: `No session ${args.sessionId}` }
+        if (args.sessionId !== undefined && args.sessionId === scene.failsStatusOf)
+          return { error: 'The IDE is busy, try again' }
         const sessions = Object.entries(scene.sessions ?? {})
           .filter(([sessionId]) => args.sessionId === undefined || sessionId === args.sessionId)
           .map(([sessionId, entry]) => ({
