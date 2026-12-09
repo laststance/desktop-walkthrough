@@ -269,12 +269,10 @@ export class McpClient {
       return null
     }
     const contentType = response.headers.get('content-type') ?? ''
-    if (!contentType.includes('text/event-stream')) {
-      const parsed: unknown = await response.json().catch(() => null)
-      return isRecord(parsed) ? parsed : null
-    }
+    let text: string
     try {
-      return await readEventStream(response, expectedId)
+      if (contentType.includes('text/event-stream')) return await readEventStream(response, expectedId)
+      text = await response.text()
     } catch (error) {
       // The headers came and the answer did not: the time ran out, or the IDE let go of the connection
       if (isTimeout(error)) throw this.noAnswerWithin(timeoutMs)
@@ -282,6 +280,13 @@ export class McpClient {
         'DEBUG_IDE',
         `the IDE's MCP server at ${this.url} closed the connection before it answered: is the IDE still running?`,
       )
+    }
+    try {
+      const parsed: unknown = JSON.parse(text)
+      return isRecord(parsed) ? parsed : null
+    } catch {
+      // A whole body that is no JSON holds no answer (the IDE sends an empty one when its dialog was answered late)
+      return null
     }
   }
 
