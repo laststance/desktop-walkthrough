@@ -283,7 +283,8 @@ export class McpClient {
     }
     try {
       const parsed: unknown = JSON.parse(text)
-      return isRecord(parsed) ? parsed : null
+      // A message for another request, or the server asking, is no answer to this one
+      return isRecord(parsed) && isAnswerTo(parsed, expectedId) ? parsed : null
     } catch {
       // A whole body that is no JSON holds no answer (the IDE sends an empty one when its dialog was answered late)
       return null
@@ -333,15 +334,27 @@ async function readEventStream(
       buffered = done ? '' : (events.pop() ?? '')
       for (const event of events) {
         const message = eventMessage(event)
-        // A message with a method is the server asking, not answering
-        if (message !== null && message['id'] === expectedId && message['method'] === undefined)
-          return message
+        if (message !== null && isAnswerTo(message, expectedId)) return message
       }
       if (done) return null
     }
   } finally {
     await reader.cancel().catch(() => undefined)
   }
+}
+
+/**
+ * Whether a JSON-RPC message is the answer to the request `expectedId`: it carries that id and no
+ * method (a message with a method is the server asking, not answering). `post` asks it of a JSON body
+ * and of each event of a stream.
+ *
+ * @example
+ * isAnswerTo({ jsonrpc: '2.0', id: 2, result: {} }, 2)              // => true
+ * isAnswerTo({ jsonrpc: '2.0', id: 2, method: 'roots/list' }, 2)    // => false
+ * isAnswerTo({ jsonrpc: '2.0', id: 1, result: {} }, 2)              // => false
+ */
+function isAnswerTo(message: Record<string, unknown>, expectedId: number): boolean {
+  return message['id'] === expectedId && message['method'] === undefined
 }
 
 /** The JSON object in one event's `data:` lines, or `null` when it holds none. */

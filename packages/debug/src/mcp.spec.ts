@@ -337,3 +337,35 @@ test("a server's own request with the call's id is not taken for the answer", as
   // Assert
   expect(result).toEqual({ state: 'paused' })
 })
+
+// Value: protects=a JSON answer is taken for the answer to a request only when it carries that request's id, as in an event stream;
+//   fails_when=an answer meant for another request (here: initialize's, sent again) is read as the list of tools: the command goes on with a wrong result, without a word;
+//   no_claim=that an IDE ever answers with another request's id (the CodeRabbit review of #54 found the gap in the code)
+test("a JSON answer with another request's id is not taken for the answer", async () => {
+  // Arrange: a server that answers every request as it answered the first one, id 1 and all
+  const server = http.createServer((request, response) => {
+    request.resume()
+    const initialized = {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      serverInfo: { name: 'raw', version: '1' },
+    }
+    response.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 's-1' })
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: initialized }))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  const client = new McpClient({ url: `http://127.0.0.1:${port}/stream` })
+  await client.initialize()
+
+  // Act
+  const listed: unknown = await client.listTools().catch((error: unknown) => error)
+  await new Promise<void>((resolve) => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })
+
+  // Assert
+  expect(listed).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(listed)).toContain('gave no answer to tools/list')
+})
