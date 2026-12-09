@@ -155,11 +155,18 @@ Run as a background command and read its last line (`handout: written <path> (N 
 | `HANDOUT_RENDERER` | renderer failed, timed out (30 s/page, 10 min total), or crashed | read log, run `$DW doctor`, test page with `$DW explain` |
 | `HANDOUT_OUT_EXISTS` | `--out` is a dir/symlink/pipe, non-Handout file, or unwritable | choose another regular file path for `--out` |
 
+## Debug
+
+To show a line while the program runs, pause the IDE's own debugger there with `$DW debug` (`dw debug` lists the subcommands; read `references/debug.md` first: per-IDE setup, values, error codes). Each Pause shows the IDE at the paused line, the browser at that moment, and a Note with the line's real values; `show` also adds a page for the Handout.
+
+`front` the IDE → `attach --break <file>:<line>…` (Cursor: `browser` first) → `layout` → (act → `wait` → `front` the IDE → `show` → `wait-user` → `resume`)… → `end`. PhpStorm asks the user to Allow each `attach`: say so. `wait` exit 75: say it, wait again. A paused server holds its request: keep a Pause short (`--hold-limit`).
+
 ## References
 
 - `references/antigravity.md`: Antigravity plugin install, hook bridge, `dw watch-inbox` wakeup flow, and known differences from Claude Code.
 - `references/explainer-markup.md`: diagram-to-code tying, hover-link syntax (`①`, `[n]`, `record`, `data-part`), and image path rules.
 - `references/handout.md`: full `dw handout` contract, marker rules, asset/secret rules, and error recovery details.
+- `references/debug.md`: `dw debug` per IDE, the rhythm of a Pause, values, Hold limit, error codes.
 - `references/records.md`: record layout, **resume** and **repeat** procedures. Read before either or before writing a record's README.
 - `references/this-mac.md`: machine-specific facts (PhpStorm keymap, screen, shell, layout). Read before the first GUI action; add what you learn.
 - `references/pitfalls.md`: real-run failure modes and per-app rules (agent-desktop, JetBrains IDEs, Chrome, Terminal, macOS). Read before driving an app for the first time in a session.
