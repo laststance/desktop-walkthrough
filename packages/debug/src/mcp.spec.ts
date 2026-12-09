@@ -200,6 +200,24 @@ test('a redirect is not followed, and the headers go nowhere else', async () => 
   expect(reached).toEqual([])
 })
 
+// Value: protects=a server whose list of tools never ends (the same next page again) ends the command with DEBUG_IDE;
+//   fails_when=dw doctor and every command that connects ask for the next page for ever;
+//   no_claim=that an IDE's server ever does this (a proxy in front of it could)
+test('a list of tools that never ends is given up on', async () => {
+  // Arrange
+  scratch.arrange({ endlessTools: true })
+  const client = new McpClient({ url: ide.url })
+  await client.initialize()
+
+  // Act
+  const failure: unknown = await client.listTools().catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('does not end its list of tools')
+  expect(scratch.requests().filter((request) => request['method'] === 'tools/list')).toHaveLength(2)
+})
+
 // Value: protects=a command ends its MCP session when it is done (one DELETE with the session's id), and a server that is gone by then changes nothing;
 //   fails_when=every dw debug command leaves a session in the IDE's MCP server until it expires, or the closing request fails a command that had succeeded;
 //   no_claim=other servers' answer to DELETE (PhpStorm 2026.3.1 answered 200 and forgot the session; the stand-in does the same)

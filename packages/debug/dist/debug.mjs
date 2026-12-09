@@ -257,7 +257,6 @@ var BROWSER_LAST_PORT = 9229;
 var BROWSER_START_WAIT_MS = 15e3;
 /** How long a Chrome gets to answer `Browser.close` on its debugging port. */
 var BROWSER_CLOSE_TIMEOUT_MS = 5e3;
-var IDE_BROWSER_TERMINATE_WAIT_MS = 2e3;
 /** What a value whose name says it is a secret is replaced with (the mark `maskSecrets` uses). */
 var SECRET_MASK = "•••";
 /** What a value the debugger could not read is shown as. */
@@ -493,6 +492,16 @@ function pageRunConfigKind(xml, configName) {
 	if (escapedName === void 0 || escapedUrl === void 0) return "foreign";
 	if (escapedName.startsWith(escapeHtml(PAGE_CONFIG_PREFIX)) && xml === pageRunConfigText(escapedName, escapedUrl)) return "dw";
 	return escapedName === escapeHtml(configName) ? "changed" : "foreign";
+}
+/**
+* Whether a run configuration file is exactly what dw writes for the configuration `configName` (for
+* whatever address of its page): the one file dw may delete when that configuration's session ends.
+*
+* @example
+* isPageRunConfigOf(pageRunConfigXml('dw debug: http://localhost:3000', 'http://localhost:3000/a'), 'dw debug: http://localhost:3000') // => true
+*/
+function isPageRunConfigOf(xml, configName) {
+	return pageRunConfigKind(xml, configName) === "dw" && /<configuration\b[^>]*\bname="([^"]*)"/.exec(xml)?.[1] === escapeHtml(configName);
 }
 /**
 * A run configuration with its page address replaced and everything else as it is: what the user
@@ -779,10 +788,10 @@ var BridgeBackend = class {
 	async resume(_sessionId) {
 		this.mustSucceed(await this.http("POST", "/debug/continue"), "continue");
 	}
-	async stop(_sessionId) {
-		await this.http("POST", "/debug/stop");
+	async stop(sessionId) {
+		if ((await this.http("POST", "/debug/stop"))["success"] === false && (await this.status(sessionId)).state !== "stopped") throw new DebugError("DEBUG_IDE", "the Debug MCP Bridge did not stop the session: stop it in the editor");
 	}
-	removeConfig(_file) {
+	removeConfig(_file, _config) {
 		return Promise.resolve("removed");
 	}
 	close() {
@@ -1147,7 +1156,7 @@ async function closeLeftoverIdeBrowser(profileName, options = {}) {
 			if (port !== null) await host.closeThroughPort(port);
 			if (!await isGoneWithin(runs, 5e3, host)) {
 				host.terminate(pid);
-				await isGoneWithin(runs, IDE_BROWSER_TERMINATE_WAIT_MS, host);
+				if (!await isGoneWithin(runs, 2e3, host)) throw new DebugError("DEBUG_BROWSER", `the Chrome the IDE opened for an earlier debug session (pid ${pid}) does not quit: quit it by hand, then run this command again`);
 			}
 			outcome = "closed";
 		}
@@ -1317,6 +1326,7 @@ var McpClient = class {
 	*/
 	async listTools() {
 		const tools = [];
+		let pages = 0;
 		let cursor;
 		do {
 			const result = await this.request("tools/list", cursor === void 0 ? {} : { cursor });
@@ -1332,7 +1342,9 @@ var McpClient = class {
 					...isRecord(inputSchema) ? { inputSchema } : {}
 				});
 			}
-			cursor = readString(result, "nextCursor");
+			const next = readString(result, "nextCursor");
+			if (next !== void 0 && next !== "" && (next === cursor || ++pages >= 50)) throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} does not end its list of tools (the same page again, or more than 50 pages)`);
+			cursor = next;
 		} while (cursor !== void 0 && cursor !== "");
 		return tools;
 	}
@@ -1497,6 +1509,22 @@ function inBatches(items, size) {
 	for (let start = 0; start < items.length; start += size) batches.push(items.slice(start, start + size));
 	return batches;
 }
+// src/utils/isSameFile.ts
+/**
+* Whether two paths name one file, links followed; the commands and the JetBrains backend compare a
+* path dw recorded with the one an IDE reports (`/tmp/a.ts` and `/private/tmp/a.ts`).
+*
+* @example
+* isSameFile('/tmp/a.ts', '/private/tmp/a.ts') // => true on macOS, where /tmp is a link
+*/
+function isSameFile(left, right) {
+	if (path.resolve(left) === path.resolve(right)) return true;
+	try {
+		return fs.realpathSync(left) === fs.realpathSync(right);
+	} catch {
+		return false;
+	}
+}
 // src/jetbrains.ts
 /**
 * The `jetbrains` backend: PhpStorm's Debugger MCP Toolset, called through the IDE's built-in MCP
@@ -1603,6 +1631,7 @@ var JetBrainsBackend = class {
 			if (!(error instanceof McpNoAnswerError)) throw error;
 		}
 		const sessionId = readString(answer, "sessionId");
+		if (sessionId !== void 0 && before.includes(sessionId)) throw new DebugError("DEBUG_STATE", `"${config}" runs in the IDE already (session ${sessionId}): stop it there, then run this command again (dw ends what it started, so it starts its own)`);
 		const output = readString(answer, "output");
 		const state = sessionState(readString(answer, "state"));
 		if (sessionId !== void 0 || state === "failed_to_start") return {
@@ -1612,7 +1641,7 @@ var JetBrainsBackend = class {
 		};
 		const started = (await this.liveSessions(config)).find((session) => !before.includes(session.sessionId));
 		if (started !== void 0) return started;
-		throw new DebugError("DEBUG_CONFIG", `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. Press Allow there and run this command again, or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`);
+		throw new DebugError("DEBUG_CONFIG", `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. If that dialog is still open, press Deny (an Allow now would start a session dw no longer waits for), run this command again and press Allow while it waits; or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`);
 	}
 	async startBrowserDebug(target, project) {
 		const config = pageConfigName(new URL(target.url).origin);
@@ -1634,13 +1663,13 @@ var JetBrainsBackend = class {
 			});
 			wroteNow = true;
 			if (!await this.listsRunConfiguration(config)) {
-				await this.removeConfig(file).catch(() => void 0);
+				await this.removeConfig(file, config).catch(() => void 0);
 				throw new DebugError("DEBUG_CONFIG", `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`);
 			}
 		}
 		return {
 			...await this.start(config).catch(async (error) => {
-				if (wroteNow) await this.removeConfig(file).catch(() => void 0);
+				if (wroteNow) await this.removeConfig(file, config).catch(() => void 0);
 				throw error;
 			}),
 			config,
@@ -1709,7 +1738,7 @@ var JetBrainsBackend = class {
 		const notRemoved = await removal("agent", breakpoints.map((breakpoint) => breakpoint.id));
 		if (notRemoved.length === 0) return;
 		const inIde = await this.listBreakpoints();
-		const stillOwn = breakpoints.filter((own) => notRemoved.includes(own.id) && inIde.some((listed) => listed.id === own.id && listed.position.line === own.position.line && listed.position.filePath === own.position.filePath));
+		const stillOwn = breakpoints.filter((own) => notRemoved.includes(own.id) && inIde.some((listed) => listed.id === own.id && listed.position.line === own.position.line && isSameFile(listed.position.filePath, own.position.filePath)));
 		if (stillOwn.length === 0) return;
 		const left = await removal("user", stillOwn.map((breakpoint) => breakpoint.id));
 		if (left.length > 0) throw new DebugError("DEBUG_BREAKPOINT", `the IDE did not remove ${left.length} breakpoint(s) dw set (${left.join(", ")})`);
@@ -1804,9 +1833,9 @@ var JetBrainsBackend = class {
 	close() {
 		return this.client.close();
 	}
-	async removeConfig(file) {
+	async removeConfig(file, config) {
 		const written = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-		if (written !== null && pageRunConfigKind(written, "") !== "dw") return "kept";
+		if (written !== null && !isPageRunConfigOf(written, config)) return "kept";
 		fs.rmSync(file, { force: true });
 		if (this.schemas.has("invoke_ide_action")) await this.callTool("invoke_ide_action", { actionId: "Synchronize" });
 		return "removed";
@@ -2068,6 +2097,7 @@ function debugLayout(screen) {
 * inlineCode('tpl = `a`')   // => '`` tpl = `a` ``'
 */
 function inlineCode(text) {
+	text = text.replace(/\s+/g, " ");
 	const longestRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
 	const fence = "`".repeat(longestRun + 1);
 	const padding = longestRun > 0 ? " " : "";
@@ -2109,14 +2139,22 @@ var LANGUAGES = /* @__PURE__ */ new Set([
 * excerpt('a\nb\nc\n', 2) // => { code: 'a\nb\nc', row: 2 }
 * excerpt('a\nb\nc\n', 9) // => null
 */
+var PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+var PRIVATE_KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
 function excerpt(source, line) {
 	const lines = source.split(/\r?\n/);
 	if (lines.at(-1) === "") lines.pop();
 	if (!Number.isInteger(line) || line < 1 || line > lines.length) return null;
 	const firstLine = Math.max(1, line - 6);
 	const lastLine = Math.min(lines.length, line + 6);
+	let isInPrivateKey = false;
 	return {
-		code: lines.slice(firstLine - 1, lastLine).join("\n"),
+		code: lines.map((text) => {
+			if (PRIVATE_KEY_BEGIN.test(text)) isInPrivateKey = true;
+			const masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text);
+			if (PRIVATE_KEY_END.test(text)) isInPrivateKey = false;
+			return masked;
+		}).slice(firstLine - 1, lastLine).join("\n"),
 		row: line - firstLine + 1
 	};
 }
@@ -2142,7 +2180,7 @@ function pageMarkdown(page) {
 	if (around === null) {
 		if (snapshot.valueLines.length > 0) blocks.push(valueList(snapshot.valueLines));
 	} else {
-		const code = maskSecrets(around.code);
+		const { code } = around;
 		const fence = fenceFor(code);
 		blocks.push(`${fence}${languageOf(snapshot.file)}\n${code}\n${fence}`);
 		if (snapshot.valueLines.length > 0) {
@@ -2248,7 +2286,7 @@ var DebugState = class {
 	}
 	sessions() {
 		const stored = this.read("sessions.json");
-		const sessions = {};
+		const sessions = Object.create(null);
 		if (!isRecord(stored)) return sessions;
 		for (const [name, entry] of Object.entries(stored)) {
 			const session = isRecord(entry) ? sessionRecord(entry) : null;
@@ -2305,10 +2343,18 @@ var DebugState = class {
 		for (const file of STATE_FILES) fs.rmSync(path.join(this.dir, file), { force: true });
 	}
 	read(file) {
+		const target = path.join(this.dir, file);
+		let text;
 		try {
-			return JSON.parse(fs.readFileSync(path.join(this.dir, file), "utf8"));
+			text = fs.readFileSync(target, "utf8");
+		} catch (error) {
+			if (isRecord(error) && error["code"] === "ENOENT") return null;
+			throw new DebugError("DEBUG_STATE", `${target} cannot be read (${isRecord(error) ? String(error["code"]) : "unknown"}): dw debug keeps its sessions there`);
+		}
+		try {
+			return JSON.parse(text);
 		} catch {
-			return null;
+			throw new DebugError("DEBUG_STATE", `${target} is no JSON: look at it, then move it away (the sessions it names are then ended in the IDE by hand)`);
 		}
 	}
 	write(file, content) {
@@ -2394,13 +2440,63 @@ var NAME_ON_A_LINE = /(?<![A-Za-z0-9_$.])[$A-Za-z_][A-Za-z0-9_$]*/g;
 /** Texts in quotes and a comment at the end of a line: the names inside them are no variables. */
 var QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g;
 /** A name that says its value is a secret. */
-var SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session/i;
+var SECRET_NAME = /token|secret|passw|passphrase|credential|pwd|authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|session/i;
+/** `pass` and `auth` as a word of their own inside a name (`pass`, `dbPass`, `db_pass`, `basicAuth`), not `passed` or `author`. */
+var SECRET_SHORT_NAME = /(?:^|[^A-Za-z])(?:pass|auth|PASS|AUTH)(?![A-Za-z])|[a-z](?:Pass|Auth)(?![a-z])/;
+/** Whether a value's or a field's name sounds like a secret. */
+function soundsSecret(name) {
+	return SECRET_NAME.test(name) || SECRET_SHORT_NAME.test(name);
+}
 /** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
+/** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
+var FIELD_KEY = /(["']?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g;
 /**
-* A field inside a value's preview whose key sounds like a secret, with its value: `password: "x"`,
-* `"token" => 'y'`, `apiKey=z`, `session: {id: 1}`. Group 1 is the key up to its value.
+* Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
+* quoted text, a bare word, or a whole `{…}` / `[…]` however deep. A value the debugger cut off
+* before it closed is masked to the end of the text.
+*
+* @example
+* maskSecretFields('Object {session: {user: {id: 1}, sid: "x"}, total: 5}') // => 'Object {session: •••, total: 5}'
 */
-var SECRET_FIELD = new RegExp(`(["']?[\\w$-]*(?:${SECRET_NAME.source})[\\w$-]*["']?\\s*(?:=>|[:=])\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\\{[^{}]*\\}|\\[[^\\[\\]]*\\]|[^\\s,;}\\])]+)`, "gi");
+function maskSecretFields(preview) {
+	let masked = "";
+	let from = 0;
+	FIELD_KEY.lastIndex = 0;
+	for (let key = FIELD_KEY.exec(preview); key !== null; key = FIELD_KEY.exec(preview)) {
+		if (!soundsSecret(key[2] ?? "")) continue;
+		const valueStart = key.index + key[0].length;
+		const valueEnd = endOfValue(preview, valueStart);
+		masked += preview.slice(from, valueStart) + SECRET_MASK;
+		from = valueEnd;
+		FIELD_KEY.lastIndex = valueEnd;
+	}
+	return masked + preview.slice(from);
+}
+/** Where the value that begins at `start` ends: after its closing quote or bracket, or before the next separator. */
+function endOfValue(text, start) {
+	const first = text[start] ?? "";
+	if (first === "\"" || first === "'") {
+		for (let index = start + 1; index < text.length; index++) if (text[index] === "\\") index++;
+		else if (text[index] === first) return index + 1;
+		return text.length;
+	}
+	if (first === "{" || first === "[") {
+		let depth = 0;
+		let quote = "";
+		for (let index = start; index < text.length; index++) {
+			const character = text[index] ?? "";
+			if (quote !== "") {
+				if (character === "\\") index++;
+				else if (character === quote) quote = "";
+			} else if (character === "\"" || character === "'") quote = character;
+			else if (character === "{" || character === "[") depth++;
+			else if ((character === "}" || character === "]") && --depth === 0) return index + 1;
+		}
+		return text.length;
+	}
+	const rest = /[\s,;}\])]/.exec(text.slice(start));
+	return rest === null ? text.length : start + rest.index;
+}
 var SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/;
 /** PHP's superglobals: request data and the environment, never picked unasked. */
 var SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/;
@@ -2563,7 +2659,7 @@ function splitValues(list) {
 * valueLine({ name: 'apiKey', value: '"ghp_…"' })   // => 'apiKey = •••'
 */
 function valueLine(chosen) {
-	const shown = SECRET_NAME.test(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name) ? SECRET_MASK : chosen.value.replace(SECRET_FIELD, `$1${SECRET_MASK}`);
+	const shown = soundsSecret(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name) ? SECRET_MASK : maskSecretFields(chosen.value);
 	const line = maskSecrets(`${chosen.name} = ${shown}`.replace(/\s+/g, " ").trim());
 	const characters = [...line];
 	if (characters.length <= 80) return line;
@@ -2647,15 +2743,6 @@ function shownFile(project, file) {
 	const relative = path.relative(project, file);
 	return relative === "" || relative.startsWith("..") || path.isAbsolute(relative) ? file : relative;
 }
-/** Whether two paths name one file, links followed (`/tmp/a.ts` and `/private/tmp/a.ts`). */
-function isSameFile(left, right) {
-	if (path.resolve(left) === path.resolve(right)) return true;
-	try {
-		return fs.realpathSync(left) === fs.realpathSync(right);
-	} catch {
-		return false;
-	}
-}
 function isSamePlace(left, right) {
 	return left.line === right.line && isSameFile(left.filePath, right.filePath);
 }
@@ -2676,8 +2763,9 @@ async function browserPlan(context, args) {
 	const url = requiredOption("browser", values, "url");
 	if (!isWebAddress(url)) throw new UsageError(`debug browser: ${url} is no http(s) address (write it whole: http://localhost:3000/)`);
 	const recorded = runningBrowser(context);
+	if (recorded !== null && recorded.owner === "ide") throw new DebugError("DEBUG_BROWSER", `the Debug browser is the Chrome an IDE opened for a session (port ${recorded.port}): dw debug browser is for Cursor and VS Code`);
 	if (recorded !== null && recorded.owner === "dw" && await browserSocket(recorded.port) !== null) {
-		if (URL.canParse(recorded.url) && new URL(recorded.url).origin !== new URL(url).origin) throw new DebugError("DEBUG_BROWSER", `the Debug browser runs on ${recorded.url} (port ${recorded.port}): dw debug end first, then open ${url}`);
+		if (URL.canParse(recorded.url) && new URL(recorded.url).origin !== new URL(url).origin) throw new DebugError("DEBUG_BROWSER", `the Debug browser runs on ${new URL(recorded.url).origin} (port ${recorded.port}): dw debug end first, then open the page of ${new URL(url).origin}`);
 		context.print(JSON.stringify({
 			reuse: true,
 			...recorded
@@ -2754,7 +2842,7 @@ async function cookie(context, args) {
 		value: pair.slice(separator + 1),
 		url
 	});
-	context.print(`debug cookie: ${name} set for ${url}`);
+	context.print(`debug cookie: ${name} set for ${URL.canParse(url) ? new URL(url).origin : "that address"}`);
 	return EXIT_DONE;
 }
 async function layout(context, args) {
@@ -2855,7 +2943,7 @@ async function attach(context, args) {
 	});
 	if (started.state === "failed_to_start") {
 		await backend.removeBreakpoints(placed.set).catch(() => void 0);
-		if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig).catch(() => void 0);
+		if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig, started.config).catch(() => void 0);
 		const output = (started.output ?? "").trim().split(/\r?\n/).slice(0, 20).join("\n");
 		throw new DebugError("DEBUG_CONFIG", `"${started.config}" failed to start${output === "" ? "" : `:\n${maskSecrets(output)}`}`);
 	}
@@ -2982,8 +3070,9 @@ async function placeBreakpoints(backend, own, points) {
 	const set = await backend.setBreakpoints(toSend.map((point) => point.position));
 	const refused = toSend.filter((point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)));
 	if (refused.length > 0) {
-		await backend.removeBreakpoints(set).catch(() => void 0);
-		throw new DebugError("DEBUG_BREAKPOINT", `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(", ")} (is code on that line?): no breakpoint of this call was kept`);
+		const isTakenBack = await backend.removeBreakpoints(set).then(() => true, () => false);
+		const others = toSend.filter((point) => !refused.includes(point)).map((point) => point.shown);
+		throw new DebugError("DEBUG_BREAKPOINT", `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(", ")} (is code on that line?): ${isTakenBack || others.length === 0 ? "no breakpoint of this call was kept" : `the ones this call did set could not be taken back, remove them in the IDE: ${others.join(", ")}`}`);
 	}
 	return {
 		set,
@@ -3052,7 +3141,7 @@ async function wait(context, args) {
 		session
 	}));
 	if (targets.length === 0) throw new DebugError("DEBUG_STATE", "no sessions: dw debug attach <name> … starts one");
-	const looked = await Promise.all(targets.map(async ({ name, session }) => {
+	const looks = targets.map(async ({ name, session }) => {
 		try {
 			const backend = await connectedBackend(session, context.env);
 			return {
@@ -3068,7 +3157,14 @@ async function wait(context, args) {
 				unreachable: error
 			};
 		}
-	}));
+	});
+	const pausedFirst = await Promise.race([Promise.any(looks.map(async (look) => {
+		const entry = await look;
+		if ("status" in entry && entry.status.state === "paused") return entry;
+		throw new Error("not paused");
+	})).catch(() => null), Promise.all(looks).then(() => null)]);
+	if (pausedFirst !== null) return reportPause(context, pausedFirst);
+	const looked = await Promise.all(looks);
 	const watched = [];
 	let unreachable;
 	for (const entry of looked) if ("status" in entry) watched.push(entry);
@@ -3077,7 +3173,14 @@ async function wait(context, args) {
 		context.warn(`debug wait: ${entry.name} is not waited on: its IDE does not answer`);
 	}
 	if (watched.length === 0) throw unreachable;
-	for (const session of watched) if (session.status.state !== "paused") forgetPause(context, session.name, session.session);
+	for (const session of watched) {
+		if (session.status.state === "paused") continue;
+		forgetPause(context, session.name, session.session);
+		session.session = {
+			...session.session,
+			pause: null
+		};
+	}
 	const pausedNow = watched.find((session) => session.status.state === "paused");
 	if (pausedNow !== void 0) return reportPause(context, pausedNow);
 	const running = watched.filter((session) => session.status.state === "running");
@@ -3197,6 +3300,8 @@ async function show(context, args) {
 /** A source file's text, or `null` when it cannot be read here (a file of the server's, a built chunk). */
 function sourceOf(file) {
 	try {
+		const found = fs.statSync(file);
+		if (!found.isFile() || found.size > 4194304) return null;
 		return fs.readFileSync(file, "utf8");
 	} catch {
 		return null;
@@ -3333,8 +3438,12 @@ async function end(context, args) {
 			}).catch(noteFailure) === "closed") context.print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`);
 		}
 		if (session.wroteConfig !== null) {
-			if (await removePageConfig(backend, session.wroteConfig).catch(() => {
-				context.warn(`debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`);
+			const { wroteConfig } = session;
+			if (await removePageConfig(backend, wroteConfig, session.config).catch((error) => {
+				if (fs.existsSync(wroteConfig)) {
+					noteFailure(error);
+					failures.push(`DEBUG_CONFIG ${name}: ${wroteConfig} could not be deleted: delete it by hand`);
+				} else context.warn(`debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`);
 				return "removed";
 			}) === "kept") context.print(`debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays (it was changed in the IDE since dw wrote it)`);
 		}
@@ -3354,10 +3463,10 @@ async function end(context, args) {
 * Removes the run configuration file dw had an IDE write, unless the user changed it since: through
 * the IDE when it answers (it then forgets the configuration at once), else from disk.
 */
-async function removePageConfig(backend, file) {
-	if (backend !== null) return backend.removeConfig(file);
+async function removePageConfig(backend, file, config) {
+	if (backend !== null) return backend.removeConfig(file, config);
 	const written = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-	if (written !== null && pageRunConfigKind(written, "") !== "dw") return "kept";
+	if (written !== null && !isPageRunConfigOf(written, config)) return "kept";
 	fs.rmSync(file, { force: true });
 	return "removed";
 }
@@ -3382,7 +3491,9 @@ async function doctor(context, args) {
 	}
 	const bridge = bridgeEndpoint(context.env);
 	try {
-		const health = await (await fetch(`${bridge}/health`, { signal: AbortSignal.timeout(DOCTOR_TIMEOUT_MS) })).json();
+		const response = await fetch(`${bridge}/health`, { signal: AbortSignal.timeout(DOCTOR_TIMEOUT_MS) });
+		const health = await response.json();
+		if (!response.ok || !isRecord(health) || readString(health, "status") !== "ok") throw new Error("not the bridge");
 		context.print(`• Debug MCP Bridge (Cursor, VS Code): ok ${isRecord(health) && readString(health, "version") || ""}`.trimEnd());
 	} catch {
 		context.print(`• Debug MCP Bridge (Cursor, VS Code): no answer on ${bridge.replace("http://", "")}`);

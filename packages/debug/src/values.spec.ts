@@ -251,6 +251,34 @@ test('a secret-named field inside a preview is masked', () => {
   ])
 })
 
+// Value: protects=a secret-named field is masked with all of its value however deep it nests, and to the end when the debugger cut the preview off; short names (`pass`, `dbPass`, `auth`, `credentials`) count as secret, words that only begin like them do not;
+//   fails_when=`session: {user: {id: 1}, sid: "x"}` keeps its `sid`, a cut-off preview shows the rest of a secret, `dbPass = "hunter2"` is shown, or `passed` and `author` are hidden;
+//   no_claim=every name a team may give a secret
+test('a secret field is masked whole, and short secret names count', () => {
+  // Act
+  const lines = [
+    valueLine({ name: 'state', value: 'Object {session: {user: {id: 1}, sid: "sample"}, total: 5}' }),
+    valueLine({ name: 'state', value: 'Object {total: 5, token: {a: [1, {b: "x' }),
+    valueLine({ name: 'dbPass', value: '"hunter2"' }),
+    valueLine({
+      name: 'form',
+      value: 'Object {user: "admin", pass: "hunter2", auth: "x", credentials: {k: 1}}',
+    }),
+    valueLine({ name: 'passed', value: '3' }),
+    valueLine({ name: 'post', value: 'Object {author: "ann", passenger: 2}' }),
+  ]
+
+  // Assert
+  expect(lines).toEqual([
+    'state = Object {session: •••, total: 5}',
+    'state = Object {total: 5, token: •••',
+    'dbPass = •••',
+    'form = Object {user: "admin", pass: •••, auth: •••, credentials: •••}',
+    'passed = 3',
+    'post = Object {author: "ann", passenger: 2}',
+  ])
+})
+
 // Value: protects=--values is cut at its commas only between entries: an expression keeps the commas inside its brackets and quotes;
 //   fails_when=`items.slice(0, 2)` becomes two entries that cannot be read, and both count toward the six values shown;
 //   no_claim=unbalanced brackets (the rest of the text is then one entry)

@@ -9,13 +9,13 @@ It needs Node 22 or newer (`dw doctor` says whether it is there, and whether an 
 ## The rhythm of one Pause
 
 1. `dw say` what you are about to do in the browser, then do it (a click, a key).
-2. `dw debug wait`. On exit 75 (`running`), say so and wait again.
+2. `dw debug wait`. On exit 75 (`running`), say so and wait again. It waits in slices of 10 s and gives way between them, so a stop or a message of the user ends it within one slice.
 3. `dw front <the IDE window of the paused session>`.
 4. `dw debug show <name> --title "<n/total: what runs here>" --meaning <file.md>`. The meaning says what this line is for, why it runs now, and what will change on the screen next. A few sentences: it is a Note.
 5. `dw say` where to look, then `dw wait-user "<what to read>" --ok "次へ"`.
 6. `dw debug resume <name>`, then step 2.
 
-`dw debug end` (or `dw end`) ends every session, so no program stays paused. A session whose IDE did not answer is not forgotten: its record stays and the command fails, so run `dw debug end <name>` again once the IDE answers (the program may still sit paused there). `dw debug end <name> --forget` drops the record as it is and names the breakpoints that may be left in the IDE.
+`dw debug end` (or `dw end`) ends every session, so no program stays paused. `dw end` ends the walkthrough even when a session could not be ended, and then exits 1. A session whose IDE did not answer is not forgotten: its record stays and the command fails, so run `dw debug end <name>` again once the IDE answers (the program may still sit paused there). `dw debug end <name> --forget` drops the record as it is and names the breakpoints that may be left in the IDE.
 
 ## Preparing a session
 
@@ -69,8 +69,8 @@ $DW debug attach fe --ide cursor --project <dir> --config @chrome --break src/Ca
 `show` puts at most six values on the Note and the page: first each `--values` entry (a name, a dotted path like `cart.items`, or an expression; entries are separated by commas, and a comma inside brackets or quotes belongs to its expression), then the names on the paused line.
 
 - PhpStorm lists no values for a JavaScript frame, so dw evaluates the names on the line; a name that is no value there is passed over. Name what matters with `--values`.
-- A value whose name sounds like a secret (`token`, `secret`, `passw`, `authorization`, `cookie`, `api_key`, `session`) is shown as `•••`, and so are a field of that kind inside a value's preview (`body = Object {password: •••}`) and every secret-shaped text, in the values and in the code around the paused line. PHP's superglobals are never picked unasked; `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION` are masked even when asked for.
-- **The picture is not masked.** It is the browser's window itself (nothing that lies over it), and it shows what the page shows: look at each one before a Handout is shared. A browser window that is not on screen gets no picture.
+- A value whose name sounds like a secret (`token`, `secret`, `passw`, `pass`, `pwd`, `credential`, `auth`, `authorization`, `cookie`, `api_key`, `access_key`, `private_key`, `session`) is shown as `•••`, and so are a field of that kind inside a value's preview (`body = Object {password: •••}`) and every secret-shaped text, in the values and in the code around the paused line (a private key in the source is masked from its first line to its last). PHP's superglobals are never picked unasked; `$_ENV`, `$_SERVER`, `$_COOKIE` and `$_SESSION` are masked even when asked for.
+- **The picture is not masked.** It is the window of the session's own browser (nothing that lies over it), and it shows what the page shows: look at each one before a Handout is shared. A browser window that is not on screen gets no picture.
 
 ## The Hold limit
 
@@ -105,7 +105,7 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 ## What it leaves behind
 
 - `~/.local/state/desktop-walkthrough/debug/`: the state of the sessions (removed by `dw debug end`) and `chrome-profile/`, the profile of the Debug browser dw opens (kept for its login; `dw debug end --forget-browser` removes it).
-- A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, and only while each still sits where dw set it. One of dw's that the user removed in the IDE is set again when it is asked for again.
+- A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, by the id the IDE gave each (after an IDE restart, when the IDE lists them as the user's, only one that still sits where dw set it). One of dw's that the user removed in the IDE is set again when it is asked for again.
 - Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start. A file the user changed in the IDE is theirs and stays.
 - Nothing in the IDE's MCP server: each command ends the MCP session it opened.
 - In a project where `dw debug end` did not run: `.idea/runConfigurations/dw_debug_page.xml` (delete the file).

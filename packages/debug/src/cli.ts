@@ -32,8 +32,8 @@ import {
   IDE_BACKENDS,
   isIdeName,
   mcpHeaders,
+  isPageRunConfigOf,
   pageConfigName,
-  pageRunConfigKind,
   type IdeName,
 } from './configs'
 import {
@@ -43,6 +43,7 @@ import {
   DEFAULT_CHROME_APP,
   FAILED_START_OUTPUT_LINES,
   IDE_BROWSER_OWN_CLOSE_WAIT_MS,
+  SOURCE_MAX_BYTES,
   LAYOUT_BROWSER_DEFAULT_PERCENT,
   LAYOUT_MAX_PERCENT,
   LAYOUT_MIN_PERCENT,
@@ -65,6 +66,7 @@ import {
 } from './state'
 import { isProcessAlive } from './utils/isProcessAlive'
 import { isRecord } from './utils/isRecord'
+import { isSameFile } from './utils/isSameFile'
 import { readNumber } from './utils/readNumber'
 import { readString } from './utils/readString'
 import { chooseValues, splitValues, valueLine } from './values'
@@ -174,16 +176,6 @@ function shownFile(project: string, file: string): string {
   return relative === '' || relative.startsWith('..') || path.isAbsolute(relative) ? file : relative
 }
 
-/** Whether two paths name one file, links followed (`/tmp/a.ts` and `/private/tmp/a.ts`). */
-function isSameFile(left: string, right: string): boolean {
-  if (path.resolve(left) === path.resolve(right)) return true
-  try {
-    return fs.realpathSync(left) === fs.realpathSync(right)
-  } catch {
-    return false
-  }
-}
-
 function isSamePlace(left: SourcePosition, right: SourcePosition): boolean {
   return left.line === right.line && isSameFile(left.filePath, right.filePath)
 }
@@ -213,13 +205,22 @@ async function browserPlan(context: Context, args: string[]): Promise<number> {
     )
   }
   const recorded = runningBrowser(context)
+  if (recorded !== null && recorded.owner === 'ide') {
+    // A second browser would take the record: show would picture it, the cookie would go into it,
+    // and the IDE would go on debugging the first
+    throw new DebugError(
+      'DEBUG_BROWSER',
+      `the Debug browser is the Chrome an IDE opened for a session (port ${recorded.port}): dw debug browser is for Cursor and VS Code`,
+    )
+  }
   // A Debug browser dw opened that still answers is used again: nothing is started
   if (recorded !== null && recorded.owner === 'dw' && (await browserSocket(recorded.port)) !== null) {
     if (URL.canParse(recorded.url) && new URL(recorded.url).origin !== new URL(url).origin) {
       // Named again as if it had opened the new address, it would leave the session on the old one
+      // The origins alone: an address may carry a token in its query
       throw new DebugError(
         'DEBUG_BROWSER',
-        `the Debug browser runs on ${recorded.url} (port ${recorded.port}): dw debug end first, then open ${url}`,
+        `the Debug browser runs on ${new URL(recorded.url).origin} (port ${recorded.port}): dw debug end first, then open the page of ${new URL(url).origin}`,
       )
     }
     context.print(JSON.stringify({ reuse: true, ...recorded }))
@@ -293,7 +294,7 @@ async function cookie(context: Context, args: string[]): Promise<number> {
   const name = pair.slice(0, separator)
   await setCookie(browser.port, { name, value: pair.slice(separator + 1), url })
   // The value is never printed: it may be a credential
-  context.print(`debug cookie: ${name} set for ${url}`)
+  context.print(`debug cookie: ${name} set for ${URL.canParse(url) ? new URL(url).origin : 'that address'}`)
   return EXIT_DONE
 }
 
@@ -426,7 +427,9 @@ async function attach(context: Context, args: string[]): Promise<number> {
   })
   if (started.state === 'failed_to_start') {
     await backend.removeBreakpoints(placed.set).catch(() => undefined)
-    if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig).catch(() => undefined)
+    if (started.wroteConfig !== null) {
+      await backend.removeConfig(started.wroteConfig, started.config).catch(() => undefined)
+    }
     const output = (started.output ?? '').trim().split(/\r?\n/).slice(0, FAILED_START_OUTPUT_LINES).join('\n')
     throw new DebugError(
       'DEBUG_CONFIG',
@@ -605,10 +608,18 @@ async function placeBreakpoints(
   )
   if (refused.length > 0) {
     // All or none: what this call did set goes again
-    await backend.removeBreakpoints(set).catch(() => undefined)
+    const isTakenBack = await backend.removeBreakpoints(set).then(
+      () => true,
+      () => false,
+    )
+    const others = toSend.filter((point) => !refused.includes(point)).map((point) => point.shown)
     throw new DebugError(
       'DEBUG_BREAKPOINT',
-      `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(', ')} (is code on that line?): no breakpoint of this call was kept`,
+      `the IDE set no breakpoint at ${refused.map((point) => point.shown).join(', ')} (is code on that line?): ${
+        isTakenBack || others.length === 0
+          ? 'no breakpoint of this call was kept'
+          : `the ones this call did set could not be taken back, remove them in the IDE: ${others.join(', ')}`
+      }`,
     )
   }
   return { set, users, stale }
@@ -687,9 +698,10 @@ async function wait(context: Context, args: string[]): Promise<number> {
   if (targets.length === 0) {
     throw new DebugError('DEBUG_STATE', 'no sessions: dw debug attach <name> … starts one')
   }
-  // Every IDE is asked at the same time: one that is slow does not hold up a session that is paused
-  const looked = await Promise.all(
-    targets.map(async ({ name, session }): Promise<Watched | { name: string; unreachable: unknown }> => {
+  // Every IDE is asked at the same time, and a session that is paused already answers at once: an
+  // IDE that is slow to answer holds up neither
+  const looks = targets.map(
+    async ({ name, session }): Promise<Watched | { name: string; unreachable: unknown }> => {
       try {
         const backend = await connectedBackend(session, context.env)
         return { name, session, backend, status: await backend.status(session.sessionId) }
@@ -698,8 +710,20 @@ async function wait(context: Context, args: string[]): Promise<number> {
         if (named || !(error instanceof DebugError) || error.code !== 'DEBUG_IDE') throw error
         return { name, unreachable: error }
       }
-    }),
+    },
   )
+  const pausedFirst = await Promise.race([
+    Promise.any(
+      looks.map(async (look) => {
+        const entry = await look
+        if ('status' in entry && entry.status.state === 'paused') return entry
+        throw new Error('not paused')
+      }),
+    ).catch(() => null),
+    Promise.all(looks).then(() => null),
+  ])
+  if (pausedFirst !== null) return reportPause(context, pausedFirst)
+  const looked = await Promise.all(looks)
   const watched: Watched[] = []
   let unreachable: unknown
   for (const entry of looked) {
@@ -711,7 +735,10 @@ async function wait(context: Context, args: string[]): Promise<number> {
   }
   if (watched.length === 0) throw unreachable
   for (const session of watched) {
-    if (session.status.state !== 'paused') forgetPause(context, session.name, session.session)
+    if (session.status.state === 'paused') continue
+    // Seen running: the Pause dw recorded is over, in the file and for the rest of this wait
+    forgetPause(context, session.name, session.session)
+    session.session = { ...session.session, pause: null }
   }
   // A session that is paused already answers at once
   const pausedNow = watched.find((session) => session.status.state === 'paused')
@@ -847,6 +874,9 @@ async function show(context: Context, args: string[]): Promise<number> {
 /** A source file's text, or `null` when it cannot be read here (a file of the server's, a built chunk). */
 function sourceOf(file: string): string | null {
   try {
+    // The path is the debugger's word: only a plain file of a source's size is read
+    const found = fs.statSync(file)
+    if (!found.isFile() || found.size > SOURCE_MAX_BYTES) return null
     return fs.readFileSync(file, 'utf8')
   } catch {
     return null
@@ -1022,11 +1052,18 @@ async function end(context: Context, args: string[]): Promise<number> {
       }
     }
     if (session.wroteConfig !== null) {
-      const kept = await removePageConfig(backend, session.wroteConfig).catch(() => {
-        // The file is gone; an IDE that could not be told goes on listing it until it reloads
-        context.warn(
-          `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
-        )
+      const { wroteConfig } = session
+      const kept = await removePageConfig(backend, wroteConfig, session.config).catch((error: unknown) => {
+        if (fs.existsSync(wroteConfig)) {
+          // The file itself could not be removed: said, not passed off as done
+          noteFailure(error)
+          failures.push(`DEBUG_CONFIG ${name}: ${wroteConfig} could not be deleted: delete it by hand`)
+        } else {
+          // The file is gone; an IDE that could not be told goes on listing it until it reloads
+          context.warn(
+            `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
+          )
+        }
         return 'removed' as const
       })
       if (kept === 'kept') {
@@ -1060,10 +1097,14 @@ async function end(context: Context, args: string[]): Promise<number> {
  * Removes the run configuration file dw had an IDE write, unless the user changed it since: through
  * the IDE when it answers (it then forgets the configuration at once), else from disk.
  */
-async function removePageConfig(backend: DebuggerBackend | null, file: string): Promise<'removed' | 'kept'> {
-  if (backend !== null) return backend.removeConfig(file)
+async function removePageConfig(
+  backend: DebuggerBackend | null,
+  file: string,
+  config: string,
+): Promise<'removed' | 'kept'> {
+  if (backend !== null) return backend.removeConfig(file, config)
   const written = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
-  if (written !== null && pageRunConfigKind(written, '') !== 'dw') return 'kept'
+  if (written !== null && !isPageRunConfigOf(written, config)) return 'kept'
   fs.rmSync(file, { force: true })
   return 'removed'
 }
@@ -1101,6 +1142,8 @@ async function doctor(context: Context, args: string[]): Promise<number> {
   try {
     const response = await fetch(`${bridge}/health`, { signal: AbortSignal.timeout(DOCTOR_TIMEOUT_MS) })
     const health: unknown = await response.json()
+    if (!response.ok || !isRecord(health) || readString(health, 'status') !== 'ok')
+      throw new Error('not the bridge')
     context.print(
       `• Debug MCP Bridge (Cursor, VS Code): ok ${(isRecord(health) && readString(health, 'version')) || ''}`.trimEnd(),
     )

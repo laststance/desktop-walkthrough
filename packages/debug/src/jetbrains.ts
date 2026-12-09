@@ -28,6 +28,7 @@ import {
   ideBrowserProfileName,
   pageConfigName,
   pageRunConfigFile,
+  isPageRunConfigOf,
   pageRunConfigKind,
   pageRunConfigXml,
   withPageAddress,
@@ -43,6 +44,7 @@ import {
 import { McpClient, McpNoAnswerError, McpToolError, type McpTool } from './mcp'
 import { inBatches } from './utils/inBatches'
 import { isRecord } from './utils/isRecord'
+import { isSameFile } from './utils/isSameFile'
 import { plainPath } from './utils/plainPath'
 import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
@@ -149,6 +151,13 @@ export class JetBrainsBackend implements DebuggerBackend {
       if (!(error instanceof McpNoAnswerError)) throw error
     }
     const sessionId = readString(answer, 'sessionId')
+    if (sessionId !== undefined && before.includes(sessionId)) {
+      // The IDE answered with a session that ran before this start: it is not dw's to resume or stop
+      throw new DebugError(
+        'DEBUG_STATE',
+        `"${config}" runs in the IDE already (session ${sessionId}): stop it there, then run this command again (dw ends what it started, so it starts its own)`,
+      )
+    }
     const output = readString(answer, 'output')
     const state = sessionState(readString(answer, 'state'))
     if (sessionId !== undefined || state === 'failed_to_start') {
@@ -163,7 +172,7 @@ export class JetBrainsBackend implements DebuggerBackend {
     if (started !== undefined) return started
     throw new DebugError(
       'DEBUG_CONFIG',
-      `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. Press Allow there and run this command again, or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`,
+      `the IDE started no session for "${config}": it asks in a dialog ("Confirm Command Execution") before it runs a configuration for an MCP client. If that dialog is still open, press Deny (an Allow now would start a session dw no longer waits for), run this command again and press Allow while it waits; or switch on "Run shell commands or run configurations without confirmation (brave mode)" in Settings | Tools | MCP Server`,
     )
   }
 
@@ -206,7 +215,7 @@ export class JetBrainsBackend implements DebuggerBackend {
       wroteNow = true
       if (!(await this.listsRunConfiguration(config))) {
         // Whatever the IDE says to that, the message below is the one the user needs
-        await this.removeConfig(file).catch(() => undefined)
+        await this.removeConfig(file, config).catch(() => undefined)
         throw new DebugError(
           'DEBUG_CONFIG',
           `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, URL ${target.url}) and run this command again`,
@@ -216,7 +225,7 @@ export class JetBrainsBackend implements DebuggerBackend {
     const started = await this.start(config).catch(async (error: unknown) => {
       // No session came of it (nobody pressed Allow, the IDE refused): the file this call wrote does
       // not stay in the user's project
-      if (wroteNow) await this.removeConfig(file).catch(() => undefined)
+      if (wroteNow) await this.removeConfig(file, config).catch(() => undefined)
       throw error
     })
     return {
@@ -302,7 +311,7 @@ export class JetBrainsBackend implements DebuggerBackend {
           (listed) =>
             listed.id === own.id &&
             listed.position.line === own.position.line &&
-            listed.position.filePath === own.position.filePath,
+            isSameFile(listed.position.filePath, own.position.filePath),
         ),
     )
     if (stillOwn.length === 0) return
@@ -402,10 +411,11 @@ export class JetBrainsBackend implements DebuggerBackend {
     return this.client.close()
   }
 
-  async removeConfig(file: string): Promise<'removed' | 'kept'> {
+  async removeConfig(file: string, config: string): Promise<'removed' | 'kept'> {
     const written = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
-    // A configuration the user changed in the IDE is theirs now: only the file as dw writes it goes
-    if (written !== null && pageRunConfigKind(written, '') !== 'dw') return 'kept'
+    // A configuration the user changed in the IDE is theirs now, and the one file per project may by
+    // now hold another session's page: only the file as dw wrote it for this configuration goes
+    if (written !== null && !isPageRunConfigOf(written, config)) return 'kept'
     fs.rmSync(file, { force: true })
     // The IDE goes on listing a configuration whose file is gone until it reloads from disk
     if (this.schemas.has('invoke_ide_action')) {

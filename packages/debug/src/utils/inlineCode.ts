@@ -10,6 +10,8 @@
  * inlineCode('tpl = `a`')   // => '`` tpl = `a` ``'
  */
 export function inlineCode(text: string): string {
+  // One line: a line break would end the code span, and what follows would be read as Markdown
+  text = text.replace(/\s+/g, ' ')
   const longestRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length))
   const fence = '`'.repeat(longestRun + 1)
   const padding = longestRun > 0 ? ' ' : ''

@@ -11,6 +11,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { IDE_BACKENDS, isIdeName, type BackendName, type IdeName } from './configs'
+import { DebugError } from './backend'
 import { STATE_DIR_MODE, STATE_FILE_MODE } from './constants'
 import type { DebugLayout, Frame4 } from './layout'
 import { isRecord } from './utils/isRecord'
@@ -104,7 +105,8 @@ export class DebugState {
 
   sessions(): Sessions {
     const stored = this.read('sessions.json')
-    const sessions: Sessions = {}
+    // No prototype: a session may be named `constructor` or `toString` like any other
+    const sessions = Object.create(null) as Sessions
     if (!isRecord(stored)) return sessions
     for (const [name, entry] of Object.entries(stored)) {
       const session = isRecord(entry) ? sessionRecord(entry) : null
@@ -160,11 +162,26 @@ export class DebugState {
   }
 
   private read(file: StateFile): unknown {
+    const target = path.join(this.dir, file)
+    let text: string
     try {
-      return JSON.parse(fs.readFileSync(path.join(this.dir, file), 'utf8'))
+      text = fs.readFileSync(target, 'utf8')
+    } catch (error) {
+      // No file yet: nothing is stored
+      if (isRecord(error) && error['code'] === 'ENOENT') return null
+      throw new DebugError(
+        'DEBUG_STATE',
+        `${target} cannot be read (${isRecord(error) ? String(error['code']) : 'unknown'}): dw debug keeps its sessions there`,
+      )
+    }
+    try {
+      return JSON.parse(text)
     } catch {
-      // No file yet, or one that is no JSON: nothing is stored
-      return null
+      // Read as empty, it would be written over: the sessions it names could never be ended
+      throw new DebugError(
+        'DEBUG_STATE',
+        `${target} is no JSON: look at it, then move it away (the sessions it names are then ended in the IDE by hand)`,
+      )
     }
   }
 

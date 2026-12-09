@@ -21,6 +21,9 @@
  *   start                { state, output, silent }: what xdebug_start_debugger_session answers (default
  *                        running); silent: the session starts, but the call is answered with an empty body
  *                        (as the IDE does when its "Confirm Command Execution" dialog is answered late)
+ *   startReturnsRunning  true: xdebug_start_debugger_session answers with the session of that configuration
+ *                        that runs already, and starts none
+ *   endlessTools         true: tools/list always names a next page
  *   startsNothing        true: xdebug_start_debugger_session is answered with an empty body and no session
  *                        starts (nobody answered the dialog)
  *   sessions             { <sessionId>: { state, position: { filePath, line }, config } }
@@ -121,6 +124,12 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
         }
         const start = scene.start ?? { state: 'running' }
         if (scene.startsNothing) return { silent: true }
+        const running = Object.entries(scene.sessions ?? {}).find(
+          ([, entry]) => entry.config === args.configurationName,
+        )
+        if (scene.startReturnsRunning && running) {
+          return { value: { sessionId: running[0], name: args.configurationName, state: running[1].state } }
+        }
         if (start.state === 'failed_to_start') {
           return {
             value: { name: args.configurationName, state: 'failed_to_start', output: start.output ?? '' },
@@ -265,7 +274,10 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       }
     }
     if (message.method === 'tools/list') {
-      return { tools: listedTools.filter((tool) => !(scene.withoutTools ?? []).includes(tool.name)) }
+      return {
+        tools: listedTools.filter((tool) => !(scene.withoutTools ?? []).includes(tool.name)),
+        ...(scene.endlessTools ? { nextCursor: 'the-same-page' } : {}),
+      }
     }
     if (message.method === 'tools/call') {
       const { name, arguments: args = {} } = message.params ?? {}

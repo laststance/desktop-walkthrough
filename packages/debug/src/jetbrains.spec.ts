@@ -259,7 +259,7 @@ test('removing the configuration deletes its file and has the IDE reload from di
   const written = started.wroteConfig ?? ''
 
   // Act
-  await backend.removeConfig(written)
+  await backend.removeConfig(written, started.config)
 
   // Assert
   expect(fs.existsSync(written)).toBe(false)
@@ -384,7 +384,7 @@ test('a configuration the user changed keeps its additions, follows the address,
   // Act
   await backend.startBrowserDebug({ url: 'http://localhost:3000/cart' }, project)
   const afterAttach = fs.readFileSync(written, 'utf8')
-  const removal = await backend.removeConfig(written)
+  const removal = await backend.removeConfig(written, first.config)
 
   // Assert
   expect(afterAttach).toBe(
@@ -470,6 +470,81 @@ test('a removal the IDE refuses is reported, not passed over', async () => {
   // Assert
   expect(failure).toMatchObject({ code: 'DEBUG_BREAKPOINT' })
   expect(String(failure)).toContain(`did not remove 1 breakpoint(s) dw set (${set[0]?.id ?? ''})`)
+})
+
+// Value: protects=a start the IDE answers with a session that ran before it (the user's own run of that configuration) is refused: dw ends what it starts, so that session is not dw's;
+//   fails_when=dw records the user's session as its own, and dw debug end stops it;
+//   no_claim=that a real IDE answers a start of a running configuration with the running session (the stand-in is told to)
+test('a start answered with a session that ran before is refused', async () => {
+  // Arrange
+  scratch.arrange({
+    runConfigurations: ['X'],
+    startReturnsRunning: true,
+    sessions: { 'sess-user': { state: 'running', position: null, config: 'X' } },
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const failure: unknown = await backend.start('X').catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
+  expect(String(failure)).toContain('"X" runs in the IDE already (session sess-user)')
+  expect(callsOf('xdebug_control_session')).toEqual([])
+})
+
+// Value: protects=the one run configuration file of a project goes only while it holds the configuration of the session that ends: by then it may hold another session's page;
+//   fails_when=ending the session of one origin deletes the configuration a session of another origin still runs on;
+//   no_claim=that two page sessions of one project pause side by side in a real IDE
+test('removing the configuration leaves a file that holds another page by now', async () => {
+  // Arrange: the file was written for one origin, then again for another
+  const backend = backendFor()
+  await backend.connect()
+  const first = await backend.startBrowserDebug({ url: 'http://localhost:3000/' }, project)
+  const second = await backend.startBrowserDebug({ url: 'http://localhost:5173/' }, project)
+  const written = second.wroteConfig ?? ''
+
+  // Act
+  const removalOfTheFirst = await backend.removeConfig(written, first.config)
+  const stillThere = fs.existsSync(written)
+  const removalOfTheSecond = await backend.removeConfig(written, second.config)
+
+  // Assert
+  expect([removalOfTheFirst, stillThere, removalOfTheSecond, fs.existsSync(written)]).toEqual([
+    'kept',
+    true,
+    'removed',
+    false,
+  ])
+})
+
+// Value: protects=a configuration the user changed in the IDE survives a start nobody allowed: only a file as dw wrote it is taken back;
+//   fails_when=the failed attach deletes the user's changed configuration because this call had written its address;
+//   no_claim=none beyond protects
+test('a changed configuration stays when the start it was written for did not happen', async () => {
+  // Arrange
+  const backend = backendFor()
+  await backend.connect()
+  const first = await backend.startBrowserDebug({ url: 'http://localhost:3000/' }, project)
+  const written = first.wroteConfig ?? ''
+  fs.writeFileSync(
+    written,
+    fs
+      .readFileSync(written, 'utf8')
+      .replace('    <method v="2" />', '    <mapping url="x" />\n    <method v="2" />'),
+  )
+  scratch.arrange({ ...scratch.scene(), startsNothing: true, sessions: {} })
+
+  // Act
+  const failure: unknown = await backend
+    .startBrowserDebug({ url: 'http://localhost:3000/cart' }, project)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
+  expect(fs.readFileSync(written, 'utf8')).toContain('<mapping url="x" />')
+  expect(fs.readFileSync(written, 'utf8')).toContain('uri="http://localhost:3000/cart"')
 })
 
 // Value: protects=setting breakpoints returns the IDE's id for each point; listing reads every breakpoint that has a place, with a plain path; removing names each id with the owner `agent`, never an owner alone;

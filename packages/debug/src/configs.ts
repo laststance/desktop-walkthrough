@@ -248,6 +248,20 @@ export function pageRunConfigKind(xml: string, configName: string): 'dw' | 'chan
 }
 
 /**
+ * Whether a run configuration file is exactly what dw writes for the configuration `configName` (for
+ * whatever address of its page): the one file dw may delete when that configuration's session ends.
+ *
+ * @example
+ * isPageRunConfigOf(pageRunConfigXml('dw debug: http://localhost:3000', 'http://localhost:3000/a'), 'dw debug: http://localhost:3000') // => true
+ */
+export function isPageRunConfigOf(xml: string, configName: string): boolean {
+  return (
+    pageRunConfigKind(xml, configName) === 'dw' &&
+    /<configuration\b[^>]*\bname="([^"]*)"/.exec(xml)?.[1] === escapeHtml(configName)
+  )
+}
+
+/**
  * A run configuration with its page address replaced and everything else as it is: what the user
  * added to dw's configuration in the IDE stays when the page's address changes.
  *

@@ -204,12 +204,19 @@ export class BridgeBackend implements DebuggerBackend {
     this.mustSucceed(await this.http('POST', '/debug/continue'), 'continue')
   }
 
-  async stop(_sessionId: string): Promise<void> {
-    // No session left to stop is the state STOP was for
-    await this.http('POST', '/debug/stop')
+  async stop(sessionId: string): Promise<void> {
+    const answer = await this.http('POST', '/debug/stop')
+    // The bridge says `success: false` both when it has no session (what STOP was for) and when it
+    // could not stop one: only its state tells them apart
+    if (answer['success'] === false && (await this.status(sessionId)).state !== 'stopped') {
+      throw new DebugError(
+        'DEBUG_IDE',
+        'the Debug MCP Bridge did not stop the session: stop it in the editor',
+      )
+    }
   }
 
-  removeConfig(_file: string): Promise<'removed' | 'kept'> {
+  removeConfig(_file: string, _config: string): Promise<'removed' | 'kept'> {
     // The bridge is sent its configuration with each launch: dw writes no file for it
     return Promise.resolve('removed')
   }

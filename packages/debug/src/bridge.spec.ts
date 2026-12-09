@@ -305,3 +305,25 @@ test('resume and stop post their routes, and a second bridge session is refused'
   ).toThrow('"fe" uses it: dw debug end fe first')
   expect(() => refuseSecondBridgeSession({ be: { backend: 'jetbrains' } })).not.toThrow()
 })
+
+// Value: protects=a stop the bridge refuses while its session still runs is a failure; the same answer without a session is what stop was for;
+//   fails_when=`success: false` is taken for done: dw debug end drops the record of a session that still sits paused in the editor;
+//   no_claim=that the real bridge answers a failed stop this way (it answered `success: false` without a session: seen on 2026-12-10)
+test('a stop the bridge refuses fails while the session runs, and passes when there is none', async () => {
+  // Arrange
+  const backend = backendFor()
+  scratch.arrange({ state: 'stopped', stopFails: true })
+
+  // Act
+  const refused: unknown = await backend.stop('active').catch((error: unknown) => error)
+  scratch.arrange({ state: 'inactive' })
+  const withoutSession = await backend.stop('active').then(
+    () => 'done',
+    () => 'failed',
+  )
+
+  // Assert
+  expect(refused).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(refused)).toContain('did not stop the session')
+  expect(withoutSession).toBe('done')
+})

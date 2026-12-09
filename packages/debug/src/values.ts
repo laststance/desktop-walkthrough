@@ -38,17 +38,71 @@ const NAME_ON_A_LINE = /(?<![A-Za-z0-9_$.])[$A-Za-z_][A-Za-z0-9_$]*/g
 /** Texts in quotes and a comment at the end of a line: the names inside them are no variables. */
 const QUOTED_OR_COMMENT = /(["'`])(?:\\.|(?!\1).)*\1|\/\/.*$/g
 /** A name that says its value is a secret. */
-const SECRET_NAME = /token|secret|passw|authorization|cookie|api[_-]?key|session/i
+const SECRET_NAME =
+  /token|secret|passw|passphrase|credential|pwd|authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|session/i
+/** `pass` and `auth` as a word of their own inside a name (`pass`, `dbPass`, `db_pass`, `basicAuth`), not `passed` or `author`. */
+const SECRET_SHORT_NAME = /(?:^|[^A-Za-z])(?:pass|auth|PASS|AUTH)(?![A-Za-z])|[a-z](?:Pass|Auth)(?![a-z])/
+
+/** Whether a value's or a field's name sounds like a secret. */
+function soundsSecret(name: string): boolean {
+  return SECRET_NAME.test(name) || SECRET_SHORT_NAME.test(name)
+}
 /** PHP's superglobals that preview the environment, the server's settings, cookies and the session. */
+/** A field's key in a value's preview, up to where its value begins: `password: `, `"token" => `, `apiKey=`. */
+const FIELD_KEY = /(["']?)([\w$-]+)\1\s*(?:=>|[:=])\s*/g
+
 /**
- * A field inside a value's preview whose key sounds like a secret, with its value: `password: "x"`,
- * `"token" => 'y'`, `apiKey=z`, `session: {id: 1}`. Group 1 is the key up to its value.
+ * Masks every field of a value's preview whose key sounds like a secret, with all of its value: a
+ * quoted text, a bare word, or a whole `{…}` / `[…]` however deep. A value the debugger cut off
+ * before it closed is masked to the end of the text.
+ *
+ * @example
+ * maskSecretFields('Object {session: {user: {id: 1}, sid: "x"}, total: 5}') // => 'Object {session: •••, total: 5}'
  */
-const SECRET_FIELD = new RegExp(
-  `(["']?[\\w$-]*(?:${SECRET_NAME.source})[\\w$-]*["']?\\s*(?:=>|[:=])\\s*)` +
-    `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\\{[^{}]*\\}|\\[[^\\[\\]]*\\]|[^\\s,;}\\])]+)`,
-  'gi',
-)
+function maskSecretFields(preview: string): string {
+  let masked = ''
+  let from = 0
+  FIELD_KEY.lastIndex = 0
+  for (let key = FIELD_KEY.exec(preview); key !== null; key = FIELD_KEY.exec(preview)) {
+    if (!soundsSecret(key[2] ?? '')) continue
+    const valueStart = key.index + key[0].length
+    const valueEnd = endOfValue(preview, valueStart)
+    masked += preview.slice(from, valueStart) + SECRET_MASK
+    from = valueEnd
+    FIELD_KEY.lastIndex = valueEnd
+  }
+  return masked + preview.slice(from)
+}
+
+/** Where the value that begins at `start` ends: after its closing quote or bracket, or before the next separator. */
+function endOfValue(text: string, start: number): number {
+  const first = text[start] ?? ''
+  if (first === '"' || first === "'") {
+    for (let index = start + 1; index < text.length; index++) {
+      if (text[index] === '\\') index++
+      else if (text[index] === first) return index + 1
+    }
+    return text.length
+  }
+  if (first === '{' || first === '[') {
+    let depth = 0
+    let quote = ''
+    for (let index = start; index < text.length; index++) {
+      const character = text[index] ?? ''
+      if (quote !== '') {
+        if (character === '\\') index++
+        else if (character === quote) quote = ''
+      } else if (character === '"' || character === "'") quote = character
+      else if (character === '{' || character === '[') depth++
+      else if ((character === '}' || character === ']') && --depth === 0) return index + 1
+    }
+    // Cut off by the debugger before it closed: the rest belongs to it
+    return text.length
+  }
+  const rest = /[\s,;}\])]/.exec(text.slice(start))
+  return rest === null ? text.length : start + rest.index
+}
+
 const SECRET_SUPERGLOBAL = /\$_(?:ENV|SERVER|COOKIE|SESSION)(?![A-Za-z0-9_])/
 /** PHP's superglobals: request data and the environment, never picked unasked. */
 const SUPERGLOBAL = /^\$(?:_(?:ENV|SERVER|COOKIE|SESSION|REQUEST|GET|POST|FILES)|GLOBALS)$/
@@ -224,8 +278,8 @@ export function splitValues(list: string): string[] {
  * valueLine({ name: 'apiKey', value: '"ghp_…"' })   // => 'apiKey = •••'
  */
 export function valueLine(chosen: ChosenValue): string {
-  const isSecret = SECRET_NAME.test(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name)
-  const shown = isSecret ? SECRET_MASK : chosen.value.replace(SECRET_FIELD, `$1${SECRET_MASK}`)
+  const isSecret = soundsSecret(chosen.name) || SECRET_SUPERGLOBAL.test(chosen.name)
+  const shown = isSecret ? SECRET_MASK : maskSecretFields(chosen.value)
   const line = maskSecrets(`${chosen.name} = ${shown}`.replace(/\s+/g, ' ').trim())
   const characters = [...line]
   if (characters.length <= VALUE_LINE_MAX_CHARS) return line

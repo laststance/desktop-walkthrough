@@ -8,7 +8,7 @@
 import path from 'node:path'
 
 import { maskSecrets } from '../../../hooks/secrets'
-import { EXCERPT_CONTEXT_LINES, PICTURE_WIDTH_PX } from './constants'
+import { EXCERPT_CONTEXT_LINES, PICTURE_WIDTH_PX, SECRET_MASK } from './constants'
 import { escapeHtml } from './utils/escapeHtml'
 import { inlineCode } from './utils/inlineCode'
 
@@ -46,6 +46,9 @@ const LANGUAGES = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'php', 'vue', 'py', 
  * excerpt('a\nb\nc\n', 2) // => { code: 'a\nb\nc', row: 2 }
  * excerpt('a\nb\nc\n', 9) // => null
  */
+const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/
+const PRIVATE_KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/
+
 export function excerpt(source: string, line: number): { code: string; row: number } | null {
   const lines = source.split(/\r?\n/)
   // The text after a file's last line break is no line
@@ -53,7 +56,17 @@ export function excerpt(source: string, line: number): { code: string; row: numb
   if (!Number.isInteger(line) || line < 1 || line > lines.length) return null
   const firstLine = Math.max(1, line - EXCERPT_CONTEXT_LINES)
   const lastLine = Math.min(lines.length, line + EXCERPT_CONTEXT_LINES)
-  return { code: lines.slice(firstLine - 1, lastLine).join('\n'), row: line - firstLine + 1 }
+  // The page goes into the record and the handbook: a credential written in the source is masked like
+  // one among the values. A private key is masked line by line from where it begins in the file, so
+  // one whose first line lies above the excerpt does not show its body
+  let isInPrivateKey = false
+  const shown = lines.map((text) => {
+    if (PRIVATE_KEY_BEGIN.test(text)) isInPrivateKey = true
+    const masked = isInPrivateKey ? SECRET_MASK : maskSecrets(text)
+    if (PRIVATE_KEY_END.test(text)) isInPrivateKey = false
+    return masked
+  })
+  return { code: shown.slice(firstLine - 1, lastLine).join('\n'), row: line - firstLine + 1 }
 }
 
 /**
@@ -89,9 +102,7 @@ export function pageMarkdown(page: {
     // No code to hang the values on: they follow the position as a list
     if (snapshot.valueLines.length > 0) blocks.push(valueList(snapshot.valueLines))
   } else {
-    // The page goes into the record and the handbook: a credential written in the source beside the
-    // paused line is masked like one among the values
-    const code = maskSecrets(around.code)
+    const { code } = around
     const fence = fenceFor(code)
     blocks.push(`${fence}${languageOf(snapshot.file)}\n${code}\n${fence}`)
     if (snapshot.valueLines.length > 0) {

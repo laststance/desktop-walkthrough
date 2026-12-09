@@ -251,3 +251,43 @@ test('a secret-shaped text in the code around the paused line is masked', () => 
   expect(page).toContain('const a = 1')
   expect(page).toContain('send(a, key)')
 })
+
+// Value: protects=a private key written in the source is masked line by line from where it begins in the file: an excerpt that starts inside the key shows none of it; and a frame label with a line break stays one line of code;
+//   fails_when=the key's first line lies above the excerpt and its body is copied into the page; or a label with a blank line ends the code span and the rest is read as Markdown;
+//   no_claim=a key that is not between BEGIN and END lines
+test('a private key that begins above the excerpt is masked, and a label keeps to one line', () => {
+  // Arrange: the key's BEGIN line is 8 lines above the paused line (the excerpt reaches 6 lines up)
+  const body = ['bGluZTE=', 'bGluZTI=', 'bGluZTM=']
+  const source = [
+    'const pem = `',
+    `-----BEGIN ${'PRIVATE'} KEY-----`,
+    ...body,
+    `-----END ${'PRIVATE'} KEY-----`,
+    '`',
+    'const a = 1',
+    'const b = 2',
+    'send(a, b)',
+  ].join('\n')
+
+  // Act
+  const page = pageMarkdown({
+    meaning: '送る。',
+    title: '送信',
+    snapshot: {
+      n: 1,
+      session: 'fe',
+      file: '/web/a.ts',
+      shownFile: 'a.ts',
+      line: 10,
+      label: 'send\n\n<b>x</b>',
+      valueLines: [],
+    },
+    source,
+    picture: null,
+  })
+
+  // Assert
+  for (const line of body) expect(page).not.toContain(line)
+  expect(page).toContain('send(a, b)')
+  expect(page).toContain('`send <b>x</b>`')
+})

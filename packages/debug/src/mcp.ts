@@ -6,7 +6,12 @@
  * stream that holds it; both are read.
  */
 import { DebugError } from './backend'
-import { IDE_CALL_TIMEOUT_MS, MCP_CLOSE_TIMEOUT_MS, MCP_PROTOCOL_VERSION } from './constants'
+import {
+  IDE_CALL_TIMEOUT_MS,
+  MCP_CLOSE_TIMEOUT_MS,
+  MCP_PROTOCOL_VERSION,
+  TOOL_LIST_MAX_PAGES,
+} from './constants'
 import { isRecord } from './utils/isRecord'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
@@ -129,6 +134,7 @@ export class McpClient {
    */
   async listTools(): Promise<McpTool[]> {
     const tools: McpTool[] = []
+    let pages = 0
     let cursor: string | undefined
     do {
       const result = await this.request('tools/list', cursor === undefined ? {} : { cursor })
@@ -144,7 +150,15 @@ export class McpClient {
           ...(isRecord(inputSchema) ? { inputSchema } : {}),
         })
       }
-      cursor = readString(result, 'nextCursor')
+      const next = readString(result, 'nextCursor')
+      // A server that hands out the same page again would be asked for ever
+      if (next !== undefined && next !== '' && (next === cursor || ++pages >= TOOL_LIST_MAX_PAGES)) {
+        throw new DebugError(
+          'DEBUG_IDE',
+          `the IDE's MCP server at ${this.url} does not end its list of tools (the same page again, or more than ${TOOL_LIST_MAX_PAGES} pages)`,
+        )
+      }
+      cursor = next
     } while (cursor !== undefined && cursor !== '')
     return tools
   }

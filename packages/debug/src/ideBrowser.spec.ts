@@ -176,3 +176,23 @@ test('a profile of a configuration dw did not make is never touched', async () =
     'DevToolsActivePort',
   ])
 })
+
+// Value: protects=a Chrome that survives the close request and the signal is said, with its pid: the next start would otherwise run into the IDE's own dialog and fail 75 s later with the wrong advice;
+//   fails_when=the cleanup answers `closed` for a Chrome that still runs;
+//   no_claim=why a real Chrome would ignore SIGTERM
+test('a Chrome that does not quit is reported, not called closed', async () => {
+  // Arrange
+  const profileDir = makeProfile(PROFILE_NAME, 4242)
+  const { host } = hostWithChrome()
+
+  // Act
+  const failure: unknown = await closeLeftoverIdeBrowser(PROFILE_NAME, { host }).catch(
+    (error: unknown) => error,
+  )
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
+  expect(String(failure)).toContain('(pid 4242) does not quit')
+  expect(host.terminate).toHaveBeenCalledWith(4242)
+  expect(runFilesLeft(profileDir)).toEqual(RUN_FILES)
+})

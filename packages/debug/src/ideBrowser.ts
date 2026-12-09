@@ -14,6 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { closeBrowser } from './cdp'
+import { DebugError } from './backend'
 import {
   DW_IDE_PROFILE_PREFIX,
   IDE_BROWSER_CLOSE_WAIT_MS,
@@ -112,7 +113,13 @@ export async function closeLeftoverIdeBrowser(
       if (port !== null) await host.closeThroughPort(port)
       if (!(await isGoneWithin(runs, IDE_BROWSER_CLOSE_WAIT_MS, host))) {
         host.terminate(pid)
-        await isGoneWithin(runs, IDE_BROWSER_TERMINATE_WAIT_MS, host)
+        if (!(await isGoneWithin(runs, IDE_BROWSER_TERMINATE_WAIT_MS, host))) {
+          // Said as it is: the IDE would stop the next start at its "Another Browser Process" dialog
+          throw new DebugError(
+            'DEBUG_BROWSER',
+            `the Chrome the IDE opened for an earlier debug session (pid ${pid}) does not quit: quit it by hand, then run this command again`,
+          )
+        }
       }
       outcome = 'closed'
     }
