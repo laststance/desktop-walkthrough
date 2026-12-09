@@ -112,5 +112,5 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 - A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, by the id the IDE gave each (after an IDE restart, when the IDE lists them as the user's, only one that still sits where dw set it). One of dw's that the user removed in the IDE is set again when it is asked for again.
 - Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start. A file the user changed in the IDE is theirs and stays.
 - Nothing in the IDE's MCP server: each command ends the MCP sessions it opened (one that was still being opened when the command ended is left to expire).
-- The Pauses' pictures: in the record's `images/`; the Explainer's own copies go at `dw end`.
+- The Pauses' pictures: in the record's `images/`; the Explainer's own copies go at `dw end` and come back at `dw resume`.
 - In a project where `dw debug end` did not run: `.idea/runConfigurations/dw_debug_page.xml`. Run `dw debug end`: it removes the file as dw wrote it and keeps one changed in the IDE. Delete the file by hand only when the session's record is gone and the file holds nothing of yours.

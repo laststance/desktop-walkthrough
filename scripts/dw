@@ -4062,10 +4062,15 @@ explain_restore_code() {
 # their numbers, so new pages continue the count and the reader can page back to the earlier days.
 # The pages are not news: the panel comes back open or closed, as the user left it.
 cmd_resume() {
-  local name="${1:-}" dir
+  local name="${1:-}" dir picture
   [ -n "$name" ] || die "usage: dw resume <record name> (dw records lists them)"
   dir="$RECORDS/$name"
   [ -f "$dir/journal.md" ] || die "no such record: $dir (dw records lists them)"
+  # dw end removed the Explainer's copies of the Pauses' pictures: they come back from the record before the
+  # HUD starts, which draws a page it finds at launch. A link there is not followed
+  for picture in "$dir"/images/pause-*.png; do
+    if [ -f "$picture" ] && [ ! -L "$picture" ]; then mkdir -p "$EXPLAIN/images" && cp "$picture" "$EXPLAIN/images/"; fi
+  done
   cmd_start --name "$name" --pages-of "$dir" || return 1
   journal_writable "$dir" && printf '\n## 再開 %s\n\n' "$(date '+%Y-%m-%d %H:%M')" >> "$dir/journal.md"
   journal "⏯ 再開：解説 ${RESTORED_COUNT} 枚をパネルに戻した（次のページは $((RESTORED_LAST + 1))）"

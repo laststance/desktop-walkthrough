@@ -5148,6 +5148,30 @@ else
 fi
 rm -rf "$DW_HOME/debug" "$DW_HOME/session-start-lock" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$RECORDS/lock-check"
 
+# Value: protects=dw resume brings the Pauses' pictures back from the record into the Explainer, whose copies dw end
+#   removed, before the HUD starts: the Pause pages it puts back show their pictures (#55 row 21); a picture in the
+#   record that is a link is not followed;
+#   fails_when=a resumed Pause page draws a broken picture: its file is in the record's images/ and not where the HUD
+#   reads it; or a link there puts its target where the HUD reads pictures;
+#   seam=dw start's screen, HUD and agent-desktop are stand-ins (start_stand_ins); the record is made by hand as dw
+#   debug show and dw end leave one; no_claim=the HUD drawing the picture
+# Arrange
+dir=$(two_page_record pause-pictures)
+mkdir -p "$dir/images"
+printf 'png 1' > "$dir/images/pause-20261210-101500-1.png"
+ln -s "$dir/journal.md" "$dir/images/pause-20261210-101600-2.png"
+rm -rf "$DW_HOME/explain"
+# Act
+in_dw start_stand_ins cmd_resume pause-pictures
+# Assert
+if [ "$code" = 0 ] && [ "$(cat "$DW_HOME/explain/images/pause-20261210-101500-1.png" 2>/dev/null)" = 'png 1' ] \
+  && [ ! -e "$DW_HOME/explain/images/pause-20261210-101600-2.png" ]; then
+  pass "dw resume brings the Pauses' pictures back from the record into the Explainer, and follows no link there"
+else
+  fail "dw resume and the Pauses' pictures (exit $code): $(ls -l "$DW_HOME/explain/images" 2>&1 | tr '\n' ';') | $out"
+fi
+rm -rf "$DW_HOME/explain" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$dir"
+
 echo "== CLAUDE.md: Default Layout way back copies before removing and stops on copy failure"
 # Value: protects=issue 22: the sh command under ## Default Layout in CLAUDE.md copies kept files before
 #   removing current ones, stops non-zero without removing current files if a copy fails, handles an empty
