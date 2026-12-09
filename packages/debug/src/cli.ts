@@ -1165,6 +1165,7 @@ async function end(context: Context, args: string[]): Promise<number> {
           .join(', ')}`,
       )
     }
+    let isChromeLeft = false
     // A Chrome of a configuration that runs is in use, not left: it stays
     if (session.ideBrowserProfile !== null && !runsInIde) {
       // The IDE closes the Chrome it opened most of the time, not always: one left open stops the
@@ -1172,31 +1173,66 @@ async function end(context: Context, args: string[]): Promise<number> {
       const leftover = await closeLeftoverIdeBrowser(session.ideBrowserProfile, {
         graceMs: IDE_BROWSER_OWN_CLOSE_WAIT_MS,
         host: ideBrowserHost(context.env),
-      }).catch(noteFailure)
+      }).catch((error: unknown) => {
+        noteFailure(error)
+        return 'left' as const
+      })
+      isChromeLeft = leftover === 'left'
       if (leftover === 'closed') {
         context.print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`)
       }
     }
+    let isConfigLeft = false
     if (session.wroteConfig !== null) {
       const { wroteConfig } = session
       const kept = await removePageConfig(backend, wroteConfig, session.config).catch((error: unknown) => {
+        // The file itself could not be removed: said, not passed off as done
         if (fs.existsSync(wroteConfig)) {
-          // The file itself could not be removed: said, not passed off as done
           noteFailure(error)
-          failures.push(`DEBUG_CONFIG ${name}: ${wroteConfig} could not be deleted: delete it by hand`)
-        } else {
-          // The file is gone; an IDE that could not be told goes on listing it until it reloads
-          context.warn(
-            `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
-          )
+          return 'left' as const
         }
+        // The file is gone; an IDE that could not be told goes on listing it until it reloads
+        context.warn(
+          `debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`,
+        )
         return 'removed' as const
       })
+      isConfigLeft = kept === 'left'
       if (kept === 'kept') {
         context.print(
           `debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays (it was changed in the IDE since dw wrote it)`,
         )
       }
+    }
+    if ((isChromeLeft || isConfigLeft) && !forgets) {
+      // The debugger is stopped and dw's breakpoints are gone: the record keeps only what is still to
+      // clean up, so that a second end tries that alone
+      context.state.updateSession(name, (stored) =>
+        stored === undefined
+          ? null
+          : {
+              ...stored,
+              sessionId: null,
+              breakpoints: [],
+              pause: null,
+              ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
+              wroteConfig: isConfigLeft ? stored.wroteConfig : null,
+            },
+      )
+      const left = [
+        ...(isChromeLeft ? ['the Chrome the IDE opened'] : []),
+        ...(isConfigLeft && session.wroteConfig !== null
+          ? [shownFile(session.project, session.wroteConfig)]
+          : []),
+      ]
+      failures.push(
+        `DEBUG_STATE ${name}: its debugger session is over, but ${left.join(' and ')} could not be removed, and its record keeps them: run dw debug end ${name} again`,
+      )
+      continue
+    }
+    if (isConfigLeft) {
+      // Forgotten with its file in the project: named here, the last time dw can
+      failures.push(`DEBUG_CONFIG ${name}: ${session.wroteConfig} could not be deleted: delete it by hand`)
     }
     // The Chrome an IDE opened for this session closes with it: it is no longer the Debug browser
     const browser = context.state.browser()
@@ -1212,7 +1248,7 @@ async function end(context: Context, args: string[]): Promise<number> {
       !isEnded
         ? `debug end: ${name} forgotten (it was not ended)`
         : sessionId === null
-          ? `debug end: ${name} cleaned up (it had no debugger session)`
+          ? `debug end: ${name} cleaned up (it had no debugger session to stop)`
           : `debug end: ${name} ended`,
     )
   }

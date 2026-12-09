@@ -6830,7 +6830,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug wait's seconds and ended sessions" "dw debug resume with two names" "dw debug show for a Pause outside the project" \
     "headers to another address" "dw debug layout with windows that keep their size" "dw debug attach's refusals" \
     "dw debug end and dw clear with a session left" "dw debug show's hold line" "dw debug wait for a script named by its address" \
-    "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start"; do
+    "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start" \
+    "dw debug end with a run configuration file that cannot be deleted"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -7691,7 +7692,7 @@ refused="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE "fe" has no de
 : > "$debug_dir/ide/requests.jsonl"
 # Act
 debug_dw end fe
-ended="$code:$(printf '%s\n' "$out" | grep -c '^debug end: fe cleaned up (it had no debugger session)$'):$([ -e "$debug_page_config" ] && echo file):$([ -e "$debug_home/debug/sessions.json" ] && echo record):$(jq -c '.breakpoints' "$debug_dir/ide/scene.json"):$(debug_calls xdebug_control_session | wc -l | tr -d ' ')"
+ended="$code:$(printf '%s\n' "$out" | grep -c '^debug end: fe cleaned up (it had no debugger session to stop)$'):$([ -e "$debug_page_config" ] && echo file):$([ -e "$debug_home/debug/sessions.json" ] && echo record):$(jq -c '.breakpoints' "$debug_dir/ide/scene.json"):$(debug_calls xdebug_control_session | wc -l | tr -d ' ')"
 debug_killed_attach
 debug_scene_change ide '.sessions = {"sess-late": {state: "running", position: null, config: "dw debug: http://localhost:3457"}}'
 debug_dw end fe
@@ -7703,6 +7704,40 @@ if [ "$left" = "[null,1,\"$debug_page_config\",\"JavascriptDebugType_dw_debug__h
   pass "dw debug attach killed while the IDE holds its start leaves a record that dw debug end cleans up after, without a STOP"
 else
   fail "dw debug attach killed while the IDE holds its start: left $left | status $listed | break $refused | end $ended | end while it runs $runs"
+fi
+
+# Value: protects=when dw debug end stopped the session and removed its breakpoints but could not delete the run
+#   configuration file, the record stays with what is left (no debugger session, no breakpoints, the file) and the
+#   command fails; a second end deletes the file alone (no STOP, no breakpoint removal) and drops the record; with
+#   --forget the record goes and the file is named;
+#   fails_when=the record goes with the file still in the project, and a second end finds nothing to retry;
+#   seam=the file is made immutable (chflags uchg) for the first end; no_claim=a Chrome that does not quit (the same
+#   rule, through the IDE's Chrome cleanup)
+# Arrange
+debug_fresh
+debug_scene ide '{}'
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/ --break a.ts:3
+chflags uchg "$debug_page_config"
+: > "$debug_dir/ide/requests.jsonl"
+# Act
+debug_dw end fe
+first="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE fe: its debugger session is over, but .idea/runConfigurations/dw_debug_page.xml could not be removed, and its record keeps them: run dw debug end fe again$'):$(jq -c --arg file "$debug_page_config" '.fe | [.sessionId, .breakpoints, .wroteConfig == $file, .ideBrowserProfile]' "$debug_home/debug/sessions.json" 2>&1):$(debug_calls xdebug_control_session | wc -l | tr -d ' '):$(jq -c '.breakpoints' "$debug_dir/ide/scene.json")"
+chflags nouchg "$debug_page_config"
+: > "$debug_dir/ide/requests.jsonl"
+debug_dw end fe
+second="$code:$(printf '%s\n' "$out" | grep -c '^debug end: fe cleaned up (it had no debugger session to stop)$'):$([ -e "$debug_page_config" ] && echo file):$([ -e "$debug_home/debug/sessions.json" ] && echo record):$(jq -r 'select(.tool != null) | .tool' "$debug_dir/ide/requests.jsonl" | grep -c -e xdebug_control_session -e xdebug_remove_breakpoints)"
+debug_fresh
+debug_scene ide '{}'
+debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/
+chflags uchg "$debug_page_config"
+debug_dw end fe --forget
+forgotten="$code:$(printf '%s\n' "$out" | grep -c "^dw: DEBUG_CONFIG fe: $debug_page_config could not be deleted: delete it by hand$"):$([ -e "$debug_home/debug/sessions.json" ] && echo record)"
+chflags nouchg "$debug_page_config"
+# Assert
+if [ "$first" = '1:1:[null,[],true,null]:1:[]' ] && [ "$second" = '0:1:::0' ] && [ "$forgotten" = '1:1:' ]; then
+  pass "dw debug end keeps what it could not remove in the record, and a second end removes that alone"
+else
+  fail "dw debug end with a run configuration file that cannot be deleted: first $first | second $second | --forget $forgotten"
 fi
 
 # Value: protects=issue 50, criterion 7: wait says `running` (exit 75) while the session runs; once it pauses it prints
