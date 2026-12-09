@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest'
 import { startStandInBridge } from '../../../fixtures/debug/stand-in-bridge.mjs'
 import type { StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
 import { BRIDGE_START_HELP, BridgeBackend, refuseSecondBridgeSession } from './bridge'
-import { makeScratch, type Scratch } from './testing/scratch'
+import { makeScratch, type Scratch } from './testing/standInFiles'
 
 let scratch: Scratch
 let bridge: StandIn

@@ -6668,8 +6668,8 @@ trap 'kill $debug_pids 2>/dev/null; chflags -R nouchg "$scratch" 2>/dev/null; ch
 printf '%s\n' 'export function submit(cart: Cart) {' '  const count = cart.items.length' '  send(count, apiKey)' \
   '  return count' '}' '' 'function send(count: number, key: string) {' '  post({ count, key })' '}' '// end' > "$debug_web/a.ts"
 printf 'カートの中身をサーバーに送る行。\n' > "$debug_dir/m.md"
-# A text shaped like a GitHub token, put together here so that no file holds one
-debug_token="ghp_$(printf '%s' a1B2c3D4e5F6 a1B2c3D4e5F6 a1B2c3D4e5F6)"
+# A text shaped like a GitHub personal access token, put together here so that no file holds one
+github_shaped=$(printf '%s' ghp_ a1B2c3D4e5F6 a1B2c3D4e5F6 a1B2c3D4e5F6)
 
 # Start the stand-in KIND (ide, bridge or chrome) of fixtures/debug, driven by $debug_dir/KIND/scene.json and
 # logging to its requests.jsonl; its port is in $stand_in_port once it listens. Further arguments go to it
@@ -6741,10 +6741,10 @@ debug_attached() {
 
 # The stand-in IDE's session sess-1 pauses at a.ts:3, in a frame that holds count and apiKey (a token-shaped text)
 debug_pauses() {
-  debug_scene_change ide --arg file "file://$debug_web/a.ts" --arg token "$debug_token" \
+  debug_scene_change ide --arg file "file://$debug_web/a.ts" --arg shaped "$github_shaped" \
     '.sessions["sess-1"] += {state: "paused", position: {filePath: $file, line: 3}}
      | .frames = [{presentation: "submit(), a.ts:3", index: 0, file: $file, line: 3, isCurrent: true}]
-     | .frameValues = "├─ count = 3 {number}\n└─ apiKey = \"\($token)\""'
+     | .frameValues = "├─ count = 3 {number}\n└─ apiKey = \"\($shaped)\""'
 }
 
 if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then

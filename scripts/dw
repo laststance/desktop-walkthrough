@@ -3260,9 +3260,12 @@ debug_browser() {
 # processes and recorded as the Debug browser, owned by the IDE, so dw debug layout, show and cookie
 # use it and dw debug end never quits it
 debug_attach() {
-  local name="${1:-}" profile found="" pid dir port url i
+  local line name profile found="" pid dir port url i
   gate; note_owner
-  debug_run attach "$@" || return 1
+  # Its one line names the session, wherever the name stood among the arguments
+  line=$(debug_run attach "$@") || return 1
+  printf '%s\n' "$line"
+  name=$(printf '%s\n' "$line" | sed -n 's/^debug attach: \([^ ]*\) .*/\1/p')
   profile=$(jq -r --arg name "$name" '.[$name].ideBrowserProfile // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
   [ -n "$profile" ] || return 0
   # The IDE's Chrome takes a moment to start and to write its debugging port into its profile

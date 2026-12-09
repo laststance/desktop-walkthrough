@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest'
 import { startStandInIde, type StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
 import { DebugError } from './backend'
 import { MCP_AUTH_HELP, McpClient, McpToolError } from './mcp'
-import { makeScratch, TOOLS_FILE, type Scratch } from './testing/scratch'
+import { makeScratch, TOOLS_FILE, type Scratch } from './testing/standInFiles'
 
 let scratch: Scratch
 let ide: StandIn

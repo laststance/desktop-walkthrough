@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest'
 import { startStandInIde, type StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
 import { DebugError } from './backend'
 import { JetBrainsBackend, parseValueTree } from './jetbrains'
-import { makeScratch, TOOLS_FILE, type Scratch } from './testing/scratch'
+import { makeScratch, TOOLS_FILE, type Scratch } from './testing/standInFiles'
 import { isRecord } from './utils/isRecord'
 import { readRecords } from './utils/readRecords'
 

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest'
 import { startStandInChrome } from '../../../fixtures/debug/stand-in-chrome.mjs'
 import type { StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
 import { browserSocket, firstFreePort, isPortFree, setCookie } from './cdp'
-import { makeScratch, type Scratch } from './testing/scratch'
+import { makeScratch, type Scratch } from './testing/standInFiles'
 
 let scratch: Scratch
 let chrome: StandIn
