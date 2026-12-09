@@ -1,6 +1,6 @@
 # Developing the skill
 
-How to change the HUD, the session bridge or `dw`, and try the change without disturbing the walkthrough on screen. `README.md` says where the source lives and how the install is linked.
+How to change the HUD, the session bridge or `dw`, and try the change without disturbing the walkthrough on screen. `CLAUDE.md` says where the source lives and how the install is linked.
 
 ## What the HUD is for
 
@@ -271,7 +271,7 @@ The check programs count as migrated: `hud-tests/acting/main.swift` and `hud-tes
 | W44 | the status line says `Default Layout を適用しました（設定 → Layout）` for 4 s on the check's clock, and gives way at once to a narration | the same |
 | W45 | the symbols of the section and of the row, `rectangle.3.group` and `rectangle.topthird.inset.filled`, exist on the system | the same |
 | W46 | a bar with a saved place alone (an install made before layouts saved its width and height only after a resize), whose first launch cannot keep it in `layout-before/`, starts at that place 60 pt high and min(1240, screen width − 40) wide, its right edge on the screen | the same |
-| W47 | README.md's way back, its line run by `/bin/sh` as it is written (HOME points to a scratch home whose state folder is the first launch's), after a first launch that applied the layout to a saved place alone: `hud-position` alone is left, byte for byte, and the next launch gives the bar the frame from before the layout and applies nothing | the same |
+| W47 | CLAUDE.md's way back, its line run by `/bin/sh` as it is written (HOME points to a scratch home whose state folder is the first launch's), after a first launch that applied the layout to a saved place alone: `hud-position` alone is left, byte for byte, and the next launch gives the bar the frame from before the layout and applies nothing | the same |
 | W48 | a HUD with `layout.applied` and no saved frame starts in Default Layout, keeps that frame in all three of the bar's files, and starts there again at its next launch | the same |
 | W49 | after 位置と幅 → リセット of a bar of the layout's size dragged 100 pt down (AppKit tells the HUD of that move), the HUD started again on the same folder starts in Default Layout, all three files hold the layout's frame, and `layout.json` has `top` | the same |
 | W50 | 位置と幅 → リセット moves the Explainer out from under the bar as choosing Default Layout does (its upper edge to the bar's lower edge, its lower edge kept, `explain-frame` written), and leaves a Mirror the strip does not touch and its file alone (`HUD.clearSurfaces`, one step for both) | the same |

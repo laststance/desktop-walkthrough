@@ -72,7 +72,7 @@ let layoutPath = "\(stateDir)/layout.json"
 /// Copies of the saved frames as they were before the first launch of a HUD with layouts applied
 /// Default Layout (`hud-position`, `hud-width`, `hud-height`, `explain-frame`, `mirror-frame`,
 /// `ask-position`, those that existed). They are the frames from before the first try, and once the
-/// set is whole nothing writes them again. README.md says how to put them back.
+/// set is whole nothing writes them again. CLAUDE.md says how to put them back.
 let layoutBeforeDir = "\(stateDir)/layout-before"
 /// Present in `layout-before/` once every copy there succeeded: a later launch keeps that set.
 let layoutKeptMark = "\(layoutBeforeDir)/.kept"

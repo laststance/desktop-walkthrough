@@ -170,7 +170,7 @@ extension ActingCheck {
     /// W41 to W43, W51, W52, W46 to W49 and W56: a first launch applies Default Layout once and keeps what was
     /// there, whatever happens to settings.json or to a launch cut off; a later launch leaves a dragged bar
     /// where it is; a launch that cannot keep what was there applies nothing, and a bar with a saved place
-    /// alone then starts as before layouts; README.md's way back
+    /// alone then starts as before layouts; CLAUDE.md's way back
     /// gives the next launch the bar from before the layout; a bar the HUD placed by itself, at a launch
     /// or by 位置と幅 → リセット, is in Default Layout at the next launch too; a bar saved off every connected
     /// screen is shown in Default Layout and its files are left as they are.
@@ -375,33 +375,33 @@ extension ActingCheck {
                           expected: "the bar's right edge on the screen")
         }
 
-        // Value: protects=issue 14: README.md's way back to the frames from before the layout, done as it is written there
+        // Value: protects=issue 14: CLAUDE.md's way back to the frames from before the layout, done as it is written there
         //   after a first launch that applied the layout to an install with a saved place alone, gives the next launch the
         //   bar the version before gave, and the layout is not applied again;
         //   fails_when=the way back leaves the width and height the layout wrote (the bar comes back as wide as the screen
-        //   at the old place), the README's commands no longer remove the six frame files, or the launch applies the
+        //   at the old place), the CLAUDE.md commands no longer remove the six frame files, or the launch applies the
         //   layout again;
-        //   why_new=nothing ran the README's commands;
-        //   seam=the line of the README's sh block, run by /bin/sh in the folder with HOME pointing to a scratch
+        //   why_new=nothing ran the CLAUDE.md commands;
+        //   seam=the line of the CLAUDE.md sh block, run by /bin/sh in the folder with HOME pointing to a scratch
         //   home whose ~/.local/state/desktop-walkthrough is that folder; first launches of this program;
         //   no_claim=quitting the HUD (the first launch's process has ended when the lines run), the owner's shell (zsh and
         //   fish refuse a pattern that matches nothing, which an empty layout-before/ gives), and the real state folder
-        report.test("W47", "README.md's way back after the first launch gives the next launch the bar as before layouts, and the layout is not applied again") { expect in
+        report.test("W47", "CLAUDE.md's way back after the first launch gives the next launch the bar as before layouts, and the layout is not applied again") { expect in
             // Arrange: a first launch on hud-position alone, which applies the layout
             let folder = firstLaunchFolder("way-back", appliedBefore: false, frames: ["hud-position": place])
             let applied = firstLaunch(in: folder)
-            // Act: the README's lines, as written there
-            let ran = runReadmeWayBack(in: folder)
+            // Act: the CLAUDE.md lines, as written there
+            let ran = runDocWayBack(in: folder)
             let left = ["hud-position", "hud-width", "hud-height", "explain-frame", "mirror-frame", "ask-position"].filter { exists("\(folder)/\($0)") }
             let position = try? String(contentsOfFile: "\(folder)/hud-position", encoding: .utf8)
             let launched = firstLaunch(in: folder)
             // Assert
             expect.isTrue(applied.map { same($0.bar, $0.layoutBar) } ?? false, found: "the first launch's bar at \(applied?.bar ?? .zero)",
                           expected: "Default Layout, applied by the first launch")
-            expect.isTrue(ran != nil, found: "no sh block under ## Default Layout in README.md, or it did not run", expected: "the README's way back")
-            expect.equal(ran ?? -1, 0, "the exit status of the README's lines")
-            expect.equal(left, ["hud-position"], "the frame files after the README's lines")
-            expect.equal(position, place, "hud-position after the README's lines, byte for byte")
+            expect.isTrue(ran != nil, found: "no sh block under ## Default Layout in CLAUDE.md, or it did not run", expected: "CLAUDE.md's way back")
+            expect.equal(ran ?? -1, 0, "the exit status of CLAUDE.md's lines")
+            expect.equal(left, ["hud-position"], "the frame files after CLAUDE.md's lines")
+            expect.equal(position, place, "hud-position after CLAUDE.md's lines, byte for byte")
             guard let launched else { return expect.isTrue(false, found: "no report (see \(folder)/first-launch.out and hud.log)", expected: "the next launch's report") }
             expect.equal(launched.bar, before, "the bar's frame at the next launch")
             expect.equal(launched.statusLine == Self.noticeLine, false, "the status line says the layout was applied")
@@ -606,14 +606,14 @@ extension ActingCheck {
         }
     }
 
-    /// Run README.md's way back to the earlier frames (the sh block under `## Default Layout`) as it is written,
+    /// Run CLAUDE.md's way back to the earlier frames (the sh block under `## Default Layout`) as it is written,
     /// on a folder that stands in for `~/.local/state/desktop-walkthrough`.
     ///
     /// @param folder - The state folder: a scratch home's `.local/state/desktop-walkthrough` is a link to it.
-    /// @returns The lines' exit status, or nil when README.md has no such block or the lines could not be started.
-    func runReadmeWayBack(in folder: String) -> Int32? {
-        guard let readme = try? String(contentsOfFile: "README.md", encoding: .utf8),
-              let section = readme.components(separatedBy: "\n## Default Layout\n").dropFirst().first,
+    /// @returns The lines' exit status, or nil when CLAUDE.md has no such block or the lines could not be started.
+    func runDocWayBack(in folder: String) -> Int32? {
+        guard let doc = try? String(contentsOfFile: "CLAUDE.md", encoding: .utf8),
+              let section = doc.components(separatedBy: "\n## Default Layout\n").dropFirst().first,
               let block = section.components(separatedBy: "```sh\n").dropFirst().first?.components(separatedBy: "\n```").first else { return nil }
         let home = "\(scratch)/home-\((folder as NSString).lastPathComponent)"
         try? FileManager.default.createDirectory(atPath: "\(home)/.local/state", withIntermediateDirectories: true)
