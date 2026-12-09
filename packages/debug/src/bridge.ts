@@ -53,6 +53,8 @@ export type BridgeOptions = {
   sleep?: (milliseconds: number) => Promise<void>
   /** The clock a wait is measured with: the tests pass their own. */
   now?: () => number
+  /** How long one request to the bridge may take (the tests pass a short time). */
+  callTimeoutMs?: number
 }
 
 /**
@@ -70,11 +72,13 @@ export type BridgeOptions = {
 export class BridgeBackend implements DebuggerBackend {
   private readonly sleep: (milliseconds: number) => Promise<void>
   private readonly now: () => number
+  private readonly callTimeoutMs: number
 
   constructor(private readonly options: BridgeOptions) {
     this.sleep =
       options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
     this.now = options.now ?? Date.now
+    this.callTimeoutMs = options.callTimeoutMs ?? IDE_CALL_TIMEOUT_MS
   }
 
   async connect(): Promise<{ ide: string; tools: string[] }> {
@@ -266,9 +270,17 @@ export class BridgeBackend implements DebuggerBackend {
         ...(body === undefined
           ? {}
           : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(IDE_CALL_TIMEOUT_MS),
+        signal: AbortSignal.timeout(this.callTimeoutMs),
       })
-    } catch {
+    } catch (error) {
+      // A bridge that took the request and never answered does run: its editor waits for something
+      // (seen with Cursor 3.34.3: /debug/launch for an attach gave no answer for 40 s)
+      if (error instanceof Error && error.name === 'TimeoutError') {
+        throw new DebugError(
+          'DEBUG_IDE',
+          `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(this.callTimeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
+        )
+      }
       throw new DebugError('DEBUG_IDE', BRIDGE_START_HELP)
     }
     const answer: unknown = await response.json().catch(() => null)

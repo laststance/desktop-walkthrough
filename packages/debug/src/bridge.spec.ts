@@ -1,3 +1,6 @@
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
+
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
 import { startStandInBridge } from '../../../fixtures/debug/stand-in-bridge.mjs'
@@ -28,6 +31,32 @@ beforeEach(async () => {
 afterEach(async () => {
   await bridge.close()
   scratch.remove()
+})
+
+// Value: protects=a bridge that takes a request and never answers is told apart from one that is not running: the command says which request hung and to look at the editor's window;
+//   fails_when=a hung /debug/launch is reported as "the bridge does not answer: start its server" (its server runs; the advice sends the user the wrong way);
+//   no_claim=why a real editor hangs (seen once with Cursor 3.34.3, cause not found)
+test('a bridge that takes a request and never answers is not reported as a bridge to start', async () => {
+  // Arrange: a server that accepts every request and answers none
+  const silent = http.createServer(() => undefined)
+  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve))
+  const { port } = silent.address() as AddressInfo
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: `http://127.0.0.1:${port}`,
+    callTimeoutMs: 50,
+  })
+
+  // Act
+  const failure: unknown = await backend.connect().catch((error: unknown) => error)
+  silent.closeAllConnections()
+  await new Promise<void>((resolve) => silent.close(() => resolve()))
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('took GET /health and did not answer within 0 s')
+  expect(String(failure)).not.toContain(BRIDGE_START_HELP)
 })
 
 // Value: protects=connect asks the bridge's /health; a bridge that does not answer ends the command with DEBUG_IDE and how to start it;

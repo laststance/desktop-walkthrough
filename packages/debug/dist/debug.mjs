@@ -605,10 +605,12 @@ var BridgeBackend = class {
 	options;
 	sleep;
 	now;
+	callTimeoutMs;
 	constructor(options) {
 		this.options = options;
 		this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
 		this.now = options.now ?? Date.now;
+		this.callTimeoutMs = options.callTimeoutMs ?? 3e4;
 	}
 	async connect() {
 		await this.http("GET", "/health");
@@ -784,9 +786,10 @@ var BridgeBackend = class {
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify(body)
 				},
-				signal: AbortSignal.timeout(IDE_CALL_TIMEOUT_MS)
+				signal: AbortSignal.timeout(this.callTimeoutMs)
 			});
-		} catch {
+		} catch (error) {
+			if (error instanceof Error && error.name === "TimeoutError") throw new DebugError("DEBUG_IDE", `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(this.callTimeoutMs / 1e3)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`);
 			throw new DebugError("DEBUG_IDE", BRIDGE_START_HELP);
 		}
 		const answer = await response.json().catch(() => null);
