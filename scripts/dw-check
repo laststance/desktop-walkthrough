@@ -6810,6 +6810,7 @@ debug_pauses() {
 
 if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
   for case_name in "dw debug prints its subcommands" "dw debug attach" "dw debug attach's hint" "dw debug attach --break" \
+    "dw debug break with a take-back that fails" \
     "dw debug attach with a bad --break point" "dw debug attach @chrome over stale lock files" "dw debug attach without a needed tool" \
     "dw debug attach refused by the IDE" "dw debug attach with a headers file" "dw debug attach @chrome" "dw debug attach @chrome never listed" \
     "dw debug break with a bad point" "dw debug break on the user's breakpoint" "dw debug wait while running" "dw debug wait at a Pause" \
@@ -8226,6 +8227,27 @@ if [ "$attached" = "0:debug attach: b running (cursor, dw debug: Chrome 9222)" ]
   pass "dw debug with --ide cursor attaches, breaks, waits, shows, resumes and ends through the Debug MCP Bridge's routes"
 else
   fail "dw debug with the bridge: attached $attached | paused $paused | note: $shown | routes: $(printf '%s' "$routes" | tr '\n' ';')"
+fi
+
+# Value: protects=issue 55 row 16: when a breakpoint request fails midway and a breakpoint this call set before it
+#   cannot be taken back, dw debug break names it as it names its points, and says to remove it in the IDE;
+#   fails_when=the failure says only that a request failed: the breakpoint stays in the editor with no record of
+#   dw's, and nothing tells the user;
+#   seam=the stand-in bridge fails POST /breakpoint for line 5 and DELETE /breakpoint for line 3;
+#   no_claim=that a real IDE or bridge fails this way
+# Arrange
+debug_fresh
+debug_scene bridge '{"state":"inactive"}'
+debug_dw attach b --ide cursor --project "$debug_web" --config X
+debug_scene_change bridge '.failsBreakpointAtLine = 5 | .failsRemovalAtLine = 3'
+# Act
+debug_dw break b a.ts:3 a.ts:5
+# Assert
+if [ "$code:$out" = "1:dw: DEBUG_IDE the Debug MCP Bridge at http://127.0.0.1:$debug_bridge_port answered HTTP 500 to POST /breakpoint: Internal error: the breakpoints this call set before it could not be taken back and may remain in the IDE, remove them there: a.ts:3" ] \
+  && [ "$(jq -c '[.breakpoints[].line]' "$debug_dir/bridge/scene.json")" = "[3]" ]; then
+  pass "dw debug break names the breakpoint it set and could not take back after a request failed midway"
+else
+  fail "dw debug break with a take-back that fails (exit $code): $out"
 fi
 
 # Value: protects=issue 50, criterion 16: with the stop button pressed, dw debug wait ends at dw's gate with exit 130

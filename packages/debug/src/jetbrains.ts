@@ -12,6 +12,7 @@ import path from 'node:path'
 import { maskSecrets } from '../../../hooks/secrets'
 import {
   DebugError,
+  LeftBreakpointsError,
   type Breakpoint,
   type BrowserDebug,
   type BrowserTarget,
@@ -277,9 +278,15 @@ export class JetBrainsBackend implements DebuggerBackend {
         }
       }
     } catch (error) {
-      // A later batch failed: the caller never learns what the earlier ones set, so they go again
-      await this.removeBreakpoints(set).catch(() => undefined)
-      throw error
+      // A later batch failed: the caller never learns what the earlier ones set, so they go again. When
+      // the IDE does not remove them, they are named (it may have removed some)
+      const isTakenBack = await this.removeBreakpoints(set).then(
+        () => true,
+        () => false,
+      )
+      throw !isTakenBack && error instanceof DebugError
+        ? new LeftBreakpointsError(error, set, 'the IDE')
+        : error
     }
     return set
   }

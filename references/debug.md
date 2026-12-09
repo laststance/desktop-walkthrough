@@ -110,7 +110,7 @@ A click sent through accessibility (`dw ad click` by ref) on a page's button ret
 ## What it leaves behind
 
 - `~/.local/state/desktop-walkthrough/debug/`: the state of the sessions (removed by `dw debug end`) and `chrome-profile/`, the profile of the Debug browser dw opens (kept for its login; `dw debug end --forget-browser` removes it).
-- A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, by the id the IDE gave each (after an IDE restart, when the IDE lists them as the user's, only one that still sits where dw set it). One of dw's that the user removed in the IDE is set again when it is asked for again.
+- A breakpoint that was there before `dw debug break` stays the user's: dw removes only the ones it set, by the id the IDE gave each (after an IDE restart, when the IDE lists them as the user's, only one that still sits where dw set it). One of dw's that the user removed in the IDE is set again when it is asked for again. A `dw debug break` (or `attach --break`) whose request to the IDE fails midway removes what it had set; one the IDE does not let it remove is named in the failure (`may remain in the IDE, remove them there: a.ts:3`).
 - Nothing in the project: the run configuration file dw has PhpStorm write for a page session (`.idea/runConfigurations/dw_debug_page.xml`) goes at `dw debug end`, and at once when the session did not start. A file the user changed in the IDE is theirs and stays.
 - Nothing in the IDE's MCP server: each command ends the MCP sessions it opened (one that was still being opened when the command ended is left to expire).
 - The Pauses' pictures: in the record's `images/`; the Explainer's own copies go at `dw end`.

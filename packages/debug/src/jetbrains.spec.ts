@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
 import { startStandInIde, type StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
-import { DebugError } from './backend'
+import { DebugError, LeftBreakpointsError } from './backend'
 import { JetBrainsBackend, parseValueTree } from './jetbrains'
 import { makeScratch, TOOLS_FILE, type Scratch } from './testing/standInFiles'
 import { isRecord } from './utils/isRecord'
@@ -624,6 +624,28 @@ test('after an IDE restart dw removes its own breakpoints and leaves an id that 
     { breakpoints: [{ breakpointId: 'bp-1', owner: 'user' }], projectPath: project },
   ])
   expect(scratch.scene()['breakpoints']).toEqual([elsewhere])
+})
+
+// Value: protects=when a later batch of breakpoints fails and the IDE will not remove the earlier batch again, the failure names the breakpoints that may remain (LeftBreakpointsError);
+//   fails_when=the failed take-back is passed over: fifty breakpoints stay in the IDE with no record of dw's, and the command says nothing of them;
+//   no_claim=that PhpStorm fails a later batch, or refuses a removal, this way (the stand-in does)
+test('a later batch that fails, with a take-back the IDE refuses, names the breakpoints that may remain', async () => {
+  // Arrange
+  scratch.arrange({ failsSetBreakpointsAt: 51, refusesRemovals: true })
+  const backend = backendFor()
+  await backend.connect()
+  const points = Array.from({ length: 51 }, (_, index) => ({ filePath: '/web/a.ts', line: index + 1 }))
+
+  // Act
+  const failure: unknown = await backend.setBreakpoints(points).catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toBeInstanceOf(LeftBreakpointsError)
+  expect(failure).toMatchObject({ code: 'DEBUG_BREAKPOINT' })
+  expect((failure as LeftBreakpointsError).left.map((breakpoint) => breakpoint.position.line)).toEqual(
+    points.slice(0, 50).map((point) => point.line),
+  )
+  expect(String(failure)).toContain('remove them in the IDE: /web/a.ts:1, /web/a.ts:2,')
 })
 
 // Value: protects=a point the IDE set no breakpoint on is missing from the result, so the command can see it and take the others back;

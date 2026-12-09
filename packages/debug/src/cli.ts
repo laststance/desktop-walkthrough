@@ -15,6 +15,7 @@ import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
 import { maskSecrets } from '../../../hooks/secrets'
 import {
   DebugError,
+  LeftBreakpointsError,
   type Breakpoint,
   type BrowserTarget,
   type DebuggerBackend,
@@ -646,7 +647,8 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
  * @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints;
  *   `stale`: dw's records of breakpoints that are gone from the IDE, for the caller to drop.
  * @throws {@link DebugError} `DEBUG_BREAKPOINT` when the IDE set none at one of the points it was
- *   sent: what this call did set is removed again.
+ *   sent: what this call did set is removed again. A request that failed midway passes on its failure,
+ *   naming the points whose breakpoints the backend could not take back.
  */
 async function placeBreakpoints(
   backend: DebuggerBackend,
@@ -668,7 +670,17 @@ async function placeBreakpoints(
   })
   const users = points.filter((point) => recordedAt(point) === undefined && isInIde(point))
   const toSend = points.filter((point) => !isInIde(point))
-  const set = await backend.setBreakpoints(toSend.map((point) => point.position))
+  const set = await backend.setBreakpoints(toSend.map((point) => point.position)).catch((error: unknown) => {
+    if (!(error instanceof LeftBreakpointsError)) throw error
+    // A failure midway that the IDE could not take back: named as this command names its points
+    const left = toSend.filter((point) =>
+      error.left.some((breakpoint) => isSamePlace(breakpoint.position, point.position)),
+    )
+    throw new DebugError(
+      error.code,
+      `${error.failure.message}: the breakpoints this call set before it could not be taken back and may remain in the IDE, remove them there: ${left.map((point) => point.shown).join(', ')}`,
+    )
+  })
   const refused = toSend.filter(
     (point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)),
   )
