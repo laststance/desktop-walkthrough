@@ -3678,7 +3678,9 @@ cmd_start() {
   rm -f "$DW_HOME/activity-action" "$DW_HOME/activity-narration" "$DW_HOME/keycast"
   # A walkthrough closed from the HUD's settings left its session open: end it before the new one
   end_ad_session
-  session=$(agent-desktop session start --cursor --name desktop-walkthrough 2>/dev/null | jq -r '.data.session_id // empty')
+  # 6>&-: agent-desktop starts a process for the session that outlives this command. With the bridge lock's
+  # descriptor it would hold the lock from then on, and no later dw end could take it
+  session=$(agent-desktop session start --cursor --name desktop-walkthrough 2>/dev/null 6>&- | jq -r '.data.session_id // empty')
   echo "$session" > "$DW_HOME/ad_session"
   harness=$(detect_harness)
   if [ "$harness" = "antigravity" ]; then

@@ -5103,6 +5103,40 @@ else
 fi
 rm -rf "${DW_HOME:?}/bin" "$DW_HOME/quit" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$RECORDS/hanging-hud-check"
 
+# Value: protects=dw end can end a walkthrough that dw start began: the process agent-desktop starts for its session
+#   (it outlives dw start) does not inherit the bridge lock dw start holds meanwhile;
+#   fails_when=`agent-desktop session start` runs with the lock's descriptor open: its long-lived process then keeps
+#   the lock, and every later dw end answers "is being changed by another dw" (seen live on 2026-12-10);
+#   seam=agent-desktop is a function that looks at descriptor 6; the HUD's launch is replaced;
+#   no_claim=what agent-desktop's own process does with the other descriptors it inherits
+# Act
+cmd_start_looking_at_the_lock() {
+  need() { :; }
+  end_ad_session() { :; }
+  agent-desktop() {
+    if [ "${1:-} ${2:-}" = "session start" ]; then
+      if { : >&6; } 2>/dev/null; then echo open; else echo closed; fi > "$DW_HOME/session-start-lock"
+      echo '{"data":{"session_id":"s-1"}}'
+    fi
+    return 0
+  }
+  owner_pid() { :; }
+  window_for_tty() { :; }
+  window_for_antigravity() { :; }
+  focused_brief() { :; }
+  prepare_assets() { :; }
+  launch_hud() { return 0; }
+  cmd_start --name lock-check
+}
+in_dw cmd_start_looking_at_the_lock
+# Assert
+if [ "$(cat "$DW_HOME/session-start-lock" 2>/dev/null)" = closed ] && grep -q '^session:  s-1' <<< "$out"; then
+  pass "dw start starts the agent-desktop session without the bridge lock's descriptor, so dw end can take the lock later"
+else
+  fail "dw start and the bridge lock: descriptor 6 was '$(cat "$DW_HOME/session-start-lock" 2>&1)' at session start | $out"
+fi
+rm -rf "$DW_HOME/session-start-lock" "$DW_HOME/hud.pid" "$DW_HOME/hud.alive" "$DW_HOME/hud.log" "$DW_HOME/record_dir" "$DW_HOME/last_record" "$DW_HOME/status.txt" "$DW_HOME/owner.pid" "$DW_HOME/chat_window" "$DW_HOME/agent_label" "$DW_HOME/agent_app" "$DW_HOME/ad_session" "$DW_HOME/bridge/owner" "$DW_HOME/bridge/watch.gen" "$DW_HOME/bridge/harness" "$DW_HOME/bridge/stop" "$DW_HOME/bridge/inbox.offset" "$DW_HOME/bridge/control.offset" "$RECORDS/lock-check"
+
 echo "== CLAUDE.md: Default Layout way back copies before removing and stops on copy failure"
 # Value: protects=issue 22: the sh command under ## Default Layout in CLAUDE.md copies kept files before
 #   removing current ones, stops non-zero without removing current files if a copy fails, handles an empty
