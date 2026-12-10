@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url'
  * @param filePath - A path or a `file://` URL, as the debugger reported it.
  * @returns
  * - For a `file://` URL: its path as Node reads it (escapes decoded, no query, no fragment)
- * - For a `file://` URL Node refuses (a stray `%`, another host): its path as written
+ * - For a `file://` URL Node refuses: its path with the escapes decoded (another host), or as written
+ *   when they cannot be (a stray `%`)
  * - For anything else: the text as it is
  * @example
  * plainPath('file:///Users/me/web/src/Cart%20Form.tsx') // => '/Users/me/web/src/Cart Form.tsx'
@@ -18,7 +19,13 @@ export function plainPath(filePath: string): string {
   try {
     return fileURLToPath(filePath)
   } catch {
-    // A URL Node does not turn into a path here: its path is kept as written
-    return URL.canParse(filePath) ? new URL(filePath).pathname : filePath.slice('file://'.length)
+    // A URL Node does not turn into a path here (another host, a stray %): its path, with the escapes
+    // decoded where they can be
+    const written = URL.canParse(filePath) ? new URL(filePath).pathname : filePath.slice('file://'.length)
+    try {
+      return decodeURIComponent(written)
+    } catch {
+      return written
+    }
   }
 }

@@ -179,8 +179,14 @@ export class BridgeBackend implements DebuggerBackend {
     const answer = await this.http('GET', '/state', undefined, timeoutMs)
     const state = BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
     if (state !== 'paused') return { state }
-    // /state names no place: the top frame of the call stack is where the session is paused
-    const top = (await this.frames(timeoutMs))[0]?.frame
+    // /state names no place: the top frame of the call stack is where the session is paused. A stack
+    // that does not come fails this look: the pause is confirmed, and a wait must not take the hung
+    // request for a wait that ran out (it would say `running` about a paused session)
+    const top = (
+      await this.frames(timeoutMs).catch((error: unknown) => {
+        throw error instanceof BridgeNoAnswerError ? new DebugError('DEBUG_IDE', error.message) : error
+      })
+    )[0]?.frame
     return top?.file === undefined || top.line === undefined
       ? { state }
       : { state, position: { filePath: top.file, line: top.line } }

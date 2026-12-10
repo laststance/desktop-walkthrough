@@ -606,7 +606,8 @@ function bridgeChromeAttachConfig(browser, project) {
 * @param filePath - A path or a `file://` URL, as the debugger reported it.
 * @returns
 * - For a `file://` URL: its path as Node reads it (escapes decoded, no query, no fragment)
-* - For a `file://` URL Node refuses (a stray `%`, another host): its path as written
+* - For a `file://` URL Node refuses: its path with the escapes decoded (another host), or as written
+*   when they cannot be (a stray `%`)
 * - For anything else: the text as it is
 * @example
 * plainPath('file:///Users/me/web/src/Cart%20Form.tsx') // => '/Users/me/web/src/Cart Form.tsx'
@@ -617,7 +618,12 @@ function plainPath(filePath) {
 	try {
 		return fileURLToPath(filePath);
 	} catch {
-		return URL.canParse(filePath) ? new URL(filePath).pathname : filePath.slice(7);
+		const written = URL.canParse(filePath) ? new URL(filePath).pathname : filePath.slice(7);
+		try {
+			return decodeURIComponent(written);
+		} catch {
+			return written;
+		}
 	}
 }
 // src/utils/readNumber.ts
@@ -813,7 +819,9 @@ var BridgeBackend = class {
 	async statusWithin(timeoutMs) {
 		const state = BRIDGE_STATES[readString(await this.http("GET", "/state", void 0, timeoutMs), "state") ?? ""] ?? "stopped";
 		if (state !== "paused") return { state };
-		const top = (await this.frames(timeoutMs))[0]?.frame;
+		const top = (await this.frames(timeoutMs).catch((error) => {
+			throw error instanceof BridgeNoAnswerError ? new DebugError("DEBUG_IDE", error.message) : error;
+		}))[0]?.frame;
 		return top?.file === void 0 || top.line === void 0 ? { state } : {
 			state,
 			position: {
@@ -3464,8 +3472,9 @@ async function cookieTarget(context, args) {
 * @param url - The cookie's address: its origin picks the session whose page has that origin.
 * @param sessionName - `--session`: that session's browser, whatever the address.
 * @returns The chosen browser: the named session's; else the one candidate whose page has the
-*   origin of `url`; else the only candidate. A session whose IDE opened a Chrome that
-*   `dw debug attach` did not find is a candidate too, so its cookie never goes to another one's.
+*   origin of `url`; else the only candidate. A session whose IDE opens a Chrome that dw knows
+*   nothing of (attach did not find it, or did not finish) is a candidate too, so its cookie never
+*   goes to another one's.
 * @throws {@link DebugError} `DEBUG_BROWSER` when no browser is known, when the named session has
 *   none, when the Chrome of the session the cookie is for was not found, or when several are and
 *   none or more than one has the origin of `url` (the message lists each with its origin and asks
@@ -3485,7 +3494,7 @@ function cookieBrowser(context, url, sessionName) {
 		if (session.backend === "vscode-bridge" && session.pageUrl !== null && dwBrowser !== null) return dwBrowser;
 		throw new DebugError("DEBUG_BROWSER", `session "${sessionName}" has no browser dw knows of: name the session of the page the cookie is for`);
 	}
-	const candidates = [...Object.entries(context.state.sessions()).flatMap(([name, session]) => session.ideBrowser === null && session.ideBrowserProfile === null ? [] : [{
+	const candidates = [...Object.entries(context.state.records()).flatMap(([name, session]) => session.ideBrowser === null && session.ideBrowserProfile === null ? [] : [{
 		name,
 		origin: webOrigin(session.pageUrl),
 		browser: session.ideBrowser
@@ -3506,16 +3515,17 @@ function cookieBrowser(context, url, sessionName) {
 	throw new DebugError("DEBUG_BROWSER", `${asked ?? "that address"} is the page of ${matching.length === 0 ? "none" : "more than one"} of the ${candidates.length} Debug browsers: ${listed}: name the session the cookie is for with --session <name>`);
 }
 /**
-* The failure of a cookie for a session whose IDE opened a Chrome that `dw debug attach` did not find
-* (attach said so then). {@link cookieBrowser} refuses with it where the cookie would otherwise go to
-* another session's browser.
+* The failure of a cookie for a session whose IDE opens a Chrome that dw knows nothing of:
+* `dw debug attach` did not find it (attach said so then), or the attach did not finish.
+* {@link cookieBrowser} refuses with it where the cookie would otherwise go to another session's
+* browser.
 *
 * @param sessionName - The session the cookie is for.
 * @example
-* throw chromeNotFound('fe') // DEBUG_BROWSER the cookie is for session "fe", and dw did not find the Chrome its IDE opened: …
+* throw chromeNotFound('fe') // DEBUG_BROWSER the cookie is for session "fe", and dw knows no Chrome of it (…): …
 */
 function chromeNotFound(sessionName) {
-	return new DebugError("DEBUG_BROWSER", `the cookie is for session "${sessionName}", and dw did not find the Chrome its IDE opened: dw debug end ${sessionName}, then dw debug attach it again`);
+	return new DebugError("DEBUG_BROWSER", `the cookie is for session "${sessionName}", and dw knows no Chrome of it (its attach did not find the one its IDE opened, or did not finish): dw debug end ${sessionName}, then dw debug attach it again`);
 }
 /**
 * The origin of a web address, for {@link cookieBrowser}: the origins it compares and the only part of

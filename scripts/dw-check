@@ -7563,6 +7563,8 @@ case "$code:$out" in
   *) fail "dw debug attach beside a running configuration (exit $code): $out" ;;
 esac
 kill "$users_chrome" 2>/dev/null
+# Its pid is forgotten (it is the last one kept): the suite's end would signal whatever took that pid since
+debug_pids=${debug_pids% $users_chrome}
 
 # Value: protects=a breakpoint dw set that moved with its code (the IDE lists its id at another line) is still dw's:
 #   asked for at its old line again, a new one is set there and both are on record, so --clear removes both;
@@ -8940,13 +8942,16 @@ else
   fail "a cookie with page sessions on two origins: attach $attached | to the first $to_first | named $to_named | Chrome a: $(cat "$debug_dir/chrome-a/requests.jsonl" 2>&1) | Chrome b: $(cat "$debug_dir/chrome-b/requests.jsonl" 2>&1) | after end fe2 $after_one | after end fe $after_both"
 fi
 
-# Value: protects=a cookie for the page of a session whose Chrome dw did not find is refused and reaches no browser: it
-#   never goes to another session's Chrome because that is the only one dw knows; and an empty --session= is refused,
-#   not read as no --session at all;
-#   fails_when=with one session's Chrome recorded and another one's not found, a cookie for the second one's page (it
-#   may be a credential) is sent to the first one's Chrome; or `--session=` lets dw pick the browser by itself;
+# Value: protects=a cookie for the page of a session whose Chrome dw knows none of is refused and reaches no browser: it
+#   never goes to another session's Chrome because that is the only one dw knows, be it that attach did not find the
+#   session's Chrome or that the attach did not finish (its record has no debugger session); an empty --session= is
+#   refused, not read as no --session at all; and an argument dw takes for an option is named without its value;
+#   fails_when=with one session's Chrome recorded and another one's not known, a cookie for the second one's page (it
+#   may be a credential) is sent to the first one's Chrome; `--session=` lets dw pick the browser by itself; or
+#   `-SID=<value>` is refused with the value in the message, which a tool's transcript then holds;
 #   seam=the stand-in IDE starts both sessions; ps and lsof list the first session's stand-in Chrome alone, so attach
-#   says that the second one's was not found; no_claim=why a real attach does not find the Chrome its IDE opened
+#   says that the second one's was not found; the second record then loses its debugger session by hand, as a killed
+#   attach leaves it; no_claim=why a real attach does not find the Chrome its IDE opened
 # Arrange
 debug_fresh
 debug_scene ide '{}'
@@ -8964,13 +8969,20 @@ debug_dw_listeners cookie SID=value-b4 --url http://localhost:3458/login
 to_unfound="$code:$out"
 debug_dw_listeners cookie SID=value-b5 --url http://localhost:3457/login --session=
 empty_session="$code:$out"
+debug_dw_listeners cookie -SID=value-b6 --url http://localhost:3457/login
+dash_name="$code:$(printf '%s\n' "$out" | grep -c 'value-b6')"
+jq '.fe2.sessionId = null' "$debug_home/debug/sessions.json" > "$debug_home/debug/sessions.part" \
+  && mv "$debug_home/debug/sessions.part" "$debug_home/debug/sessions.json"
+debug_dw_listeners cookie SID=value-b7 --url http://localhost:3458/login
+to_unfinished="$code:$out"
 # Assert
+no_chrome='1:dw: DEBUG_BROWSER the cookie is for session "fe2", and dw knows no Chrome of it (its attach did not find the one its IDE opened, or did not finish): dw debug end fe2, then dw debug attach it again'
 if [ "$attached" = 0:0:1 ] && [ ! -s "$debug_dir/chrome-a/requests.jsonl" ] \
-  && [ "$to_unfound" = '1:dw: DEBUG_BROWSER the cookie is for session "fe2", and dw did not find the Chrome its IDE opened: dw debug end fe2, then dw debug attach it again' ] \
-  && [ "$empty_session" = '1:dw: dw debug cookie: --session needs a session name' ]; then
+  && [ "$to_unfound" = "$no_chrome" ] && [ "$to_unfinished" = "$no_chrome" ] \
+  && [ "$empty_session" = '1:dw: dw debug cookie: --session needs a session name' ] && [ "$dash_name" = 1:0 ]; then
   pass "a cookie for a session whose Chrome was not found reaches no other session's Chrome, and an empty --session= is refused"
 else
-  fail "a cookie for a session whose Chrome was not found: attach $attached | cookie $to_unfound | --session= $empty_session | Chrome a: $(cat "$debug_dir/chrome-a/requests.jsonl" 2>&1)"
+  fail "a cookie for a session whose Chrome was not found: attach $attached | cookie $to_unfound | after its attach did not finish $to_unfinished | --session= $empty_session | -SID=<value> (exit:times the value is printed) $dash_name | Chrome a: $(cat "$debug_dir/chrome-a/requests.jsonl" 2>&1)"
 fi
 rm -rf "$debug_web2" "$debug_dir/listeners"
 
@@ -8984,7 +8996,8 @@ rm -rf "$debug_web2" "$debug_dir/listeners"
 #   for the session is the first one on a folder of that name, whichever IDE's caches it lies in (it is then recorded,
 #   sent the session's cookies and closed at the session's end);
 #   seam=the stand-in IDE; the other IDE's profile lies in the scratch caches folder with a lock that names a pid no process
-#   has; ps lists a Chrome on that profile first, then the session's Chrome on a profile outside that folder;
+#   has; ps lists a Chrome on that profile first, then the session's Chrome on a profile outside that folder, among
+#   caches whose folder has a name of its own (an IDE whose caches were moved): that one is the session's all the same;
 #   no_claim=that a Chrome which runs is closed (packages/debug/src/ideBrowser.spec.ts)
 # Arrange
 debug_fresh
@@ -8993,7 +9006,7 @@ other_ide_profile="$debug_dir/caches/WebStorm2026.3/JavaScriptDebugger/chrome-pr
 mkdir -p "$other_ide_profile"
 ln -s "my-mac.local-999999" "$other_ide_profile/SingletonLock"
 printf '59582\n/devtools/browser/abc\n' > "$other_ide_profile/DevToolsActivePort"
-own_profile="$debug_dir/ide caches/chrome-profiles/1/JavascriptDebugType_dw_debug__http___localhost_3457"
+own_profile="$debug_dir/ide caches/team/JavaScriptDebugger/chrome-profiles/1/JavascriptDebugType_dw_debug__http___localhost_3457"
 mkdir -p "$own_profile"
 printf '41234\n/devtools/browser/abc\n' > "$own_profile/DevToolsActivePort"
 printf '%s\n' " 999999 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$other_ide_profile --remote-debugging-port=0 http://localhost:3457/" \

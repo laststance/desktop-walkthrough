@@ -332,6 +332,23 @@ test('a wait the bridge does not answer ends once its time and a margin are over
   expect(Date.now() - startedAt).toBeLessThan(4_000)
 })
 
+// Value: protects=a pause the bridge confirmed is never reported as `running`: when /state says the session is paused and the call stack then does not come within the wait's time, the wait fails with DEBUG_IDE and names the request that hung;
+//   fails_when=the wait says `running` about a session that sits paused: the agent waits again while the program holds its request past its Hold limit;
+//   no_claim=that the real bridge ever answers /state and then stops answering /debug/callstack (the stand-in does)
+test('a wait on a paused session fails with DEBUG_IDE when the call stack does not come, and never says running', async () => {
+  // Arrange
+  scratch.arrange({ state: 'stopped', hangs: ['GET /debug/callstack'] })
+
+  // Act
+  const outcome: unknown = await backendFor()
+    .waitForPause('active', 200)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(outcome).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(outcome)).toContain('GET /debug/callstack')
+})
+
 // Value: protects=the paused frame's values come from /debug/callstack and /debug/variables (its local scope); a value below one is read one /debug/expand per path part; an expression by /debug/evaluate;
 //   fails_when=the frame's id is not sent, a nested value is looked up at the top level, or a failed evaluation is shown as a value;
 //   no_claim=the scope names of js-debug and the PHP adapter ("local" is matched by the real bridge, not by the stand-in): live check L6

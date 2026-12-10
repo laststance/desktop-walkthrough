@@ -373,8 +373,9 @@ type CookieCandidate = {
  * @param url - The cookie's address: its origin picks the session whose page has that origin.
  * @param sessionName - `--session`: that session's browser, whatever the address.
  * @returns The chosen browser: the named session's; else the one candidate whose page has the
- *   origin of `url`; else the only candidate. A session whose IDE opened a Chrome that
- *   `dw debug attach` did not find is a candidate too, so its cookie never goes to another one's.
+ *   origin of `url`; else the only candidate. A session whose IDE opens a Chrome that dw knows
+ *   nothing of (attach did not find it, or did not finish) is a candidate too, so its cookie never
+ *   goes to another one's.
  * @throws {@link DebugError} `DEBUG_BROWSER` when no browser is known, when the named session has
  *   none, when the Chrome of the session the cookie is for was not found, or when several are and
  *   none or more than one has the origin of `url` (the message lists each with its origin and asks
@@ -404,9 +405,10 @@ function cookieBrowser(
     )
   }
   const candidates: CookieCandidate[] = [
-    // Every session whose IDE opens a Chrome of its own, also one whose Chrome dw debug attach did not
-    // find: left out, the cookie for its page would go to the only other browser
-    ...Object.entries(context.state.sessions()).flatMap(([name, session]) =>
+    // Every record of a session whose IDE opens a Chrome of its own, also one whose Chrome dw debug
+    // attach did not find and one whose attach did not finish (no debugger session): left out, the
+    // cookie for its page would go to the only other browser
+    ...Object.entries(context.state.records()).flatMap(([name, session]) =>
       session.ideBrowser === null && session.ideBrowserProfile === null
         ? []
         : [{ name, origin: webOrigin(session.pageUrl), browser: session.ideBrowser }],
@@ -442,18 +444,19 @@ function cookieBrowser(
 }
 
 /**
- * The failure of a cookie for a session whose IDE opened a Chrome that `dw debug attach` did not find
- * (attach said so then). {@link cookieBrowser} refuses with it where the cookie would otherwise go to
- * another session's browser.
+ * The failure of a cookie for a session whose IDE opens a Chrome that dw knows nothing of:
+ * `dw debug attach` did not find it (attach said so then), or the attach did not finish.
+ * {@link cookieBrowser} refuses with it where the cookie would otherwise go to another session's
+ * browser.
  *
  * @param sessionName - The session the cookie is for.
  * @example
- * throw chromeNotFound('fe') // DEBUG_BROWSER the cookie is for session "fe", and dw did not find the Chrome its IDE opened: …
+ * throw chromeNotFound('fe') // DEBUG_BROWSER the cookie is for session "fe", and dw knows no Chrome of it (…): …
  */
 function chromeNotFound(sessionName: string): DebugError {
   return new DebugError(
     'DEBUG_BROWSER',
-    `the cookie is for session "${sessionName}", and dw did not find the Chrome its IDE opened: dw debug end ${sessionName}, then dw debug attach it again`,
+    `the cookie is for session "${sessionName}", and dw knows no Chrome of it (its attach did not find the one its IDE opened, or did not finish): dw debug end ${sessionName}, then dw debug attach it again`,
   )
 }
 
