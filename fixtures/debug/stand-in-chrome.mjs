@@ -10,10 +10,15 @@
  * It is driven by one JSON file, the scene, read again for every request:
  *
  *   refuses   { "<method>": "<message>" }: answer that method with an error instead of a result
+ *   answers   { "<method>": <result> }: answer that method with this result (the tabs of
+ *             Target.getTargets, the sessionId of Target.attachToTarget). Without one it answers {},
+ *             except where dw's checks rest on what a Chrome says by itself: SystemInfo.getProcessInfo
+ *             names its browser process (--browser-pid, else this process), Target.createTarget the
+ *             new tab "tab-new", and Target.attachToTarget the session "S-new"
  *
- * Every protocol request it receives is one line of the requests file: { id, method, params }
+ * Every protocol request it receives is one line of the requests file: { id, method, params, sessionId }
  *
- * Usage: node stand-in-chrome.mjs --scene <scene.json> --requests <requests.jsonl> --port-file <file> [--port N]
+ * Usage: node stand-in-chrome.mjs --scene <scene.json> --requests <requests.jsonl> --port-file <file> [--port N] [--browser-pid N]
  *        (the port it listens on is written to <file>; it runs until it is killed)
  */
 import crypto from 'node:crypto'
@@ -26,8 +31,10 @@ const WEBSOCKET_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 /**
  * Starts a stand-in Chrome on 127.0.0.1.
  *
- * @param {{ sceneFile: string, requestsFile: string, port?: number }} options - The scene it is
- *   driven by, the file it logs requests to, and the port to listen on (a free one unless given).
+ * @param {{ sceneFile: string, requestsFile: string, port?: number, browserPid?: number }} options - The
+ *   scene it is driven by, the file it logs requests to, the port to listen on (a free one unless
+ *   given), and the process it names as its browser process (this one unless given: `scripts/dw-check`
+ *   names the process its `lsof` stand-in reports as the port's listener).
  * @returns {Promise<{ url: string, port: number, close: () => Promise<void> }>} Its address and how
  *   to stop it.
  *
@@ -36,7 +43,13 @@ const WEBSOCKET_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
  * // dw debug cookie XDEBUG_SESSION=PHPSTORM --url http://localhost:8080 (browser.json names chrome.port)
  * await chrome.close()
  */
-export async function startStandInChrome({ sceneFile, requestsFile, port = 0 }) {
+export async function startStandInChrome({ sceneFile, requestsFile, port = 0, browserPid = process.pid }) {
+  /** What a Chrome answers by itself, where dw's checks rest on it; a scene's `answers` come first. */
+  const ownAnswers = {
+    'SystemInfo.getProcessInfo': { processInfo: [{ type: 'browser', id: browserPid, cpuTime: 0 }] },
+    'Target.createTarget': { targetId: 'tab-new' },
+    'Target.attachToTarget': { sessionId: 'S-new' },
+  }
   const server = http.createServer((request, response) => {
     if (request.url !== '/json/version') {
       response.writeHead(404).end()
@@ -68,10 +81,14 @@ export async function startStandInChrome({ sceneFile, requestsFile, port = 0 }) 
         if (frame.opcode !== 1) continue
         const message = JSON.parse(frame.text)
         fs.appendFileSync(requestsFile, `${JSON.stringify(message)}\n`)
-        const refusal = (JSON.parse(fs.readFileSync(sceneFile, 'utf8')).refuses ?? {})[message.method]
+        const scene = JSON.parse(fs.readFileSync(sceneFile, 'utf8'))
+        const refusal = (scene.refuses ?? {})[message.method]
         const answer =
           refusal === undefined
-            ? { id: message.id, result: {} }
+            ? {
+                id: message.id,
+                result: (scene.answers ?? {})[message.method] ?? ownAnswers[message.method] ?? {},
+              }
             : { id: message.id, error: { code: -32000, message: refusal } }
         socket.write(textFrame(JSON.stringify(answer)))
       }
@@ -129,12 +146,13 @@ function option(name) {
   return at === -1 ? undefined : process.argv[at + 1]
 }
 
-// Run as a program: `node stand-in-chrome.mjs --scene … --requests … --port-file … [--port N]`
+// Run as a program: `node stand-in-chrome.mjs --scene … --requests … --port-file … [--port N] [--browser-pid N]`
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
   const chrome = await startStandInChrome({
     sceneFile: option('--scene'),
     requestsFile: option('--requests'),
     port: Number(option('--port') ?? 0),
+    ...(option('--browser-pid') === undefined ? {} : { browserPid: Number(option('--browser-pid')) }),
   })
   fs.writeFileSync(option('--port-file'), `${chrome.port}\n`)
 }

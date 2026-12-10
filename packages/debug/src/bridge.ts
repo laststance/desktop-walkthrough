@@ -10,6 +10,7 @@ import path from 'node:path'
 
 import {
   DebugError,
+  LeftBreakpointsError,
   type Breakpoint,
   type BrowserDebug,
   type BrowserTarget,
@@ -28,6 +29,7 @@ import { plainPath } from './utils/plainPath'
 import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
+import { waitRequestTimeout } from './utils/waitRequestTimeout'
 
 /** The bridge's `/state` in this package's words. */
 const BRIDGE_STATES: Record<string, SessionState> = {
@@ -81,9 +83,8 @@ export class BridgeBackend implements DebuggerBackend {
     this.callTimeoutMs = options.callTimeoutMs ?? IDE_CALL_TIMEOUT_MS
   }
 
-  async connect(): Promise<{ ide: string; tools: string[] }> {
+  async connect(): Promise<void> {
     await this.http('GET', '/health')
-    return { ide: this.options.ide, tools: [] }
   }
 
   start(config: string): Promise<Started> {
@@ -129,9 +130,15 @@ export class BridgeBackend implements DebuggerBackend {
       }
     } catch (error) {
       // One request per point: when one fails midway, the caller never learns what the earlier ones
-      // set, so they are taken back here (its rule is all or none)
-      await this.removeBreakpoints(set).catch(() => undefined)
-      throw error
+      // set, so they are taken back here (its rule is all or none), each on its own; one that cannot
+      // be is named
+      const left: Breakpoint[] = []
+      for (const breakpoint of set) {
+        await this.removeBreakpoints([breakpoint]).catch(() => left.push(breakpoint))
+      }
+      throw left.length > 0 && error instanceof DebugError
+        ? new LeftBreakpointsError(error, left, 'the editor')
+        : error
     }
     return set
   }
@@ -143,21 +150,21 @@ export class BridgeBackend implements DebuggerBackend {
     }
   }
 
-  async status(_sessionId: string): Promise<SessionStatus> {
-    const answer = await this.http('GET', '/state')
-    const state = BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
-    if (state !== 'paused') return { state }
-    // /state names no place: the top frame of the call stack is where the session is paused
-    const top = (await this.stack(BRIDGE_SESSION_ID))[0]
-    return top?.file === undefined || top.line === undefined
-      ? { state }
-      : { state, position: { filePath: top.file, line: top.line } }
+  status(_sessionId: string): Promise<SessionStatus> {
+    return this.statusWithin(this.callTimeoutMs)
   }
 
-  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+  async waitForPause(_sessionId: string, timeoutMs: number): Promise<SessionStatus> {
     const deadline = this.now() + timeoutMs
     for (;;) {
-      const status = await this.status(sessionId)
+      let status: SessionStatus
+      try {
+        status = await this.statusWithin(waitRequestTimeout(deadline, this.now()))
+      } catch (error) {
+        // No answer within the wait's time: as far as dw can tell it neither paused nor ended in time
+        if (error instanceof BridgeNoAnswerError) return { state: 'running' }
+        throw error
+      }
       if (status.state !== 'running' || this.now() >= deadline) return status
       await this.sleep(BRIDGE_POLL_INTERVAL_MS)
     }
@@ -165,6 +172,32 @@ export class BridgeBackend implements DebuggerBackend {
 
   async stack(_sessionId: string): Promise<Frame[]> {
     return (await this.frames()).map(({ frame }) => frame)
+  }
+
+  /**
+   * What `/state` says alone, without the place of a pause: `launch` asks it, since a session that
+   * runs or sits paused is a session either way, whatever its call stack does.
+   */
+  private async stateWithin(timeoutMs: number = this.callTimeoutMs): Promise<SessionState> {
+    const answer = await this.http('GET', '/state', undefined, timeoutMs)
+    return BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
+  }
+
+  /** The session's state, each request to the bridge taking `timeoutMs` at most. */
+  private async statusWithin(timeoutMs: number): Promise<SessionStatus> {
+    const state = await this.stateWithin(timeoutMs)
+    if (state !== 'paused') return { state }
+    // /state names no place: the top frame of the call stack is where the session is paused. A stack
+    // that does not come fails this look: the pause is confirmed, and a wait must not take the hung
+    // request for a wait that ran out (it would say `running` about a paused session)
+    const top = (
+      await this.frames(timeoutMs).catch((error: unknown) => {
+        throw error instanceof BridgeNoAnswerError ? new DebugError('DEBUG_IDE', error.message) : error
+      })
+    )[0]?.frame
+    return top?.file === undefined || top.line === undefined
+      ? { state }
+      : { state, position: { filePath: top.file, line: top.line } }
   }
 
   async frameValues(_sessionId: string, frameIndex: number): Promise<Value[]> {
@@ -196,13 +229,7 @@ export class BridgeBackend implements DebuggerBackend {
     const failure = readString(answer, 'error')
     if (failure !== undefined)
       throw new DebugError('DEBUG_STATE', `the debugger could not evaluate it: ${failure}`)
-    const type = readString(answer, 'type')
-    return {
-      name: expression,
-      value: readString(answer, 'result') ?? '',
-      ...(type === undefined ? {} : { type }),
-      hasChildren: (readNumber(answer, 'variablesReference') ?? 0) > 0,
-    }
+    return { name: expression, value: readString(answer, 'result') ?? '' }
   }
 
   async resume(_sessionId: string): Promise<void> {
@@ -232,7 +259,27 @@ export class BridgeBackend implements DebuggerBackend {
   }
 
   private async launch(body: Record<string, unknown>): Promise<Started> {
-    const answer = await this.http('POST', '/debug/launch', body)
+    // What the editor debugs before the launch: a session that is there already is the user's own
+    const before = await this.stateWithin().catch(() => null)
+    let answer: Record<string, unknown>
+    try {
+      answer = await this.http('POST', '/debug/launch', body)
+    } catch (error) {
+      if (!(error instanceof BridgeNoAnswerError)) throw error
+      // No answer in time is no verdict (Cursor 3.34.3 left a launch unanswered): a session that runs
+      // now is the one this launch started; with none, the hung request is what the user is told
+      const now = await this.stateWithin().catch(() => null)
+      if (now === null || now === 'stopped') throw error
+      // A session ran before the launch already, or that could not be seen: the one that runs now may
+      // be the user's own, and dw debug end would stop it
+      if (before === null || before !== 'stopped') {
+        throw new DebugError(
+          'DEBUG_IDE',
+          'the Debug MCP Bridge did not answer the launch, and the editor debugged something before it already: dw cannot tell whether its own session started. Look in the editor, stop what dw should not keep, then run this command again',
+        )
+      }
+      return { sessionId: BRIDGE_SESSION_ID, state: now }
+    }
     if (answer['success'] !== true) {
       return {
         sessionId: BRIDGE_SESSION_ID,
@@ -240,19 +287,26 @@ export class BridgeBackend implements DebuggerBackend {
         output: readString(answer, 'error') ?? 'the editor did not start the debug session',
       }
     }
-    return { sessionId: BRIDGE_SESSION_ID, state: (await this.status(BRIDGE_SESSION_ID)).state }
+    // The editor took the launch: a session started, whatever a look at its state says. One that fails is
+    // left to the next wait, which finds out what the session does
+    const state = await this.status(BRIDGE_SESSION_ID).then(
+      (status) => status.state,
+      (): SessionState => 'running',
+    )
+    return { sessionId: BRIDGE_SESSION_ID, state }
   }
 
   /** The call stack with the bridge's own frame ids, which its other routes take. */
-  private async frames(): Promise<{ frame: Frame; id: number | undefined }[]> {
-    const answer = await this.http('GET', '/debug/callstack')
-    return readRecords(answer, 'frames').map((entry, index) => {
+  private async frames(
+    timeoutMs: number = this.callTimeoutMs,
+  ): Promise<{ frame: Frame; id: number | undefined }[]> {
+    const answer = await this.http('GET', '/debug/callstack', undefined, timeoutMs)
+    return readRecords(answer, 'frames').map((entry) => {
       const source = readString(entry, 'source')
       const line = readNumber(entry, 'line')
       return {
         id: readNumber(entry, 'id'),
         frame: {
-          index,
           label: readString(entry, 'name') ?? '',
           ...(source === undefined ? {} : { file: this.localPath(source) }),
           ...(line === undefined ? {} : { line }),
@@ -281,12 +335,19 @@ export class BridgeBackend implements DebuggerBackend {
     )
   }
 
-  /** One request to the bridge and its JSON answer. */
+  /** One request to the bridge and its JSON answer, `timeoutMs` at most. */
   private async http(
     method: string,
     route: string,
     body?: Record<string, unknown>,
+    timeoutMs: number = this.callTimeoutMs,
   ): Promise<Record<string, unknown>> {
+    // A bridge that took the request and never answered does run: its editor waits for something
+    // (seen with Cursor 3.34.3: /debug/launch for an attach gave no answer for 40 s)
+    const noAnswer = (): BridgeNoAnswerError =>
+      new BridgeNoAnswerError(
+        `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(timeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
+      )
     let response: Response
     try {
       response = await fetch(`${this.options.endpoint}${route}`, {
@@ -294,20 +355,17 @@ export class BridgeBackend implements DebuggerBackend {
         ...(body === undefined
           ? {}
           : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(this.callTimeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (error) {
-      // A bridge that took the request and never answered does run: its editor waits for something
-      // (seen with Cursor 3.34.3: /debug/launch for an attach gave no answer for 40 s)
-      if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new DebugError(
-          'DEBUG_IDE',
-          `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(this.callTimeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
-        )
-      }
+      if (error instanceof Error && error.name === 'TimeoutError') throw noAnswer()
       throw new DebugError('DEBUG_IDE', BRIDGE_START_HELP)
     }
-    const answer: unknown = await response.json().catch(() => null)
+    const answer: unknown = await response.json().catch((error: unknown) => {
+      // The headers came and the body did not end within the request's time: no answer either
+      if (error instanceof Error && error.name === 'TimeoutError') throw noAnswer()
+      return null
+    })
     if (response.status === 401 || response.status === 403) {
       throw new DebugError(
         'DEBUG_AUTH',
@@ -330,6 +388,18 @@ export class BridgeBackend implements DebuggerBackend {
   }
 }
 
+/**
+ * `DEBUG_IDE` for a request the bridge took and did not answer in time, as opposed to a bridge that
+ * refused it or is not there. `launch` looks at the bridge's state after one, since the editor may
+ * have started the session all the same; `waitForPause` reads one as a wait that ran out.
+ */
+class BridgeNoAnswerError extends DebugError {
+  constructor(message: string) {
+    super('DEBUG_IDE', message)
+    this.name = 'BridgeNoAnswerError'
+  }
+}
+
 type Variable = { value: Value; reference: number }
 
 /** The variables of a `/debug/variables` or `/debug/expand` answer, each with the reference its children are read by. */
@@ -337,17 +407,10 @@ function variablesOf(answer: Record<string, unknown>): Variable[] {
   return readRecords(answer, 'variables').flatMap((entry) => {
     const name = readString(entry, 'name')
     if (name === undefined) return []
-    const type = readString(entry, 'type')
-    const reference = readNumber(entry, 'variablesReference') ?? 0
     return [
       {
-        reference,
-        value: {
-          name,
-          value: readString(entry, 'value') ?? '',
-          ...(type === undefined ? {} : { type }),
-          hasChildren: reference > 0,
-        },
+        reference: readNumber(entry, 'variablesReference') ?? 0,
+        value: { name, value: readString(entry, 'value') ?? '' },
       },
     ]
   })

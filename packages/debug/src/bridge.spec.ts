@@ -71,13 +71,14 @@ test('connecting asks /health, and a bridge that does not answer says how to sta
   await closed.close()
 
   // Act
-  const connected = await backendFor().connect()
+  const connecting = backendFor().connect()
+  await connecting
   const failure = await backendFor(closed.url)
     .connect()
     .catch((error: unknown) => error)
 
   // Assert
-  expect(connected).toEqual({ ide: 'cursor', tools: [] })
+  await expect(connecting).resolves.toBeUndefined()
   expect(received()).toEqual([['GET /health', {}]])
   expect(failure).toMatchObject({ code: 'DEBUG_IDE', message: BRIDGE_START_HELP })
 })
@@ -135,6 +136,124 @@ test('a session is started by name, or as an attach to the Debug browser', async
   ])
 })
 
+// Value: protects=a launch the bridge took is a started session even when the look at /state after it fails: attach records it (and keeps its breakpoints), and the next wait finds out what it does;
+//   fails_when=the failed look is passed on as a refused launch: attach removes the breakpoints and records no session while the debugger may run in the editor;
+//   no_claim=why a real bridge would fail /state right after a launch (the CodeRabbit review of #54 found the gap in the code)
+test('a launch the bridge took is a started session even when its state cannot be read after it', async () => {
+  // Arrange
+  scratch.arrange({ state: 'inactive', stateFails: true })
+  const backend = backendFor()
+
+  // Act
+  const started = await backend.start('Listen for Xdebug')
+
+  // Assert
+  expect(started).toEqual({ sessionId: 'active', state: 'running' })
+  // The first look is the one before the launch (what the editor debugged already)
+  expect(received().map(([route]) => route)).toEqual(['GET /state', 'POST /debug/launch', 'GET /state'])
+})
+
+// Value: protects=a launch that gets no answer in time is no verdict: a session that runs in the bridge's /state afterwards is the one it started; only when none runs is it the failure that names the hung request;
+//   fails_when=a launch that started the session but never answered (seen with Cursor 3.34.3, issue 51) is reported as failed: attach removes the breakpoints and records nothing while the session runs;
+//   no_claim=why a real editor leaves the launch unanswered (issue 51: not found)
+test('a launch without an answer is a started session when the bridge then shows one running', async () => {
+  // Arrange
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({ state: 'inactive', launchHangs: 'started' })
+
+  // Act
+  const started = await backend.start('Listen for Xdebug')
+  scratch.arrange({ state: 'inactive', launchHangs: 'nothing' })
+  const failure: unknown = await backend.start('Listen for Xdebug').catch((error: unknown) => error)
+
+  // Assert
+  expect(started).toEqual({ sessionId: 'active', state: 'running' })
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('took POST /debug/launch and did not answer within 0 s')
+  // Each start looks at /state before its launch (what the editor debugged already) and after it
+  expect(received().map(([route]) => route)).toEqual([
+    'GET /state',
+    'POST /debug/launch',
+    'GET /state',
+    'GET /state',
+    'POST /debug/launch',
+    'GET /state',
+  ])
+})
+
+// Value: protects=a session the user debugs in the editor already is never taken for dw's own: when the launch gets no answer and a session ran before it, attach fails and records nothing, so `dw debug end` cannot stop the user's session;
+//   fails_when=a session that runs after an unanswered launch is recorded as started whatever ran before the launch;
+//   no_claim=that the bridge's /state shows a session the user started by hand (the stand-in's scene says it does)
+test('a launch without an answer is no started session when the editor debugged something before it', async () => {
+  // Arrange: the editor runs a session of the user's, and the launch hangs without starting anything
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({ state: 'running', launchHangs: 'nothing' })
+
+  // Act
+  const failure: unknown = await backend.start('Listen for Xdebug').catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('the editor debugged something before it already')
+  expect(received().map(([route]) => route)).toEqual(['GET /state', 'POST /debug/launch', 'GET /state'])
+})
+
+// Value: protects=a launch without an answer that left the session paused is a started session, whatever the call stack does: attach records it, so `dw debug end` can stop the program that sits paused;
+//   fails_when=the look after the launch also asks for the call stack, and a stack that does not come is read as no session: the launch's timeout is reported and the paused session has no record;
+//   no_claim=that a real editor pauses a session whose launch it never answered (issue 51)
+test('a launch without an answer is a started session when it sits paused and its call stack does not come', async () => {
+  // Arrange: the launch starts the session, leaves it paused and never answers; the call stack hangs
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({
+    state: 'inactive',
+    launchHangs: 'started',
+    launchLeaves: 'stopped',
+    hangs: ['GET /debug/callstack'],
+  })
+
+  // Act
+  const started = await backend.start('Listen for Xdebug')
+
+  // Assert
+  expect(started).toEqual({ sessionId: 'active', state: 'paused' })
+  expect(received().map(([route]) => route)).toEqual(['GET /state', 'POST /debug/launch', 'GET /state'])
+})
+
+// Value: protects=an answer whose headers come and whose body never does is no answer: a wait says `running` when its time is over, as for a request that got nothing at all;
+//   fails_when=the stalled body is read as a broken answer, and `dw debug wait` fails with DEBUG_IDE while the session may run on;
+//   no_claim=that a real bridge stalls after its headers (issue 51)
+test('a wait whose answer never ends says running when its time is over', async () => {
+  // Arrange
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({ state: 'running', stallsBody: ['GET /state'] })
+
+  // Act
+  const waited = await backend.waitForPause('active', 150)
+
+  // Assert
+  expect(waited).toEqual({ state: 'running' })
+})
+
 // Value: protects=breakpoints are set one POST /breakpoint per point and get the id <file>:<line>; they are listed from /breakpoints; removing sends one DELETE /breakpoint per breakpoint, with its file and line;
 //   fails_when=a wrong path or verb, or a removal that names another place than the breakpoint's;
 //   no_claim=that the real extension answers this way: live check L6
@@ -183,6 +302,33 @@ test('a breakpoint request that fails midway takes back the breakpoints set befo
     ['POST /breakpoint', { file: '/web/a.ts', line: 9 }],
     ['DELETE /breakpoint', { file: '/web/a.ts', line: 3 }],
   ])
+})
+
+// Value: protects=when a breakpoint request fails midway and taking back an earlier one fails too, the failure names the breakpoints that stay in the editor (and only those);
+//   fails_when=the failed take-back is passed over: the breakpoint stays in the editor, dw has no record of it, and nobody is told to remove it;
+//   no_claim=that the real bridge ever fails a DELETE /breakpoint (the stand-in does)
+test('a take-back that fails after a breakpoint request failed names the breakpoints that stay', async () => {
+  // Arrange
+  scratch.arrange({ state: 'inactive', failsBreakpointAtLine: 9, failsRemovalAtLine: 3 })
+  const backend = backendFor()
+
+  // Act
+  const failure: unknown = await backend
+    .setBreakpoints([
+      { filePath: '/web/a.ts', line: 3 },
+      { filePath: '/web/a.ts', line: 5 },
+      { filePath: '/web/a.ts', line: 9 },
+    ])
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({
+    code: 'DEBUG_IDE',
+    left: [{ id: '/web/a.ts:3', position: { filePath: '/web/a.ts', line: 3 } }],
+  })
+  expect(String(failure)).toContain('could not be taken back, remove them in the editor: /web/a.ts:3')
+  expect(String(failure)).not.toContain('/web/a.ts:5')
+  expect(scratch.scene()['breakpoints']).toEqual([{ file: '/web/a.ts', line: 3, enabled: true }])
 })
 
 // Value: protects=the bridge's states are read in this issue's words: `stopped` is a pause (with the top frame's place), `inactive` an ended session;
@@ -242,6 +388,39 @@ test('waiting for a pause asks /state until the session pauses, or until the tim
   expect(paused).toEqual({ state: 'paused', position: { filePath: '/web/src/a.ts', line: 3 } })
 })
 
+// Value: protects=a wait keeps its budget when the bridge stops answering: each look at /state is given up once the wait's time and a margin of 2 s are over, and the wait says `running`;
+//   fails_when=a look outlasts the wait by the bridge's 30 s per request: a 10 s slice of dw debug wait lasts about 40 s, and a stop pressed meanwhile is not read;
+//   no_claim=that the real bridge ever stops answering /state (the stand-in does)
+test('a wait the bridge does not answer ends once its time and a margin are over, as still running', async () => {
+  // Arrange
+  scratch.arrange({ state: 'running', hangs: ['GET /state'] })
+  const startedAt = Date.now()
+
+  // Act
+  const waited = await backendFor().waitForPause('active', 200)
+
+  // Assert
+  expect(waited).toEqual({ state: 'running' })
+  expect(Date.now() - startedAt).toBeLessThan(4_000)
+})
+
+// Value: protects=a pause the bridge confirmed is never reported as `running`: when /state says the session is paused and the call stack then does not come within the wait's time, the wait fails with DEBUG_IDE and names the request that hung;
+//   fails_when=the wait says `running` about a session that sits paused: the agent waits again while the program holds its request past its Hold limit;
+//   no_claim=that the real bridge ever answers /state and then stops answering /debug/callstack (the stand-in does)
+test('a wait on a paused session fails with DEBUG_IDE when the call stack does not come, and never says running', async () => {
+  // Arrange
+  scratch.arrange({ state: 'stopped', hangs: ['GET /debug/callstack'] })
+
+  // Act
+  const outcome: unknown = await backendFor()
+    .waitForPause('active', 200)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(outcome).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(outcome)).toContain('GET /debug/callstack')
+})
+
 // Value: protects=the paused frame's values come from /debug/callstack and /debug/variables (its local scope); a value below one is read one /debug/expand per path part; an expression by /debug/evaluate;
 //   fails_when=the frame's id is not sent, a nested value is looked up at the top level, or a failed evaluation is shown as a value;
 //   no_claim=the scope names of js-debug and the PHP adapter ("local" is matched by the real bridge, not by the stand-in): live check L6
@@ -269,13 +448,13 @@ test('the stack and the values of the paused frame are read', async () => {
   const failure = await backend.evaluate('active', 0, 'nope').catch((error: unknown) => error)
 
   // Assert
-  expect(frames).toEqual([{ index: 0, label: 'onSubmit', file: '/web/src/a.ts', line: 3 }])
+  expect(frames).toEqual([{ label: 'onSubmit', file: '/web/src/a.ts', line: 3 }])
   expect(values).toEqual([
-    { name: 'count', value: '3', type: 'number', hasChildren: false },
-    { name: 'cart', value: '{items: Array(2)}', type: 'Object', hasChildren: true },
+    { name: 'count', value: '3' },
+    { name: 'cart', value: '{items: Array(2)}' },
   ])
-  expect(nested).toEqual({ name: 'cart.total', value: '4200', type: 'number', hasChildren: false })
-  expect(evaluated).toEqual({ name: 'count + 1', value: '4', hasChildren: false })
+  expect(nested).toEqual({ name: 'cart.total', value: '4200' })
+  expect(evaluated).toEqual({ name: 'count + 1', value: '4' })
   expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
   expect(received()).toContainEqual(['POST /debug/variables', { frameId: 7, scope: 'local' }])
   expect(received()).toContainEqual(['POST /debug/expand', { variablesReference: 41 }])

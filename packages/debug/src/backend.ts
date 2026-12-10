@@ -32,11 +32,44 @@ export class DebugError extends Error {
   }
 }
 
+/**
+ * A `setBreakpoints` that failed midway and could not take back what it had set before the failure:
+ * `left` are those breakpoints, still in the IDE, and no record of dw's names them.
+ *
+ * Thrown by the backends' `setBreakpoints`; `cli.ts` names `left` the way the command names places.
+ *
+ * @example
+ * ```ts
+ * throw new LeftBreakpointsError(failure, [{ id: 'bp-1', position: { filePath: '/web/a.ts', line: 3 } }], 'the IDE')
+ * // message: "<failure's message>; the breakpoints set before it could not be taken back, remove them in the IDE: /web/a.ts:3"
+ * ```
+ */
+export class LeftBreakpointsError extends DebugError {
+  /**
+   * @param failure - What made the placement fail.
+   * @param left - The breakpoints it set before and could not remove again.
+   * @param where - Where the user removes them: `the IDE`, `the editor`.
+   */
+  constructor(
+    readonly failure: DebugError,
+    readonly left: Breakpoint[],
+    where: string,
+  ) {
+    super(
+      failure.code,
+      `${failure.message}; the breakpoints set before it could not be taken back, remove them in ${where}: ${left
+        .map(({ position }) => `${position.filePath}:${position.line}`)
+        .join(', ')}`,
+    )
+    this.name = 'LeftBreakpointsError'
+  }
+}
+
 export type SessionState = 'running' | 'paused' | 'stopped' | 'failed_to_start'
 /** A place in a source file. `line` counts from 1; `filePath` is a plain absolute path once a backend returns it. */
-export type SourcePosition = { filePath: string; line: number; column?: number }
-export type Frame = { index: number; label: string; file?: string; line?: number }
-export type Value = { name: string; value: string; type?: string; hasChildren: boolean }
+export type SourcePosition = { filePath: string; line: number }
+export type Frame = { label: string; file?: string; line?: number }
+export type Value = { name: string; value: string }
 export type Breakpoint = { id: string; position: SourcePosition }
 export type SessionStatus = { state: SessionState; position?: SourcePosition }
 export type Started = { sessionId: string; state: SessionState; output?: string }
@@ -60,7 +93,7 @@ export type BrowserDebug = Started & {
  */
 export interface DebuggerBackend {
   /** Reach the IDE's API and check it has what this backend sends. */
-  connect(): Promise<{ ide: string; tools: string[] }>
+  connect(): Promise<void>
   /** Start the run configuration (JetBrains) or launch configuration (bridge) named `config`. */
   start(config: string): Promise<Started>
   /** Whether a session of the configuration named `config` runs or sits paused in the IDE right now. */
@@ -71,9 +104,17 @@ export interface DebuggerBackend {
    */
   startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug>
   listBreakpoints(): Promise<Breakpoint[]>
-  /** One breakpoint per point, in the order given. A point the IDE gave no id for is left out. */
+  /**
+   * One breakpoint per point, in the order given. A point the IDE gave no id for is left out. All or
+   * none: on a failure midway what was set is removed again, and what cannot be is named
+   * ({@link LeftBreakpointsError}).
+   */
   setBreakpoints(points: SourcePosition[]): Promise<Breakpoint[]>
-  /** Remove these breakpoints, each only while it still sits at its place: one that moved or is gone is passed over. */
+  /**
+   * Remove these breakpoints, each by the id the IDE gave it: one that moved along with its code keeps
+   * its id and goes too, one that is gone is passed over. When the IDE no longer says a breakpoint is
+   * dw's (after its restart), it goes only while it still sits where dw set it.
+   */
   removeBreakpoints(breakpoints: Breakpoint[]): Promise<void>
   status(sessionId: string): Promise<SessionStatus>
   /** Wait until the session pauses or ends, `timeoutMs` at most: `running` when it did neither in time. */

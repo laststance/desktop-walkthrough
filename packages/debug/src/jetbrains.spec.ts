@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
 import { startStandInIde, type StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
-import { DebugError } from './backend'
+import { DebugError, LeftBreakpointsError } from './backend'
 import { JetBrainsBackend, parseValueTree } from './jetbrains'
 import { makeScratch, TOOLS_FILE, type Scratch } from './testing/standInFiles'
 import { isRecord } from './utils/isRecord'
@@ -14,9 +14,19 @@ let scratch: Scratch
 let ide: StandIn
 let project: string
 
-/** A backend for the scratch project, talking to the stand-in IDE; its waits between two looks return at once. */
+/** A backend for the scratch project, talking to the stand-in IDE; its waits between two looks return at once, and its clock moves by them alone. */
 function backendFor(endpoint: string = ide.url): JetBrainsBackend {
-  return new JetBrainsBackend({ ide: 'phpstorm', project, endpoint, sleep: () => Promise.resolve() })
+  let clock = 0
+  return new JetBrainsBackend({
+    ide: 'phpstorm',
+    project,
+    endpoint,
+    now: () => clock,
+    sleep: (milliseconds) => {
+      clock += milliseconds
+      return Promise.resolve()
+    },
+  })
 }
 
 /** The arguments the stand-in received for each call of `tool`, in order. */
@@ -51,11 +61,15 @@ test('connecting to an IDE with the Debugger MCP Toolset succeeds', async () => 
   const backend = backendFor()
 
   // Act
-  const connected = await backend.connect()
+  const connecting = backend.connect()
 
   // Assert
-  expect(connected.ide).toBe('phpstorm')
-  expect(connected.tools).toHaveLength(19)
+  await expect(connecting).resolves.toBeUndefined()
+  expect(scratch.requests().map((request) => request['method'])).toEqual([
+    'initialize',
+    'notifications/initialized',
+    'tools/list',
+  ])
 })
 
 // Value: protects=an IDE without a tool dw debug needs is refused at connect, by the tool's name (WebStorm has no Debugger MCP Toolset);
@@ -246,6 +260,35 @@ test('a session on a page fails with DEBUG_CONFIG when the IDE never lists the w
   )
   expect(fs.existsSync(path.join(project, '.idea', 'runConfigurations', 'dw_debug_page.xml'))).toBe(false)
   expect(callsOf('xdebug_start_debugger_session')).toEqual([])
+})
+
+// Value: protects=the look for a run configuration dw had the IDE write lasts 10 s by the clock, however long each of the IDE's answers takes;
+//   fails_when=the poll counts its sleeps: with answers of 400 ms it lasts 20 looks of 900 ms, about 18 s, before attach says the IDE does not list the configuration;
+//   no_claim=how long PhpStorm takes to answer get_run_configurations (2 s to list a new file were seen on 2026-12-09)
+test('the look for a written configuration ends after 10 s by the clock, also when the IDE answers slowly', async () => {
+  // Arrange: each look costs its 500 ms of sleep and an answer of 400 ms
+  scratch.arrange({ readsProjectFiles: false })
+  let clock = 0
+  const backend = new JetBrainsBackend({
+    ide: 'phpstorm',
+    project,
+    endpoint: ide.url,
+    now: () => clock,
+    sleep: (milliseconds) => {
+      clock += milliseconds + 400
+      return Promise.resolve()
+    },
+  })
+  await backend.connect()
+
+  // Act
+  const failure = await backend
+    .startBrowserDebug({ url: 'http://localhost:3000/' }, project)
+    .catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_CONFIG' })
+  expect(clock).toBe(10_800)
 })
 
 // Value: protects=removing the configuration deletes its file and has the IDE reload from disk (Synchronize), so the IDE forgets it; a file that only vanished stays listed, as in the real IDE;
@@ -622,6 +665,50 @@ test('after an IDE restart dw removes its own breakpoints and leaves an id that 
   expect(scratch.scene()['breakpoints']).toEqual([elsewhere])
 })
 
+// Value: protects=when a later batch of breakpoints fails and the IDE will not remove the earlier batch again, the failure names the breakpoints that may remain (LeftBreakpointsError);
+//   fails_when=the failed take-back is passed over: fifty breakpoints stay in the IDE with no record of dw's, and the command says nothing of them;
+//   no_claim=that PhpStorm fails a later batch, or refuses a removal, this way (the stand-in does)
+test('a later batch that fails, with a take-back the IDE refuses, names the breakpoints that may remain', async () => {
+  // Arrange
+  scratch.arrange({ failsSetBreakpointsAt: 51, refusesRemovals: true })
+  const backend = backendFor()
+  await backend.connect()
+  const points = Array.from({ length: 51 }, (_, index) => ({ filePath: '/web/a.ts', line: index + 1 }))
+
+  // Act
+  const failure: unknown = await backend.setBreakpoints(points).catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toBeInstanceOf(LeftBreakpointsError)
+  expect(failure).toMatchObject({ code: 'DEBUG_BREAKPOINT' })
+  expect((failure as LeftBreakpointsError).left.map((breakpoint) => breakpoint.position.line)).toEqual(
+    points.slice(0, 50).map((point) => point.line),
+  )
+  expect(String(failure)).toContain('remove them in the IDE: /web/a.ts:1, /web/a.ts:2,')
+})
+
+// Value: protects=after an IDE restart dw still finds its own breakpoint when the IDE lists it under another spelling of the path (a link) and the file is gone: the spellings are compared through the folders that are still there;
+//   fails_when=the two paths cannot be compared once the file is gone: dw debug end says ended and the breakpoint stays in the IDE;
+//   no_claim=that PhpStorm lists a deleted file's breakpoint under the link-free path (it lists a path as it resolved it)
+test('after an IDE restart dw removes its breakpoint in a deleted file that the IDE names through another spelling', async () => {
+  // Arrange: dw set it through a link to the project; the IDE names the project's own path; the file is gone
+  const link = path.join(scratch.dir, 'link')
+  fs.symlinkSync(project, link)
+  scratch.arrange({
+    breakpoints: [{ id: 'bp-1', file: path.join(project, 'gone.ts'), line: 5, owner: 'user' }],
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  await backend.removeBreakpoints([
+    { id: 'bp-1', position: { filePath: path.join(link, 'gone.ts'), line: 5 } },
+  ])
+
+  // Assert
+  expect(scratch.scene()['breakpoints']).toEqual([])
+})
+
 // Value: protects=a point the IDE set no breakpoint on is missing from the result, so the command can see it and take the others back;
 //   fails_when=a refused point is reported as set;
 //   no_claim=which lines PhpStorm refuses
@@ -659,13 +746,37 @@ test('status says where a session is paused, and that an unknown session has end
   // Assert
   expect(paused).toEqual({
     state: 'paused',
-    position: { filePath: path.join(project, 'src/a.ts'), line: 3, column: 5 },
+    position: { filePath: path.join(project, 'src/a.ts'), line: 3 },
   })
   expect(gone).toEqual({ state: 'stopped' })
+  // The refusal for sess-9 is checked against the IDE's list of sessions
   expect(callsOf('xdebug_get_debugger_status')).toEqual([
     { sessionId: 'sess-1', projectPath: project },
     { sessionId: 'sess-9', projectPath: project },
+    { projectPath: project },
   ])
+})
+
+// Value: protects=a status call the IDE refuses is not read as the session's end while the IDE still lists the session: the command fails with DEBUG_IDE and the record stays;
+//   fails_when=a short-lived refusal of the IDE reports a live session as ended, and dw debug end drops the record of a program that still sits paused;
+//   no_claim=the words PhpStorm uses for a session id it does not know (its list of sessions decides, not the text)
+test('a status call the IDE refuses does not end a session the IDE still lists', async () => {
+  // Arrange
+  scratch.arrange({
+    sessions: { 'sess-1': { state: 'paused', position: { filePath: 'src/a.ts', line: 3 } } },
+    failsStatusOf: 'sess-1',
+  })
+  const backend = backendFor()
+  await backend.connect()
+
+  // Act
+  const status = backend.status('sess-1')
+
+  // Assert
+  await expect(status).rejects.toMatchObject({
+    code: 'DEBUG_IDE',
+    message: 'xdebug_get_debugger_status: The IDE is busy, try again',
+  })
 })
 
 // Value: protects=waiting returns the pause with its place once the session pauses, and `running` when it does not in time, however the IDE words a wait that ran out;
@@ -696,6 +807,27 @@ test('waiting for a pause returns the pause, and `running` when the wait runs ou
     timeout: 100,
     projectPath: project,
   })
+})
+
+// Value: protects=a wait keeps its budget when the IDE stops answering: the request is given up once the wait's time and a margin of 2 s are over, and the wait says `running` (the next look finds out more);
+//   fails_when=the request outlasts the wait by the old 15 s of grace: a 10 s slice of dw debug wait lasts about 25 s, and a stop pressed meanwhile is not read;
+//   no_claim=how late PhpStorm answers a WAIT_FOR_PAUSE that ran out (it was never seen to be late)
+test('a wait the IDE does not answer ends once its time and a margin are over, as still running', async () => {
+  // Arrange
+  scratch.arrange({
+    hangs: ['xdebug_control_session'],
+    sessions: { 'sess-1': { state: 'running', position: null } },
+  })
+  const backend = backendFor()
+  await backend.connect()
+  const startedAt = Date.now()
+
+  // Act
+  const waited = await backend.waitForPause('sess-1', 200)
+
+  // Assert
+  expect(waited).toEqual({ state: 'running' })
+  expect(Date.now() - startedAt).toBeLessThan(4_000)
 })
 
 // Value: protects=the stack and the values of a paused PHP frame are read from the toolset's answers as PhpStorm 2026.3.1 gave them: frames with plain paths, values from its text tree (`+ ` before a value with children, a type in braces, a value that is only its type), a nested value and an expression by their own tools;
@@ -735,17 +867,15 @@ test('the stack and the values of a paused PHP frame are read', async () => {
   const evaluated = await backend.evaluate('sess-1', 0, 'PHP_VERSION')
 
   // Assert
-  expect(frames).toEqual([
-    { index: 0, label: 'index.php:6, {main}()', file: '/web/app/public/index.php', line: 6 },
-  ])
+  expect(frames).toEqual([{ label: 'index.php:6, {main}()', file: '/web/app/public/index.php', line: 6 }])
   expect(values).toEqual([
-    { name: '$_COOKIE', value: '["PHPSTORM"]', type: 'string[1]', hasChildren: true },
-    { name: '$_ENV', value: '["php-fpm", "8.3.37", +48 more]', type: 'string[53]', hasChildren: true },
-    { name: '$count', value: '3', type: 'int', hasChildren: false },
-    { name: '$_SERVER', value: '{array[58]}', type: 'array[58]', hasChildren: true },
+    { name: '$_COOKIE', value: '["PHPSTORM"]' },
+    { name: '$_ENV', value: '["php-fpm", "8.3.37", +48 more]' },
+    { name: '$count', value: '3' },
+    { name: '$_SERVER', value: '{array[58]}' },
   ])
-  expect(nested).toEqual({ name: '$_COOKIE', value: '["PHPSTORM"]', type: 'string[1]', hasChildren: false })
-  expect(evaluated).toEqual({ name: 'PHP_VERSION', value: '"8.3.37"', hasChildren: false })
+  expect(nested).toEqual({ name: '$_COOKIE', value: '["PHPSTORM"]' })
+  expect(evaluated).toEqual({ name: 'PHP_VERSION', value: '"8.3.37"' })
   expect(callsOf('xdebug_get_frame_values')).toEqual([
     { sessionId: 'sess-1', frameIndex: 0, projectPath: project },
   ])
@@ -796,13 +926,13 @@ test('a paused JavaScript frame lists no values, and its evaluated values are re
 
   // Assert
   expect(frames).toEqual([
-    { index: 0, label: 'count(), CartButton.tsx:10', file: '/web/app/CartButton.tsx', line: 10 },
-    { index: 1, label: 'Async call from await' },
+    { label: 'count(), CartButton.tsx:10', file: '/web/app/CartButton.tsx', line: 10 },
+    { label: 'Async call from await' },
   ])
   expect(values).toEqual([])
-  expect(sum).toEqual({ name: 'count + 1', value: '1', hasChildren: false })
-  expect(object).toEqual({ name: 'body', value: 'Object {total: 1200}', hasChildren: false })
-  expect(assignment).toEqual({ name: 'a = b', value: '5', hasChildren: false })
+  expect(sum).toEqual({ name: 'count + 1', value: '1' })
+  expect(object).toEqual({ name: 'body', value: 'Object {total: 1200}' })
+  expect(assignment).toEqual({ name: 'a = b', value: '5' })
   expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
 })
 
@@ -849,10 +979,10 @@ test('the value tree is read when a value holds braces, only a type, or a line b
 
   // Assert
   expect(values).toEqual([
-    { name: '$cart', value: '{array}', type: 'array', hasChildren: false },
-    { name: 'options', value: '{items: 2}', hasChildren: false },
-    { name: 'note', value: '"first second"', hasChildren: false },
-    { name: '$user', value: '{App\\Models\\User}', type: 'App\\Models\\User', hasChildren: true },
+    { name: '$cart', value: '{array}' },
+    { name: 'options', value: '{items: 2}' },
+    { name: 'note', value: '"first second"' },
+    { name: '$user', value: '{App\\Models\\User}' },
   ])
 })
 

@@ -12,6 +12,7 @@ import path from 'node:path'
 import { maskSecrets } from '../../../hooks/secrets'
 import {
   DebugError,
+  LeftBreakpointsError,
   type Breakpoint,
   type BrowserDebug,
   type BrowserTarget,
@@ -49,6 +50,7 @@ import { plainPath } from './utils/plainPath'
 import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
+import { waitRequestTimeout } from './utils/waitRequestTimeout'
 
 /**
  * Every tool this backend calls, with the properties it sends to it. `a[].b` is property `b` of the
@@ -88,6 +90,8 @@ export type JetBrainsOptions = {
   headers?: Record<string, string>
   /** The wait between two looks for a new run configuration: the tests pass one that returns at once. */
   sleep?: (milliseconds: number) => Promise<void>
+  /** The clock a wait is measured with: the tests pass their own. */
+  now?: () => number
 }
 
 /**
@@ -106,6 +110,7 @@ export type JetBrainsOptions = {
 export class JetBrainsBackend implements DebuggerBackend {
   private readonly client: McpClient
   private readonly sleep: (milliseconds: number) => Promise<void>
+  private readonly now: () => number
   private tools: McpTool[] = []
   private schemas = new Map<string, Record<string, unknown>>()
 
@@ -116,9 +121,10 @@ export class JetBrainsBackend implements DebuggerBackend {
     })
     this.sleep =
       options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
+    this.now = options.now ?? Date.now
   }
 
-  async connect(): Promise<{ ide: string; tools: string[] }> {
+  async connect(): Promise<void> {
     await this.client.initialize()
     this.tools = await this.client.listTools()
     this.schemas = new Map(this.tools.map((tool) => [tool.name, tool.inputSchema ?? {}]))
@@ -129,7 +135,6 @@ export class JetBrainsBackend implements DebuggerBackend {
         `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`,
       )
     }
-    return { ide: this.options.ide, tools: this.tools.map((tool) => tool.name) }
   }
 
   async start(config: string): Promise<Started> {
@@ -180,6 +185,12 @@ export class JetBrainsBackend implements DebuggerBackend {
     return (await this.liveSessions(config)).length > 0
   }
 
+  /**
+   * Starts a page session in a Chrome the IDE opens itself, through dw's run configuration of the
+   * page's origin (written through the IDE when it is not there as it should be). When no session
+   * comes of it, the file is deleted only while its text is exactly what this call started with: an
+   * edit made meanwhile, in the IDE or by hand, keeps it. `wroteConfig` names the file while it is there.
+   */
   async startBrowserDebug(target: BrowserTarget, project: string): Promise<BrowserDebug> {
     // One name per origin: the IDE keeps the profile of the Chrome it opens under it, and with it a login
     const config = pageConfigName(new URL(target.url).origin)
@@ -219,12 +230,12 @@ export class JetBrainsBackend implements DebuggerBackend {
       wroteNow = true
       const isNowListed = await this.listsRunConfiguration(config).catch(async (error: unknown) => {
         // The IDE went away while it was asked: the file this call wrote does not stay behind
-        await this.removeConfig(file, config).catch(() => undefined)
+        await this.removeAsWritten(file, config, xml)
         throw error
       })
       if (!isNowListed) {
         // Whatever the IDE says to that, the message below is the one the user needs
-        await this.removeConfig(file, config).catch(() => undefined)
+        await this.removeAsWritten(file, config, xml)
         throw new DebugError(
           'DEBUG_CONFIG',
           `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, with the page's address as its URL) and run this command again`,
@@ -234,9 +245,11 @@ export class JetBrainsBackend implements DebuggerBackend {
     const started = await this.start(config).catch(async (error: unknown) => {
       // No session came of it (nobody pressed Allow, the IDE refused): the file this call wrote does
       // not stay in the user's project
-      if (wroteNow) await this.removeConfig(file, config).catch(() => undefined)
+      if (wroteNow) await this.removeAsWritten(file, config, xml)
       throw error
     })
+    // The IDE tried and failed: nothing runs on the file, whoever wrote it
+    if (started.state === 'failed_to_start') await this.removeAsWritten(file, config, xml)
     return {
       ...started,
       config,
@@ -278,9 +291,15 @@ export class JetBrainsBackend implements DebuggerBackend {
         }
       }
     } catch (error) {
-      // A later batch failed: the caller never learns what the earlier ones set, so they go again
-      await this.removeBreakpoints(set).catch(() => undefined)
-      throw error
+      // A later batch failed: the caller never learns what the earlier ones set, so they go again. When
+      // the IDE does not remove them, they are named (it may have removed some)
+      const isTakenBack = await this.removeBreakpoints(set).then(
+        () => true,
+        () => false,
+      )
+      throw !isTakenBack && error instanceof DebugError
+        ? new LeftBreakpointsError(error, set, 'the IDE')
+        : error
     }
     return set
   }
@@ -337,14 +356,47 @@ export class JetBrainsBackend implements DebuggerBackend {
     }
   }
 
-  async status(sessionId: string): Promise<SessionStatus> {
+  status(sessionId: string): Promise<SessionStatus> {
+    return this.statusWithin(sessionId, IDE_CALL_TIMEOUT_MS)
+  }
+
+  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+    const deadline = this.now() + timeoutMs
     let result: unknown
     try {
-      result = await this.callTool('xdebug_get_debugger_status', { sessionId })
+      result = await this.callTool(
+        'xdebug_control_session',
+        { sessionId, action: 'WAIT_FOR_PAUSE', timeout: timeoutMs },
+        waitRequestTimeout(deadline, this.now()),
+      )
     } catch (error) {
-      // A session the IDE no longer knows has ended
-      if (error instanceof McpToolError) return { state: 'stopped' }
+      // No answer within the wait's time: as far as dw can tell it neither paused nor ended in time
+      // (the next look at its status finds out more)
+      if (error instanceof McpNoAnswerError) return { state: 'running' }
+      // The wait ran out, or the session ended meanwhile: the session's own state says which
+      if (error instanceof McpToolError)
+        return this.statusWithin(sessionId, waitRequestTimeout(deadline, this.now()))
       throw error
+    }
+    const answer = isRecord(result) ? result : {}
+    const waited = this.statusOf(readString(answer, 'status'), answer['newPosition'])
+    // A pause reported without its place: the status call has it
+    return waited.state === 'paused' && waited.position === undefined
+      ? this.statusWithin(sessionId, waitRequestTimeout(deadline, this.now()))
+      : waited
+  }
+
+  /** {@link JetBrainsBackend.status} with requests that may take `timeoutMs` at most each. */
+  private async statusWithin(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
+    let result: unknown
+    try {
+      result = await this.callTool('xdebug_get_debugger_status', { sessionId }, timeoutMs)
+    } catch (error) {
+      if (!(error instanceof McpToolError)) throw error
+      // A refusal alone does not say that the session ended (the IDE may be busy for a moment): the
+      // IDE's list of sessions does. Read as an end, a refusal would drop the record of a live session
+      if (await this.isListed(sessionId, timeoutMs)) throw toolFailure(error, 'DEBUG_IDE')
+      return { state: 'stopped' }
     }
     const sessions = isRecord(result) ? readRecords(result, 'sessions') : []
     const session = sessions.find((entry) => readString(entry, 'sessionId') === sessionId)
@@ -352,33 +404,13 @@ export class JetBrainsBackend implements DebuggerBackend {
     return this.statusOf(readString(session, 'state'), session['currentPosition'])
   }
 
-  async waitForPause(sessionId: string, timeoutMs: number): Promise<SessionStatus> {
-    let result: unknown
-    try {
-      result = await this.callTool(
-        'xdebug_control_session',
-        { sessionId, action: 'WAIT_FOR_PAUSE', timeout: timeoutMs },
-        timeoutMs + IDE_WAIT_GRACE_MS,
-      )
-    } catch (error) {
-      // The wait ran out, or the session ended meanwhile: the session's own state says which
-      if (error instanceof McpToolError) return this.status(sessionId)
-      throw error
-    }
-    const answer = isRecord(result) ? result : {}
-    const waited = this.statusOf(readString(answer, 'status'), answer['newPosition'])
-    // A pause reported without its place: the status call has it
-    return waited.state === 'paused' && waited.position === undefined ? this.status(sessionId) : waited
-  }
-
   async stack(sessionId: string): Promise<Frame[]> {
     const result = await this.call('xdebug_get_stack', { sessionId })
     if (!isRecord(result)) return []
-    return readRecords(result, 'frames').map((entry, position) => {
+    return readRecords(result, 'frames').map((entry) => {
       const file = readString(entry, 'file')
       const line = readNumber(entry, 'line')
       return {
-        index: readNumber(entry, 'index') ?? position,
         label: readString(entry, 'presentation') ?? '',
         ...(file === undefined ? {} : { file: this.localPath(file) }),
         ...(line === undefined ? {} : { line }),
@@ -433,6 +465,43 @@ export class JetBrainsBackend implements DebuggerBackend {
     return 'removed'
   }
 
+  /**
+   * Deletes the page run configuration file of a start that came to nothing, only while its text is
+   * exactly `written`, the text the start went with: an edit made while the start waited (its address
+   * changed by hand, a setting added in the IDE) keeps the file. Never throws: the start's own failure
+   * is the one the user needs.
+   */
+  private async removeAsWritten(file: string, config: string, written: string): Promise<void> {
+    const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
+    // Gone already, or changed since: nothing of this call's to delete
+    if (text !== written) return
+    await this.removeConfig(file, config).catch(() => undefined)
+  }
+
+  /**
+   * Whether the IDE's list of debugger sessions still has `sessionId` as a live one (running or paused).
+   *
+   * Why it exists: the status call for a session can be refused for a reason that has nothing to do
+   * with the session, and only a session the IDE no longer lists has ended. Asked by
+   * {@link JetBrainsBackend.statusWithin} after such a refusal.
+   *
+   * @param sessionId - The debugger session's id.
+   * @param timeoutMs - How long the request may take.
+   * @returns `false` when the list has no such session, or lists it as stopped.
+   * @throws {@link DebugError} `DEBUG_IDE` when the IDE refuses the list too.
+   * @example
+   * ```ts
+   * await this.isListed('sess-1', 30_000) // => true while sess-1 runs or sits paused
+   * ```
+   */
+  private async isListed(sessionId: string, timeoutMs: number): Promise<boolean> {
+    const result = await this.call('xdebug_get_debugger_status', {}, 'DEBUG_IDE', timeoutMs)
+    return (isRecord(result) ? readRecords(result, 'sessions') : []).some((session) => {
+      const state = sessionState(readString(session, 'state'))
+      return readString(session, 'sessionId') === sessionId && (state === 'running' || state === 'paused')
+    })
+  }
+
   /** The live sessions (running or paused) of run configuration `config`, in the IDE's order. */
   private async liveSessions(config: string): Promise<Started[]> {
     const result = await this.call('xdebug_get_debugger_status', {})
@@ -454,12 +523,14 @@ export class JetBrainsBackend implements DebuggerBackend {
     return namesIn(await this.call('get_run_configurations', {}))
   }
 
-  /** Asks for the run configurations every 500 ms, for up to 10 s, until `config` is among them. */
+  /** Asks for the run configurations every 500 ms, for 10 s by the clock, until `config` is among them. */
   private async listsRunConfiguration(config: string): Promise<boolean> {
-    for (let waitedMs = 0; waitedMs < RUN_CONFIG_WAIT_MS; waitedMs += RUN_CONFIG_POLL_INTERVAL_MS) {
+    // By the clock, not by the sleeps: each answer of the IDE takes its own time too
+    const deadline = this.now() + RUN_CONFIG_WAIT_MS
+    do {
       await this.sleep(RUN_CONFIG_POLL_INTERVAL_MS)
       if ((await this.runConfigurationNames()).includes(config)) return true
-    }
+    } while (this.now() < deadline)
     return false
   }
 
@@ -494,18 +565,11 @@ export class JetBrainsBackend implements DebuggerBackend {
   private statusOf(state: string | undefined, position: unknown): SessionStatus {
     const filePath = isRecord(position) ? readString(position, 'filePath') : undefined
     const line = isRecord(position) ? readNumber(position, 'line') : undefined
-    const column = isRecord(position) ? readNumber(position, 'column') : undefined
     return {
       state: sessionState(state) ?? 'stopped',
       ...(filePath === undefined || line === undefined
         ? {}
-        : {
-            position: {
-              filePath: this.localPath(filePath),
-              line,
-              ...(column === undefined ? {} : { column }),
-            },
-          }),
+        : { position: { filePath: this.localPath(filePath), line } }),
     }
   }
 
@@ -617,12 +681,12 @@ const TYPE_SUFFIX = /(?:^| )\{([^{}:,="\s]+)\}$/
  * @param presentation - One line of the toolset's text (the first line of a longer answer is used).
  * @param knownName - The name the text starts with, when the caller knows it: an expression can
  *   hold ` = ` itself.
- * @returns The value: its name (`''` when the text has none), its text, its type when one is given.
- *   The comment mark the JavaScript debugger puts before an object's preview is left out.
+ * @returns The value: its name (`''` when the text has none) and its text without its type. The
+ *   comment mark the JavaScript debugger puts before an object's preview is left out.
  * @example
- * presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3', type: 'int', hasChildren: false }
- * presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}', hasChildren: false }
- * presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"', hasChildren: false }
+ * presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3' }
+ * presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}' }
+ * presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"' }
  */
 export function presentedValue(presentation: string, knownName?: string): Value {
   const firstLine = presentation.trim().split(/\r?\n/)[0] ?? ''
@@ -635,15 +699,10 @@ export function presentedValue(presentation: string, knownName?: string): Value 
     .trim()
     .replace(/^\/\/\s*/, '')
   const type = TYPE_SUFFIX.exec(shown)
-  if (type === null) return { name, value: shown, hasChildren: false }
+  if (type === null) return { name, value: shown }
   const withoutType = shown.slice(0, type.index).trim()
   // A value that is nothing but its type (`$cart =  {array}`) keeps the braces as its text
-  return {
-    name,
-    value: withoutType === '' ? `{${type[1]}}` : withoutType,
-    type: type[1] ?? '',
-    hasChildren: false,
-  }
+  return { name, value: withoutType === '' ? `{${type[1]}}` : withoutType }
 }
 
 /** One line of the value tree: its indent (nested lines have one), its `+` mark and the value's text. */
@@ -657,8 +716,7 @@ const TREE_LINE = /^(?<indent>[│\s]*)(?<branch>[├└]─ ?)?(?<mark>\+ ?)?(?
  * @returns The frame's own values in the tree's order; children are left out.
  * @example
  * parseValueTree('├─ count = 3 {int}\n└─ +cart = {Cart}\n   └─ items = 2')
- * // => [{ name: 'count', value: '3', type: 'int', hasChildren: false },
- * //     { name: 'cart', value: '{Cart}', type: 'Cart', hasChildren: true }]
+ * // => [{ name: 'count', value: '3' }, { name: 'cart', value: '{Cart}' }]
  */
 export function parseValueTree(tree: string): Value[] {
   const values: Value[] = []
@@ -683,7 +741,7 @@ export function parseValueTree(tree: string): Value[] {
       previous.value = `${previous.value} ${value.value}`
       continue
     }
-    values.push({ ...value, hasChildren: parts['mark'] !== undefined })
+    values.push(value)
   }
   return values
 }

@@ -26,10 +26,13 @@
  *   endlessTools         true: tools/list always names a next page
  *   startsNothing        true: xdebug_start_debugger_session is answered with an empty body and no session
  *                        starts (nobody answered the dialog)
+ *   holdTools            { <tool name>: milliseconds }: a call of that tool is answered that much later (an IDE
+ *                        that waits at its dialog, or hangs); one whose client gave up meanwhile is not carried out
  *   sessions             { <sessionId>: { state, position: { filePath, line }, config } }
  *   breakpoints          [{ id, file, line, owner }]: a removal names an id and an owner, and removes
  *                        only a breakpoint of that owner; an item with an owner alone removes all of them
  *   refuseBreakpointsAt  lines the IDE sets no breakpoint on
+ *   failsSetBreakpointsAt  a line: an xdebug_set_breakpoints call that holds it is a tool error and sets nothing
  *   refusesRemovals      true: xdebug_remove_breakpoints removes nothing and answers success false per item
  *   frames               the paused session's stack (presentation, index, file, line, isCurrent)
  *   frameValues          the text xdebug_get_frame_values answers
@@ -37,6 +40,9 @@
  *   evaluations          { "<expression>": text } for xdebug_evaluate_expression
  *   serverName           the name it gives itself at initialize (default "PhpStorm MCP Server")
  *   waitTimeoutIsError   true: a WAIT_FOR_PAUSE that runs out is a tool error, not a `running` result
+ *   failsStatusOf        a session id: an xdebug_get_debugger_status call that names it is a tool error although the
+ *                        session is there (an IDE that is busy for a moment); the call without an id lists it
+ *   hangs                JSON-RPC methods and tool names it takes and never answers (an IDE that stops answering)
  *
  * Every JSON-RPC message it receives is one line of the requests file:
  *   { method, tool, arguments, sessionHeader, headers }
@@ -160,6 +166,8 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       case 'xdebug_get_debugger_status': {
         if (args.sessionId !== undefined && session === undefined)
           return { error: `No session ${args.sessionId}` }
+        if (args.sessionId !== undefined && args.sessionId === scene.failsStatusOf)
+          return { error: 'The IDE is busy, try again' }
         const sessions = Object.entries(scene.sessions ?? {})
           .filter(([sessionId]) => args.sessionId === undefined || sessionId === args.sessionId)
           .map(([sessionId, entry]) => ({
@@ -223,6 +231,8 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
           value: { breakpoints: scene.breakpoints ?? [], totalCount: (scene.breakpoints ?? []).length },
         }
       case 'xdebug_set_breakpoints': {
+        if ((args.breakpoints ?? []).some((request) => request.line === scene.failsSetBreakpointsAt))
+          return { error: `Cannot set breakpoints: line ${scene.failsSetBreakpointsAt} failed` }
         const results = (args.breakpoints ?? []).map((request, index) => {
           if ((scene.refuseBreakpointsAt ?? []).includes(request.line)) {
             return { index, success: false, error: `Cannot set a breakpoint at line ${request.line}` }
@@ -349,10 +359,24 @@ export async function startStandInIde({ sceneFile, requestsFile, toolsFile }) {
       )
       return
     }
+    // A request it takes and never answers: the connection stays open until the client gives up
+    if ((scene.hangs ?? []).some((hung) => hung === message.method || hung === message.params?.name)) return
     // A notification has no answer
     if (message.id === undefined) {
       response.writeHead(202, sessionHeaders).end()
       return
+    }
+    const heldMs = message.method === 'tools/call' ? (scene.holdTools ?? {})[message.params?.name] : undefined
+    if (typeof heldMs === 'number') {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, heldMs)
+        request.socket.once('close', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+      // The client gave up (a killed command, a timeout): nothing of the call reaches the scene of a later case
+      if (request.socket.destroyed) return
     }
     const result = await answerTo(message)
     if (result.silent) {

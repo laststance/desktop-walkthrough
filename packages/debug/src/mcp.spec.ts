@@ -165,6 +165,38 @@ test('an event stream that never brings the answer, or breaks off, is a DEBUG_ID
   expect(String(brokenOff)).toContain('closed the connection before it answered')
 })
 
+// Value: protects=a JSON answer that breaks off after its headers is a broken connection (DEBUG_IDE that says so), not an answer that never came;
+//   fails_when=it is read as "no answer": a start then waits on the IDE's dialog and ends with the advice to press Deny or Allow there, while the IDE let go of the connection;
+//   no_claim=that PhpStorm ever breaks off a JSON answer (the CodeRabbit review of #54 found the gap in the code)
+test('a JSON answer that breaks off after its headers is a broken connection, not a missing answer', async () => {
+  // Arrange: a server that sends the headers of a JSON answer and half its body, then lets go
+  const server = http.createServer((request, response) => {
+    request.resume()
+    response.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 's-1' })
+    response.write('{"jsonrpc":"2.0","id":1,"res')
+    setTimeout(() => response.destroy(), 20)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+
+  // Act
+  const failure: unknown = await new McpClient({
+    url: `http://127.0.0.1:${port}/stream`,
+    callTimeoutMs: 2000,
+  })
+    .initialize()
+    .catch((error: unknown) => error)
+  await new Promise<void>((resolve) => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })
+
+  // Assert
+  expect(failure).not.toBeInstanceOf(McpNoAnswerError)
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('closed the connection before it answered')
+})
+
 // Value: protects=a request to the IDE follows no redirect: the headers of the private headers file are for that one address;
 //   fails_when=a redirect is followed and the headers travel on to the address it names;
 //   no_claim=that an IDE ever redirects (none was seen to)
@@ -304,4 +336,36 @@ test("a server's own request with the call's id is not taken for the answer", as
 
   // Assert
   expect(result).toEqual({ state: 'paused' })
+})
+
+// Value: protects=a JSON answer is taken for the answer to a request only when it carries that request's id, as in an event stream;
+//   fails_when=an answer meant for another request (here: initialize's, sent again) is read as the list of tools: the command goes on with a wrong result, without a word;
+//   no_claim=that an IDE ever answers with another request's id (the CodeRabbit review of #54 found the gap in the code)
+test("a JSON answer with another request's id is not taken for the answer", async () => {
+  // Arrange: a server that answers every request as it answered the first one, id 1 and all
+  const server = http.createServer((request, response) => {
+    request.resume()
+    const initialized = {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      serverInfo: { name: 'raw', version: '1' },
+    }
+    response.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 's-1' })
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: initialized }))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  const client = new McpClient({ url: `http://127.0.0.1:${port}/stream` })
+  await client.initialize()
+
+  // Act
+  const listed: unknown = await client.listTools().catch((error: unknown) => error)
+  await new Promise<void>((resolve) => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })
+
+  // Assert
+  expect(listed).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(listed)).toContain('gave no answer to tools/list')
 })
