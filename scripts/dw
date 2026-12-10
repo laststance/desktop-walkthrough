@@ -3294,7 +3294,10 @@ debug_browser() {
   if [ "$(jq -r '.reuse' <<< "$plan")" = true ]; then
     pid=$(jq -r '.pid' <<< "$plan")
     debug_browser_is_live "$pid" "$port" "$(jq -r '.profile' <<< "$plan")" || { echo "dw: DEBUG_BROWSER the recorded Debug browser is no longer the process on port $port: dw debug end, then run this command again" >&2; return 1; }
-    # Another page of its origin: the open Debug browser goes there, through the debugging port just checked
+    # Another page of its origin: the open Debug browser goes there, through the debugging port just checked.
+    # The tab is one the user looks at: their stop or message since the command began is read first
+    yield_to_user
+    mark_action
     debug_run browser-go --port "$port" --url "$url" || return 1
   else
     app=$(jq -r '.app' <<< "$plan"); profile=$(jq -r '.profile' <<< "$plan")
@@ -3335,7 +3338,7 @@ debug_browser() {
 # processes and recorded as the Debug browser, owned by the IDE, so dw debug layout, show and cookie
 # use it and dw debug end never quits it
 debug_attach() {
-  local line name profile found="" pid dir port url i
+  local line name profile ide found="" pid dir port url i
   gate; note_owner
   # Its one line names the session, wherever the name stood among the arguments
   line=$(debug_run attach "$@") || return 1
@@ -3343,9 +3346,10 @@ debug_attach() {
   name=$(printf '%s\n' "$line" | sed -n 's/^debug attach: \([^ ]*\) .*/\1/p')
   profile=$(jq -r --arg name "$name" '.[$name].ideBrowserProfile // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
   [ -n "$profile" ] || return 0
+  ide=$(jq -r --arg name "$name" '.[$name].ide // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
   # The IDE's Chrome takes a moment to start and to write its debugging port into its profile
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    found=$(debug_ide_browser "$profile")
+    found=$(debug_ide_browser "$profile" "$ide")
     [ -n "$found" ] && break
     sleep 0.5
   done
@@ -3364,10 +3368,14 @@ debug_attach() {
 # The Chrome an IDE opened for a debug session: the browser process (not one of its helpers) whose
 # --user-data-dir ends with the folder PROFILE and that has written its debugging port there. Prints
 # "<pid><TAB><profile folder>", or nothing. Only that one flag of a process is read, and no argument
-# of any process is printed
+# of any process is printed.
+# With IDE (the session's: phpstorm, webstorm), a profile among another IDE's caches is passed over
+# (<IDE><version>/JavaScriptDebugger/chrome-profiles/<id>/PROFILE): PhpStorm and WebStorm give one origin
+# the same folder name, and the other IDE's Chrome may be one the user debugs in. Recorded as this
+# session's, it would be sent the session's cookies and closed at its end
 debug_ide_browser() {
-  local profile="$1"
-  ps -axww -o pid=,command= 2>/dev/null | awk -v profile="$profile" '
+  local profile="$1" ide="${2:-}"
+  ps -axww -o pid=,command= 2>/dev/null | awk -v profile="$profile" -v ide="$ide" '
     index($0, " --type=") { next }
     {
       at = index($0, "--user-data-dir=")
@@ -3378,7 +3386,15 @@ debug_ide_browser() {
       rest = substr(dir, end + length(profile) + 1)
       # The folder is the last one of the flag: the flag ends there, or another argument follows
       if (rest != "" && substr(rest, 1, 1) != " ") next
-      print $1 "\t" substr(dir, 1, end + length(profile))
+      folder = substr(dir, 1, end + length(profile))
+      # The caches folder a debug profile lies in begins with its IDE: PhpStorm2026.3 is phpstorm
+      caches = index(folder, "/JavaScriptDebugger/chrome-profiles/")
+      if (ide != "" && caches) {
+        owner = substr(folder, 1, caches - 1)
+        sub(/.*\//, "", owner)
+        if (index(tolower(owner), ide) != 1) next
+      }
+      print $1 "\t" folder
     }' | while IFS=$'\t' read -r pid dir; do
       [ -s "$dir/DevToolsActivePort" ] && { printf '%s\t%s\n' "$pid" "$dir"; break; }
     done
@@ -3395,7 +3411,8 @@ debug_cookie() {
       --url)       url="${2:?--url needs an address}"; shift 2 ;;
       --url=*)     url="${1#--url=}"; shift ;;
       --session)   session="${2:?--session needs a session name}"; shift 2 ;;
-      --session=*) session="${1#--session=}"; shift ;;
+      # An empty name is no name: left as it is, dw would pick the browser by itself
+      --session=*) session="${1#--session=}"; [ -n "$session" ] || die "dw debug cookie: --session needs a session name"; shift ;;
       -*)          die "dw debug cookie: no such option: $1" ;;
       *)           [ -z "$pair" ] || die "$usage"; pair="$1"; shift ;;
     esac
@@ -3500,7 +3517,7 @@ debug_picture() {
     # The session's own browser: the Chrome its IDE opened for it (another session's may be the recorded
     # one by now), else the recorded Debug browser while it still is that process
     profile=$(jq -r --arg name "$session" '.[$name].ideBrowserProfile // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)
-    if [ -n "$profile" ]; then pid=$(debug_ide_browser "$profile"); pid=${pid%%$'\t'*}
+    if [ -n "$profile" ]; then pid=$(debug_ide_browser "$profile" "$(jq -r --arg name "$session" '.[$name].ide // empty' "$DEBUG_HOME/sessions.json" 2>/dev/null)"); pid=${pid%%$'\t'*}
     elif debug_browser_is_live; then pid=$(jq -r '.pid // empty' "$DEBUG_HOME/browser.json" 2>/dev/null); fi
     # The window dw debug layout was given is the one debugged, while it still is that browser's: the
     # browser may have a larger window by now (DevTools on its own, a popup)
@@ -4125,10 +4142,13 @@ cmd_resume() {
   dir="$RECORDS/$name"
   [ -f "$dir/journal.md" ] || die "no such record: $dir (dw records lists them)"
   # dw end removed the Explainer's copies of the Pauses' pictures: they come back from the record before the
-  # HUD starts, which draws a page it finds at launch. A link there is not followed
-  for picture in "$dir"/images/pause-*.png; do
-    if [ -f "$picture" ] && [ ! -L "$picture" ]; then mkdir -p "$EXPLAIN/images" && cp "$picture" "$EXPLAIN/images/"; fi
-  done
+  # HUD starts, which draws a page it finds at launch. A link there is not followed: not a picture that is
+  # one, and not images/ itself (its pictures would be another folder's)
+  if [ ! -L "$dir/images" ]; then
+    for picture in "$dir"/images/pause-*.png; do
+      if [ -f "$picture" ] && [ ! -L "$picture" ]; then mkdir -p "$EXPLAIN/images" && cp "$picture" "$EXPLAIN/images/"; fi
+    done
+  fi
   cmd_start --name "$name" --pages-of "$dir" || return 1
   journal_writable "$dir" && printf '\n## 再開 %s\n\n' "$(date '+%Y-%m-%d %H:%M')" >> "$dir/journal.md"
   journal "⏯ 再開：解説 ${RESTORED_COUNT} 枚をパネルに戻した（次のページは $((RESTORED_LAST + 1))）"
@@ -4141,8 +4161,10 @@ cmd_end() {
   mkdir -p "$BRIDGE"
   # A program left paused would hang its page or its request after the walkthrough: the Debug sessions
   # and the Debug browser end first. What could not be ended is said, the walkthrough ends all the same,
-  # and the exit status (1) says that something of dw debug is still there
-  if [ -f "$DEBUG_HOME/sessions.json" ] || [ -f "$DEBUG_HOME/browser.json" ]; then
+  # and the exit status (1) says that something of dw debug is still there. The count of Pauses and the Note's
+  # place go here too: dw debug end <name> of the last session leaves them (its record is gone), and the next
+  # walkthrough starts with neither
+  if [ -f "$DEBUG_HOME/sessions.json" ] || [ -f "$DEBUG_HOME/browser.json" ] || [ -f "$DEBUG_HOME/counter.json" ] || [ -f "$DEBUG_HOME/layout.json" ]; then
     # Taken and let go before anything ends, so a lock another dw holds fails dw end here; held across the
     # IDE's calls (minutes at worst), it would keep every other dw command and the HUD's hooks waiting
     hold_lock "$BRIDGE/bridge.lock" 6 || return 1

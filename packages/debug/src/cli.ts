@@ -355,11 +355,14 @@ async function cookieTarget(context: Context, args: string[]): Promise<number> {
   return EXIT_DONE
 }
 
-/** A browser a cookie can go to: the Chrome a session's IDE opened, or the Debug browser dw opened (`name: null`). */
+/**
+ * A browser a cookie can go to: the Chrome a session's IDE opened, or the Debug browser dw opened
+ * (`name: null`). `browser: null`: the session's IDE opened a Chrome and `dw debug attach` did not find it.
+ */
 type CookieCandidate = {
   name: string | null
   origin: string | null
-  browser: Pick<BrowserRecord, 'pid' | 'port' | 'profile'>
+  browser: Pick<BrowserRecord, 'pid' | 'port' | 'profile'> | null
 }
 
 /**
@@ -370,10 +373,12 @@ type CookieCandidate = {
  * @param url - The cookie's address: its origin picks the session whose page has that origin.
  * @param sessionName - `--session`: that session's browser, whatever the address.
  * @returns The chosen browser: the named session's; else the one candidate whose page has the
- *   origin of `url`; else the only candidate.
+ *   origin of `url`; else the only candidate. A session whose IDE opened a Chrome that
+ *   `dw debug attach` did not find is a candidate too, so its cookie never goes to another one's.
  * @throws {@link DebugError} `DEBUG_BROWSER` when no browser is known, when the named session has
- *   none, or when several are and none or more than one has the origin of `url` (the message lists
- *   each with its origin and asks for `--session <name>`); `DEBUG_STATE` for an unknown session.
+ *   none, when the Chrome of the session the cookie is for was not found, or when several are and
+ *   none or more than one has the origin of `url` (the message lists each with its origin and asks
+ *   for `--session <name>`); `DEBUG_STATE` for an unknown session.
  * @example
  * ```ts
  * cookieBrowser(context, 'http://localhost:3457/login', undefined) // the Chrome of the session on http://localhost:3457
@@ -389,6 +394,7 @@ function cookieBrowser(
   if (sessionName !== undefined) {
     const session = context.state.attachedSession(sessionName)
     if (session.ideBrowser !== null) return session.ideBrowser
+    if (session.ideBrowserProfile !== null) throw chromeNotFound(sessionName)
     // Cursor and VS Code debug their page in the Debug browser dw opened
     if (session.backend === 'vscode-bridge' && session.pageUrl !== null && dwBrowser !== null)
       return dwBrowser
@@ -398,8 +404,10 @@ function cookieBrowser(
     )
   }
   const candidates: CookieCandidate[] = [
+    // Every session whose IDE opens a Chrome of its own, also one whose Chrome dw debug attach did not
+    // find: left out, the cookie for its page would go to the only other browser
     ...Object.entries(context.state.sessions()).flatMap(([name, session]) =>
-      session.ideBrowser === null
+      session.ideBrowser === null && session.ideBrowserProfile === null
         ? []
         : [{ name, origin: webOrigin(session.pageUrl), browser: session.ideBrowser }],
     ),
@@ -409,7 +417,11 @@ function cookieBrowser(
   const matching = candidates.filter((candidate) => candidate.origin !== null && candidate.origin === asked)
   // The browser of the app the address belongs to; else the one browser there is
   const chosen = matching.length === 1 ? matching[0] : candidates.length === 1 ? candidates[0] : undefined
-  if (chosen !== undefined) return chosen.browser
+  if (chosen !== undefined) {
+    // Its session's Chrome was not found: the cookie waits for it, and goes to no other browser
+    if (chosen.browser === null) throw chromeNotFound(chosen.name ?? '')
+    return chosen.browser
+  }
   if (candidates.length === 0) {
     throw new DebugError(
       'DEBUG_BROWSER',
@@ -426,6 +438,22 @@ function cookieBrowser(
   throw new DebugError(
     'DEBUG_BROWSER',
     `${asked ?? 'that address'} is the page of ${matching.length === 0 ? 'none' : 'more than one'} of the ${candidates.length} Debug browsers: ${listed}: name the session the cookie is for with --session <name>`,
+  )
+}
+
+/**
+ * The failure of a cookie for a session whose IDE opened a Chrome that `dw debug attach` did not find
+ * (attach said so then). {@link cookieBrowser} refuses with it where the cookie would otherwise go to
+ * another session's browser.
+ *
+ * @param sessionName - The session the cookie is for.
+ * @example
+ * throw chromeNotFound('fe') // DEBUG_BROWSER the cookie is for session "fe", and dw did not find the Chrome its IDE opened: …
+ */
+function chromeNotFound(sessionName: string): DebugError {
+  return new DebugError(
+    'DEBUG_BROWSER',
+    `the cookie is for session "${sessionName}", and dw did not find the Chrome its IDE opened: dw debug end ${sessionName}, then dw debug attach it again`,
   )
 }
 
@@ -830,11 +858,18 @@ async function breakpoints(context: Context, args: string[]): Promise<number> {
       )
     }
     const backend = await connectedBackend(session, context.env)
-    await backend.removeBreakpoints(ownBreakpoints(session))
+    const cleared = ownBreakpoints(session)
+    await backend.removeBreakpoints(cleared)
+    // Only the ones this call removed leave the record: one a dw debug break recorded meanwhile stays dw's
     context.state.updateSession(name, (stored) =>
-      stored === undefined ? null : { ...stored, breakpoints: [] },
+      stored === undefined
+        ? null
+        : {
+            ...stored,
+            breakpoints: stored.breakpoints.filter((own) => !cleared.some((gone) => gone.id === own.id)),
+          },
     )
-    context.print(`break: ${session.breakpoints.length} removed`)
+    context.print(`break: ${cleared.length} removed`)
     return EXIT_DONE
   }
   if (positionals.length < 2) {

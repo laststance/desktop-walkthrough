@@ -1073,14 +1073,15 @@ function isPortFree(port) {
 *
 * @param port - The Debug browser's debugging port.
 * @param cookie - The cookie's name and value, and the address it belongs to.
+* @param timeoutMs - How long the browser may take to open its socket, and to answer: the tests pass a short one.
 * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer or refuses the cookie.
 * @example
 * await setCookie(9222, { name: 'XDEBUG_TRIGGER', value: 'dw', url: 'http://localhost:8080' })
 */
-async function setCookie(port, cookie) {
+async function setCookie(port, cookie, timeoutMs = IDE_CALL_TIMEOUT_MS) {
 	await withBrowserSocket(port, async (call) => {
 		resultOf(await call("Storage.setCookies", { cookies: [cookie] }), "take the cookie");
-	});
+	}, timeoutMs);
 }
 /**
 * Takes the Debug browser to another page: its tab of the page's origin goes there (else its first
@@ -1115,14 +1116,15 @@ async function goToPage(port, url) {
 * request waits for its own answer; the browser's events on the same socket are passed over.
 * {@link setCookie} and {@link goToPage} talk to the Debug browser through it.
 *
-* @throws {@link DebugError} `DEBUG_BROWSER` when nothing answers on the port, a request goes
-*   unanswered for {@link IDE_CALL_TIMEOUT_MS}, or the browser closes the connection first.
+* @param timeoutMs - How long the socket may take to open, and each request to be answered.
+* @throws {@link DebugError} `DEBUG_BROWSER` when nothing answers on the port, the socket does not
+*   open or a request goes unanswered for `timeoutMs`, or the browser closes the connection first.
 * @example
 * ```ts
 * await withBrowserSocket(9222, async (call) => resultOf(await call('Target.getTargets'), 'list its tabs'))
 * ```
 */
-async function withBrowserSocket(port, use) {
+async function withBrowserSocket(port, use, timeoutMs = IDE_CALL_TIMEOUT_MS) {
 	const socketAddress = await browserSocket(port);
 	if (socketAddress === null) throw new DebugError("DEBUG_BROWSER", `the Debug browser does not answer on its debugging port ${port}`);
 	const socket = new WebSocket(socketAddress);
@@ -1135,9 +1137,19 @@ async function withBrowserSocket(port, use) {
 		return lost;
 	};
 	const opened = new Promise((resolve, reject) => {
-		socket.addEventListener("open", () => resolve());
-		socket.addEventListener("error", () => reject(lose(`the Debug browser closed the connection on port ${port}`)));
-		socket.addEventListener("close", () => reject(lose(`the Debug browser closed the connection on port ${port} before it answered`)));
+		const opening = setTimeout(() => reject(lose(`the Debug browser did not answer on its debugging port ${port}`)), timeoutMs);
+		socket.addEventListener("open", () => {
+			clearTimeout(opening);
+			resolve();
+		});
+		socket.addEventListener("error", () => {
+			clearTimeout(opening);
+			reject(lose(`the Debug browser closed the connection on port ${port}`));
+		});
+		socket.addEventListener("close", () => {
+			clearTimeout(opening);
+			reject(lose(`the Debug browser closed the connection on port ${port} before it answered`));
+		});
 	});
 	socket.addEventListener("message", (event) => {
 		let answer;
@@ -1164,7 +1176,7 @@ async function withBrowserSocket(port, use) {
 		const timer = setTimeout(() => {
 			waiting.delete(id);
 			reject(new DebugError("DEBUG_BROWSER", `the Debug browser did not answer on its debugging port ${port}`));
-		}, IDE_CALL_TIMEOUT_MS);
+		}, timeoutMs);
 		waiting.set(id, (answer) => {
 			clearTimeout(timer);
 			if (answer instanceof DebugError) reject(answer);
@@ -3452,10 +3464,12 @@ async function cookieTarget(context, args) {
 * @param url - The cookie's address: its origin picks the session whose page has that origin.
 * @param sessionName - `--session`: that session's browser, whatever the address.
 * @returns The chosen browser: the named session's; else the one candidate whose page has the
-*   origin of `url`; else the only candidate.
+*   origin of `url`; else the only candidate. A session whose IDE opened a Chrome that
+*   `dw debug attach` did not find is a candidate too, so its cookie never goes to another one's.
 * @throws {@link DebugError} `DEBUG_BROWSER` when no browser is known, when the named session has
-*   none, or when several are and none or more than one has the origin of `url` (the message lists
-*   each with its origin and asks for `--session <name>`); `DEBUG_STATE` for an unknown session.
+*   none, when the Chrome of the session the cookie is for was not found, or when several are and
+*   none or more than one has the origin of `url` (the message lists each with its origin and asks
+*   for `--session <name>`); `DEBUG_STATE` for an unknown session.
 * @example
 * ```ts
 * cookieBrowser(context, 'http://localhost:3457/login', undefined) // the Chrome of the session on http://localhost:3457
@@ -3467,10 +3481,11 @@ function cookieBrowser(context, url, sessionName) {
 	if (sessionName !== void 0) {
 		const session = context.state.attachedSession(sessionName);
 		if (session.ideBrowser !== null) return session.ideBrowser;
+		if (session.ideBrowserProfile !== null) throw chromeNotFound(sessionName);
 		if (session.backend === "vscode-bridge" && session.pageUrl !== null && dwBrowser !== null) return dwBrowser;
 		throw new DebugError("DEBUG_BROWSER", `session "${sessionName}" has no browser dw knows of: name the session of the page the cookie is for`);
 	}
-	const candidates = [...Object.entries(context.state.sessions()).flatMap(([name, session]) => session.ideBrowser === null ? [] : [{
+	const candidates = [...Object.entries(context.state.sessions()).flatMap(([name, session]) => session.ideBrowser === null && session.ideBrowserProfile === null ? [] : [{
 		name,
 		origin: webOrigin(session.pageUrl),
 		browser: session.ideBrowser
@@ -3482,10 +3497,25 @@ function cookieBrowser(context, url, sessionName) {
 	const asked = webOrigin(url);
 	const matching = candidates.filter((candidate) => candidate.origin !== null && candidate.origin === asked);
 	const chosen = matching.length === 1 ? matching[0] : candidates.length === 1 ? candidates[0] : void 0;
-	if (chosen !== void 0) return chosen.browser;
+	if (chosen !== void 0) {
+		if (chosen.browser === null) throw chromeNotFound(chosen.name ?? "");
+		return chosen.browser;
+	}
 	if (candidates.length === 0) throw new DebugError("DEBUG_BROWSER", "no Debug browser runs: dw debug browser <url> first (for PhpStorm, dw debug attach a page session: the Chrome it opens is one)");
 	const listed = candidates.map((candidate) => `${candidate.name ?? "the Debug browser dw opened"} (${candidate.origin ?? "no web address"})`).join(", ");
 	throw new DebugError("DEBUG_BROWSER", `${asked ?? "that address"} is the page of ${matching.length === 0 ? "none" : "more than one"} of the ${candidates.length} Debug browsers: ${listed}: name the session the cookie is for with --session <name>`);
+}
+/**
+* The failure of a cookie for a session whose IDE opened a Chrome that `dw debug attach` did not find
+* (attach said so then). {@link cookieBrowser} refuses with it where the cookie would otherwise go to
+* another session's browser.
+*
+* @param sessionName - The session the cookie is for.
+* @example
+* throw chromeNotFound('fe') // DEBUG_BROWSER the cookie is for session "fe", and dw did not find the Chrome its IDE opened: …
+*/
+function chromeNotFound(sessionName) {
+	return new DebugError("DEBUG_BROWSER", `the cookie is for session "${sessionName}", and dw did not find the Chrome its IDE opened: dw debug end ${sessionName}, then dw debug attach it again`);
 }
 /**
 * The origin of a web address, for {@link cookieBrowser}: the origins it compares and the only part of
@@ -3770,12 +3800,14 @@ async function breakpoints(context, args) {
 	const { name, session } = requireSession(context, positionals[0]);
 	if (values["clear"] === true) {
 		if (positionals.length > 1) throw new UsageError("debug break: --clear takes no <file>:<line>: it removes every breakpoint dw set for the session");
-		await (await connectedBackend(session, context.env)).removeBreakpoints(ownBreakpoints(session));
+		const backend = await connectedBackend(session, context.env);
+		const cleared = ownBreakpoints(session);
+		await backend.removeBreakpoints(cleared);
 		context.state.updateSession(name, (stored) => stored === void 0 ? null : {
 			...stored,
-			breakpoints: []
+			breakpoints: stored.breakpoints.filter((own) => !cleared.some((gone) => gone.id === own.id))
 		});
-		context.print(`break: ${session.breakpoints.length} removed`);
+		context.print(`break: ${cleared.length} removed`);
 		return EXIT_DONE;
 	}
 	if (positionals.length < 2) throw new UsageError("usage: dw debug break <name> <file>:<line> [<file>:<line>...] | dw debug break <name> --clear");

@@ -108,6 +108,7 @@ export function isPortFree(port: number): Promise<boolean> {
  *
  * @param port - The Debug browser's debugging port.
  * @param cookie - The cookie's name and value, and the address it belongs to.
+ * @param timeoutMs - How long the browser may take to open its socket, and to answer: the tests pass a short one.
  * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer or refuses the cookie.
  * @example
  * await setCookie(9222, { name: 'XDEBUG_TRIGGER', value: 'dw', url: 'http://localhost:8080' })
@@ -115,10 +116,15 @@ export function isPortFree(port: number): Promise<boolean> {
 export async function setCookie(
   port: number,
   cookie: { name: string; value: string; url: string },
+  timeoutMs: number = IDE_CALL_TIMEOUT_MS,
 ): Promise<void> {
-  await withBrowserSocket(port, async (call) => {
-    resultOf(await call('Storage.setCookies', { cookies: [cookie] }), 'take the cookie')
-  })
+  await withBrowserSocket(
+    port,
+    async (call) => {
+      resultOf(await call('Storage.setCookies', { cookies: [cookie] }), 'take the cookie')
+    },
+    timeoutMs,
+  )
 }
 
 /**
@@ -170,14 +176,19 @@ type BrowserCall = (
  * request waits for its own answer; the browser's events on the same socket are passed over.
  * {@link setCookie} and {@link goToPage} talk to the Debug browser through it.
  *
- * @throws {@link DebugError} `DEBUG_BROWSER` when nothing answers on the port, a request goes
- *   unanswered for {@link IDE_CALL_TIMEOUT_MS}, or the browser closes the connection first.
+ * @param timeoutMs - How long the socket may take to open, and each request to be answered.
+ * @throws {@link DebugError} `DEBUG_BROWSER` when nothing answers on the port, the socket does not
+ *   open or a request goes unanswered for `timeoutMs`, or the browser closes the connection first.
  * @example
  * ```ts
  * await withBrowserSocket(9222, async (call) => resultOf(await call('Target.getTargets'), 'list its tabs'))
  * ```
  */
-async function withBrowserSocket<T>(port: number, use: (call: BrowserCall) => Promise<T>): Promise<T> {
+async function withBrowserSocket<T>(
+  port: number,
+  use: (call: BrowserCall) => Promise<T>,
+  timeoutMs: number = IDE_CALL_TIMEOUT_MS,
+): Promise<T> {
   const socketAddress = await browserSocket(port)
   if (socketAddress === null) {
     throw new DebugError('DEBUG_BROWSER', `the Debug browser does not answer on its debugging port ${port}`)
@@ -193,14 +204,25 @@ async function withBrowserSocket<T>(port: number, use: (call: BrowserCall) => Pr
     return lost
   }
   const opened = new Promise<void>((resolve, reject) => {
-    socket.addEventListener('open', () => resolve())
-    socket.addEventListener('error', () =>
-      reject(lose(`the Debug browser closed the connection on port ${port}`)),
+    // A browser that takes the connection and never finishes the handshake is waited for no longer than
+    // for an answer: no request is out yet, so no request's own limit runs
+    const opening = setTimeout(
+      () => reject(lose(`the Debug browser did not answer on its debugging port ${port}`)),
+      timeoutMs,
     )
+    socket.addEventListener('open', () => {
+      clearTimeout(opening)
+      resolve()
+    })
+    socket.addEventListener('error', () => {
+      clearTimeout(opening)
+      reject(lose(`the Debug browser closed the connection on port ${port}`))
+    })
     // A Chrome that goes away cleanly closes the socket without an error
-    socket.addEventListener('close', () =>
-      reject(lose(`the Debug browser closed the connection on port ${port} before it answered`)),
-    )
+    socket.addEventListener('close', () => {
+      clearTimeout(opening)
+      reject(lose(`the Debug browser closed the connection on port ${port} before it answered`))
+    })
   })
   socket.addEventListener('message', (event) => {
     let answer: unknown
@@ -235,7 +257,7 @@ async function withBrowserSocket<T>(port: number, use: (call: BrowserCall) => Pr
         reject(
           new DebugError('DEBUG_BROWSER', `the Debug browser did not answer on its debugging port ${port}`),
         )
-      }, IDE_CALL_TIMEOUT_MS)
+      }, timeoutMs)
       waiting.set(id, (answer) => {
         clearTimeout(timer)
         if (answer instanceof DebugError) reject(answer)

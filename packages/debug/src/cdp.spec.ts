@@ -181,6 +181,45 @@ test('a browser that closes the socket before it answers fails the cookie at onc
   expect(String(failure)).toContain('closed the connection')
 })
 
+// Value: protects=a Debug browser that takes the WebSocket's connection and never finishes its handshake ends `dw debug cookie` with DEBUG_BROWSER once the time one request has is over;
+//   fails_when=the command waits for the handshake without a limit (the limit starts with a request, and none is sent before the socket is open): `dw debug cookie` then hangs until its tool call is given up;
+//   no_claim=that a real Chrome ever stalls there
+test('a browser that never finishes the WebSocket handshake fails the cookie when its time is over', async () => {
+  // Arrange: a debugging port that answers /json/version, then takes the upgrade and never answers it
+  const server = http.createServer((_request, response) => {
+    const { port: ownPort } = server.address() as AddressInfo
+    response.setHeader('content-type', 'application/json')
+    response.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${ownPort}/devtools/browser/x` }))
+  })
+  const taken: Duplex[] = []
+  server.on('upgrade', (_request, socket) => {
+    taken.push(socket)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  let givenUp: ReturnType<typeof setTimeout> | undefined
+
+  // Act: the browser gets 200 ms; the test itself gives up after 2 s
+  const outcome: unknown = await Promise.race([
+    setCookie(port, { name: 'XDEBUG_SESSION', value: 'PHPSTORM', url: 'http://localhost:8080' }, 200).catch(
+      (error: unknown) => error,
+    ),
+    new Promise((resolve) => {
+      givenUp = setTimeout(() => resolve('still waiting after 2 s'), 2000)
+    }),
+  ])
+  clearTimeout(givenUp)
+  for (const socket of taken) socket.destroy()
+  await new Promise<void>((resolve) => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })
+
+  // Assert
+  expect(outcome).toMatchObject({ code: 'DEBUG_BROWSER' })
+  expect(String(outcome)).toContain('did not answer on its debugging port')
+})
+
 /** What the stand-in answers to list and attach to tabs: a worker, a tab of another site and the app's tab. */
 const TABS = {
   'Target.getTargets': {
