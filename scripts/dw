@@ -3369,11 +3369,11 @@ debug_attach() {
 # --user-data-dir ends with the folder PROFILE and that has written its debugging port there. Prints
 # "<pid><TAB><profile folder>", or nothing. Only that one flag of a process is read, and no argument
 # of any process is printed.
-# With IDE (the session's: phpstorm, webstorm), a profile among the caches of the other of these IDEs
-# is passed over (<IDE><version>/JavaScriptDebugger/chrome-profiles/<id>/PROFILE): PhpStorm and WebStorm
-# give one origin the same folder name, and the other IDE's Chrome may be one the user debugs in.
+# With IDE (the session's: phpstorm, webstorm), a profile among the caches of another JetBrains product
+# is passed over (<Product><version>/JavaScriptDebugger/chrome-profiles/<id>/PROFILE): the products give
+# one origin the same folder name, and another product's Chrome may be one the user debugs in.
 # Recorded as this session's, it would be sent the session's cookies and closed at its end. Caches under
-# a folder of another name (an IDE whose caches were moved) may be this IDE's: they are taken
+# a folder that is no product's (an IDE whose caches were moved) may be this IDE's: they are taken
 debug_ide_browser() {
   local profile="$1" ide="${2:-}"
   ps -axww -o pid=,command= 2>/dev/null | awk -v profile="$profile" -v ide="$ide" '
@@ -3388,14 +3388,14 @@ debug_ide_browser() {
       # The folder is the last one of the flag: the flag ends there, or another argument follows
       if (rest != "" && substr(rest, 1, 1) != " ") next
       folder = substr(dir, 1, end + length(profile))
-      # The caches folder a debug profile lies in begins with its IDE (PhpStorm2026.3 is phpstorm): one
-      # of the other JetBrains IDE dw attaches to (JETBRAINS_PRODUCT_FOLDERS in packages/debug) is not of this session
+      # A caches folder named as JetBrains names one for a product and its version (PhpStorm2026.3,
+      # IntelliJIdea2026.3) is that product: a debug profile in it is this session only when the folder
+      # begins with the session IDE (phpstorm2026.3 for phpstorm). profileDirs in packages/debug has the same rule
       caches = index(folder, "/JavaScriptDebugger/chrome-profiles/")
       if (ide != "" && caches) {
         owner = tolower(substr(folder, 1, caches - 1))
         sub(/.*\//, "", owner)
-        others = split("phpstorm webstorm", known, " ")
-        for (other = 1; other <= others; other++) if (known[other] != ide && index(owner, known[other]) == 1) next
+        if (owner ~ /^[a-z]+[0-9][0-9][0-9][0-9]\.[0-9]+/ && index(owner, ide) != 1) next
       }
       print $1 "\t" folder
     }' | while IFS=$'\t' read -r pid dir; do

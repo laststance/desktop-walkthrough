@@ -128,9 +128,9 @@ export async function setCookie(
 }
 
 /**
- * Takes the Debug browser to another page: its tab of the page's origin goes there (else its first
- * tab), and a browser with no tab open opens one on it. `dw debug browser` calls it when it is asked
- * for another page of the origin its Debug browser is on.
+ * Takes the Debug browser to another page: its tab of the page's origin goes there, and a browser
+ * with no tab of that origin opens one on it (a tab of another origin stays where it is).
+ * `dw debug browser` calls it when it is asked for another page of the origin its Debug browser is on.
  *
  * @param port - The Debug browser's debugging port.
  * @param url - The page to go to.
@@ -146,10 +146,12 @@ export async function goToPage(port: number, url: string): Promise<void> {
       resultOf(await call('Target.getTargets'), 'list its tabs'),
       'targetInfos',
     ).filter((target) => readString(target, 'type') === 'page')
-    const tab = tabs.find((target) => originOf(readString(target, 'url')) === origin) ?? tabs[0]
+    // Its tab of the page's origin alone: a tab of another origin is the user's own, and goes nowhere
+    const tab = tabs.find((target) => originOf(readString(target, 'url')) === origin)
     const targetId = tab === undefined ? undefined : readString(tab, 'targetId')
     if (targetId === undefined) {
-      // No tab open (Chrome on macOS runs on without a window): one is opened on the page
+      // No tab of that origin (the app's tab was closed, or Chrome on macOS runs on without a window):
+      // one is opened on the page
       resultOf(await call('Target.createTarget', { url }), `open ${origin}`)
       return
     }

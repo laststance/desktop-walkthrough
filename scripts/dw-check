@@ -8996,8 +8996,9 @@ rm -rf "$debug_web2" "$debug_dir/listeners"
 #   for the session is the first one on a folder of that name, whichever IDE's caches it lies in (it is then recorded,
 #   sent the session's cookies and closed at the session's end);
 #   seam=the stand-in IDE; the other IDE's profile lies in the scratch caches folder with a lock that names a pid no process
-#   has; ps lists a Chrome on that profile first, then the session's Chrome on a profile outside that folder, among
-#   caches whose folder has a name of its own (an IDE whose caches were moved): that one is the session's all the same;
+#   has; ps lists first a Chrome on a profile of that name among the caches of a JetBrains IDE dw does not attach to
+#   (IntelliJ IDEA), then one on WebStorm's, then the session's Chrome on a profile outside that folder, among caches
+#   whose folder has a name of its own (an IDE whose caches were moved): that one is the session's all the same;
 #   no_claim=that a Chrome which runs is closed (packages/debug/src/ideBrowser.spec.ts)
 # Arrange
 debug_fresh
@@ -9006,10 +9007,14 @@ other_ide_profile="$debug_dir/caches/WebStorm2026.3/JavaScriptDebugger/chrome-pr
 mkdir -p "$other_ide_profile"
 ln -s "my-mac.local-999999" "$other_ide_profile/SingletonLock"
 printf '59582\n/devtools/browser/abc\n' > "$other_ide_profile/DevToolsActivePort"
+third_ide_profile="$debug_dir/caches/IntelliJIdea2026.3/JavaScriptDebugger/chrome-profiles/9a/JavascriptDebugType_dw_debug__http___localhost_3457"
+mkdir -p "$third_ide_profile"
+printf '59583\n/devtools/browser/abc\n' > "$third_ide_profile/DevToolsActivePort"
 own_profile="$debug_dir/ide caches/team/JavaScriptDebugger/chrome-profiles/1/JavascriptDebugType_dw_debug__http___localhost_3457"
 mkdir -p "$own_profile"
 printf '41234\n/devtools/browser/abc\n' > "$own_profile/DevToolsActivePort"
-printf '%s\n' " 999999 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$other_ide_profile --remote-debugging-port=0 http://localhost:3457/" \
+printf '%s\n' " 999998 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$third_ide_profile --remote-debugging-port=0 http://localhost:3457/" \
+  " 999999 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$other_ide_profile --remote-debugging-port=0 http://localhost:3457/" \
   " $$ /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=$own_profile --remote-debugging-port=0 http://localhost:3457/" > "$debug_dir/processes"
 # Act
 debug_dw attach fe --ide phpstorm --project "$debug_web" --config @chrome --url http://localhost:3457/

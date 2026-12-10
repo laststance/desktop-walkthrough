@@ -99,6 +99,9 @@ export function realHost(
 /** `closed`: a Chrome still ran and dw closed it. `cleaned`: only stale lock files were removed. */
 export type LeftoverOutcome = 'nothing' | 'closed' | 'cleaned'
 
+/** A caches folder as JetBrains names one for a product and its version: `PhpStorm2026.3`, `IntelliJIdea2026.3`. */
+const JETBRAINS_PRODUCT_FOLDER = /^[A-Za-z]+\d{4}\.\d+/
+
 /**
  * The profile of the Chrome an IDE opens for a debug configuration: its folder, as recorded with the
  * session, or its name (`JavascriptDebugType_dw_debug__http___localhost_3000`) among the caches of the
@@ -160,7 +163,10 @@ export async function closeLeftoverIdeBrowser(
 
 /**
  * Every folder named `name` among the debug profiles of one IDE (`<IDE><version>/JavaScriptDebugger/chrome-profiles/<id>/`,
- * of every version of that IDE): never another IDE's, whose Chrome of the same name may be one the user debugs in.
+ * of every version of that IDE): never another JetBrains product's, whose Chrome of the same name may be
+ * one the user debugs in. Caches under a folder that is no product's (an IDE whose caches were moved)
+ * may be this IDE's, and are looked through too. `debug_ide_browser` in `scripts/dw` finds a session's
+ * Chrome by the same rule.
  */
 function profileDirs({ name, ide }: { name: string; ide: IdeName }, cachesRoot: string): string[] {
   const product = Object.entries(JETBRAINS_PRODUCT_FOLDERS).find(
@@ -169,7 +175,7 @@ function profileDirs({ name, ide }: { name: string; ide: IdeName }, cachesRoot: 
   // An IDE with no JetBrains caches (Cursor, VS Code) opens no Chrome of its own
   if (product === undefined) return []
   return entriesOf(cachesRoot)
-    .filter((folder) => folder.startsWith(product))
+    .filter((folder) => folder.startsWith(product) || !JETBRAINS_PRODUCT_FOLDER.test(folder))
     .flatMap((folder) => {
       const profiles = path.join(cachesRoot, folder, 'JavaScriptDebugger', 'chrome-profiles')
       return entriesOf(profiles)

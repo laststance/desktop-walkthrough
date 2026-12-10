@@ -140,6 +140,25 @@ test('the lock files of a Chrome that is gone are removed', async () => {
   expect(runFilesLeft(profileDir)).toEqual([])
 })
 
+// Value: protects=a leftover is looked for among the caches of the attached IDE and among caches under a folder that is no JetBrains product's (an IDE whose caches were moved), and never among another product's;
+//   fails_when=a stale lock under `<caches>/team/…` stays and stops the next start at "Another Browser Process Is Already Running" (the scan before #55 row 6 found it), or a PhpStorm attach cleans a profile of that name under IntelliJIdea2026.3;
+//   no_claim=where the caches of a real IDE lie once they were moved
+test("a PhpStorm attach cleans a profile under a caches folder of another name, and leaves another product's alone", async () => {
+  // Arrange: no Chrome runs; both profiles hold the run files of a dead one
+  const moved = makeProfile(PROFILE_NAME, 4242, 'team')
+  const otherProduct = makeProfile(PROFILE_NAME, 4242, 'IntelliJIdea2026.3')
+  const { host, stop } = hostWithChrome()
+  stop()
+
+  // Act
+  const outcome = await closeLeftoverIdeBrowser(PHPSTORM_PROFILE, { host })
+
+  // Assert
+  expect(outcome).toBe('cleaned')
+  expect(runFilesLeft(moved)).toEqual([])
+  expect(runFilesLeft(otherProduct)).toEqual(RUN_FILES)
+})
+
 // Value: protects=no unrelated process is ever ended: a lock whose pid now belongs to another program is only a stale lock;
 //   fails_when=the process that got the dead Chrome's pid is asked to close or sent SIGTERM;
 //   no_claim=that `ps` names a real Chrome's profile the way the check reads it (the stand-in answers for it): live check L2

@@ -606,8 +606,8 @@ function bridgeChromeAttachConfig(browser, project) {
 * @param filePath - A path or a `file://` URL, as the debugger reported it.
 * @returns
 * - For a `file://` URL: its path as Node reads it (escapes decoded, no query, no fragment)
-* - For a `file://` URL Node refuses: its path with the escapes decoded (another host), or as written
-*   when they cannot be (a stray `%`)
+* - For a `file://` URL Node refuses: what follows its host, with the escapes decoded (another host),
+*   or as written when they cannot be (a stray `%`)
 * - For anything else: the text as it is
 * @example
 * plainPath('file:///Users/me/web/src/Cart%20Form.tsx') // => '/Users/me/web/src/Cart Form.tsx'
@@ -618,7 +618,8 @@ function plainPath(filePath) {
 	try {
 		return fileURLToPath(filePath);
 	} catch {
-		const written = URL.canParse(filePath) ? new URL(filePath).pathname : filePath.slice(7);
+		const afterScheme = filePath.slice(7);
+		const written = afterScheme.startsWith("/") ? afterScheme : afterScheme.slice(Math.max(afterScheme.indexOf("/"), 0));
 		try {
 			return decodeURIComponent(written);
 		} catch {
@@ -1092,9 +1093,9 @@ async function setCookie(port, cookie, timeoutMs = IDE_CALL_TIMEOUT_MS) {
 	}, timeoutMs);
 }
 /**
-* Takes the Debug browser to another page: its tab of the page's origin goes there (else its first
-* tab), and a browser with no tab open opens one on it. `dw debug browser` calls it when it is asked
-* for another page of the origin its Debug browser is on.
+* Takes the Debug browser to another page: its tab of the page's origin goes there, and a browser
+* with no tab of that origin opens one on it (a tab of another origin stays where it is).
+* `dw debug browser` calls it when it is asked for another page of the origin its Debug browser is on.
 *
 * @param port - The Debug browser's debugging port.
 * @param url - The page to go to.
@@ -1105,8 +1106,7 @@ async function setCookie(port, cookie, timeoutMs = IDE_CALL_TIMEOUT_MS) {
 async function goToPage(port, url) {
 	const origin = new URL(url).origin;
 	await withBrowserSocket(port, async (call) => {
-		const tabs = readRecords(resultOf(await call("Target.getTargets"), "list its tabs"), "targetInfos").filter((target) => readString(target, "type") === "page");
-		const tab = tabs.find((target) => originOf(readString(target, "url")) === origin) ?? tabs[0];
+		const tab = readRecords(resultOf(await call("Target.getTargets"), "list its tabs"), "targetInfos").filter((target) => readString(target, "type") === "page").find((target) => originOf(readString(target, "url")) === origin);
 		const targetId = tab === void 0 ? void 0 : readString(tab, "targetId");
 		if (targetId === void 0) {
 			resultOf(await call("Target.createTarget", { url }), `open ${origin}`);
@@ -1343,6 +1343,8 @@ function realHost(cachesRoot = path.join(os.homedir(), "Library", "Caches", "Jet
 		sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 	};
 }
+/** A caches folder as JetBrains names one for a product and its version: `PhpStorm2026.3`, `IntelliJIdea2026.3`. */
+var JETBRAINS_PRODUCT_FOLDER = /^[A-Za-z]+\d{4}\.\d+/;
 /**
 * Closes the Chrome an IDE left open on a debug configuration's profile and removes the lock files a
 * dead one left there.
@@ -1382,12 +1384,15 @@ async function closeLeftoverIdeBrowser(profile, options = {}) {
 }
 /**
 * Every folder named `name` among the debug profiles of one IDE (`<IDE><version>/JavaScriptDebugger/chrome-profiles/<id>/`,
-* of every version of that IDE): never another IDE's, whose Chrome of the same name may be one the user debugs in.
+* of every version of that IDE): never another JetBrains product's, whose Chrome of the same name may be
+* one the user debugs in. Caches under a folder that is no product's (an IDE whose caches were moved)
+* may be this IDE's, and are looked through too. `debug_ide_browser` in `scripts/dw` finds a session's
+* Chrome by the same rule.
 */
 function profileDirs({ name, ide }, cachesRoot) {
 	const product = Object.entries(JETBRAINS_PRODUCT_FOLDERS).find(([jetbrainsIde]) => jetbrainsIde === ide)?.[1];
 	if (product === void 0) return [];
-	return entriesOf(cachesRoot).filter((folder) => folder.startsWith(product)).flatMap((folder) => {
+	return entriesOf(cachesRoot).filter((folder) => folder.startsWith(product) || !JETBRAINS_PRODUCT_FOLDER.test(folder)).flatMap((folder) => {
 		const profiles = path.join(cachesRoot, folder, "JavaScriptDebugger", "chrome-profiles");
 		return entriesOf(profiles).map((id) => path.join(profiles, id, name)).filter(isFolder);
 	});

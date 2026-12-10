@@ -250,6 +250,29 @@ test("the Debug browser goes to another page of its origin in that origin's tab"
   ])
 })
 
+// Value: protects=a Debug browser whose tabs are all on other origins opens a new tab on the page: a tab of another origin (the user's own, a form half filled in) is never taken there;
+//   fails_when=the first tab goes to the page whatever its origin, and what the user had open in it is gone;
+//   no_claim=that Chrome shows the new tab in front
+test('a Debug browser with tabs of other origins alone opens a new tab on the page', async () => {
+  // Arrange: one tab, on another origin
+  scratch.arrange({
+    answers: {
+      'Target.getTargets': {
+        targetInfos: [{ targetId: 'tab-docs', type: 'page', url: 'https://example.com/docs' }],
+      },
+    },
+  })
+
+  // Act
+  await goToPage(chrome.port, 'http://localhost:3457/cart')
+
+  // Assert
+  expect(scratch.requests()).toEqual([
+    { id: 1, method: 'Target.getTargets' },
+    { id: 2, method: 'Target.createTarget', params: { url: 'http://localhost:3457/cart' } },
+  ])
+})
+
 // Value: protects=a Debug browser with no tab open (Chrome on macOS runs on without a window) opens one on the page;
 //   fails_when=the command fails, or goes nowhere, when the browser lists no tab;
 //   no_claim=that Chrome opens a window for Target.createTarget
