@@ -816,9 +816,16 @@ var BridgeBackend = class {
 	async stack(_sessionId) {
 		return (await this.frames()).map(({ frame }) => frame);
 	}
+	/**
+	* What `/state` says alone, without the place of a pause: `launch` asks it, since a session that
+	* runs or sits paused is a session either way, whatever its call stack does.
+	*/
+	async stateWithin(timeoutMs = this.callTimeoutMs) {
+		return BRIDGE_STATES[readString(await this.http("GET", "/state", void 0, timeoutMs), "state") ?? ""] ?? "stopped";
+	}
 	/** The session's state, each request to the bridge taking `timeoutMs` at most. */
 	async statusWithin(timeoutMs) {
-		const state = BRIDGE_STATES[readString(await this.http("GET", "/state", void 0, timeoutMs), "state") ?? ""] ?? "stopped";
+		const state = await this.stateWithin(timeoutMs);
 		if (state !== "paused") return { state };
 		const top = (await this.frames(timeoutMs).catch((error) => {
 			throw error instanceof BridgeNoAnswerError ? new DebugError("DEBUG_IDE", error.message) : error;
@@ -873,18 +880,18 @@ var BridgeBackend = class {
 		return Promise.resolve();
 	}
 	async launch(body) {
-		const before = await this.status(BRIDGE_SESSION_ID).catch(() => null);
+		const before = await this.stateWithin().catch(() => null);
 		let answer;
 		try {
 			answer = await this.http("POST", "/debug/launch", body);
 		} catch (error) {
 			if (!(error instanceof BridgeNoAnswerError)) throw error;
-			const now = await this.status(BRIDGE_SESSION_ID).catch(() => null);
-			if (now === null || now.state === "stopped") throw error;
-			if (before === null || before.state !== "stopped") throw new DebugError("DEBUG_IDE", "the Debug MCP Bridge did not answer the launch, and the editor debugged something before it already: dw cannot tell whether its own session started. Look in the editor, stop what dw should not keep, then run this command again");
+			const now = await this.stateWithin().catch(() => null);
+			if (now === null || now === "stopped") throw error;
+			if (before === null || before !== "stopped") throw new DebugError("DEBUG_IDE", "the Debug MCP Bridge did not answer the launch, and the editor debugged something before it already: dw cannot tell whether its own session started. Look in the editor, stop what dw should not keep, then run this command again");
 			return {
 				sessionId: BRIDGE_SESSION_ID,
-				state: now.state
+				state: now
 			};
 		}
 		if (answer["success"] !== true) return {
@@ -931,6 +938,7 @@ var BridgeBackend = class {
 	}
 	/** One request to the bridge and its JSON answer, `timeoutMs` at most. */
 	async http(method, route, body, timeoutMs = this.callTimeoutMs) {
+		const noAnswer = () => new BridgeNoAnswerError(`the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(timeoutMs / 1e3)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`);
 		let response;
 		try {
 			response = await fetch(`${this.options.endpoint}${route}`, {
@@ -942,10 +950,13 @@ var BridgeBackend = class {
 				signal: AbortSignal.timeout(timeoutMs)
 			});
 		} catch (error) {
-			if (error instanceof Error && error.name === "TimeoutError") throw new BridgeNoAnswerError(`the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(timeoutMs / 1e3)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`);
+			if (error instanceof Error && error.name === "TimeoutError") throw noAnswer();
 			throw new DebugError("DEBUG_IDE", BRIDGE_START_HELP);
 		}
-		const answer = await response.json().catch(() => null);
+		const answer = await response.json().catch((error) => {
+			if (error instanceof Error && error.name === "TimeoutError") throw noAnswer();
+			return null;
+		});
 		if (response.status === 401 || response.status === 403) throw new DebugError("DEBUG_AUTH", `the Debug MCP Bridge at ${this.options.endpoint} refused the connection`);
 		if (!response.ok || !isRecord(answer)) {
 			const reason = isRecord(answer) ? readString(answer, "error") : void 0;
@@ -1105,7 +1116,7 @@ function isPortFree(port) {
 * @param port - The Debug browser's debugging port.
 * @param cookie - The cookie's name and value, and the address it belongs to.
 * @param options - `browserPid`: the process `scripts/dw` checked on that port; a browser that names
-*   another process as its own gets no cookie. `timeoutMs`: how long the browser may take to open
+*   another process as its own, or names none, gets no cookie. `timeoutMs`: how long the browser may take to open
 *   its socket, and to answer (the tests pass a short one).
 * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, refuses the cookie, or
 *   is not the process that was checked.
@@ -1117,7 +1128,7 @@ async function setCookie(port, cookie, options = {}) {
 	await withBrowserSocket(port, async (call) => {
 		if (browserPid !== void 0) {
 			const answeringPid = browserProcessId(await call("SystemInfo.getProcessInfo"));
-			if (answeringPid !== null && answeringPid !== browserPid) throw new DebugError("DEBUG_BROWSER", `the browser on port ${port} is not the process dw checked (pid ${browserPid}): the cookie was not sent`);
+			if (answeringPid !== browserPid) throw new DebugError("DEBUG_BROWSER", answeringPid === null ? `the browser on port ${port} did not name its process, so dw cannot tell that it is the one it checked (pid ${browserPid}): the cookie was not sent` : `the browser on port ${port} is not the process dw checked (pid ${browserPid}): the cookie was not sent`);
 		}
 		resultOf(await call("Storage.setCookies", { cookies: [cookie] }), "take the cookie");
 	}, options.timeoutMs);
@@ -1128,7 +1139,7 @@ async function setCookie(port, cookie, options = {}) {
 *
 * @returns
 * - The id of its browser process
-* - `null` when it refuses the request or names no browser process: nothing can be compared then
+* - `null` when it refuses the request or names no browser process
 * @example
 * browserProcessId({ result: { processInfo: [{ type: 'browser', id: 4301, cpuTime: 1 }] } }) // => 4301
 * browserProcessId({ result: {} })                                                           // => null
@@ -1161,11 +1172,8 @@ async function goToPage(port, url, lastSentTo) {
 		if (tabsOfOrigin.some((target) => isSameAddress(readString(target, "url"), url))) return;
 		if (tabsOfOrigin.length > 0 && isSameAddress(lastSentTo, url)) return;
 		const tab = tabsOfOrigin.find((target) => isSameAddress(readString(target, "url"), lastSentTo)) ?? tabsOfOrigin[0];
-		const targetId = tab === void 0 ? void 0 : readString(tab, "targetId");
-		if (targetId === void 0) {
-			resultOf(await call("Target.createTarget", { url }), `open ${origin}`);
-			return;
-		}
+		const targetId = tab === void 0 ? readString(resultOf(await call("Target.createTarget", { url: "about:blank" }), `open ${origin}`), "targetId") : readString(tab, "targetId");
+		if (targetId === void 0) throw new DebugError("DEBUG_BROWSER", `the Debug browser named no tab to take to ${origin}`);
 		const attached = resultOf(await call("Target.attachToTarget", {
 			targetId,
 			flatten: true

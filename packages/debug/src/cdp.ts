@@ -111,7 +111,7 @@ export function isPortFree(port: number): Promise<boolean> {
  * @param port - The Debug browser's debugging port.
  * @param cookie - The cookie's name and value, and the address it belongs to.
  * @param options - `browserPid`: the process `scripts/dw` checked on that port; a browser that names
- *   another process as its own gets no cookie. `timeoutMs`: how long the browser may take to open
+ *   another process as its own, or names none, gets no cookie. `timeoutMs`: how long the browser may take to open
  *   its socket, and to answer (the tests pass a short one).
  * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, refuses the cookie, or
  *   is not the process that was checked.
@@ -128,13 +128,16 @@ export async function setCookie(
     port,
     async (call) => {
       // The socket is whoever listens on the port by now (a port is used again), and the cookie may be
-      // a credential: the browser names its own process first
+      // a credential: the browser names its own process first, and one that names none is not the
+      // checked one either
       if (browserPid !== undefined) {
         const answeringPid = browserProcessId(await call('SystemInfo.getProcessInfo'))
-        if (answeringPid !== null && answeringPid !== browserPid) {
+        if (answeringPid !== browserPid) {
           throw new DebugError(
             'DEBUG_BROWSER',
-            `the browser on port ${port} is not the process dw checked (pid ${browserPid}): the cookie was not sent`,
+            answeringPid === null
+              ? `the browser on port ${port} did not name its process, so dw cannot tell that it is the one it checked (pid ${browserPid}): the cookie was not sent`
+              : `the browser on port ${port} is not the process dw checked (pid ${browserPid}): the cookie was not sent`,
           )
         }
       }
@@ -150,7 +153,7 @@ export async function setCookie(
  *
  * @returns
  * - The id of its browser process
- * - `null` when it refuses the request or names no browser process: nothing can be compared then
+ * - `null` when it refuses the request or names no browser process
  * @example
  * browserProcessId({ result: { processInfo: [{ type: 'browser', id: 4301, cpuTime: 1 }] } }) // => 4301
  * browserProcessId({ result: {} })                                                           // => null
@@ -197,12 +200,18 @@ export async function goToPage(port: number, url: string, lastSentTo?: string): 
     // With several tabs of the origin, the one dw sent there last is the one that goes on
     const tab =
       tabsOfOrigin.find((target) => isSameAddress(readString(target, 'url'), lastSentTo)) ?? tabsOfOrigin[0]
-    const targetId = tab === undefined ? undefined : readString(tab, 'targetId')
+    // No tab of that origin (the app's tab was closed, or Chrome on macOS runs on without a window):
+    // a blank one is opened, and goes to the page like a tab that was there. Opened on the page
+    // itself, its answer would name the tab and say nothing of a page that did not load
+    const targetId =
+      tab === undefined
+        ? readString(
+            resultOf(await call('Target.createTarget', { url: 'about:blank' }), `open ${origin}`),
+            'targetId',
+          )
+        : readString(tab, 'targetId')
     if (targetId === undefined) {
-      // No tab of that origin (the app's tab was closed, or Chrome on macOS runs on without a window):
-      // one is opened on the page
-      resultOf(await call('Target.createTarget', { url }), `open ${origin}`)
-      return
+      throw new DebugError('DEBUG_BROWSER', `the Debug browser named no tab to take to ${origin}`)
     }
     const attached = resultOf(
       await call('Target.attachToTarget', { targetId, flatten: true }),

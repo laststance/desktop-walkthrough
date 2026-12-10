@@ -174,10 +174,18 @@ export class BridgeBackend implements DebuggerBackend {
     return (await this.frames()).map(({ frame }) => frame)
   }
 
+  /**
+   * What `/state` says alone, without the place of a pause: `launch` asks it, since a session that
+   * runs or sits paused is a session either way, whatever its call stack does.
+   */
+  private async stateWithin(timeoutMs: number = this.callTimeoutMs): Promise<SessionState> {
+    const answer = await this.http('GET', '/state', undefined, timeoutMs)
+    return BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
+  }
+
   /** The session's state, each request to the bridge taking `timeoutMs` at most. */
   private async statusWithin(timeoutMs: number): Promise<SessionStatus> {
-    const answer = await this.http('GET', '/state', undefined, timeoutMs)
-    const state = BRIDGE_STATES[readString(answer, 'state') ?? ''] ?? 'stopped'
+    const state = await this.stateWithin(timeoutMs)
     if (state !== 'paused') return { state }
     // /state names no place: the top frame of the call stack is where the session is paused. A stack
     // that does not come fails this look: the pause is confirmed, and a wait must not take the hung
@@ -252,7 +260,7 @@ export class BridgeBackend implements DebuggerBackend {
 
   private async launch(body: Record<string, unknown>): Promise<Started> {
     // What the editor debugs before the launch: a session that is there already is the user's own
-    const before = await this.status(BRIDGE_SESSION_ID).catch(() => null)
+    const before = await this.stateWithin().catch(() => null)
     let answer: Record<string, unknown>
     try {
       answer = await this.http('POST', '/debug/launch', body)
@@ -260,17 +268,17 @@ export class BridgeBackend implements DebuggerBackend {
       if (!(error instanceof BridgeNoAnswerError)) throw error
       // No answer in time is no verdict (Cursor 3.34.3 left a launch unanswered): a session that runs
       // now is the one this launch started; with none, the hung request is what the user is told
-      const now = await this.status(BRIDGE_SESSION_ID).catch(() => null)
-      if (now === null || now.state === 'stopped') throw error
+      const now = await this.stateWithin().catch(() => null)
+      if (now === null || now === 'stopped') throw error
       // A session ran before the launch already, or that could not be seen: the one that runs now may
       // be the user's own, and dw debug end would stop it
-      if (before === null || before.state !== 'stopped') {
+      if (before === null || before !== 'stopped') {
         throw new DebugError(
           'DEBUG_IDE',
           'the Debug MCP Bridge did not answer the launch, and the editor debugged something before it already: dw cannot tell whether its own session started. Look in the editor, stop what dw should not keep, then run this command again',
         )
       }
-      return { sessionId: BRIDGE_SESSION_ID, state: now.state }
+      return { sessionId: BRIDGE_SESSION_ID, state: now }
     }
     if (answer['success'] !== true) {
       return {
@@ -334,6 +342,12 @@ export class BridgeBackend implements DebuggerBackend {
     body?: Record<string, unknown>,
     timeoutMs: number = this.callTimeoutMs,
   ): Promise<Record<string, unknown>> {
+    // A bridge that took the request and never answered does run: its editor waits for something
+    // (seen with Cursor 3.34.3: /debug/launch for an attach gave no answer for 40 s)
+    const noAnswer = (): BridgeNoAnswerError =>
+      new BridgeNoAnswerError(
+        `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(timeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
+      )
     let response: Response
     try {
       response = await fetch(`${this.options.endpoint}${route}`, {
@@ -344,16 +358,14 @@ export class BridgeBackend implements DebuggerBackend {
         signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (error) {
-      // A bridge that took the request and never answered does run: its editor waits for something
-      // (seen with Cursor 3.34.3: /debug/launch for an attach gave no answer for 40 s)
-      if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new BridgeNoAnswerError(
-          `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(timeoutMs / 1000)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`,
-        )
-      }
+      if (error instanceof Error && error.name === 'TimeoutError') throw noAnswer()
       throw new DebugError('DEBUG_IDE', BRIDGE_START_HELP)
     }
-    const answer: unknown = await response.json().catch(() => null)
+    const answer: unknown = await response.json().catch((error: unknown) => {
+      // The headers came and the body did not end within the request's time: no answer either
+      if (error instanceof Error && error.name === 'TimeoutError') throw noAnswer()
+      return null
+    })
     if (response.status === 401 || response.status === 403) {
       throw new DebugError(
         'DEBUG_AUTH',

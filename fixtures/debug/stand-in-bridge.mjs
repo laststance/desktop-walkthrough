@@ -13,9 +13,11 @@
  *   launchFails      true: /debug/launch answers { success: false }
  *   launchHangs      "started": /debug/launch starts the session and never answers (as Cursor 3.34.3 was seen not to);
  *                    "nothing": it never answers and starts nothing
+ *   launchLeaves     the state a launch leaves the session in ("stopped": paused at once); "running" unless given
  *   stopFails        true: /debug/stop answers { success: false } and the session stays as it is
  *   stateFails       true: GET /state is answered HTTP 500 (a bridge that took a launch and then fails)
  *   hangs            routes ("GET /state") it takes and never answers (an editor that stops answering)
+ *   stallsBody       routes whose answer's headers it sends, and whose body never comes
  *   breakpoints      [{ file, line, enabled }]
  *   failsBreakpointAtLine  a line: POST /breakpoint for it is answered HTTP 500 (a request that fails midway)
  *   failsRemovalAtLine     a line: DELETE /breakpoint for it is answered HTTP 500 and removes nothing
@@ -55,6 +57,7 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
     const scene = readScene()
     const isSamePlace = (breakpoint) => breakpoint.file === body.file && breakpoint.line === body.line
     if ((scene.hangs ?? []).includes(`${method} ${url}`)) return { hangs: true }
+    if ((scene.stallsBody ?? []).includes(`${method} ${url}`)) return { stallsBody: true }
     switch (`${method} ${url}`) {
       case 'GET /health':
         return { status: 'ok', version: '0.1.3' }
@@ -86,7 +89,7 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
         if (scene.launchFails) return { success: false, error: 'Error: configuration not found' }
         if (scene.launchHangs === 'nothing') return { hangs: true }
         if ((scene.state ?? 'inactive') === 'inactive') {
-          scene.state = 'running'
+          scene.state = scene.launchLeaves ?? 'running'
           writeScene(scene)
         }
         return scene.launchHangs === 'started' ? { hangs: true } : { success: true }
@@ -137,6 +140,12 @@ export async function startStandInBridge({ sceneFile, requestsFile }) {
     }
     // A request the bridge took and never answers: the connection stays open until the client gives up
     if (answer.hangs) return
+    // The headers go out and the body never does: the client has an answer that does not end
+    if (answer.stallsBody) {
+      response.writeHead(200)
+      response.write('{')
+      return
+    }
     if (answer.httpStatus !== undefined) {
       response.writeHead(answer.httpStatus).end(JSON.stringify({ error: 'Internal error' }))
       return

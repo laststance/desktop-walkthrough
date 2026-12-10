@@ -208,6 +208,52 @@ test('a launch without an answer is no started session when the editor debugged 
   expect(received().map(([route]) => route)).toEqual(['GET /state', 'POST /debug/launch', 'GET /state'])
 })
 
+// Value: protects=a launch without an answer that left the session paused is a started session, whatever the call stack does: attach records it, so `dw debug end` can stop the program that sits paused;
+//   fails_when=the look after the launch also asks for the call stack, and a stack that does not come is read as no session: the launch's timeout is reported and the paused session has no record;
+//   no_claim=that a real editor pauses a session whose launch it never answered (issue 51)
+test('a launch without an answer is a started session when it sits paused and its call stack does not come', async () => {
+  // Arrange: the launch starts the session, leaves it paused and never answers; the call stack hangs
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({
+    state: 'inactive',
+    launchHangs: 'started',
+    launchLeaves: 'stopped',
+    hangs: ['GET /debug/callstack'],
+  })
+
+  // Act
+  const started = await backend.start('Listen for Xdebug')
+
+  // Assert
+  expect(started).toEqual({ sessionId: 'active', state: 'paused' })
+  expect(received().map(([route]) => route)).toEqual(['GET /state', 'POST /debug/launch', 'GET /state'])
+})
+
+// Value: protects=an answer whose headers come and whose body never does is no answer: a wait says `running` when its time is over, as for a request that got nothing at all;
+//   fails_when=the stalled body is read as a broken answer, and `dw debug wait` fails with DEBUG_IDE while the session may run on;
+//   no_claim=that a real bridge stalls after its headers (issue 51)
+test('a wait whose answer never ends says running when its time is over', async () => {
+  // Arrange
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({ state: 'running', stallsBody: ['GET /state'] })
+
+  // Act
+  const waited = await backend.waitForPause('active', 150)
+
+  // Assert
+  expect(waited).toEqual({ state: 'running' })
+})
+
 // Value: protects=breakpoints are set one POST /breakpoint per point and get the id <file>:<line>; they are listed from /breakpoints; removing sends one DELETE /breakpoint per breakpoint, with its file and line;
 //   fails_when=a wrong path or verb, or a removal that names another place than the breakpoint's;
 //   no_claim=that the real extension answers this way: live check L6

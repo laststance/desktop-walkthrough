@@ -8908,7 +8908,8 @@ rm -f "$debug_home/bridge/stop"
 #   a second call finds it running with its tab on the address, starts nothing and loads nothing again;
 #   fails_when=the user's own Chrome gets a tab, Chrome comes to the front, a second Chrome is started, or the record
 #   names another process (dw debug end would quit that one);
-#   seam=open starts the stand-in Chrome on the port it is given; lsof names $$; agent-desktop lists its window;
+#   seam=open starts the stand-in Chrome on the port it is given, and it names $$ as its browser process; lsof names
+#   $$; agent-desktop lists its window;
 #   no_claim=that Chrome opens its debugging port with these flags (a headless Chrome did, by hand, on 2026-12-09)
 # Arrange
 debug_fresh
@@ -8917,7 +8918,8 @@ open_starts_the_stand_in_chrome() {
   open() {
     printf '%s\n' "$*" >> "$debug_dir/opens"
     node fixtures/debug/stand-in-chrome.mjs --scene "$debug_dir/chrome/scene.json" --requests "$debug_dir/chrome/requests.jsonl" \
-      --port-file "$debug_dir/chrome/port" --port "$(printf '%s\n' "$*" | sed -n 's/.*--remote-debugging-port=\([0-9]*\).*/\1/p')" > /dev/null 2>&1 &
+      --port-file "$debug_dir/chrome/port" --port "$(printf '%s\n' "$*" | sed -n 's/.*--remote-debugging-port=\([0-9]*\).*/\1/p')" \
+      --browser-pid "$$" > /dev/null 2>&1 &
     # Every one is kept: the suite ends them all, a Chrome a later call started by mistake too
     printf '%s\n' "$!" >> "$debug_dir/chrome/pids"
   }
@@ -8992,14 +8994,15 @@ fi
 #   fails_when=the command answers with the open browser and opens nothing, because the recorded address is the one
 #   asked for: the user is left without the page;
 #   why_new=the cases above ask for another page, or for the same one with its tab open; seam=the stand-in Chrome of
-#   the cases above lists no tab; no_claim=that Chrome shows the new tab in front
+#   the cases above lists no tab, names the tab it opens, and takes Page.navigate for it (a blank tab is opened and
+#   sent to the page, so that a page that does not load is said); no_claim=that Chrome shows the new tab in front
 # Arrange
 printf '{}' > "$debug_dir/chrome/scene.json"; : > "$debug_dir/chrome/requests.jsonl"; : > "$debug_dir/opens"
 # Act
 DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/cart --chrome "$debug_dir/Fake Chrome.app"
 # Assert
 if [ "$code:$out" = "0:debug browser: w-7 pid $$ port $chrome_port" ] && [ ! -s "$debug_dir/opens" ] \
-  && [ "$(jq -c '[.method, .params]' "$debug_dir/chrome/requests.jsonl" | tr '\n' ' ')" = '["Target.getTargets",null] ["Target.createTarget",{"url":"http://localhost:3457/cart"}] ' ]; then
+  && [ "$(jq -c '[.method, .params]' "$debug_dir/chrome/requests.jsonl" | tr '\n' ' ')" = '["Target.getTargets",null] ["Target.createTarget",{"url":"about:blank"}] ["Target.attachToTarget",{"targetId":"tab-new","flatten":true}] ["Page.navigate",{"url":"http://localhost:3457/cart"}] ' ]; then
   pass "dw debug browser opens the page again once its tab was closed, in the Debug browser that runs"
 else
   fail "dw debug browser for a page whose tab was closed (exit $code): $out | opens: $(cat "$debug_dir/opens" 2>&1) | Chrome: $(cat "$debug_dir/chrome/requests.jsonl" 2>&1)"
@@ -9076,7 +9079,8 @@ else
 fi
 
 # Value: protects=the cookie (it may be a credential) is sent only once the browser on the port names the process dw
-#   just checked as its own: a browser that took the port after the check gets nothing, and the command says so;
+#   just checked as its own: a browser that took the port after the check, or one that names no browser process,
+#   gets nothing, and the command says so;
 #   fails_when=the cookie goes to whatever listens on the port when Node connects, with only the shell's earlier look
 #   at the listener between a credential and another browser;
 #   why_new=the listener check runs in the shell before Node starts; nothing checked the browser Node then talks to;
@@ -9088,16 +9092,21 @@ printf '{"answers":{"SystemInfo.getProcessInfo":{"processInfo":[{"type":"browser
 # Act
 DW_HOME="$debug_home" in_dw debug_stand_ins cmd_debug cookie SID=value-p1 --url http://localhost:8080
 another_process="$code:$out:$(jq -c '.method' "$debug_dir/chrome/requests.jsonl" | tr '\n' ' ')"
+printf '{"answers":{"SystemInfo.getProcessInfo":{"processInfo":[{"type":"renderer","id":7,"cpuTime":1}]}}}' > "$debug_dir/chrome/scene.json"
+: > "$debug_dir/chrome/requests.jsonl"
+DW_HOME="$debug_home" in_dw debug_stand_ins cmd_debug cookie SID=value-p3 --url http://localhost:8080
+no_process_named="$code:$out:$(jq -c '.method' "$debug_dir/chrome/requests.jsonl" | tr '\n' ' ')"
 printf '{"answers":{"SystemInfo.getProcessInfo":{"processInfo":[{"type":"browser","id":%s,"cpuTime":1}]}}}' "$$" > "$debug_dir/chrome/scene.json"
 : > "$debug_dir/chrome/requests.jsonl"
 DW_HOME="$debug_home" in_dw debug_stand_ins cmd_debug cookie SID=value-p2 --url http://localhost:8080
 # Assert
 if [ "$another_process" = "1:dw: DEBUG_BROWSER the browser on port $chrome_port is not the process dw checked (pid $$): the cookie was not sent:\"SystemInfo.getProcessInfo\" " ] \
+  && [ "$no_process_named" = "1:dw: DEBUG_BROWSER the browser on port $chrome_port did not name its process, so dw cannot tell that it is the one it checked (pid $$): the cookie was not sent:\"SystemInfo.getProcessInfo\" " ] \
   && [ "$code:$out" = "0:debug cookie: SID set for http://localhost:8080" ] \
   && [ "$(jq -c '[.method, .params.cookies[0].value]' "$debug_dir/chrome/requests.jsonl" | tr '\n' ' ')" = '["SystemInfo.getProcessInfo",null] ["Storage.setCookies","value-p2"] ' ]; then
   pass "dw debug cookie is sent only to the browser that names the process dw checked as its own"
 else
-  fail "dw debug cookie and the process on the port: another process $another_process | the checked one $code:$out | Chrome: $(cat "$debug_dir/chrome/requests.jsonl" 2>&1)"
+  fail "dw debug cookie and the process on the port: another process $another_process | no process named $no_process_named | the checked one $code:$out | Chrome: $(cat "$debug_dir/chrome/requests.jsonl" 2>&1)"
 fi
 printf '{}' > "$debug_dir/chrome/scene.json"; : > "$debug_dir/chrome/requests.jsonl"
 

@@ -327,7 +327,9 @@ test('a Debug browser with tabs of other origins alone opens a new tab on the pa
   // Assert
   expect(scratch.requests()).toEqual([
     { id: 1, method: 'Target.getTargets' },
-    { id: 2, method: 'Target.createTarget', params: { url: 'http://localhost:3457/cart' } },
+    { id: 2, method: 'Target.createTarget', params: { url: 'about:blank' } },
+    { id: 3, method: 'Target.attachToTarget', params: { targetId: 'tab-new', flatten: true } },
+    { id: 4, method: 'Page.navigate', params: { url: 'http://localhost:3457/cart' }, sessionId: 'S-new' },
   ])
 })
 
@@ -343,7 +345,9 @@ test('a Debug browser with no tab open opens one on the page', async () => {
   // Assert
   expect(scratch.requests()).toEqual([
     { id: 1, method: 'Target.getTargets' },
-    { id: 2, method: 'Target.createTarget', params: { url: 'http://localhost:3457/cart' } },
+    { id: 2, method: 'Target.createTarget', params: { url: 'about:blank' } },
+    { id: 3, method: 'Target.attachToTarget', params: { targetId: 'tab-new', flatten: true } },
+    { id: 4, method: 'Page.navigate', params: { url: 'http://localhost:3457/cart' }, sessionId: 'S-new' },
   ])
 })
 
@@ -468,6 +472,50 @@ test('a page dw sent the Debug browser to last is opened again once no tab of it
   // Assert
   expect(scratch.requests()).toEqual([
     { id: 1, method: 'Target.getTargets' },
-    { id: 2, method: 'Target.createTarget', params: { url: 'http://localhost:3457/cart' } },
+    { id: 2, method: 'Target.createTarget', params: { url: 'about:blank' } },
+    { id: 3, method: 'Target.attachToTarget', params: { targetId: 'tab-new', flatten: true } },
+    { id: 4, method: 'Page.navigate', params: { url: 'http://localhost:3457/cart' }, sessionId: 'S-new' },
   ])
+})
+
+// Value: protects=a page Chrome could not load fails the command also when the page opens in a new tab (no tab of its origin was left): the new tab is opened blank and sent to the page, so Chrome's answer about the load is read;
+//   fails_when=the new tab is opened on the address itself, whose answer names a tab and says nothing about the load: the command answers as if the page were there while Chrome shows an error;
+//   no_claim=that Chrome reports every failed load in the answer to Page.navigate
+test('a page that cannot load in a new tab fails with DEBUG_BROWSER', async () => {
+  // Arrange: no tab at all, and a page that does not load
+  scratch.arrange({
+    answers: { 'Page.navigate': { frameId: 'F-new', errorText: 'net::ERR_CONNECTION_REFUSED' } },
+  })
+
+  // Act
+  const failure: unknown = await goToPage(chrome.port, 'http://localhost:3457/cart').catch(
+    (error: unknown) => error,
+  )
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
+  expect(String(failure)).toContain(
+    'the Debug browser could not load http://localhost:3457: net::ERR_CONNECTION_REFUSED',
+  )
+})
+
+// Value: protects=a browser that does not say which process it is gets no cookie when dw checked a process: the cookie may be a credential, and an unknown recipient is not the checked one;
+//   fails_when=a browser that refuses the question about its process is sent the cookie all the same;
+//   no_claim=which browsers refuse SystemInfo.getProcessInfo (a headless Chrome 159 answered it)
+test('a cookie is not sent to a browser that does not name its process', async () => {
+  // Arrange
+  scratch.arrange({ refuses: { 'SystemInfo.getProcessInfo': "'SystemInfo.getProcessInfo' wasn't found" } })
+
+  // Act
+  const failure: unknown = await setCookie(
+    chrome.port,
+    { name: 'SID', value: 's3cr3t', url: 'http://localhost:8080' },
+    { browserPid: 4301 },
+  ).catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
+  expect(String(failure)).toContain('did not name its process')
+  expect(String(failure)).toContain('the cookie was not sent')
+  expect(scratch.requests()).toEqual([{ id: 1, method: 'SystemInfo.getProcessInfo' }])
 })
