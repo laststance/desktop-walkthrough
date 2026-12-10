@@ -8567,6 +8567,8 @@ fi
 # Arrange
 debug_attached
 debug_scene_change ide '.sessions["sess-1"] = {state: "running", position: null, config: "X"} | .hangs = ["xdebug_control_session"]'
+# DEBUG_WAIT_SLICE is read by dw's debug_wait_sliced, sourced in in_dw
+# shellcheck disable=SC2034
 debug_wait_in_slices_of_two() { DEBUG_WAIT_SLICE=2; debug_stand_ins cmd_debug wait s --timeout 30; }
 mkdir -p "$debug_home/bridge"
 # Act
