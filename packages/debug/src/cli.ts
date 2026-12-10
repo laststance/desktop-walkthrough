@@ -441,22 +441,26 @@ function webOrigin(address: string | null): string | null {
 }
 
 /**
- * `cookie <name>=<value> --url <url> --port <port>`: sets one cookie in the Chrome on `port`, the one
- * `scripts/dw` checked after {@link cookieTarget} named it. No record is read again here.
+ * `cookie <name>[=<value>] --url <url> --port <port>`: sets one cookie in the Chrome on `port`, the one
+ * `scripts/dw` checked after {@link cookieTarget} named it. No record is read again here. Without
+ * `=<value>` the value is read from standard input, so a credential is no argument of this process.
  */
 async function cookie(context: Context, args: string[]): Promise<number> {
   const { values, positionals } = parsed('cookie', args, {
     url: { type: 'string' },
     port: { type: 'string' },
   })
-  const pair = positionals[0] ?? ''
-  const separator = pair.indexOf('=')
-  if (separator < 1)
-    throw new UsageError('usage: dw debug cookie <name>=<value> --url <url> [--session <name>]')
+  const typed = positionals[0] ?? ''
+  const separator = typed.indexOf('=')
+  const name = separator === -1 ? typed : typed.slice(0, separator)
+  if (name === '')
+    throw new UsageError('usage: dw debug cookie <name>[=<value>] --url <url> [--session <name>]')
   const url = requiredOption('cookie', values, 'url')
   const port = numberOption('cookie', values, 'port', { least: 1, most: 65535 })
-  const name = pair.slice(0, separator)
-  await setCookie(port, { name, value: pair.slice(separator + 1), url })
+  // The name alone: the value comes on standard input, where `scripts/dw` hands it on
+  const value = separator === -1 ? fs.readFileSync(0, 'utf8') : typed.slice(separator + 1)
+  if (separator === -1 && value === '') throw new UsageError('debug cookie: no value came on standard input')
+  await setCookie(port, { name, value, url })
   // The value is never printed: it may be a credential
   context.print(`debug cookie: ${name} set for ${URL.canParse(url) ? new URL(url).origin : 'that address'}`)
   return EXIT_DONE

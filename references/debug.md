@@ -55,6 +55,7 @@ $DW debug cookie XDEBUG_SESSION=<IDE key> --url http://localhost:8080
 
 - The user makes the "PHP Remote Debug" run configuration once (its server, its path mappings, its IDE key). dw does not install or configure Xdebug.
 - The trigger cookie's value is the configuration's IDE key (`session_id`; `PHPSTORM` by default). Set it in the browser the requests come from, so attach the page session first: `dw debug cookie` sets it in the Chrome of the session whose page has the origin of `--url`, else in the one Debug browser there is (the Chrome an IDE opened for a page session, or the one `dw debug browser` opened). With page sessions on two origins and an address of neither (the server's, as above), it is refused and lists the sessions with their origins: name the one with `--session <name>`. The cookie goes only to the process dw recorded for that browser, while it still listens on its debugging port. The journal names a cookie, never its value.
+- A cookie whose value is a credential (a login's session cookie): give its name alone and the value on standard input, `printf '%s' "$value" | $DW debug cookie SID --url http://localhost:8080` (or `< file`). The value is then no argument of `dw` or of Node, which the process list shows; dw never prints it.
 - After a `resume` the session stays `running` when the request ends: it listens for the next request.
 
 ### Cursor or VS Code: the Debug MCP Bridge

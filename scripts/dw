@@ -60,9 +60,10 @@
 #                                  open the Debug browser: a Chrome window with a profile of its own and a debugging
 #                                  port, for Cursor or VS Code to attach to (prints its w-ID, pid and port)
 #                                  (one that runs is used again: for another page of its origin it goes there)
-#   debug cookie <name>=<value> --url <url> [--session <name>]
+#   debug cookie <name>[=<value>] --url <url> [--session <name>]
 #                                  set one cookie in the Debug browser of the page it is for (Xdebug's trigger cookie):
-#                                  the Chrome of the session whose page has the origin of --url, or of --session
+#                                  the Chrome of the session whose page has the origin of --url, or of --session.
+#                                  Without =<value> the value comes from standard input (the way for a credential)
 #   debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]
 #                                  Debug browser left, IDE right, a free strip under the browser for the Note
 #   debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]
@@ -3384,10 +3385,11 @@ debug_ide_browser() {
 }
 
 # Set one cookie in the browser of the page it is for: the Chrome of the session whose page has the origin of
-# --url (or of --session), else the one Debug browser there is. The journal names the cookie, never its value
+# --url (or of --session), else the one Debug browser there is. Without =<value> the value comes from standard
+# input. The journal names the cookie, never its value
 debug_cookie() {
-  local usage='usage: dw debug cookie <name>=<value> --url <url> [--session <name>]'
-  local pair="" url="" session="" target pid port profile
+  local usage='usage: dw debug cookie <name>[=<value>] --url <url> [--session <name>] (without =<value>, the value comes from standard input)'
+  local pair="" url="" session="" value="" target pid port profile
   while [ $# -gt 0 ]; do
     case "$1" in
       --url)       url="${2:?--url needs an address}"; shift 2 ;;
@@ -3398,8 +3400,16 @@ debug_cookie() {
       *)           [ -z "$pair" ] || die "$usage"; pair="$1"; shift ;;
     esac
   done
-  case "$pair" in ?*=*) ;; *) die "$usage" ;; esac
+  case "$pair" in ''|=*) die "$usage" ;; esac
   [ -n "$url" ] || die "$usage"
+  case "$pair" in
+    *=*) ;;
+    *)
+      # Read before anything else can: a credential then is no argument of dw or of Node, whose arguments
+      # the process list shows
+      IFS= read -r value || true
+      [ -n "$value" ] || die "dw debug cookie: no value on standard input for the cookie $pair (pipe it in, or give $pair=<value>)" ;;
+  esac
   gate; note_owner
   # One read, one target: Node names the browser once (pid, port, profile). The cookie may be a credential:
   # it goes to that port alone, and only while that pid listens there as a Chrome on that profile (a pid is
@@ -3410,7 +3420,12 @@ debug_cookie() {
     echo "dw: DEBUG_BROWSER the Debug browser no longer runs on port $port: open it again (dw debug browser <url>, or dw debug attach for PhpStorm), then set the cookie" >&2
     return 1
   fi
-  debug_run cookie "$pair" --url "$url" --port "$port" || return 1
+  if [ -n "$value" ]; then
+    # Handed on to Node on its standard input too
+    printf '%s' "$value" | debug_run cookie "$pair" --url "$url" --port "$port" || return 1
+  else
+    debug_run cookie "$pair" --url "$url" --port "$port" || return 1
+  fi
   journal "🍪 デバッグブラウザに cookie「${pair%%=*}」を設定"
 }
 

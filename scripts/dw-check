@@ -6834,7 +6834,7 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug end with a run configuration file that cannot be deleted" "dw debug end with an IDE that hangs after it connected" \
     "dw debug attach refused after the page's address was changed by hand" \
     "a cookie with page sessions on two origins" "a profile of another IDE beside a page session" \
-    "dw debug browser for another page of its origin"; do
+    "dw debug browser for another page of its origin" "dw debug cookie with its value on standard input"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -6864,7 +6864,7 @@ printf '%s' "$debug_record" > "$debug_home/record_dir"
 debug_dw
 # Assert
 expected='dw debug browser <url> [--port N] [--chrome <path to .app>]
-dw debug cookie <name>=<value> --url <url> [--session <name>]
+dw debug cookie <name>[=<value>] --url <url> [--session <name>]
 dw debug layout <browser w-ID> <ide w-ID> [<ide w-ID>...] [--browser PERCENT] [--note PERCENT]
 dw debug attach <name> --ide phpstorm|webstorm|cursor|code --project <dir> --config <name>|@chrome [--url <url>] [--break <file>:<line>]... [--hold-limit SECONDS]
 dw debug break <name> <file>:<line> [<file>:<line>...]
@@ -8490,6 +8490,40 @@ if [ "$code" = 0 ] && [ "$out" = "debug cookie: XDEBUG_SESSION set for http://lo
   pass "dw debug cookie sets the cookie in the Debug browser and journals its name, never its value"
 else
   fail "dw debug cookie (exit $code): $out | $(cat "$debug_dir/chrome/requests.jsonl" 2>&1)"
+fi
+
+# Value: protects=#53 row 2: dw debug cookie <name> without =<value> takes the value from standard input: it reaches the
+#   Debug browser and is no argument of the dw command or of the Node process (the process list shows both), and neither
+#   the output nor the journal holds it; with nothing on standard input the command refuses and sends nothing;
+#   fails_when=the value can only be an argument, it is passed on to Node as one, or it is printed or journaled;
+#   seam=the stand-in Chrome of the cases above; node runs through a wrapper that logs its arguments;
+#   no_claim=what a real process list shows (ps is not run here)
+# Arrange
+cat > "$debug_dir/logged-node" <<'NODE'
+#!/bin/bash
+printf '%s\n' "$*" >> "$(dirname "$0")/node-arguments"
+exec node "$@"
+NODE
+chmod +x "$debug_dir/logged-node"
+: > "$debug_dir/node-arguments"; : > "$debug_dir/chrome/requests.jsonl"
+debug_with_logged_node() { find_node() { printf '%s' "$debug_dir/logged-node"; }; "$@"; }
+# Act
+DW_HOME="$debug_home" in_dw debug_stand_ins debug_with_logged_node cmd_debug cookie SID --url http://localhost:8080 <<< 'value-s7d'
+from_input="$code:$out"
+DW_HOME="$debug_home" in_dw debug_stand_ins debug_with_logged_node cmd_debug cookie SID --url http://localhost:8080 < /dev/null
+without_input="$code:$out"
+# Assert
+if [ "$from_input" = "0:debug cookie: SID set for http://localhost:8080" ] \
+  && [ "$(jq -c '[.method, .params.cookies[0]]' "$debug_dir/chrome/requests.jsonl")" = '["Storage.setCookies",{"name":"SID","value":"value-s7d","url":"http://localhost:8080"}]' ] \
+  && grep -q '^.*debug.mjs cookie SID --url http://localhost:8080 --port ' "$debug_dir/node-arguments" && ! grep -q 'value-s7d' "$debug_dir/node-arguments" \
+  && grep -q 'cookie「SID」' "$debug_record/journal.md" && ! grep -rq 'value-s7d' "$debug_record" "$debug_home/debug"; then
+  case "$without_input" in
+    1:"dw: dw debug cookie: no value on standard input for the cookie SID"*)
+      pass "dw debug cookie <name> takes the value from standard input, passes it to Node there and never as an argument, and refuses without one" ;;
+    *) fail "dw debug cookie <name> with nothing on standard input (exit and output: $without_input)" ;;
+  esac
+else
+  fail "dw debug cookie with its value on standard input: $from_input | Chrome: $(cat "$debug_dir/chrome/requests.jsonl" 2>&1) | node arguments: $(tr '\n' '|' < "$debug_dir/node-arguments" 2>&1)"
 fi
 
 # lsof and ps as $debug_dir/listeners says (one line per Chrome: its port, its pid and its profile, by tabs): lsof names
