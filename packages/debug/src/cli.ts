@@ -24,7 +24,7 @@ import {
   type SourcePosition,
 } from './backend'
 import { BridgeBackend, refuseSecondBridgeSession } from './bridge'
-import { browserSocket, firstFreePort, isPortFree, setCookie, waitForBrowser } from './cdp'
+import { browserSocket, firstFreePort, goToPage, isPortFree, setCookie, waitForBrowser } from './cdp'
 import {
   bridgeEndpoint,
   ideBrowserProfileName,
@@ -287,6 +287,38 @@ async function browserRecord(context: Context, args: string[]): Promise<number> 
     }
     // browser.json stays the Debug browser: the one recorded last
     context.state.saveBrowser(browser)
+  })
+  return EXIT_DONE
+}
+
+/**
+ * `browser-go --port <port> --url <url>`: takes the Debug browser dw opened, which `dw debug browser`
+ * uses again for another page of its origin, to that page, and records the page's address. `scripts/dw`
+ * (`debug_browser`) runs it after it checked that the recorded process still owns that port. A browser
+ * already on that page is left as it is (going there again would reload it).
+ *
+ * @example
+ * ```sh
+ * node debug.mjs browser-go --port 9222 --url http://localhost:3457/cart
+ * ```
+ */
+async function browserGo(context: Context, args: string[]): Promise<number> {
+  const { values } = parsed('browser', args, { port: { type: 'string' }, url: { type: 'string' } })
+  const port = numberOption('browser', values, 'port', { least: 1, most: 65535 })
+  const url = requiredOption('browser', values, 'url')
+  const recorded = context.state.browser()
+  // On that page already: nothing to do
+  if (
+    recorded?.port === port &&
+    URL.canParse(recorded.url) &&
+    new URL(recorded.url).href === new URL(url).href
+  )
+    return EXIT_DONE
+  await goToPage(port, url)
+  context.state.locked(() => {
+    const current = context.state.browser()
+    // Recorded with its new address while the record still names this browser
+    if (current?.port === port) context.state.saveBrowser({ ...current, url })
   })
   return EXIT_DONE
 }
@@ -1622,6 +1654,7 @@ async function listIdeTools(context: Context, args: string[]): Promise<number> {
 
 const COMMANDS: Record<string, (context: Context, args: string[]) => Promise<number>> = {
   'browser-plan': browserPlan,
+  'browser-go': browserGo,
   'browser-wait': browserWait,
   'browser-record': browserRecord,
   'cookie-target': cookieTarget,

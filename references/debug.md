@@ -65,6 +65,7 @@ $DW debug attach fe --ide cursor --project <dir> --config @chrome --break src/Ca
 ```
 
 - **Not seen to work end to end yet**: on Cursor 3.34.3 the bridge answered, but its launch of the attach did not get past the editor (issue 51). PhpStorm is the path that was checked live.
+- `dw debug browser <url>` again, for another page of the origin the Debug browser is on, takes the open Debug browser there (its tab of that origin) and names it as before; nothing is started. An address of another origin is refused: `dw debug end` first.
 - The editor needs the extension `laststance.vscode-debug-mcp-bridge` and its server running: "Debug MCP Bridge: Start Server" in the Command Palette (`DEBUG_IDE` says so when it does not answer).
 - The bridge tracks one debug session per editor window: a second `attach` with a bridge IDE is refused (`DEBUG_STATE`).
 - `--config <name>` starts a configuration of `launch.json` by its name.

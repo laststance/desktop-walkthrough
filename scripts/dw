@@ -59,6 +59,7 @@
 #   debug browser <url> [--port N] [--chrome <path to .app>]
 #                                  open the Debug browser: a Chrome window with a profile of its own and a debugging
 #                                  port, for Cursor or VS Code to attach to (prints its w-ID, pid and port)
+#                                  (one that runs is used again: for another page of its origin it goes there)
 #   debug cookie <name>=<value> --url <url> [--session <name>]
 #                                  set one cookie in the Debug browser of the page it is for (Xdebug's trigger cookie):
 #                                  the Chrome of the session whose page has the origin of --url, or of --session
@@ -3274,7 +3275,8 @@ debug_quit_unrecorded() {
 }
 
 # Open the Debug browser: a Chrome of its own (its own profile, a debugging port) beside the user's
-# Chrome, for an IDE to attach to. One that still runs is named again and nothing is started
+# Chrome, for an IDE to attach to. One that still runs is named again and nothing is started; asked for
+# another page of its origin, it goes there
 debug_browser() {
   local url="" port="" chrome="" plan app profile pid wid="" i
   while [ $# -gt 0 ]; do
@@ -3289,8 +3291,10 @@ debug_browser() {
   plan=$(debug_run browser-plan --url "$url" ${port:+--port "$port"} ${chrome:+--chrome "$chrome"}) || return 1
   port=$(jq -r '.port' <<< "$plan")
   if [ "$(jq -r '.reuse' <<< "$plan")" = true ]; then
-    debug_browser_is_live || { echo "dw: DEBUG_BROWSER the recorded Debug browser is no longer the process on port $port: dw debug end, then run this command again" >&2; return 1; }
     pid=$(jq -r '.pid' <<< "$plan")
+    debug_browser_is_live "$pid" "$port" "$(jq -r '.profile' <<< "$plan")" || { echo "dw: DEBUG_BROWSER the recorded Debug browser is no longer the process on port $port: dw debug end, then run this command again" >&2; return 1; }
+    # Another page of its origin: the open Debug browser goes there, through the debugging port just checked
+    debug_run browser-go --port "$port" --url "$url" || return 1
   else
     app=$(jq -r '.app' <<< "$plan"); profile=$(jq -r '.profile' <<< "$plan")
     yield_to_user

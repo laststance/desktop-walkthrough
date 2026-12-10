@@ -6833,7 +6833,8 @@ if ! (source "$scratch/dwlib" && debug_node > /dev/null 2>&1); then
     "dw debug attach twice under one name at once" "dw debug attach killed while the IDE holds its start" \
     "dw debug end with a run configuration file that cannot be deleted" "dw debug end with an IDE that hangs after it connected" \
     "dw debug attach refused after the page's address was changed by hand" \
-    "a cookie with page sessions on two origins" "a profile of another IDE beside a page session"; do
+    "a cookie with page sessions on two origins" "a profile of another IDE beside a page session" \
+    "dw debug browser for another page of its origin"; do
     unchecked "$case_name (Node 22 or newer is not installed)"
   done
 else
@@ -8452,6 +8453,28 @@ if [ "$opened" = "0:debug browser: w-7 pid $$ port $chrome_port" ] && [ "$code:$
 else
   fail "dw debug browser: first $opened | second $code:$out | opens: $(cat "$debug_dir/opens" 2>&1)"
 fi
+
+# Value: protects=#55 row 20: a second dw debug browser for another page of the origin the Debug browser is on takes the
+#   open Debug browser there (its tab of that origin, through its debugging port), records the new address, and answers
+#   as a reuse: no Chrome is started;
+#   fails_when=the command answers with the open browser and leaves it on the old page, a Chrome or a tab is opened
+#   beside it, or the record keeps the old address;
+#   seam=the stand-in Chrome of the case above lists a tab of the origin and takes Page.navigate;
+#   no_claim=that Chrome loads the page (the stand-in only answers)
+# Arrange
+printf '{"answers":{"Target.getTargets":{"targetInfos":[{"targetId":"tab-app","type":"page","url":"http://localhost:3457/"}]},"Target.attachToTarget":{"sessionId":"S-app"}}}' > "$debug_dir/chrome/scene.json"
+: > "$debug_dir/chrome/requests.jsonl"; : > "$debug_dir/opens"
+# Act
+DW_HOME="$debug_home" in_dw open_starts_the_stand_in_chrome debug_stand_ins cmd_debug browser http://localhost:3457/cart --chrome "$debug_dir/Fake Chrome.app"
+# Assert
+if [ "$code:$out" = "0:debug browser: w-7 pid $$ port $chrome_port" ] && [ ! -s "$debug_dir/opens" ] \
+  && [ "$(jq -c '[.method, .params, .sessionId]' "$debug_dir/chrome/requests.jsonl" | tr '\n' ' ')" = '["Target.getTargets",null,null] ["Target.attachToTarget",{"targetId":"tab-app","flatten":true},null] ["Page.navigate",{"url":"http://localhost:3457/cart"},"S-app"] ' ] \
+  && [ "$(jq -r '.url' "$debug_home/debug/browser.json")" = http://localhost:3457/cart ]; then
+  pass "a second dw debug browser for another page of its origin takes the open Debug browser there and records the address"
+else
+  fail "dw debug browser for another page of its origin (exit $code): $out | opens: $(cat "$debug_dir/opens" 2>&1) | Chrome: $(cat "$debug_dir/chrome/requests.jsonl" 2>&1) | url $(jq -r '.url' "$debug_home/debug/browser.json" 2>&1)"
+fi
+printf '{}' > "$debug_dir/chrome/scene.json"; : > "$debug_dir/chrome/requests.jsonl"
 
 # Value: protects=dw debug cookie sets the cookie in the Debug browser through its debugging port, and the journal
 #   names the cookie but never its value (a cookie can hold a session: its value must not leak into a record);
