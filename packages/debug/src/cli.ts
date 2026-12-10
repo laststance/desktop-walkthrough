@@ -1594,7 +1594,9 @@ async function endSession(
         // A program may sit paused in that session, and dw has no id to stop it by: the command fails,
         // and the record stays (unless forgotten) so that a later end looks again
         failures.push(
-          `DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there, then run dw debug end ${name} again`,
+          forgets
+            ? `DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there (its record is dropped, and nothing it uses is removed)`
+            : `DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there, then run dw debug end ${name} again`,
         )
         if (!forgets) return { lines, failures }
       }
@@ -1647,12 +1649,8 @@ async function endSession(
       print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`)
   }
   let isConfigLeft = false
-  if (session.wroteConfig !== null && runsInIde) {
-    // The file of a configuration that runs is in use, like its Chrome: it stays with the forgotten record
-    print(
-      `debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays ("${session.config}" runs in the IDE)`,
-    )
-  } else if (session.wroteConfig !== null) {
+  // The file of a configuration that runs is in use, like its Chrome: it stays with the forgotten record
+  if (session.wroteConfig !== null && !runsInIde) {
     const { wroteConfig } = session
     const kept = await withinBudget(
       () => removePageConfig(backend, wroteConfig, session.config),

@@ -4465,7 +4465,7 @@ async function endSession(context, name, session, forgets, budget) {
 		else {
 			runsInIde = await withinBudget(() => backend.isRunning(session.config), budget, "the IDE answered").catch(noteFailure) === true;
 			if (runsInIde) {
-				failures.push(`DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there, then run dw debug end ${name} again`);
+				failures.push(forgets ? `DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there (its record is dropped, and nothing it uses is removed)` : `DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there, then run dw debug end ${name} again`);
 				if (!forgets) return {
 					lines,
 					failures
@@ -4499,8 +4499,7 @@ async function endSession(context, name, session, forgets, budget) {
 		if (leftover === "closed") print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`);
 	}
 	let isConfigLeft = false;
-	if (session.wroteConfig !== null && runsInIde) print(`debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays ("${session.config}" runs in the IDE)`);
-	else if (session.wroteConfig !== null) {
+	if (session.wroteConfig !== null && !runsInIde) {
 		const { wroteConfig } = session;
 		const kept = await withinBudget(() => removePageConfig(backend, wroteConfig, session.config), budget, "the run configuration file was removed").catch((error) => {
 			if (fs.existsSync(wroteConfig)) {

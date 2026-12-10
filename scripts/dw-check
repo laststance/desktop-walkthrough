@@ -7819,7 +7819,8 @@ fi
 # Value: protects=an attach killed while the IDE holds its start (its dialog not answered yet) leaves a record without
 #   a debugger session: status says so, break refuses it, and dw debug end removes the breakpoints it set and the run
 #   configuration file it wrote, sends no STOP and drops the record; when the IDE runs the configuration by then, end
-#   fails, keeps the record and the file and says to stop it there, and an end after that cleans up;
+#   fails, keeps the record and the file and says to stop it there, and an end after that cleans up; --forget then
+#   drops the record and removes nothing the running configuration uses;
 #   fails_when=a killed attach's breakpoints and dw_debug_page.xml stay in the IDE and the project with no record of
 #   them (later taken for the user's own), or end stops a session it does not know;
 #   seam=the stand-in IDE holds the start for 60 s and drops it once its client is gone; the attach is the Node side run
@@ -7855,13 +7856,21 @@ runs="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE fe: "dw debug: ht
 debug_scene_change ide '.sessions = {}'
 debug_dw end fe
 stopped_there="$code:$([ -e "$debug_home/debug/sessions.json" ] && echo record):$([ -e "$debug_page_config" ] && echo file)"
+# --forget while it runs: the record goes, the file the running configuration uses stays, and the breakpoints
+# the IDE did remove are not named as left
+debug_killed_attach
+debug_scene_change ide '.sessions = {"sess-late": {state: "running", position: null, config: "dw debug: http://localhost:3457"}}'
+debug_dw end fe --forget
+forgotten_while_it_runs="$code:$(printf '%s\n' "$out" | grep -c '^dw: DEBUG_STATE fe: "dw debug: http://localhost:3457" runs in the IDE, and dw knows no debugger session of it: stop it there (its record is dropped, and nothing it uses is removed)$'):$([ -e "$debug_home/debug/sessions.json" ] && echo record):$([ -e "$debug_page_config" ] && echo file):$(printf '%s\n' "$out" | grep -c 'may still be in the IDE')"
+rm -f "$debug_page_config"
 # Assert
 if [ "$left" = "[null,1,\"$debug_page_config\",\"JavascriptDebugType_dw_debug__http___localhost_3457\"]:file:1" ] \
   && [ "$listed" = '0:fe without a debugger session phpstorm "dw debug: http://localhost:3457" breakpoints 1 (its attach did not finish, or its end left something behind: dw debug end fe removes it)' ] \
-  && [ "$refused" = 1:1 ] && [ "$ended" = '0:1:::[]:0' ] && [ "$runs" = '1:1:record:file:0' ] && [ "$stopped_there" = '0::' ]; then
+  && [ "$refused" = 1:1 ] && [ "$ended" = '0:1:::[]:0' ] && [ "$runs" = '1:1:record:file:0' ] && [ "$stopped_there" = '0::' ] \
+  && [ "$forgotten_while_it_runs" = '1:1::file:0' ]; then
   pass "dw debug attach killed while the IDE holds its start leaves a record that dw debug end cleans up after, without a STOP"
 else
-  fail "dw debug attach killed while the IDE holds its start: left $left | status $listed | break $refused | end $ended | end while it runs $runs | end once it was stopped there $stopped_there"
+  fail "dw debug attach killed while the IDE holds its start: left $left | status $listed | break $refused | end $ended | end while it runs $runs | end once it was stopped there $stopped_there | --forget while it runs $forgotten_while_it_runs"
 fi
 
 # Value: protects=dw debug end leaves the record of an attach that still runs (it waits at the IDE's dialog): that
