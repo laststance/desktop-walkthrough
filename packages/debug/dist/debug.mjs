@@ -873,6 +873,7 @@ var BridgeBackend = class {
 		return Promise.resolve();
 	}
 	async launch(body) {
+		const before = await this.status(BRIDGE_SESSION_ID).catch(() => null);
 		let answer;
 		try {
 			answer = await this.http("POST", "/debug/launch", body);
@@ -880,6 +881,7 @@ var BridgeBackend = class {
 			if (!(error instanceof BridgeNoAnswerError)) throw error;
 			const now = await this.status(BRIDGE_SESSION_ID).catch(() => null);
 			if (now === null || now.state === "stopped") throw error;
+			if (before === null || before.state !== "stopped") throw new DebugError("DEBUG_IDE", "the Debug MCP Bridge did not answer the launch, and the editor debugged something before it already: dw cannot tell whether its own session started. Look in the editor, stop what dw should not keep, then run this command again");
 			return {
 				sessionId: BRIDGE_SESSION_ID,
 				state: now.state
@@ -1000,6 +1002,26 @@ function refuseSecondBridgeSession(sessions) {
 	if (existing === void 0) return;
 	throw new DebugError("DEBUG_STATE", `the Debug MCP Bridge tracks one debug session and "${existing[0]}" uses it: dw debug end ${existing[0]} first`);
 }
+// src/utils/isSameAddress.ts
+/**
+* Whether two web addresses name one page, compared as a browser normalizes them; `goToPage` asks it of
+* a tab's address and the page it is sent to, so a tab that is there already is not loaded again.
+*
+* @param left - An address, or `undefined` for a tab that reports none.
+* @param right - The other address.
+* @returns
+* - `true` when both parse and their normalized forms are equal
+* - `false` when either is missing or no address
+* @example
+* isSameAddress('http://localhost:3457', 'http://localhost:3457/') // => true
+* isSameAddress('http://localhost:3457/cart', 'http://localhost:3457/') // => false
+* isSameAddress(undefined, 'http://localhost:3457/')                // => false
+*/
+function isSameAddress(left, right) {
+	if (left === void 0 || right === void 0) return false;
+	if (!URL.canParse(left) || !URL.canParse(right)) return false;
+	return new URL(left).href === new URL(right).href;
+}
 // src/cdp.ts
 /**
 * The Debug browser's debugging port: whether Chrome answers on it, which port is free for a new
@@ -1082,31 +1104,63 @@ function isPortFree(port) {
 *
 * @param port - The Debug browser's debugging port.
 * @param cookie - The cookie's name and value, and the address it belongs to.
-* @param timeoutMs - How long the browser may take to open its socket, and to answer: the tests pass a short one.
-* @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer or refuses the cookie.
+* @param options - `browserPid`: the process `scripts/dw` checked on that port; a browser that names
+*   another process as its own gets no cookie. `timeoutMs`: how long the browser may take to open
+*   its socket, and to answer (the tests pass a short one).
+* @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, refuses the cookie, or
+*   is not the process that was checked.
 * @example
-* await setCookie(9222, { name: 'XDEBUG_TRIGGER', value: 'dw', url: 'http://localhost:8080' })
+* await setCookie(9222, { name: 'XDEBUG_TRIGGER', value: 'dw', url: 'http://localhost:8080' }, { browserPid: 4301 })
 */
-async function setCookie(port, cookie, timeoutMs = IDE_CALL_TIMEOUT_MS) {
+async function setCookie(port, cookie, options = {}) {
+	const { browserPid } = options;
 	await withBrowserSocket(port, async (call) => {
+		if (browserPid !== void 0) {
+			const answeringPid = browserProcessId(await call("SystemInfo.getProcessInfo"));
+			if (answeringPid !== null && answeringPid !== browserPid) throw new DebugError("DEBUG_BROWSER", `the browser on port ${port} is not the process dw checked (pid ${browserPid}): the cookie was not sent`);
+		}
 		resultOf(await call("Storage.setCookies", { cookies: [cookie] }), "take the cookie");
-	}, timeoutMs);
+	}, options.timeoutMs);
+}
+/**
+* The process id a browser names as its own in a `SystemInfo.getProcessInfo` answer; {@link setCookie}
+* compares it with the process `scripts/dw` checked.
+*
+* @returns
+* - The id of its browser process
+* - `null` when it refuses the request or names no browser process: nothing can be compared then
+* @example
+* browserProcessId({ result: { processInfo: [{ type: 'browser', id: 4301, cpuTime: 1 }] } }) // => 4301
+* browserProcessId({ result: {} })                                                           // => null
+*/
+function browserProcessId(answer) {
+	if ("refusal" in answer) return null;
+	const browserProcess = readRecords(answer.result, "processInfo").find((processInfo) => readString(processInfo, "type") === "browser");
+	return (browserProcess === void 0 ? void 0 : readNumber(browserProcess, "id")) ?? null;
 }
 /**
 * Takes the Debug browser to another page: its tab of the page's origin goes there, and a browser
-* with no tab of that origin opens one on it (a tab of another origin stays where it is).
-* `dw debug browser` calls it when it is asked for another page of the origin its Debug browser is on.
+* with no tab of that origin opens one on it (a tab of another origin stays where it is). Going to a
+* page again would reload it, so nothing is sent when a tab is on the page already, or when dw sent
+* the browser there last and a tab of the origin is still open (the app took it on from there).
+* `dw debug browser` calls it when it is asked for a page of the origin its Debug browser is on.
 *
 * @param port - The Debug browser's debugging port.
 * @param url - The page to go to.
-* @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, or refuses a step.
+* @param lastSentTo - The address dw sent this browser to last: with several tabs of the origin open,
+*   the tab on that address is the one dw opened, and it is the one that goes.
+* @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, refuses a step, or
+*   says that it could not load the page.
 * @example
-* await goToPage(9222, 'http://localhost:3457/cart')
+* await goToPage(9222, 'http://localhost:3457/cart', 'http://localhost:3457/')
 */
-async function goToPage(port, url) {
+async function goToPage(port, url, lastSentTo) {
 	const origin = new URL(url).origin;
 	await withBrowserSocket(port, async (call) => {
-		const tab = readRecords(resultOf(await call("Target.getTargets"), "list its tabs"), "targetInfos").filter((target) => readString(target, "type") === "page").find((target) => originOf(readString(target, "url")) === origin);
+		const tabsOfOrigin = readRecords(resultOf(await call("Target.getTargets"), "list its tabs"), "targetInfos").filter((target) => readString(target, "type") === "page").filter((target) => originOf(readString(target, "url")) === origin);
+		if (tabsOfOrigin.some((target) => isSameAddress(readString(target, "url"), url))) return;
+		if (tabsOfOrigin.length > 0 && isSameAddress(lastSentTo, url)) return;
+		const tab = tabsOfOrigin.find((target) => isSameAddress(readString(target, "url"), lastSentTo)) ?? tabsOfOrigin[0];
 		const targetId = tab === void 0 ? void 0 : readString(tab, "targetId");
 		if (targetId === void 0) {
 			resultOf(await call("Target.createTarget", { url }), `open ${origin}`);
@@ -1116,7 +1170,8 @@ async function goToPage(port, url) {
 			targetId,
 			flatten: true
 		}), `go to ${origin}`);
-		resultOf(await call("Page.navigate", { url }, readString(attached, "sessionId")), `go to ${origin}`);
+		const loadFailure = readString(resultOf(await call("Page.navigate", { url }, readString(attached, "sessionId")), `go to ${origin}`), "errorText");
+		if (loadFailure !== void 0 && loadFailure !== "") throw new DebugError("DEBUG_BROWSER", `the Debug browser could not load ${origin}: ${loadFailure}`);
 	});
 }
 /**
@@ -2902,12 +2957,14 @@ function readStoredSession(entry) {
 	if (ide === void 0 || !isIdeName(ide)) return null;
 	if (project === void 0 || endpoint === void 0 || sessionId === void 0 || config === void 0) return null;
 	const pause = entry["pause"];
+	const attachPid = readNumber(entry, "attachPid");
 	return {
 		ide,
 		backend: IDE_BACKENDS[ide],
 		project,
 		endpoint,
 		sessionId,
+		...attachPid === void 0 || sessionId !== null ? {} : { attachPid },
 		config,
 		wroteConfig: readString(entry, "wroteConfig") ?? null,
 		ideBrowserProfile: readString(entry, "ideBrowserProfile") ?? null,
@@ -3408,8 +3465,9 @@ async function browserRecord(context, args) {
 /**
 * `browser-go --port <port> --url <url>`: takes the Debug browser dw opened, which `dw debug browser`
 * uses again for another page of its origin, to that page, and records the page's address. `scripts/dw`
-* (`debug_browser`) runs it after it checked that the recorded process still owns that port. A browser
-* already on that page is left as it is (going there again would reload it).
+* (`debug_browser`) runs it after it checked that the recorded process still owns that port. The
+* browser's own tabs say where it is: a tab already on that page is left as it is (going there again
+* would reload it), and the recorded address only picks the tab dw opened among several of the origin.
 *
 * @example
 * ```sh
@@ -3427,8 +3485,7 @@ async function browserGo(context, args) {
 	});
 	const url = requiredOption("browser", values, "url");
 	const recorded = context.state.browser();
-	if (recorded?.port === port && URL.canParse(recorded.url) && new URL(recorded.url).href === new URL(url).href) return EXIT_DONE;
-	await goToPage(port, url);
+	await goToPage(port, url, recorded?.port === port ? recorded.url : void 0);
 	context.state.locked(() => {
 		const current = context.state.browser();
 		if (current?.port === port) context.state.saveBrowser({
@@ -3494,7 +3551,8 @@ function cookieBrowser(context, url, sessionName) {
 	const dwBrowser = recorded?.owner === "dw" ? recorded : null;
 	if (sessionName !== void 0) {
 		const session = context.state.attachedSession(sessionName);
-		if (session.ideBrowser !== null) return session.ideBrowser;
+		const ideBrowser = ideBrowserOf(session, recorded);
+		if (ideBrowser !== null) return ideBrowser;
 		if (session.ideBrowserProfile !== null) throw chromeNotFound(sessionName);
 		if (session.backend === "vscode-bridge" && session.pageUrl !== null && dwBrowser !== null) return dwBrowser;
 		throw new DebugError("DEBUG_BROWSER", `session "${sessionName}" has no browser dw knows of: name the session of the page the cookie is for`);
@@ -3502,7 +3560,7 @@ function cookieBrowser(context, url, sessionName) {
 	const candidates = [...Object.entries(context.state.records()).flatMap(([name, session]) => session.ideBrowser === null && session.ideBrowserProfile === null ? [] : [{
 		name,
 		origin: webOrigin(session.pageUrl),
-		browser: session.ideBrowser
+		browser: ideBrowserOf(session, recorded)
 	}]), ...dwBrowser === null ? [] : [{
 		name: null,
 		origin: webOrigin(dwBrowser.url),
@@ -3518,6 +3576,24 @@ function cookieBrowser(context, url, sessionName) {
 	if (candidates.length === 0) throw new DebugError("DEBUG_BROWSER", "no Debug browser runs: dw debug browser <url> first (for PhpStorm, dw debug attach a page session: the Chrome it opens is one)");
 	const listed = candidates.map((candidate) => `${candidate.name ?? "the Debug browser dw opened"} (${candidate.origin ?? "no web address"})`).join(", ");
 	throw new DebugError("DEBUG_BROWSER", `${asked ?? "that address"} is the page of ${matching.length === 0 ? "none" : "more than one"} of the ${candidates.length} Debug browsers: ${listed}: name the session the cookie is for with --session <name>`);
+}
+/**
+* The Chrome a session's IDE opened, as dw knows it: the one in the session's record, else the one
+* `browser.json` names as an IDE's on the session's profile. A dw before this record kept an IDE's
+* Chrome in `browser.json` alone, so a session attached with it still takes its cookie after an
+* update. {@link cookieBrowser} asks it; `scripts/dw` then checks that the process still listens.
+*
+* @param session - The session's record.
+* @param recorded - What `browser.json` names, or `null` without one.
+* @returns
+* - The Chrome (its process, its debugging port, its profile folder)
+* - `null` when dw knows none for the session
+* @example
+* ideBrowserOf({ ...session, ideBrowser: null, ideBrowserProfile: 'JavascriptDebugType_dw_debug__http___localhost_3000' }, null) // => null
+*/
+function ideBrowserOf(session, recorded) {
+	if (session.ideBrowser !== null) return session.ideBrowser;
+	return recorded?.owner === "ide" && isIdeBrowserOf(session, recorded) ? recorded : null;
 }
 /**
 * The failure of a cookie for a session whose IDE opens a Chrome that dw knows nothing of:
@@ -3552,7 +3628,8 @@ function webOrigin(address) {
 async function cookie(context, args) {
 	const { values, positionals } = parsed("cookie", args, {
 		url: { type: "string" },
-		port: { type: "string" }
+		port: { type: "string" },
+		pid: { type: "string" }
 	});
 	const typed = positionals[0] ?? "";
 	const separator = typed.indexOf("=");
@@ -3565,11 +3642,15 @@ async function cookie(context, args) {
 	});
 	const value = separator === -1 ? fs.readFileSync(0, "utf8") : typed.slice(separator + 1);
 	if (separator === -1 && value === "") throw new UsageError("debug cookie: no value came on standard input");
+	const browserPid = textOption(values, "pid") === void 0 ? void 0 : numberOption("cookie", values, "pid", {
+		least: 1,
+		most: Number.MAX_SAFE_INTEGER
+	});
 	await setCookie(port, {
 		name,
 		value,
 		url
-	});
+	}, browserPid === void 0 ? {} : { browserPid });
 	context.print(`debug cookie: ${name} set for ${URL.canParse(url) ? new URL(url).origin : "that address"}`);
 	return EXIT_DONE;
 }
@@ -3669,6 +3750,7 @@ async function attach(context, args) {
 		...target,
 		backend: IDE_BACKENDS[ide],
 		sessionId: null,
+		attachPid: process.pid,
 		config: pageRuns ?? config,
 		wroteConfig: pageRuns === null ? null : pageRunConfigFile(project),
 		ideBrowserProfile: pageRuns === null ? null : ideBrowserProfileName(pageRuns),
@@ -3709,18 +3791,22 @@ async function attach(context, args) {
 			const output = (started.output ?? "").trim().split(/\r?\n/).slice(0, 20).join("\n");
 			throw new DebugError("DEBUG_CONFIG", `"${started.config}" failed to start${output === "" ? "" : `:\n${maskSecrets(output)}`}`);
 		}
-		context.state.updateSession(name, (stored) => ({
-			...stored ?? claimed,
-			sessionId: started.sessionId,
-			config: started.config,
-			wroteConfig: started.wroteConfig,
-			ideBrowserProfile: started.ideBrowserProfile
-		}));
+		context.state.updateSession(name, (stored) => {
+			const attached = {
+				...stored ?? claimed,
+				sessionId: started.sessionId,
+				config: started.config,
+				wroteConfig: started.wroteConfig,
+				ideBrowserProfile: started.ideBrowserProfile
+			};
+			delete attached.attachPid;
+			return attached;
+		});
 		context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`);
 		printPlaced(context, points, placed.users);
 		return EXIT_DONE;
 	} catch (error) {
-		context.state.updateSession(name, () => null);
+		context.state.updateSession(name, (stored) => stored === void 0 || stored.attachPid === process.pid ? null : stored);
 		throw error;
 	}
 }
@@ -4358,15 +4444,33 @@ async function endSession(context, name, session, forgets, budget) {
 		if (!failures.includes(failure)) failures.push(failure);
 		return null;
 	};
-	const { sessionId } = session;
+	const { sessionId, attachPid } = session;
+	if (sessionId === null && attachPid !== void 0 && isProcessAlive(attachPid)) {
+		failures.push(`DEBUG_STATE ${name}: its dw debug attach still runs (pid ${attachPid}), at the IDE's dialog or on its way there: wait for it, or stop that command, then run dw debug end ${name} again`);
+		return {
+			lines,
+			failures
+		};
+	}
+	const isLeftoverOnly = sessionId === null && attachPid === void 0;
 	let runsInIde = false;
-	const backend = await withinBudget(() => connectedBackend(session, context.env), budget, "the IDE answered").catch(noteFailure);
+	const backend = await withinBudget(() => connectedBackend(session, context.env), budget, "the IDE answered").catch(isLeftoverOnly ? () => null : noteFailure);
+	let areBreakpointsLeft = backend === null;
 	if (backend !== null) {
-		await withinBudget(() => backend.removeBreakpoints(ownBreakpoints(session)), budget, "the IDE answered").catch(noteFailure);
+		await withinBudget(() => backend.removeBreakpoints(ownBreakpoints(session)), budget, "the IDE answered").catch((error) => {
+			areBreakpointsLeft = true;
+			return noteFailure(error);
+		});
 		if (sessionId !== null) await withinBudget(() => backend.stop(sessionId), budget, "the IDE answered").catch(noteFailure);
 		else {
 			runsInIde = await withinBudget(() => backend.isRunning(session.config), budget, "the IDE answered").catch(noteFailure) === true;
-			if (runsInIde) warn(`debug end: ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there`);
+			if (runsInIde) {
+				failures.push(`DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there, then run dw debug end ${name} again`);
+				if (!forgets) return {
+					lines,
+					failures
+				};
+			}
 		}
 	}
 	const isEnded = failures.length === 0;
@@ -4377,7 +4481,7 @@ async function endSession(context, name, session, forgets, budget) {
 			failures
 		};
 	}
-	if (!isEnded && session.breakpoints.length > 0) failures.push(`DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints.map((own) => `${shownFile(session.project, own.file)}:${own.line}`).join(", ")}`);
+	if (!isEnded && areBreakpointsLeft && session.breakpoints.length > 0) failures.push(`DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints.map((own) => `${shownFile(session.project, own.file)}:${own.line}`).join(", ")}`);
 	let isChromeLeft = false;
 	const ideProfile = session.ideBrowser !== null ? { dir: session.ideBrowser.profile } : session.ideBrowserProfile !== null ? {
 		name: session.ideBrowserProfile,
@@ -4395,7 +4499,8 @@ async function endSession(context, name, session, forgets, budget) {
 		if (leftover === "closed") print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`);
 	}
 	let isConfigLeft = false;
-	if (session.wroteConfig !== null) {
+	if (session.wroteConfig !== null && runsInIde) print(`debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays ("${session.config}" runs in the IDE)`);
+	else if (session.wroteConfig !== null) {
 		const { wroteConfig } = session;
 		const kept = await withinBudget(() => removePageConfig(backend, wroteConfig, session.config), budget, "the run configuration file was removed").catch((error) => {
 			if (fs.existsSync(wroteConfig)) {
@@ -4409,14 +4514,19 @@ async function endSession(context, name, session, forgets, budget) {
 		if (kept === "kept") print(`debug end: ${name}: ${shownFile(session.project, wroteConfig)} stays (it was changed in the IDE since dw wrote it)`);
 	}
 	if ((isChromeLeft || isConfigLeft) && !forgets) {
-		context.state.updateSession(name, (stored) => stored === void 0 ? null : {
-			...stored,
-			sessionId: null,
-			breakpoints: [],
-			pause: null,
-			ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
-			ideBrowser: isChromeLeft ? stored.ideBrowser : null,
-			wroteConfig: isConfigLeft ? stored.wroteConfig : null
+		context.state.updateSession(name, (stored) => {
+			if (stored === void 0) return null;
+			const leftover = {
+				...stored,
+				sessionId: null,
+				breakpoints: [],
+				pause: null,
+				ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
+				ideBrowser: isChromeLeft ? stored.ideBrowser : null,
+				wroteConfig: isConfigLeft ? stored.wroteConfig : null
+			};
+			delete leftover.attachPid;
+			return leftover;
 		});
 		const left = [...isChromeLeft ? ["the Chrome the IDE opened"] : [], ...isConfigLeft && session.wroteConfig !== null ? [shownFile(session.project, session.wroteConfig)] : []];
 		failures.push(`DEBUG_STATE ${name}: its debugger session is over, but ${left.join(" and ")} could not be removed, and its record keeps them: run dw debug end ${name} again`);

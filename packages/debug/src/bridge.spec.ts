@@ -149,7 +149,8 @@ test('a launch the bridge took is a started session even when its state cannot b
 
   // Assert
   expect(started).toEqual({ sessionId: 'active', state: 'running' })
-  expect(received().map(([route]) => route)).toEqual(['POST /debug/launch', 'GET /state'])
+  // The first look is the one before the launch (what the editor debugged already)
+  expect(received().map(([route]) => route)).toEqual(['GET /state', 'POST /debug/launch', 'GET /state'])
 })
 
 // Value: protects=a launch that gets no answer in time is no verdict: a session that runs in the bridge's /state afterwards is the one it started; only when none runs is it the failure that names the hung request;
@@ -174,12 +175,37 @@ test('a launch without an answer is a started session when the bridge then shows
   expect(started).toEqual({ sessionId: 'active', state: 'running' })
   expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
   expect(String(failure)).toContain('took POST /debug/launch and did not answer within 0 s')
+  // Each start looks at /state before its launch (what the editor debugged already) and after it
   expect(received().map(([route]) => route)).toEqual([
+    'GET /state',
     'POST /debug/launch',
+    'GET /state',
     'GET /state',
     'POST /debug/launch',
     'GET /state',
   ])
+})
+
+// Value: protects=a session the user debugs in the editor already is never taken for dw's own: when the launch gets no answer and a session ran before it, attach fails and records nothing, so `dw debug end` cannot stop the user's session;
+//   fails_when=a session that runs after an unanswered launch is recorded as started whatever ran before the launch;
+//   no_claim=that the bridge's /state shows a session the user started by hand (the stand-in's scene says it does)
+test('a launch without an answer is no started session when the editor debugged something before it', async () => {
+  // Arrange: the editor runs a session of the user's, and the launch hangs without starting anything
+  const backend = new BridgeBackend({
+    ide: 'cursor',
+    project: '/web',
+    endpoint: bridge.url,
+    callTimeoutMs: 100,
+  })
+  scratch.arrange({ state: 'running', launchHangs: 'nothing' })
+
+  // Act
+  const failure: unknown = await backend.start('Listen for Xdebug').catch((error: unknown) => error)
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_IDE' })
+  expect(String(failure)).toContain('the editor debugged something before it already')
+  expect(received().map(([route]) => route)).toEqual(['GET /state', 'POST /debug/launch', 'GET /state'])
 })
 
 // Value: protects=breakpoints are set one POST /breakpoint per point and get the id <file>:<line>; they are listed from /breakpoints; removing sends one DELETE /breakpoint per breakpoint, with its file and line;

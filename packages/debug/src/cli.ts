@@ -296,8 +296,9 @@ async function browserRecord(context: Context, args: string[]): Promise<number> 
 /**
  * `browser-go --port <port> --url <url>`: takes the Debug browser dw opened, which `dw debug browser`
  * uses again for another page of its origin, to that page, and records the page's address. `scripts/dw`
- * (`debug_browser`) runs it after it checked that the recorded process still owns that port. A browser
- * already on that page is left as it is (going there again would reload it).
+ * (`debug_browser`) runs it after it checked that the recorded process still owns that port. The
+ * browser's own tabs say where it is: a tab already on that page is left as it is (going there again
+ * would reload it), and the recorded address only picks the tab dw opened among several of the origin.
  *
  * @example
  * ```sh
@@ -309,14 +310,7 @@ async function browserGo(context: Context, args: string[]): Promise<number> {
   const port = numberOption('browser', values, 'port', { least: 1, most: 65535 })
   const url = requiredOption('browser', values, 'url')
   const recorded = context.state.browser()
-  // On that page already: nothing to do
-  if (
-    recorded?.port === port &&
-    URL.canParse(recorded.url) &&
-    new URL(recorded.url).href === new URL(url).href
-  )
-    return EXIT_DONE
-  await goToPage(port, url)
+  await goToPage(port, url, recorded?.port === port ? recorded.url : undefined)
   context.state.locked(() => {
     const current = context.state.browser()
     // Recorded with its new address while the record still names this browser
@@ -394,7 +388,8 @@ function cookieBrowser(
   const dwBrowser = recorded?.owner === 'dw' ? recorded : null
   if (sessionName !== undefined) {
     const session = context.state.attachedSession(sessionName)
-    if (session.ideBrowser !== null) return session.ideBrowser
+    const ideBrowser = ideBrowserOf(session, recorded)
+    if (ideBrowser !== null) return ideBrowser
     if (session.ideBrowserProfile !== null) throw chromeNotFound(sessionName)
     // Cursor and VS Code debug their page in the Debug browser dw opened
     if (session.backend === 'vscode-bridge' && session.pageUrl !== null && dwBrowser !== null)
@@ -411,7 +406,7 @@ function cookieBrowser(
     ...Object.entries(context.state.records()).flatMap(([name, session]) =>
       session.ideBrowser === null && session.ideBrowserProfile === null
         ? []
-        : [{ name, origin: webOrigin(session.pageUrl), browser: session.ideBrowser }],
+        : [{ name, origin: webOrigin(session.pageUrl), browser: ideBrowserOf(session, recorded) }],
     ),
     ...(dwBrowser === null ? [] : [{ name: null, origin: webOrigin(dwBrowser.url), browser: dwBrowser }]),
   ]
@@ -441,6 +436,28 @@ function cookieBrowser(
     'DEBUG_BROWSER',
     `${asked ?? 'that address'} is the page of ${matching.length === 0 ? 'none' : 'more than one'} of the ${candidates.length} Debug browsers: ${listed}: name the session the cookie is for with --session <name>`,
   )
+}
+
+/**
+ * The Chrome a session's IDE opened, as dw knows it: the one in the session's record, else the one
+ * `browser.json` names as an IDE's on the session's profile. A dw before this record kept an IDE's
+ * Chrome in `browser.json` alone, so a session attached with it still takes its cookie after an
+ * update. {@link cookieBrowser} asks it; `scripts/dw` then checks that the process still listens.
+ *
+ * @param session - The session's record.
+ * @param recorded - What `browser.json` names, or `null` without one.
+ * @returns
+ * - The Chrome (its process, its debugging port, its profile folder)
+ * - `null` when dw knows none for the session
+ * @example
+ * ideBrowserOf({ ...session, ideBrowser: null, ideBrowserProfile: 'JavascriptDebugType_dw_debug__http___localhost_3000' }, null) // => null
+ */
+function ideBrowserOf(
+  session: StoredSession,
+  recorded: BrowserRecord | null,
+): Pick<BrowserRecord, 'pid' | 'port' | 'profile'> | null {
+  if (session.ideBrowser !== null) return session.ideBrowser
+  return recorded?.owner === 'ide' && isIdeBrowserOf(session, recorded) ? recorded : null
 }
 
 /**
@@ -482,6 +499,7 @@ async function cookie(context: Context, args: string[]): Promise<number> {
   const { values, positionals } = parsed('cookie', args, {
     url: { type: 'string' },
     port: { type: 'string' },
+    pid: { type: 'string' },
   })
   const typed = positionals[0] ?? ''
   const separator = typed.indexOf('=')
@@ -493,7 +511,12 @@ async function cookie(context: Context, args: string[]): Promise<number> {
   // The name alone: the value comes on standard input, where `scripts/dw` hands it on
   const value = separator === -1 ? fs.readFileSync(0, 'utf8') : typed.slice(separator + 1)
   if (separator === -1 && value === '') throw new UsageError('debug cookie: no value came on standard input')
-  await setCookie(port, { name, value, url })
+  // The process the shell checked on that port: the browser that answers there must be that one
+  const browserPid =
+    textOption(values, 'pid') === undefined
+      ? undefined
+      : numberOption('cookie', values, 'pid', { least: 1, most: Number.MAX_SAFE_INTEGER })
+  await setCookie(port, { name, value, url }, browserPid === undefined ? {} : { browserPid })
   // The value is never printed: it may be a credential
   context.print(`debug cookie: ${name} set for ${URL.canParse(url) ? new URL(url).origin : 'that address'}`)
   return EXIT_DONE
@@ -596,6 +619,8 @@ async function attach(context: Context, args: string[]): Promise<number> {
     ...target,
     backend: IDE_BACKENDS[ide],
     sessionId: null,
+    // The record is this attach's own until its session is in it: dw debug end leaves it while this process runs
+    attachPid: process.pid,
     config: pageRuns ?? config,
     wroteConfig: pageRuns === null ? null : pageRunConfigFile(project),
     ideBrowserProfile: pageRuns === null ? null : ideBrowserProfileName(pageRuns),
@@ -672,20 +697,29 @@ async function attach(context: Context, args: string[]): Promise<number> {
         `"${started.config}" failed to start${output === '' ? '' : `:\n${maskSecrets(output)}`}`,
       )
     }
-    // Written back also when a dw debug end dropped the record meanwhile: the session runs, and only its record ends it
-    context.state.updateSession(name, (stored) => ({
-      ...(stored ?? claimed),
-      sessionId: started.sessionId,
-      config: started.config,
-      wroteConfig: started.wroteConfig,
-      ideBrowserProfile: started.ideBrowserProfile,
-    }))
+    // Written back also when the record is gone by now (a dw debug end after this process was taken
+    // for dead): the session runs, and only its record ends it
+    context.state.updateSession(name, (stored) => {
+      const attached: StoredSession = {
+        ...(stored ?? claimed),
+        sessionId: started.sessionId,
+        config: started.config,
+        wroteConfig: started.wroteConfig,
+        ideBrowserProfile: started.ideBrowserProfile,
+      }
+      // The session is in the record: no attach owns it any more
+      delete attached.attachPid
+      return attached
+    })
     context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`)
     printPlaced(context, points, placed.users)
     return EXIT_DONE
   } catch (error) {
-    // No session came of it, and what this attach set in the IDE went again above: its record goes
-    context.state.updateSession(name, () => null)
+    // No session came of it, and what this attach set in the IDE went again above: its record goes,
+    // while it still is this attach's claim (a record another attach took under the name since stays)
+    context.state.updateSession(name, (stored) =>
+      stored === undefined || stored.attachPid === process.pid ? null : stored,
+    )
     throw error
   }
 }
@@ -1518,19 +1552,35 @@ async function endSession(
     if (!failures.includes(failure)) failures.push(failure)
     return null
   }
-  const { sessionId } = session
+  const { sessionId, attachPid } = session
+  // The record of an attach that still runs is that attach's own: its breakpoints and its run
+  // configuration file are in use, and it writes its session into the record once the IDE started it
+  if (sessionId === null && attachPid !== undefined && isProcessAlive(attachPid)) {
+    failures.push(
+      `DEBUG_STATE ${name}: its dw debug attach still runs (pid ${attachPid}), at the IDE's dialog or on its way there: wait for it, or stop that command, then run dw debug end ${name} again`,
+    )
+    return { lines, failures }
+  }
+  // A record that keeps only what an earlier end could not remove (no debugger session, no attach)
+  // has nothing left to ask the IDE: an IDE that is gone does not stop its clean-up
+  const isLeftoverOnly = sessionId === null && attachPid === undefined
   let runsInIde = false
   const backend = await withinBudget(
     () => connectedBackend(session, context.env),
     budget,
     'the IDE answered',
-  ).catch(noteFailure)
+  ).catch(isLeftoverOnly ? () => null : noteFailure)
+  // Whether dw's breakpoints may still be in the IDE: it could not be asked, or it did not remove them
+  let areBreakpointsLeft = backend === null
   if (backend !== null) {
     await withinBudget(
       () => backend.removeBreakpoints(ownBreakpoints(session)),
       budget,
       'the IDE answered',
-    ).catch(noteFailure)
+    ).catch((error: unknown) => {
+      areBreakpointsLeft = true
+      return noteFailure(error)
+    })
     if (sessionId !== null)
       await withinBudget(() => backend.stop(sessionId), budget, 'the IDE answered').catch(noteFailure)
     else {
@@ -1541,9 +1591,12 @@ async function endSession(
           noteFailure,
         )) === true
       if (runsInIde) {
-        warn(
-          `debug end: ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there`,
+        // A program may sit paused in that session, and dw has no id to stop it by: the command fails,
+        // and the record stays (unless forgotten) so that a later end looks again
+        failures.push(
+          `DEBUG_STATE ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there, then run dw debug end ${name} again`,
         )
+        if (!forgets) return { lines, failures }
       }
     }
   }
@@ -1556,7 +1609,7 @@ async function endSession(
     )
     return { lines, failures }
   }
-  if (!isEnded && session.breakpoints.length > 0) {
+  if (!isEnded && areBreakpointsLeft && session.breakpoints.length > 0) {
     // Forgotten with its breakpoints unremoved: named here, the last time dw can
     failures.push(
       `DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints
@@ -1594,7 +1647,12 @@ async function endSession(
       print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`)
   }
   let isConfigLeft = false
-  if (session.wroteConfig !== null) {
+  if (session.wroteConfig !== null && runsInIde) {
+    // The file of a configuration that runs is in use, like its Chrome: it stays with the forgotten record
+    print(
+      `debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays ("${session.config}" runs in the IDE)`,
+    )
+  } else if (session.wroteConfig !== null) {
     const { wroteConfig } = session
     const kept = await withinBudget(
       () => removePageConfig(backend, wroteConfig, session.config),
@@ -1622,19 +1680,21 @@ async function endSession(
   if ((isChromeLeft || isConfigLeft) && !forgets) {
     // The debugger is stopped and dw's breakpoints are gone: the record keeps only what is still to
     // clean up, so that a second end tries that alone
-    context.state.updateSession(name, (stored) =>
-      stored === undefined
-        ? null
-        : {
-            ...stored,
-            sessionId: null,
-            breakpoints: [],
-            pause: null,
-            ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
-            ideBrowser: isChromeLeft ? stored.ideBrowser : null,
-            wroteConfig: isConfigLeft ? stored.wroteConfig : null,
-          },
-    )
+    context.state.updateSession(name, (stored) => {
+      if (stored === undefined) return null
+      const leftover: StoredSession = {
+        ...stored,
+        sessionId: null,
+        breakpoints: [],
+        pause: null,
+        ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
+        ideBrowser: isChromeLeft ? stored.ideBrowser : null,
+        wroteConfig: isConfigLeft ? stored.wroteConfig : null,
+      }
+      // No attach owns what is left: the next end needs no IDE for it
+      delete leftover.attachPid
+      return leftover
+    })
     const left = [
       ...(isChromeLeft ? ['the Chrome the IDE opened'] : []),
       ...(isConfigLeft && session.wroteConfig !== null

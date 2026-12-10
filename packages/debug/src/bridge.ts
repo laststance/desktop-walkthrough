@@ -251,6 +251,8 @@ export class BridgeBackend implements DebuggerBackend {
   }
 
   private async launch(body: Record<string, unknown>): Promise<Started> {
+    // What the editor debugs before the launch: a session that is there already is the user's own
+    const before = await this.status(BRIDGE_SESSION_ID).catch(() => null)
     let answer: Record<string, unknown>
     try {
       answer = await this.http('POST', '/debug/launch', body)
@@ -260,6 +262,14 @@ export class BridgeBackend implements DebuggerBackend {
       // now is the one this launch started; with none, the hung request is what the user is told
       const now = await this.status(BRIDGE_SESSION_ID).catch(() => null)
       if (now === null || now.state === 'stopped') throw error
+      // A session ran before the launch already, or that could not be seen: the one that runs now may
+      // be the user's own, and dw debug end would stop it
+      if (before === null || before.state !== 'stopped') {
+        throw new DebugError(
+          'DEBUG_IDE',
+          'the Debug MCP Bridge did not answer the launch, and the editor debugged something before it already: dw cannot tell whether its own session started. Look in the editor, stop what dw should not keep, then run this command again',
+        )
+      }
       return { sessionId: BRIDGE_SESSION_ID, state: now.state }
     }
     if (answer['success'] !== true) {

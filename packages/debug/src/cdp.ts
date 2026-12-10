@@ -10,6 +10,8 @@ import net from 'node:net'
 import { DebugError } from './backend'
 import { BROWSER_CLOSE_TIMEOUT_MS, BROWSER_POLL_INTERVAL_MS, IDE_CALL_TIMEOUT_MS } from './constants'
 import { isRecord } from './utils/isRecord'
+import { isSameAddress } from './utils/isSameAddress'
+import { readNumber } from './utils/readNumber'
 import { readRecords } from './utils/readRecords'
 import { readString } from './utils/readString'
 
@@ -108,37 +110,76 @@ export function isPortFree(port: number): Promise<boolean> {
  *
  * @param port - The Debug browser's debugging port.
  * @param cookie - The cookie's name and value, and the address it belongs to.
- * @param timeoutMs - How long the browser may take to open its socket, and to answer: the tests pass a short one.
- * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer or refuses the cookie.
+ * @param options - `browserPid`: the process `scripts/dw` checked on that port; a browser that names
+ *   another process as its own gets no cookie. `timeoutMs`: how long the browser may take to open
+ *   its socket, and to answer (the tests pass a short one).
+ * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, refuses the cookie, or
+ *   is not the process that was checked.
  * @example
- * await setCookie(9222, { name: 'XDEBUG_TRIGGER', value: 'dw', url: 'http://localhost:8080' })
+ * await setCookie(9222, { name: 'XDEBUG_TRIGGER', value: 'dw', url: 'http://localhost:8080' }, { browserPid: 4301 })
  */
 export async function setCookie(
   port: number,
   cookie: { name: string; value: string; url: string },
-  timeoutMs: number = IDE_CALL_TIMEOUT_MS,
+  options: { browserPid?: number; timeoutMs?: number } = {},
 ): Promise<void> {
+  const { browserPid } = options
   await withBrowserSocket(
     port,
     async (call) => {
+      // The socket is whoever listens on the port by now (a port is used again), and the cookie may be
+      // a credential: the browser names its own process first
+      if (browserPid !== undefined) {
+        const answeringPid = browserProcessId(await call('SystemInfo.getProcessInfo'))
+        if (answeringPid !== null && answeringPid !== browserPid) {
+          throw new DebugError(
+            'DEBUG_BROWSER',
+            `the browser on port ${port} is not the process dw checked (pid ${browserPid}): the cookie was not sent`,
+          )
+        }
+      }
       resultOf(await call('Storage.setCookies', { cookies: [cookie] }), 'take the cookie')
     },
-    timeoutMs,
+    options.timeoutMs,
   )
 }
 
 /**
+ * The process id a browser names as its own in a `SystemInfo.getProcessInfo` answer; {@link setCookie}
+ * compares it with the process `scripts/dw` checked.
+ *
+ * @returns
+ * - The id of its browser process
+ * - `null` when it refuses the request or names no browser process: nothing can be compared then
+ * @example
+ * browserProcessId({ result: { processInfo: [{ type: 'browser', id: 4301, cpuTime: 1 }] } }) // => 4301
+ * browserProcessId({ result: {} })                                                           // => null
+ */
+function browserProcessId(answer: BrowserAnswer): number | null {
+  if ('refusal' in answer) return null
+  const browserProcess = readRecords(answer.result, 'processInfo').find(
+    (processInfo) => readString(processInfo, 'type') === 'browser',
+  )
+  return (browserProcess === undefined ? undefined : readNumber(browserProcess, 'id')) ?? null
+}
+
+/**
  * Takes the Debug browser to another page: its tab of the page's origin goes there, and a browser
- * with no tab of that origin opens one on it (a tab of another origin stays where it is).
- * `dw debug browser` calls it when it is asked for another page of the origin its Debug browser is on.
+ * with no tab of that origin opens one on it (a tab of another origin stays where it is). Going to a
+ * page again would reload it, so nothing is sent when a tab is on the page already, or when dw sent
+ * the browser there last and a tab of the origin is still open (the app took it on from there).
+ * `dw debug browser` calls it when it is asked for a page of the origin its Debug browser is on.
  *
  * @param port - The Debug browser's debugging port.
  * @param url - The page to go to.
- * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, or refuses a step.
+ * @param lastSentTo - The address dw sent this browser to last: with several tabs of the origin open,
+ *   the tab on that address is the one dw opened, and it is the one that goes.
+ * @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, refuses a step, or
+ *   says that it could not load the page.
  * @example
- * await goToPage(9222, 'http://localhost:3457/cart')
+ * await goToPage(9222, 'http://localhost:3457/cart', 'http://localhost:3457/')
  */
-export async function goToPage(port: number, url: string): Promise<void> {
+export async function goToPage(port: number, url: string, lastSentTo?: string): Promise<void> {
   // The origin alone in what is said: an address may carry a token in its query
   const origin = new URL(url).origin
   await withBrowserSocket(port, async (call) => {
@@ -146,8 +187,16 @@ export async function goToPage(port: number, url: string): Promise<void> {
       resultOf(await call('Target.getTargets'), 'list its tabs'),
       'targetInfos',
     ).filter((target) => readString(target, 'type') === 'page')
-    // Its tab of the page's origin alone: a tab of another origin is the user's own, and goes nowhere
-    const tab = tabs.find((target) => originOf(readString(target, 'url')) === origin)
+    // Its tabs of the page's origin alone: a tab of another origin is the user's own, and goes nowhere
+    const tabsOfOrigin = tabs.filter((target) => originOf(readString(target, 'url')) === origin)
+    // A tab is on that page already: nothing is sent
+    if (tabsOfOrigin.some((target) => isSameAddress(readString(target, 'url'), url))) return
+    // dw sent the browser to that page last, and its tab of the origin is still open: the app took it
+    // on from there (a redirect to its login page, the user's own clicks), and it is not sent back
+    if (tabsOfOrigin.length > 0 && isSameAddress(lastSentTo, url)) return
+    // With several tabs of the origin, the one dw sent there last is the one that goes on
+    const tab =
+      tabsOfOrigin.find((target) => isSameAddress(readString(target, 'url'), lastSentTo)) ?? tabsOfOrigin[0]
     const targetId = tab === undefined ? undefined : readString(tab, 'targetId')
     if (targetId === undefined) {
       // No tab of that origin (the app's tab was closed, or Chrome on macOS runs on without a window):
@@ -159,7 +208,15 @@ export async function goToPage(port: number, url: string): Promise<void> {
       await call('Target.attachToTarget', { targetId, flatten: true }),
       `go to ${origin}`,
     )
-    resultOf(await call('Page.navigate', { url }, readString(attached, 'sessionId')), `go to ${origin}`)
+    const navigated = resultOf(
+      await call('Page.navigate', { url }, readString(attached, 'sessionId')),
+      `go to ${origin}`,
+    )
+    // A page Chrome could not load (the dev server is down) comes back as an answer that names the reason
+    const loadFailure = readString(navigated, 'errorText')
+    if (loadFailure !== undefined && loadFailure !== '') {
+      throw new DebugError('DEBUG_BROWSER', `the Debug browser could not load ${origin}: ${loadFailure}`)
+    }
   })
 }
 

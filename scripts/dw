@@ -3441,11 +3441,13 @@ debug_cookie() {
     echo "dw: DEBUG_BROWSER the Debug browser no longer runs on port $port: open it again (dw debug browser <url>, or dw debug attach for PhpStorm), then set the cookie" >&2
     return 1
   fi
+  # --pid: the process that was just checked. Node asks the browser on the port for its own process
+  # before it sends the cookie, so a browser that took the port since gets nothing
   if [ -n "$value" ]; then
     # Handed on to Node on its standard input too
-    printf '%s' "$value" | debug_run cookie "$pair" --url "$url" --port "$port" || return 1
+    printf '%s' "$value" | debug_run cookie "$pair" --url "$url" --port "$port" --pid "$pid" || return 1
   else
-    debug_run cookie "$pair" --url "$url" --port "$port" || return 1
+    debug_run cookie "$pair" --url "$url" --port "$port" --pid "$pid" || return 1
   fi
   journal "🍪 デバッグブラウザに cookie「${pair%%=*}」を設定"
 }
@@ -3978,6 +3980,7 @@ cmd_start() {
   explain_code_clear
   # A resumed walkthrough gets its pages back before the HUD starts: the HUD takes pages that are there
   # at launch as already read, so the panel stays open or closed as the user left it
+  [ -z "$restore" ] || explain_restore_pictures "$restore"
   [ -z "$restore" ] || explain_restore "$restore"
   rm -f "$DW_HOME/activity-action" "$DW_HOME/activity-narration" "$DW_HOME/keycast"
   # A walkthrough closed from the HUD's settings left its session open: end it before the new one
@@ -4127,6 +4130,20 @@ explain_restore() {
   return 0
 }
 
+# The Pauses' pictures of the record DIR come back into the Explainer: dw end removed the Explainer's
+# copies, and the HUD draws a page it finds at launch. cmd_start calls it for a resumed walkthrough while
+# it holds bridge.lock: copied before that, a dw end that still held the lock would remove them again,
+# and a resume that the lock refuses would change the pictures of the walkthrough that runs. A link is
+# not followed: not a picture that is one, and not images/ itself (its pictures would be another folder's)
+explain_restore_pictures() {
+  local dir="$1" picture
+  [ ! -L "$dir/images" ] || return 0
+  for picture in "$dir"/images/pause-*.png; do
+    if [ -f "$picture" ] && [ ! -L "$picture" ]; then mkdir -p "$EXPLAIN/images" && cp "$picture" "$EXPLAIN/images/"; fi
+  done
+  return 0
+}
+
 # Read code links for the pages restored by explain_restore, sharing one per-run budget. Called after launch_hud.
 explain_restore_code() {
   local n deadline
@@ -4141,18 +4158,10 @@ explain_restore_code() {
 # their numbers, so new pages continue the count and the reader can page back to the earlier days.
 # The pages are not news: the panel comes back open or closed, as the user left it.
 cmd_resume() {
-  local name="${1:-}" dir picture
+  local name="${1:-}" dir
   [ -n "$name" ] || die "usage: dw resume <record name> (dw records lists them)"
   dir="$RECORDS/$name"
   [ -f "$dir/journal.md" ] || die "no such record: $dir (dw records lists them)"
-  # dw end removed the Explainer's copies of the Pauses' pictures: they come back from the record before the
-  # HUD starts, which draws a page it finds at launch. A link there is not followed: not a picture that is
-  # one, and not images/ itself (its pictures would be another folder's)
-  if [ ! -L "$dir/images" ]; then
-    for picture in "$dir"/images/pause-*.png; do
-      if [ -f "$picture" ] && [ ! -L "$picture" ]; then mkdir -p "$EXPLAIN/images" && cp "$picture" "$EXPLAIN/images/"; fi
-    done
-  fi
   cmd_start --name "$name" --pages-of "$dir" || return 1
   journal_writable "$dir" && printf '\n## 再開 %s\n\n' "$(date '+%Y-%m-%d %H:%M')" >> "$dir/journal.md"
   journal "⏯ 再開：解説 ${RESTORED_COUNT} 枚をパネルに戻した（次のページは $((RESTORED_LAST + 1))）"

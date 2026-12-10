@@ -67,9 +67,13 @@ export type SessionRecord = {
  * A session's record as `sessions.json` holds it. `sessionId: null`: no debugger session is known for
  * it. Its attach waits at the IDE or was killed there, or `dw debug end` stopped the debugger and left
  * something to clean up; `dw debug end <name>` removes what the record names, and no other command
- * works on it.
+ * works on it. `attachPid`: the `dw debug attach` that claimed the name, from its claim until its
+ * session is recorded; while that process runs, the record is its own, and `dw debug end` leaves it.
  */
-export type StoredSession = Omit<SessionRecord, 'sessionId'> & { sessionId: string | null }
+export type StoredSession = Omit<SessionRecord, 'sessionId'> & {
+  sessionId: string | null
+  attachPid?: number
+}
 export type Sessions = Record<string, SessionRecord>
 export type StoredSessions = Record<string, StoredSession>
 
@@ -459,12 +463,15 @@ function readStoredSession(entry: Record<string, unknown>): StoredSession | null
   if (project === undefined || endpoint === undefined || sessionId === undefined || config === undefined)
     return null
   const pause = entry['pause']
+  const attachPid = readNumber(entry, 'attachPid')
   return {
     ide,
     backend: IDE_BACKENDS[ide],
     project,
     endpoint,
     sessionId,
+    // Kept only while no debugger session is recorded: the attach that claimed the name
+    ...(attachPid === undefined || sessionId !== null ? {} : { attachPid }),
     config,
     wroteConfig: readString(entry, 'wroteConfig') ?? null,
     ideBrowserProfile: readString(entry, 'ideBrowserProfile') ?? null,

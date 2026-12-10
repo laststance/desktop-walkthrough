@@ -328,3 +328,30 @@ test('a lock left by a killed command is taken over, by one command at a time', 
   expect(given).toEqual(Array.from({ length: 40 }, (_unused, index) => index + 1))
   expect(fs.existsSync(path.join(dir, 'state.lock'))).toBe(false)
 }, 20_000)
+
+// Value: protects=a breaker left by a command that died while it took over a dead lock is the one folder no command frees by itself: the failure names that folder, and that it is the one to remove;
+//   fails_when=the failure names state.lock (removing it changes nothing: the next command meets the breaker again), or names no folder to remove;
+//   no_claim=that a breaker is left in practice (it takes a kill within the few file calls of a takeover)
+test('a breaker left by a command that died during a takeover is named as the folder to remove', async () => {
+  // Arrange: the lock of a killed command, and a breaker of the same dead owner beside it
+  const killed = await runChild(['hold'], (line, pid) => {
+    if (line === 'held') process.kill(pid, 'SIGKILL')
+  })
+  fs.cpSync(path.join(dir, 'state.lock'), path.join(dir, 'state.lock.break'), { recursive: true })
+  const state = new DebugState(dir)
+
+  // Act
+  let failure: unknown
+  try {
+    state.locked(() => undefined)
+  } catch (error) {
+    failure = error
+  }
+
+  // Assert
+  expect(killed.code).toBe(null)
+  expect(failure).toMatchObject({ code: 'DEBUG_STATE' })
+  expect(String(failure)).toContain('state.lock.break is held by pid')
+  expect(String(failure)).toContain('if no dw debug command runs, remove')
+  expect(String(failure)).toMatch(/remove \S*state\.lock\.break\)/)
+}, 20_000)
