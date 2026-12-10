@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import net from "node:net";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 // ../../hooks/secrets.ts
 /**
 * Secrets never reach the HUD: every text the Bridge writes for it passes {@link maskSecrets}. They
@@ -223,6 +225,33 @@ var DebugError = class extends Error {
 		this.name = "DebugError";
 	}
 };
+/**
+* A `setBreakpoints` that failed midway and could not take back what it had set before the failure:
+* `left` are those breakpoints, still in the IDE, and no record of dw's names them.
+*
+* Thrown by the backends' `setBreakpoints`; `cli.ts` names `left` the way the command names places.
+*
+* @example
+* ```ts
+* throw new LeftBreakpointsError(failure, [{ id: 'bp-1', position: { filePath: '/web/a.ts', line: 3 } }], 'the IDE')
+* // message: "<failure's message>; the breakpoints set before it could not be taken back, remove them in the IDE: /web/a.ts:3"
+* ```
+*/
+var LeftBreakpointsError = class extends DebugError {
+	failure;
+	left;
+	/**
+	* @param failure - What made the placement fail.
+	* @param left - The breakpoints it set before and could not remove again.
+	* @param where - Where the user removes them: `the IDE`, `the editor`.
+	*/
+	constructor(failure, left, where) {
+		super(failure.code, `${failure.message}; the breakpoints set before it could not be taken back, remove them in ${where}: ${left.map(({ position }) => `${position.filePath}:${position.line}`).join(", ")}`);
+		this.failure = failure;
+		this.left = left;
+		this.name = "LeftBreakpointsError";
+	}
+};
 // src/constants.ts
 /** Numbers and fixed texts of `dw debug`. One place, so a limit is changed once. */
 /** The MCP protocol version this client asks for at `initialize`. */
@@ -235,6 +264,12 @@ var SOURCE_MAX_BYTES = 4194304;
 var MCP_CLOSE_TIMEOUT_MS = 1e3;
 /** How much longer than its own `timeout` a waiting tool call may take before the HTTP request is given up. */
 var IDE_WAIT_GRACE_MS = 15e3;
+/**
+* How much longer than the time left of a wait one request of it may take, so that the IDE's own
+* answer to a wait that ran out still arrives: a 10 s slice of `dw debug wait` returns within about
+* 12 s even when the IDE stops answering.
+*/
+var WAIT_ANSWER_MARGIN_MS = 2e3;
 /** How long `xdebug_start_debugger_session` may wait for the session. */
 var SESSION_START_TIMEOUT_MS = 6e4;
 /**
@@ -259,12 +294,18 @@ var BROWSER_LAST_PORT = 9229;
 var BROWSER_START_WAIT_MS = 15e3;
 /** How long a Chrome gets to answer `Browser.close` on its debugging port. */
 var BROWSER_CLOSE_TIMEOUT_MS = 5e3;
+/** After `STOP`, how long the IDE gets to close its Chrome itself before dw closes it. */
+var IDE_BROWSER_OWN_CLOSE_WAIT_MS = 3e3;
+/** How long one `dw debug end` takes at most, for all its sessions together: within a tool call's two minutes. */
+var END_BUDGET_MS = 9e4;
 /** What a value whose name says it is a secret is replaced with (the mark `maskSecrets` uses). */
 var SECRET_MASK = "•••";
 /** What a value the debugger could not read is shown as. */
 var UNREADABLE_VALUE = "(not readable here)";
 /** A `--meaning` file longer than this gets a warning: a Note is a few sentences. */
 var NOTE_MEANING_MAX_BYTES = 1200;
+/** How long a command waits for `state.lock` while another holds it (held around file reads and writes only). */
+var STATE_LOCK_WAIT_MS = 5e3;
 // src/utils/escapeHtml.ts
 /**
 * Escapes a text for HTML or XML, in an attribute or between tags; the Pause page uses it for a title
@@ -307,7 +348,7 @@ var IDE_BACKENDS = {
 	cursor: "vscode-bridge",
 	code: "vscode-bridge"
 };
-/** The settings folder's product name of each JetBrains IDE (`PhpStorm2026.3`). */
+/** The product name of each JetBrains IDE's settings and caches folders (`PhpStorm2026.3`). */
 var JETBRAINS_PRODUCT_FOLDERS = {
 	phpstorm: "PhpStorm",
 	webstorm: "WebStorm"
@@ -564,7 +605,8 @@ function bridgeChromeAttachConfig(browser, project) {
 *
 * @param filePath - A path or a `file://` URL, as the debugger reported it.
 * @returns
-* - For a `file://` URL: the path without its scheme, percent escapes decoded
+* - For a `file://` URL: its path as Node reads it (escapes decoded, no query, no fragment)
+* - For a `file://` URL Node refuses (a stray `%`, another host): its path as written
 * - For anything else: the text as it is
 * @example
 * plainPath('file:///Users/me/web/src/Cart%20Form.tsx') // => '/Users/me/web/src/Cart Form.tsx'
@@ -572,12 +614,10 @@ function bridgeChromeAttachConfig(browser, project) {
 */
 function plainPath(filePath) {
 	if (!filePath.startsWith("file://")) return filePath;
-	const afterScheme = filePath.slice(7);
-	const path = afterScheme.startsWith("/") ? afterScheme : afterScheme.slice(Math.max(afterScheme.indexOf("/"), 0));
 	try {
-		return decodeURIComponent(path);
+		return fileURLToPath(filePath);
 	} catch {
-		return path;
+		return URL.canParse(filePath) ? new URL(filePath).pathname : filePath.slice(7);
 	}
 }
 // src/utils/readNumber.ts
@@ -631,6 +671,23 @@ function readString(record, key) {
 	const value = record[key];
 	return typeof value === "string" ? value : void 0;
 }
+// src/utils/waitRequestTimeout.ts
+/**
+* How long one request of a wait may take: the time left until the wait's deadline, and
+* {@link WAIT_ANSWER_MARGIN_MS} for an answer to arrive. Both backends' `waitForPause` give it to each
+* request they send, and `dw debug wait` to the look before it, so a wait keeps its budget when the
+* IDE stops answering.
+*
+* @param deadline - When the wait's time is over, in milliseconds since 1970.
+* @param now - The time now, on the same clock.
+* @returns Milliseconds: never less than the margin, also once the deadline has passed.
+* @example
+* waitRequestTimeout(10_000, 4_000)  // => 8000
+* waitRequestTimeout(10_000, 12_000) // => 2000
+*/
+function waitRequestTimeout(deadline, now) {
+	return Math.max(deadline - now, 0) + WAIT_ANSWER_MARGIN_MS;
+}
 // src/bridge.ts
 /**
 * The `vscode-bridge` backend: the Debug MCP Bridge extension (`laststance/vscode-debug-mcp`) of
@@ -674,10 +731,6 @@ var BridgeBackend = class {
 	}
 	async connect() {
 		await this.http("GET", "/health");
-		return {
-			ide: this.options.ide,
-			tools: []
-		};
 	}
 	start(config) {
 		return this.launch({ configName: config });
@@ -724,8 +777,9 @@ var BridgeBackend = class {
 				position: point
 			});
 		} catch (error) {
-			await this.removeBreakpoints(set).catch(() => void 0);
-			throw error;
+			const left = [];
+			for (const breakpoint of set) await this.removeBreakpoints([breakpoint]).catch(() => left.push(breakpoint));
+			throw left.length > 0 && error instanceof DebugError ? new LeftBreakpointsError(error, left, "the editor") : error;
 		}
 		return set;
 	}
@@ -735,10 +789,31 @@ var BridgeBackend = class {
 			line: position.line
 		});
 	}
-	async status(_sessionId) {
-		const state = BRIDGE_STATES[readString(await this.http("GET", "/state"), "state") ?? ""] ?? "stopped";
+	status(_sessionId) {
+		return this.statusWithin(this.callTimeoutMs);
+	}
+	async waitForPause(_sessionId, timeoutMs) {
+		const deadline = this.now() + timeoutMs;
+		for (;;) {
+			let status;
+			try {
+				status = await this.statusWithin(waitRequestTimeout(deadline, this.now()));
+			} catch (error) {
+				if (error instanceof BridgeNoAnswerError) return { state: "running" };
+				throw error;
+			}
+			if (status.state !== "running" || this.now() >= deadline) return status;
+			await this.sleep(250);
+		}
+	}
+	async stack(_sessionId) {
+		return (await this.frames()).map(({ frame }) => frame);
+	}
+	/** The session's state, each request to the bridge taking `timeoutMs` at most. */
+	async statusWithin(timeoutMs) {
+		const state = BRIDGE_STATES[readString(await this.http("GET", "/state", void 0, timeoutMs), "state") ?? ""] ?? "stopped";
 		if (state !== "paused") return { state };
-		const top = (await this.stack(BRIDGE_SESSION_ID))[0];
+		const top = (await this.frames(timeoutMs))[0]?.frame;
 		return top?.file === void 0 || top.line === void 0 ? { state } : {
 			state,
 			position: {
@@ -746,17 +821,6 @@ var BridgeBackend = class {
 				line: top.line
 			}
 		};
-	}
-	async waitForPause(sessionId, timeoutMs) {
-		const deadline = this.now() + timeoutMs;
-		for (;;) {
-			const status = await this.status(sessionId);
-			if (status.state !== "running" || this.now() >= deadline) return status;
-			await this.sleep(250);
-		}
-	}
-	async stack(_sessionId) {
-		return (await this.frames()).map(({ frame }) => frame);
 	}
 	async frameValues(_sessionId, frameIndex) {
 		return (await this.frameVariables(frameIndex)).map(({ value }) => value);
@@ -782,12 +846,9 @@ var BridgeBackend = class {
 		});
 		const failure = readString(answer, "error");
 		if (failure !== void 0) throw new DebugError("DEBUG_STATE", `the debugger could not evaluate it: ${failure}`);
-		const type = readString(answer, "type");
 		return {
 			name: expression,
-			value: readString(answer, "result") ?? "",
-			...type === void 0 ? {} : { type },
-			hasChildren: (readNumber(answer, "variablesReference") ?? 0) > 0
+			value: readString(answer, "result") ?? ""
 		};
 	}
 	async resume(_sessionId) {
@@ -803,7 +864,18 @@ var BridgeBackend = class {
 		return Promise.resolve();
 	}
 	async launch(body) {
-		const answer = await this.http("POST", "/debug/launch", body);
+		let answer;
+		try {
+			answer = await this.http("POST", "/debug/launch", body);
+		} catch (error) {
+			if (!(error instanceof BridgeNoAnswerError)) throw error;
+			const now = await this.status(BRIDGE_SESSION_ID).catch(() => null);
+			if (now === null || now.state === "stopped") throw error;
+			return {
+				sessionId: BRIDGE_SESSION_ID,
+				state: now.state
+			};
+		}
 		if (answer["success"] !== true) return {
 			sessionId: BRIDGE_SESSION_ID,
 			state: "failed_to_start",
@@ -811,18 +883,17 @@ var BridgeBackend = class {
 		};
 		return {
 			sessionId: BRIDGE_SESSION_ID,
-			state: (await this.status(BRIDGE_SESSION_ID)).state
+			state: await this.status(BRIDGE_SESSION_ID).then((status) => status.state, () => "running")
 		};
 	}
 	/** The call stack with the bridge's own frame ids, which its other routes take. */
-	async frames() {
-		return readRecords(await this.http("GET", "/debug/callstack"), "frames").map((entry, index) => {
+	async frames(timeoutMs = this.callTimeoutMs) {
+		return readRecords(await this.http("GET", "/debug/callstack", void 0, timeoutMs), "frames").map((entry) => {
 			const source = readString(entry, "source");
 			const line = readNumber(entry, "line");
 			return {
 				id: readNumber(entry, "id"),
 				frame: {
-					index,
 					label: readString(entry, "name") ?? "",
 					...source === void 0 ? {} : { file: this.localPath(source) },
 					...line === void 0 ? {} : { line }
@@ -847,8 +918,8 @@ var BridgeBackend = class {
 		if (answer["success"] === true) return;
 		throw new DebugError("DEBUG_STATE", `the editor did not ${action}: ${readString(answer, "error") ?? "no reason given"}`);
 	}
-	/** One request to the bridge and its JSON answer. */
-	async http(method, route, body) {
+	/** One request to the bridge and its JSON answer, `timeoutMs` at most. */
+	async http(method, route, body, timeoutMs = this.callTimeoutMs) {
 		let response;
 		try {
 			response = await fetch(`${this.options.endpoint}${route}`, {
@@ -857,10 +928,10 @@ var BridgeBackend = class {
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify(body)
 				},
-				signal: AbortSignal.timeout(this.callTimeoutMs)
+				signal: AbortSignal.timeout(timeoutMs)
 			});
 		} catch (error) {
-			if (error instanceof Error && error.name === "TimeoutError") throw new DebugError("DEBUG_IDE", `the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(this.callTimeoutMs / 1e3)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`);
+			if (error instanceof Error && error.name === "TimeoutError") throw new BridgeNoAnswerError(`the Debug MCP Bridge took ${method} ${route} and did not answer within ${Math.round(timeoutMs / 1e3)} s: look at the editor's window (it may wait at a prompt, such as whether the folder is trusted)`);
 			throw new DebugError("DEBUG_IDE", BRIDGE_START_HELP);
 		}
 		const answer = await response.json().catch(() => null);
@@ -876,20 +947,27 @@ var BridgeBackend = class {
 		return path.resolve(this.options.project, plainPath(filePath));
 	}
 };
+/**
+* `DEBUG_IDE` for a request the bridge took and did not answer in time, as opposed to a bridge that
+* refused it or is not there. `launch` looks at the bridge's state after one, since the editor may
+* have started the session all the same; `waitForPause` reads one as a wait that ran out.
+*/
+var BridgeNoAnswerError = class extends DebugError {
+	constructor(message) {
+		super("DEBUG_IDE", message);
+		this.name = "BridgeNoAnswerError";
+	}
+};
 /** The variables of a `/debug/variables` or `/debug/expand` answer, each with the reference its children are read by. */
 function variablesOf(answer) {
 	return readRecords(answer, "variables").flatMap((entry) => {
 		const name = readString(entry, "name");
 		if (name === void 0) return [];
-		const type = readString(entry, "type");
-		const reference = readNumber(entry, "variablesReference") ?? 0;
 		return [{
-			reference,
+			reference: readNumber(entry, "variablesReference") ?? 0,
 			value: {
 				name,
-				value: readString(entry, "value") ?? "",
-				...type === void 0 ? {} : { type },
-				hasChildren: reference > 0
+				value: readString(entry, "value") ?? ""
 			}
 		}];
 	});
@@ -916,7 +994,8 @@ function refuseSecondBridgeSession(sessions) {
 // src/cdp.ts
 /**
 * The Debug browser's debugging port: whether Chrome answers on it, which port is free for a new
-* one, and setting a cookie through it (Chrome DevTools Protocol, `Storage.setCookies`).
+* one, setting a cookie through it (Chrome DevTools Protocol, `Storage.setCookies`) and taking it to
+* another page (`Page.navigate`).
 *
 * `dw debug browser` and `dw debug cookie` call these; an IDE attaches to the same port by itself.
 */
@@ -999,42 +1078,133 @@ function isPortFree(port) {
 * await setCookie(9222, { name: 'XDEBUG_TRIGGER', value: 'dw', url: 'http://localhost:8080' })
 */
 async function setCookie(port, cookie) {
+	await withBrowserSocket(port, async (call) => {
+		resultOf(await call("Storage.setCookies", { cookies: [cookie] }), "take the cookie");
+	});
+}
+/**
+* Takes the Debug browser to another page: its tab of the page's origin goes there (else its first
+* tab), and a browser with no tab open opens one on it. `dw debug browser` calls it when it is asked
+* for another page of the origin its Debug browser is on.
+*
+* @param port - The Debug browser's debugging port.
+* @param url - The page to go to.
+* @throws {@link DebugError} `DEBUG_BROWSER` when the browser does not answer, or refuses a step.
+* @example
+* await goToPage(9222, 'http://localhost:3457/cart')
+*/
+async function goToPage(port, url) {
+	const origin = new URL(url).origin;
+	await withBrowserSocket(port, async (call) => {
+		const tabs = readRecords(resultOf(await call("Target.getTargets"), "list its tabs"), "targetInfos").filter((target) => readString(target, "type") === "page");
+		const tab = tabs.find((target) => originOf(readString(target, "url")) === origin) ?? tabs[0];
+		const targetId = tab === void 0 ? void 0 : readString(tab, "targetId");
+		if (targetId === void 0) {
+			resultOf(await call("Target.createTarget", { url }), `open ${origin}`);
+			return;
+		}
+		const attached = resultOf(await call("Target.attachToTarget", {
+			targetId,
+			flatten: true
+		}), `go to ${origin}`);
+		resultOf(await call("Page.navigate", { url }, readString(attached, "sessionId")), `go to ${origin}`);
+	});
+}
+/**
+* Opens the browser's own DevTools socket on `port`, runs `use` with it, and closes it again. Each
+* request waits for its own answer; the browser's events on the same socket are passed over.
+* {@link setCookie} and {@link goToPage} talk to the Debug browser through it.
+*
+* @throws {@link DebugError} `DEBUG_BROWSER` when nothing answers on the port, a request goes
+*   unanswered for {@link IDE_CALL_TIMEOUT_MS}, or the browser closes the connection first.
+* @example
+* ```ts
+* await withBrowserSocket(9222, async (call) => resultOf(await call('Target.getTargets'), 'list its tabs'))
+* ```
+*/
+async function withBrowserSocket(port, use) {
 	const socketAddress = await browserSocket(port);
 	if (socketAddress === null) throw new DebugError("DEBUG_BROWSER", `the Debug browser does not answer on its debugging port ${port}`);
-	const requestId = 1;
-	await new Promise((resolve, reject) => {
-		const socket = new WebSocket(socketAddress);
-		let isFinished = false;
-		const finish = (failure) => {
-			if (isFinished) return;
-			isFinished = true;
-			clearTimeout(timer);
-			socket.close();
-			if (failure === null) resolve();
-			else reject(new DebugError("DEBUG_BROWSER", failure));
-		};
-		const timer = setTimeout(() => finish(`the Debug browser did not answer on its debugging port ${port}`), IDE_CALL_TIMEOUT_MS);
-		socket.addEventListener("open", () => {
-			socket.send(JSON.stringify({
-				id: requestId,
-				method: "Storage.setCookies",
-				params: { cookies: [cookie] }
-			}));
-		});
-		socket.addEventListener("message", (event) => {
-			let answer;
-			try {
-				answer = JSON.parse(String(event.data));
-			} catch {
-				return;
-			}
-			if (!isRecord(answer) || answer["id"] !== requestId) return;
-			const refusal = answer["error"];
-			finish(isRecord(refusal) ? `the Debug browser refused the cookie: ${readString(refusal, "message") ?? "no reason given"}` : null);
-		});
-		socket.addEventListener("error", () => finish(`the Debug browser closed the connection on port ${port}`));
-		socket.addEventListener("close", () => finish(`the Debug browser closed the connection on port ${port} before it answered`));
+	const socket = new WebSocket(socketAddress);
+	const waiting = /* @__PURE__ */ new Map();
+	let lost = null;
+	const lose = (reason) => {
+		lost ??= new DebugError("DEBUG_BROWSER", reason);
+		for (const settle of waiting.values()) settle(lost);
+		waiting.clear();
+		return lost;
+	};
+	const opened = new Promise((resolve, reject) => {
+		socket.addEventListener("open", () => resolve());
+		socket.addEventListener("error", () => reject(lose(`the Debug browser closed the connection on port ${port}`)));
+		socket.addEventListener("close", () => reject(lose(`the Debug browser closed the connection on port ${port} before it answered`)));
 	});
+	socket.addEventListener("message", (event) => {
+		let answer;
+		try {
+			answer = JSON.parse(String(event.data));
+		} catch {
+			return;
+		}
+		const id = isRecord(answer) ? answer["id"] : void 0;
+		const settle = typeof id === "number" ? waiting.get(id) : void 0;
+		if (!isRecord(answer) || typeof id !== "number" || settle === void 0) return;
+		waiting.delete(id);
+		const refusal = answer["error"];
+		const result = answer["result"];
+		settle(isRecord(refusal) ? { refusal: readString(refusal, "message") ?? "no reason given" } : { result: isRecord(result) ? result : {} });
+	});
+	let nextId = 1;
+	const call = (method, params, sessionId) => new Promise((resolve, reject) => {
+		if (lost !== null) {
+			reject(lost);
+			return;
+		}
+		const id = nextId++;
+		const timer = setTimeout(() => {
+			waiting.delete(id);
+			reject(new DebugError("DEBUG_BROWSER", `the Debug browser did not answer on its debugging port ${port}`));
+		}, IDE_CALL_TIMEOUT_MS);
+		waiting.set(id, (answer) => {
+			clearTimeout(timer);
+			if (answer instanceof DebugError) reject(answer);
+			else resolve(answer);
+		});
+		socket.send(JSON.stringify({
+			id,
+			method,
+			...params === void 0 ? {} : { params },
+			...sessionId === void 0 ? {} : { sessionId }
+		}));
+	});
+	try {
+		await opened;
+		return await use(call);
+	} finally {
+		socket.close();
+	}
+}
+/**
+* What a request returned, for the steps of {@link setCookie} and {@link goToPage}: a refusal ends the
+* command with `DEBUG_BROWSER` and the browser's reason.
+*
+* @param what - The step, as the failure names it (`take the cookie`).
+* @example
+* resultOf({ result: { sessionId: 'S1' } }, 'go to http://localhost:3457') // => { sessionId: 'S1' }
+*/
+function resultOf(answer, what) {
+	if ("refusal" in answer) throw new DebugError("DEBUG_BROWSER", `the Debug browser refused to ${what}: ${answer.refusal}`);
+	return answer.result;
+}
+/**
+* The origin of a tab's address, which {@link goToPage} picks the tab by.
+*
+* @example
+* originOf('http://localhost:3457/cart') // => 'http://localhost:3457'
+* originOf(undefined)                    // => null
+*/
+function originOf(address) {
+	return address !== void 0 && URL.canParse(address) ? new URL(address).origin : null;
 }
 /**
 * Asks a Chrome to close itself through its debugging port (`Browser.close`): its clean way out,
@@ -1157,8 +1327,8 @@ function realHost(cachesRoot = path.join(os.homedir(), "Library", "Caches", "Jet
 * Closes the Chrome an IDE left open on a debug configuration's profile and removes the lock files a
 * dead one left there.
 *
-* @param profileName - The profile folder's name (`JavascriptDebugType_dw_debug__http___localhost_3000`).
-*   A profile of a configuration dw did not make is never touched.
+* @param profile - The profile's folder, or its name and the IDE among whose caches it lies. A profile
+*   of a configuration dw did not make is never touched.
 * @param options - `graceMs`: how long the IDE gets to close its Chrome itself first (`dw debug end`
 *   gives it a moment after `STOP`); `host`: the machine.
 * @returns
@@ -1167,14 +1337,15 @@ function realHost(cachesRoot = path.join(os.homedir(), "Library", "Caches", "Jet
 * - `cleaned` when no Chrome ran but lock files of a dead one were removed
 * - `nothing` otherwise (also when the IDE closed its Chrome itself within the grace time)
 * @example
-* await closeLeftoverIdeBrowser('JavascriptDebugType_dw_debug__http___localhost_3000') // => 'nothing'
+* await closeLeftoverIdeBrowser({ name: 'JavascriptDebugType_dw_debug__http___localhost_3000', ide: 'phpstorm' }) // => 'nothing'
 */
-async function closeLeftoverIdeBrowser(profileName, options = {}) {
-	if (!profileName.startsWith("JavascriptDebugType_dw_debug_")) return "nothing";
+async function closeLeftoverIdeBrowser(profile, options = {}) {
+	if (!("dir" in profile ? path.basename(profile.dir) : profile.name).startsWith("JavascriptDebugType_dw_debug_")) return "nothing";
 	const host = options.host ?? realHost();
+	const folders = "dir" in profile ? [profile.dir].filter(isFolder) : profileDirs(profile, host.cachesRoot);
 	let outcome = "nothing";
-	for (const profileDir of profileDirs(profileName, host.cachesRoot)) {
-		const pid = lockOwner(profileDir);
+	for (const profileDir of folders) {
+		const pid = lockOwner$1(profileDir);
 		const runs = () => pid !== null && host.isAlive(pid) && host.usesProfile(pid, profileDir);
 		if (pid !== null && runs() && !await isGoneWithin(runs, options.graceMs ?? 0, host)) {
 			const port = debuggingPort(profileDir);
@@ -1189,12 +1360,27 @@ async function closeLeftoverIdeBrowser(profileName, options = {}) {
 	}
 	return outcome;
 }
-/** Every folder named `profileName` among the IDEs' debug profiles (`<IDE>/JavaScriptDebugger/chrome-profiles/<id>/`). */
-function profileDirs(profileName, cachesRoot) {
-	return entriesOf(cachesRoot).flatMap((ide) => {
-		const profiles = path.join(cachesRoot, ide, "JavaScriptDebugger", "chrome-profiles");
-		return entriesOf(profiles).map((id) => path.join(profiles, id, profileName)).filter((profileDir) => fs.statSync(profileDir, { throwIfNoEntry: false })?.isDirectory() === true);
+/**
+* Every folder named `name` among the debug profiles of one IDE (`<IDE><version>/JavaScriptDebugger/chrome-profiles/<id>/`,
+* of every version of that IDE): never another IDE's, whose Chrome of the same name may be one the user debugs in.
+*/
+function profileDirs({ name, ide }, cachesRoot) {
+	const product = Object.entries(JETBRAINS_PRODUCT_FOLDERS).find(([jetbrainsIde]) => jetbrainsIde === ide)?.[1];
+	if (product === void 0) return [];
+	return entriesOf(cachesRoot).filter((folder) => folder.startsWith(product)).flatMap((folder) => {
+		const profiles = path.join(cachesRoot, folder, "JavaScriptDebugger", "chrome-profiles");
+		return entriesOf(profiles).map((id) => path.join(profiles, id, name)).filter(isFolder);
 	});
+}
+/**
+* Whether a profile folder is there, for {@link closeLeftoverIdeBrowser}: a recorded one the IDE
+* removed since, or a name not found under an id, is passed over.
+*
+* @example
+* isFolder('/caches/PhpStorm2026.3/JavaScriptDebugger/chrome-profiles/1/JavascriptDebugType_dw_debug__http___localhost_3000') // => true
+*/
+function isFolder(candidate) {
+	return fs.statSync(candidate, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 function entriesOf(dir) {
 	try {
@@ -1204,7 +1390,7 @@ function entriesOf(dir) {
 	}
 }
 /** The process the profile's lock names (`SingletonLock` is a link to `<host>-<pid>`), or `null` without a lock. */
-function lockOwner(profileDir) {
+function lockOwner$1(profileDir) {
 	try {
 		const pid = /-(\d+)$/.exec(fs.readlinkSync(path.join(profileDir, "SingletonLock")));
 		return pid === null ? null : Number(pid[1]);
@@ -1455,15 +1641,20 @@ var McpClient = class {
 			await response.body?.cancel();
 			return null;
 		}
-		if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
-			const parsed = await response.json().catch(() => null);
-			return isRecord(parsed) ? parsed : null;
-		}
+		const contentType = response.headers.get("content-type") ?? "";
+		let text;
 		try {
-			return await readEventStream(response, expectedId);
+			if (contentType.includes("text/event-stream")) return await readEventStream(response, expectedId);
+			text = await response.text();
 		} catch (error) {
 			if (isTimeout(error)) throw this.noAnswerWithin(timeoutMs);
 			throw new DebugError("DEBUG_IDE", `the IDE's MCP server at ${this.url} closed the connection before it answered: is the IDE still running?`);
+		}
+		try {
+			const parsed = JSON.parse(text);
+			return isRecord(parsed) && isAnswerTo(parsed, expectedId) ? parsed : null;
+		} catch {
+			return null;
 		}
 	}
 	noAnswerWithin(timeoutMs) {
@@ -1500,13 +1691,26 @@ async function readEventStream(response, expectedId) {
 			buffered = done ? "" : events.pop() ?? "";
 			for (const event of events) {
 				const message = eventMessage(event);
-				if (message !== null && message["id"] === expectedId && message["method"] === void 0) return message;
+				if (message !== null && isAnswerTo(message, expectedId)) return message;
 			}
 			if (done) return null;
 		}
 	} finally {
 		await reader.cancel().catch(() => void 0);
 	}
+}
+/**
+* Whether a JSON-RPC message is the answer to the request `expectedId`: it carries that id and no
+* method (a message with a method is the server asking, not answering). `post` asks it of a JSON body
+* and of each event of a stream.
+*
+* @example
+* isAnswerTo({ jsonrpc: '2.0', id: 2, result: {} }, 2)              // => true
+* isAnswerTo({ jsonrpc: '2.0', id: 2, method: 'roots/list' }, 2)    // => false
+* isAnswerTo({ jsonrpc: '2.0', id: 1, result: {} }, 2)              // => false
+*/
+function isAnswerTo(message, expectedId) {
+	return message["id"] === expectedId && message["method"] === void 0;
 }
 /** The JSON object in one event's `data:` lines, or `null` when it holds none. */
 function eventMessage(event) {
@@ -1538,17 +1742,24 @@ function inBatches(items, size) {
 // src/utils/isSameFile.ts
 /**
 * Whether two paths name one file, links followed; the commands and the JetBrains backend compare a
-* path dw recorded with the one an IDE reports (`/tmp/a.ts` and `/private/tmp/a.ts`).
+* path dw recorded with the one an IDE reports (`/tmp/a.ts` and `/private/tmp/a.ts`). For a file that
+* is gone, the folders above it that are still there decide.
 *
 * @example
-* isSameFile('/tmp/a.ts', '/private/tmp/a.ts') // => true on macOS, where /tmp is a link
+* isSameFile('/tmp/a.ts', '/private/tmp/a.ts')       // => true on macOS, where /tmp is a link
+* isSameFile('/tmp/gone.ts', '/private/tmp/gone.ts') // => true there too, though no such file exists
 */
 function isSameFile(left, right) {
-	if (path.resolve(left) === path.resolve(right)) return true;
+	return path.resolve(left) === path.resolve(right) || realPathOf(left) === realPathOf(right);
+}
+/** A path with its links followed: the file's own, or for a file that is gone its nearest folder's that is there, and the rest as written. */
+function realPathOf(file) {
+	const resolved = path.resolve(file);
 	try {
-		return fs.realpathSync(left) === fs.realpathSync(right);
+		return fs.realpathSync(resolved);
 	} catch {
-		return false;
+		const folder = path.dirname(resolved);
+		return folder === resolved ? resolved : path.join(realPathOf(folder), path.basename(resolved));
 	}
 }
 // src/jetbrains.ts
@@ -1622,6 +1833,7 @@ var JetBrainsBackend = class {
 	options;
 	client;
 	sleep;
+	now;
 	tools = [];
 	schemas = /* @__PURE__ */ new Map();
 	constructor(options) {
@@ -1631,6 +1843,7 @@ var JetBrainsBackend = class {
 			...options.headers === void 0 ? {} : { headers: options.headers }
 		});
 		this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+		this.now = options.now ?? Date.now;
 	}
 	async connect() {
 		await this.client.initialize();
@@ -1638,10 +1851,6 @@ var JetBrainsBackend = class {
 		this.schemas = new Map(this.tools.map((tool) => [tool.name, tool.inputSchema ?? {}]));
 		const missing = missingFromToolset(this.tools);
 		if (missing !== null) throw new DebugError("DEBUG_IDE", `the MCP server of ${this.options.ide} at ${this.options.endpoint} ${missing}`);
-		return {
-			ide: this.options.ide,
-			tools: this.tools.map((tool) => tool.name)
-		};
 	}
 	async start(config) {
 		const before = (await this.liveSessions(config)).map((session) => session.sessionId);
@@ -1672,6 +1881,12 @@ var JetBrainsBackend = class {
 	async isRunning(config) {
 		return (await this.liveSessions(config)).length > 0;
 	}
+	/**
+	* Starts a page session in a Chrome the IDE opens itself, through dw's run configuration of the
+	* page's origin (written through the IDE when it is not there as it should be). When no session
+	* comes of it, the file is deleted only while its text is exactly what this call started with: an
+	* edit made meanwhile, in the IDE or by hand, keeps it. `wroteConfig` names the file while it is there.
+	*/
 	async startBrowserDebug(target, project) {
 		const config = pageConfigName(new URL(target.url).origin);
 		const file = pageRunConfigFile(project);
@@ -1692,18 +1907,20 @@ var JetBrainsBackend = class {
 			});
 			wroteNow = true;
 			if (!await this.listsRunConfiguration(config).catch(async (error) => {
-				await this.removeConfig(file, config).catch(() => void 0);
+				await this.removeAsWritten(file, config, xml);
 				throw error;
 			})) {
-				await this.removeConfig(file, config).catch(() => void 0);
+				await this.removeAsWritten(file, config, xml);
 				throw new DebugError("DEBUG_CONFIG", `the IDE does not list "${config}": create it by hand (Run | Edit Configurations | + | JavaScript Debug, with the page's address as its URL) and run this command again`);
 			}
 		}
+		const started = await this.start(config).catch(async (error) => {
+			if (wroteNow) await this.removeAsWritten(file, config, xml);
+			throw error;
+		});
+		if (started.state === "failed_to_start") await this.removeAsWritten(file, config, xml);
 		return {
-			...await this.start(config).catch(async (error) => {
-				if (wroteNow) await this.removeConfig(file, config).catch(() => void 0);
-				throw error;
-			}),
+			...started,
 			config,
 			wroteConfig: fs.existsSync(file) ? file : null,
 			ideBrowserProfile: ideBrowserProfileName(config)
@@ -1745,8 +1962,7 @@ var JetBrainsBackend = class {
 				}
 			}
 		} catch (error) {
-			await this.removeBreakpoints(set).catch(() => void 0);
-			throw error;
+			throw !await this.removeBreakpoints(set).then(() => true, () => false) && error instanceof DebugError ? new LeftBreakpointsError(error, set, "the IDE") : error;
 		}
 		return set;
 	}
@@ -1775,42 +1991,48 @@ var JetBrainsBackend = class {
 		const left = await removal("user", stillOwn.map((breakpoint) => breakpoint.id));
 		if (left.length > 0) throw new DebugError("DEBUG_BREAKPOINT", `the IDE did not remove ${left.length} breakpoint(s) dw set (${left.join(", ")})`);
 	}
-	async status(sessionId) {
-		let result;
-		try {
-			result = await this.callTool("xdebug_get_debugger_status", { sessionId });
-		} catch (error) {
-			if (error instanceof McpToolError) return { state: "stopped" };
-			throw error;
-		}
-		const session = (isRecord(result) ? readRecords(result, "sessions") : []).find((entry) => readString(entry, "sessionId") === sessionId);
-		if (session === void 0) return { state: "stopped" };
-		return this.statusOf(readString(session, "state"), session["currentPosition"]);
+	status(sessionId) {
+		return this.statusWithin(sessionId, IDE_CALL_TIMEOUT_MS);
 	}
 	async waitForPause(sessionId, timeoutMs) {
+		const deadline = this.now() + timeoutMs;
 		let result;
 		try {
 			result = await this.callTool("xdebug_control_session", {
 				sessionId,
 				action: "WAIT_FOR_PAUSE",
 				timeout: timeoutMs
-			}, timeoutMs + IDE_WAIT_GRACE_MS);
+			}, waitRequestTimeout(deadline, this.now()));
 		} catch (error) {
-			if (error instanceof McpToolError) return this.status(sessionId);
+			if (error instanceof McpNoAnswerError) return { state: "running" };
+			if (error instanceof McpToolError) return this.statusWithin(sessionId, waitRequestTimeout(deadline, this.now()));
 			throw error;
 		}
 		const answer = isRecord(result) ? result : {};
 		const waited = this.statusOf(readString(answer, "status"), answer["newPosition"]);
-		return waited.state === "paused" && waited.position === void 0 ? this.status(sessionId) : waited;
+		return waited.state === "paused" && waited.position === void 0 ? this.statusWithin(sessionId, waitRequestTimeout(deadline, this.now())) : waited;
+	}
+	/** {@link JetBrainsBackend.status} with requests that may take `timeoutMs` at most each. */
+	async statusWithin(sessionId, timeoutMs) {
+		let result;
+		try {
+			result = await this.callTool("xdebug_get_debugger_status", { sessionId }, timeoutMs);
+		} catch (error) {
+			if (!(error instanceof McpToolError)) throw error;
+			if (await this.isListed(sessionId, timeoutMs)) throw toolFailure(error, "DEBUG_IDE");
+			return { state: "stopped" };
+		}
+		const session = (isRecord(result) ? readRecords(result, "sessions") : []).find((entry) => readString(entry, "sessionId") === sessionId);
+		if (session === void 0) return { state: "stopped" };
+		return this.statusOf(readString(session, "state"), session["currentPosition"]);
 	}
 	async stack(sessionId) {
 		const result = await this.call("xdebug_get_stack", { sessionId });
 		if (!isRecord(result)) return [];
-		return readRecords(result, "frames").map((entry, position) => {
+		return readRecords(result, "frames").map((entry) => {
 			const file = readString(entry, "file");
 			const line = readNumber(entry, "line");
 			return {
-				index: readNumber(entry, "index") ?? position,
 				label: readString(entry, "presentation") ?? "",
 				...file === void 0 ? {} : { file: this.localPath(file) },
 				...line === void 0 ? {} : { line }
@@ -1872,6 +2094,39 @@ var JetBrainsBackend = class {
 		if (this.schemas.has("invoke_ide_action")) await this.callTool("invoke_ide_action", { actionId: "Synchronize" });
 		return "removed";
 	}
+	/**
+	* Deletes the page run configuration file of a start that came to nothing, only while its text is
+	* exactly `written`, the text the start went with: an edit made while the start waited (its address
+	* changed by hand, a setting added in the IDE) keeps the file. Never throws: the start's own failure
+	* is the one the user needs.
+	*/
+	async removeAsWritten(file, config, written) {
+		if ((fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null) !== written) return;
+		await this.removeConfig(file, config).catch(() => void 0);
+	}
+	/**
+	* Whether the IDE's list of debugger sessions still has `sessionId` as a live one (running or paused).
+	*
+	* Why it exists: the status call for a session can be refused for a reason that has nothing to do
+	* with the session, and only a session the IDE no longer lists has ended. Asked by
+	* {@link JetBrainsBackend.statusWithin} after such a refusal.
+	*
+	* @param sessionId - The debugger session's id.
+	* @param timeoutMs - How long the request may take.
+	* @returns `false` when the list has no such session, or lists it as stopped.
+	* @throws {@link DebugError} `DEBUG_IDE` when the IDE refuses the list too.
+	* @example
+	* ```ts
+	* await this.isListed('sess-1', 30_000) // => true while sess-1 runs or sits paused
+	* ```
+	*/
+	async isListed(sessionId, timeoutMs) {
+		const result = await this.call("xdebug_get_debugger_status", {}, "DEBUG_IDE", timeoutMs);
+		return (isRecord(result) ? readRecords(result, "sessions") : []).some((session) => {
+			const state = sessionState(readString(session, "state"));
+			return readString(session, "sessionId") === sessionId && (state === "running" || state === "paused");
+		});
+	}
 	/** The live sessions (running or paused) of run configuration `config`, in the IDE's order. */
 	async liveSessions(config) {
 		const result = await this.call("xdebug_get_debugger_status", {});
@@ -1889,12 +2144,13 @@ var JetBrainsBackend = class {
 	async runConfigurationNames() {
 		return namesIn(await this.call("get_run_configurations", {}));
 	}
-	/** Asks for the run configurations every 500 ms, for up to 10 s, until `config` is among them. */
+	/** Asks for the run configurations every 500 ms, for 10 s by the clock, until `config` is among them. */
 	async listsRunConfiguration(config) {
-		for (let waitedMs = 0; waitedMs < RUN_CONFIG_WAIT_MS; waitedMs += 500) {
+		const deadline = this.now() + RUN_CONFIG_WAIT_MS;
+		do {
 			await this.sleep(500);
 			if ((await this.runConfigurationNames()).includes(config)) return true;
-		}
+		} while (this.now() < deadline);
 		return false;
 	}
 	/** A tool call whose own failure ends the command with `failure`. */
@@ -1916,13 +2172,11 @@ var JetBrainsBackend = class {
 	statusOf(state, position) {
 		const filePath = isRecord(position) ? readString(position, "filePath") : void 0;
 		const line = isRecord(position) ? readNumber(position, "line") : void 0;
-		const column = isRecord(position) ? readNumber(position, "column") : void 0;
 		return {
 			state: sessionState(state) ?? "stopped",
 			...filePath === void 0 || line === void 0 ? {} : { position: {
 				filePath: this.localPath(filePath),
-				line,
-				...column === void 0 ? {} : { column }
+				line
 			} }
 		};
 	}
@@ -2010,12 +2264,12 @@ var TYPE_SUFFIX = /(?:^| )\{([^{}:,="\s]+)\}$/;
 * @param presentation - One line of the toolset's text (the first line of a longer answer is used).
 * @param knownName - The name the text starts with, when the caller knows it: an expression can
 *   hold ` = ` itself.
-* @returns The value: its name (`''` when the text has none), its text, its type when one is given.
-*   The comment mark the JavaScript debugger puts before an object's preview is left out.
+* @returns The value: its name (`''` when the text has none) and its text without its type. The
+*   comment mark the JavaScript debugger puts before an object's preview is left out.
 * @example
-* presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3', type: 'int', hasChildren: false }
-* presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}', hasChildren: false }
-* presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"', hasChildren: false }
+* presentedValue('count = 3 {int}')                           // => { name: 'count', value: '3' }
+* presentedValue('body =  // Object {total: 1200}', 'body')   // => { name: 'body', value: 'Object {total: 1200}' }
+* presentedValue('"WELCOME10"')                               // => { name: '', value: '"WELCOME10"' }
 */
 function presentedValue(presentation, knownName) {
 	const firstLine = presentation.trim().split(/\r?\n/)[0] ?? "";
@@ -2025,15 +2279,12 @@ function presentedValue(presentation, knownName) {
 	const type = TYPE_SUFFIX.exec(shown);
 	if (type === null) return {
 		name,
-		value: shown,
-		hasChildren: false
+		value: shown
 	};
 	const withoutType = shown.slice(0, type.index).trim();
 	return {
 		name,
-		value: withoutType === "" ? `{${type[1]}}` : withoutType,
-		type: type[1] ?? "",
-		hasChildren: false
+		value: withoutType === "" ? `{${type[1]}}` : withoutType
 	};
 }
 /** One line of the value tree: its indent (nested lines have one), its `+` mark and the value's text. */
@@ -2046,8 +2297,7 @@ var TREE_LINE = /^(?<indent>[│\s]*)(?<branch>[├└]─ ?)?(?<mark>\+ ?)?(?<p
 * @returns The frame's own values in the tree's order; children are left out.
 * @example
 * parseValueTree('├─ count = 3 {int}\n└─ +cart = {Cart}\n   └─ items = 2')
-* // => [{ name: 'count', value: '3', type: 'int', hasChildren: false },
-* //     { name: 'cart', value: '{Cart}', type: 'Cart', hasChildren: true }]
+* // => [{ name: 'count', value: '3' }, { name: 'cart', value: '{Cart}' }]
 */
 function parseValueTree(tree) {
 	const values = [];
@@ -2067,10 +2317,7 @@ function parseValueTree(tree) {
 			previous.value = `${previous.value} ${value.value}`;
 			continue;
 		}
-		values.push({
-			...value,
-			hasChildren: parts["mark"] !== void 0
-		});
+		values.push(value);
 	}
 	return values;
 }
@@ -2274,12 +2521,13 @@ function fenceFor(code) {
 // src/state.ts
 /**
 * What `dw debug` keeps between two commands, under `$DW_HOME/debug` (folder 0700, files 0600):
-* `browser.json` (the Debug browser), `sessions.json` (the Debug sessions, their own breakpoints and
-* the Pause each is at), `counter.json` (how many Pauses so far) and `layout.json` (the frames of
+* `browser.json` (the Debug browser: the last one recorded), `sessions.json` (the Debug sessions, their
+* own breakpoints, the Chrome each one's IDE opened and the Pause each is at), `counter.json` (how many Pauses so far) and `layout.json` (the frames of
 * `dw debug layout`).
 *
 * Every file is read whole, checked, and replaced by a rename, so a command that stops halfway
-* leaves the file as it was.
+* leaves the file as it was. A read, change and write runs while the command holds the folder
+* `state.lock` ({@link DebugState.locked}), so two commands at once never write over each other.
 */
 var STATE_FILES = [
 	"browser.json",
@@ -2287,6 +2535,12 @@ var STATE_FILES = [
 	"counter.json",
 	"layout.json"
 ];
+/** The lock folder: held by one command at a time, around a read, change and write of the state files. */
+var LOCK = "state.lock";
+/** Held for an instant by the one command that takes over a lock whose owner is gone. */
+var LOCK_BREAKER = "state.lock.break";
+/** The file in a lock folder that names its owner's pid. */
+var LOCK_OWNER_FILE = "pid";
 /**
 * The state folder of `dw debug`.
 *
@@ -2300,8 +2554,40 @@ var STATE_FILES = [
 */
 var DebugState = class {
 	dir;
+	/** How many {@link DebugState.locked} steps of this process run now: a step inside a step does not take the lock again. */
+	lockDepth = 0;
 	constructor(dir) {
 		this.dir = dir;
+	}
+	/**
+	* Runs one read, change and write of the state files while this command holds `state.lock`, so
+	* two `dw debug` commands at once never write over each other's change.
+	*
+	* Every other command waits while it is held: hold it around file reads and writes only, never
+	* across a call to an IDE. `updateSession`, `nextPauseNumber`, `attach`'s claim of its name and
+	* `end`'s removal of the last state files run under it.
+	*
+	* @param step - The reads, the change and the writes. It may call `locked` again.
+	* @returns What `step` returns.
+	* @throws {@link DebugError} `DEBUG_STATE` when another command holds the lock for longer than
+	*   {@link STATE_LOCK_WAIT_MS}, naming the lock folder and that command's pid.
+	* @example
+	* ```ts
+	* state.locked(() => {
+	*   if (state.sessions()['fe'] === undefined) state.updateSession('fe', () => record)
+	* })
+	* ```
+	*/
+	locked(step) {
+		const isOutermost = this.lockDepth === 0;
+		if (isOutermost) this.takeLock();
+		this.lockDepth += 1;
+		try {
+			return step();
+		} finally {
+			this.lockDepth -= 1;
+			if (isOutermost) removeLockFolder(path.join(this.dir, LOCK));
+		}
 	}
 	/** The Chrome profile of the Debug browser: it holds the app's login, so `dw debug end` keeps it. */
 	get profileDir() {
@@ -2314,14 +2600,12 @@ var DebugState = class {
 		const port = readNumber(stored, "port");
 		const profile = readString(stored, "profile");
 		const url = readString(stored, "url");
-		const app = readString(stored, "app");
-		if (pid === void 0 || port === void 0 || profile === void 0 || url === void 0 || app === void 0) return null;
+		if (pid === void 0 || port === void 0 || profile === void 0 || url === void 0) return null;
 		return {
 			pid,
 			port,
 			profile,
 			url,
-			app,
 			owner: readString(stored, "owner") === "ide" ? "ide" : "dw"
 		};
 	}
@@ -2331,40 +2615,97 @@ var DebugState = class {
 	forgetBrowser() {
 		fs.rmSync(path.join(this.dir, "browser.json"), { force: true });
 	}
+	/**
+	* The Debug sessions: the records whose debugger session is known. A record without one is left out
+	* ({@link DebugState.records} has it), so a `wait` on every session passes it over.
+	*/
 	sessions() {
+		const sessions = Object.create(null);
+		for (const [name, stored] of Object.entries(this.records())) {
+			const session = withDebuggerSession(stored);
+			if (session !== null) sessions[name] = session;
+		}
+		return sessions;
+	}
+	/**
+	* The record named `name`, for a command that works on its debugger session (`break`, `wait <name>`,
+	* `show`, `resume`).
+	*
+	* @throws {@link DebugError} `DEBUG_STATE` when no session has that name, or when its record has no
+	*   debugger session (the message says to run `dw debug end <name>`).
+	* @example
+	* ```ts
+	* const session = state.attachedSession('fe') // session.sessionId is the debugger session's id
+	* ```
+	*/
+	attachedSession(name) {
+		const session = withDebuggerSession(this.storedSession(name));
+		if (session === null) throw new DebugError("DEBUG_STATE", `"${name}" has no debugger session (its attach did not finish, or dw debug end stopped it and left something to clean up): run dw debug end ${name}`);
+		return session;
+	}
+	/**
+	* The record named `name`, with or without a debugger session: what `dw debug end <name>` cleans up.
+	*
+	* @throws {@link DebugError} `DEBUG_STATE` when no session has that name.
+	* @example
+	* ```ts
+	* const stored = state.storedSession('fe') // stored.sessionId is null when no debugger session is known
+	* ```
+	*/
+	storedSession(name) {
+		const stored = this.records()[name];
+		if (stored === void 0) throw new DebugError("DEBUG_STATE", `no session named "${name}": dw debug status lists them, dw debug attach starts one`);
+		return stored;
+	}
+	/**
+	* Every record of `sessions.json`, also those without a debugger session: `attach` reads them for its
+	* refusals, `status` and `end` for what they list and clean up.
+	*
+	* @throws {@link DebugError} `DEBUG_STATE` when the file, or a record in it, cannot be read.
+	* @example
+	* ```ts
+	* Object.keys(state.records()) // ['fe', 'be']
+	* ```
+	*/
+	records() {
 		const stored = this.read("sessions.json");
 		const sessions = Object.create(null);
 		if (stored === null) return sessions;
 		if (!isRecord(stored)) throw new DebugError("DEBUG_STATE", `${path.join(this.dir, "sessions.json")} does not hold sessions by their names: look at the file, then move it away (the sessions it names are then ended in the IDE by hand)`);
 		for (const [name, entry] of Object.entries(stored)) {
-			const session = isRecord(entry) ? sessionRecord(entry) : null;
+			const session = isRecord(entry) ? readStoredSession(entry) : null;
 			if (session === null) throw new DebugError("DEBUG_STATE", `the record of session "${name}" in ${path.join(this.dir, "sessions.json")} cannot be read: look at the file, then move it away (its sessions are then ended in the IDE by hand)`);
 			sessions[name] = session;
 		}
 		return sessions;
 	}
 	/**
-	* Changes one session's record, or drops it.
+	* Changes one session's record, or drops it. With no record left, `sessions.json` goes.
 	*
 	* @param name - The session's name.
-	* @param change - Given the record as stored now (`undefined` for a new session), returns the one
-	*   to store, or `null` to drop the session.
+	* @param change - Given the record as stored now (`undefined` for a new session; a record without a
+	*   debugger session too), returns the one to store, or `null` to drop the session.
 	* @example
 	* state.updateSession('fe', (session) => (session === undefined ? null : { ...session, pause: null }))
 	*/
 	updateSession(name, change) {
-		const sessions = this.sessions();
-		const changed = change(sessions[name]);
-		if (changed === null) delete sessions[name];
-		else sessions[name] = changed;
-		this.write("sessions.json", sessions);
+		this.locked(() => {
+			const sessions = this.records();
+			const changed = change(sessions[name]);
+			if (changed === null) delete sessions[name];
+			else sessions[name] = changed;
+			if (Object.keys(sessions).length === 0) fs.rmSync(path.join(this.dir, "sessions.json"), { force: true });
+			else this.write("sessions.json", sessions);
+		});
 	}
 	/** Counts one more Pause and returns its number (1 for the first). */
 	nextPauseNumber() {
-		const stored = this.read("counter.json");
-		const pauses = (isRecord(stored) ? readNumber(stored, "pauses") ?? 0 : 0) + 1;
-		this.write("counter.json", { pauses });
-		return pauses;
+		return this.locked(() => {
+			const stored = this.read("counter.json");
+			const pauses = (isRecord(stored) ? readNumber(stored, "pauses") ?? 0 : 0) + 1;
+			this.write("counter.json", { pauses });
+			return pauses;
+		});
 	}
 	layout() {
 		const stored = this.read("layout.json");
@@ -2416,13 +2757,122 @@ var DebugState = class {
 		fs.writeFileSync(staged, `${JSON.stringify(content, null, 2)}\n`, { mode: 384 });
 		fs.renameSync(staged, target);
 	}
+	/** Waits for `state.lock` and takes it; a lock whose owner is gone is taken over. */
+	takeLock() {
+		fs.mkdirSync(this.dir, {
+			recursive: true,
+			mode: 448
+		});
+		const lock = path.join(this.dir, LOCK);
+		const deadline = Date.now() + STATE_LOCK_WAIT_MS;
+		for (;;) {
+			if (placeLockFolder(lock)) return;
+			const owner = lockOwner(lock);
+			if (owner !== null && !isProcessAlive(owner) && this.breakLock(lock)) continue;
+			if (Date.now() >= deadline) throw this.lockTimeout(lock);
+			sleepFor(10);
+		}
+	}
+	/**
+	* Removes a lock whose owner is gone, while this command holds the breaker. Under the breaker the
+	* lock cannot change (its owner is gone, and no other command breaks it), so two commands that saw
+	* the same dead owner never both take the lock.
+	*
+	* @returns `false` when another command holds the breaker right now.
+	*/
+	breakLock(lock) {
+		const breaker = path.join(this.dir, LOCK_BREAKER);
+		if (!placeLockFolder(breaker)) return false;
+		try {
+			const owner = lockOwner(lock);
+			if (owner !== null && !isProcessAlive(owner)) removeLockFolder(lock);
+		} finally {
+			removeLockFolder(breaker);
+		}
+		return true;
+	}
+	/** The failure of a command that waited for the lock in vain, naming the folder in its way and that folder's owner. */
+	lockTimeout(lock) {
+		const breaker = path.join(this.dir, LOCK_BREAKER);
+		const breakerOwner = lockOwner(breaker);
+		const isBreakerLeft = breakerOwner !== null && !isProcessAlive(breakerOwner);
+		const folder = isBreakerLeft ? breaker : lock;
+		return new DebugError("DEBUG_STATE", `${folder} is held by pid ${(isBreakerLeft ? breakerOwner : lockOwner(lock)) ?? "(none named)"} and was not let go within ${STATE_LOCK_WAIT_MS / 1e3} s: run this command again once that dw debug command is done (if no dw debug command runs, remove ${folder})`);
+	}
 };
+/**
+* Makes the lock folder `target` holding this process's pid, unless it exists. The folder is made
+* whole under another name and renamed into place, so no command ever sees it without its owner.
+*
+* @returns `false` when the folder exists (another command holds it).
+*/
+function placeLockFolder(target) {
+	const staged = fs.mkdtempSync(`${target}.new-`);
+	fs.writeFileSync(path.join(staged, LOCK_OWNER_FILE), `${process.pid}\n`, { mode: 384 });
+	try {
+		fs.renameSync(staged, target);
+		return true;
+	} catch (error) {
+		fs.rmSync(staged, {
+			recursive: true,
+			force: true
+		});
+		if (isRecord(error) && (error["code"] === "ENOTEMPTY" || error["code"] === "EEXIST")) return false;
+		throw error;
+	}
+}
+/** The pid a lock folder names; `null` when the folder is gone or names none that can be read. */
+function lockOwner(folder) {
+	try {
+		const pid = Number(fs.readFileSync(path.join(folder, LOCK_OWNER_FILE), "utf8").trim());
+		return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+	} catch {
+		return null;
+	}
+}
+/**
+* Removes a lock folder. It is moved away in one step first: removed in place, it would be an empty
+* folder for a moment, and a rename by another command could replace it and then lose its own.
+*/
+function removeLockFolder(folder) {
+	const away = `${folder}.gone-${randomUUID()}`;
+	try {
+		fs.renameSync(folder, away);
+	} catch (error) {
+		if (isRecord(error) && error["code"] === "ENOENT") return;
+		throw error;
+	}
+	fs.rmSync(away, {
+		recursive: true,
+		force: true
+	});
+}
+/** Blocks this process for `milliseconds`: the state's methods are synchronous, and so is their wait for the lock. */
+function sleepFor(milliseconds) {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+/**
+* A record as the Debug session's whose debugger session it names; `null` for a record without one.
+* `DebugState` reads the sessions through it, and so do `status` and `end` for a record they hold.
+*
+* @example
+* ```ts
+* withDebuggerSession({ ...stored, sessionId: null }) // => null
+* ```
+*/
+function withDebuggerSession(stored) {
+	const { sessionId } = stored;
+	return sessionId === null ? null : {
+		...stored,
+		sessionId
+	};
+}
 /** A session as `sessions.json` holds it, or `null` for an entry that is not one. */
-function sessionRecord(entry) {
+function readStoredSession(entry) {
 	const ide = readString(entry, "ide");
 	const project = readString(entry, "project");
 	const endpoint = readString(entry, "endpoint");
-	const sessionId = readString(entry, "sessionId");
+	const sessionId = entry["sessionId"] === null ? null : readString(entry, "sessionId");
 	const config = readString(entry, "config");
 	if (ide === void 0 || !isIdeName(ide)) return null;
 	if (project === void 0 || endpoint === void 0 || sessionId === void 0 || config === void 0) return null;
@@ -2436,6 +2886,7 @@ function sessionRecord(entry) {
 		config,
 		wroteConfig: readString(entry, "wroteConfig") ?? null,
 		ideBrowserProfile: readString(entry, "ideBrowserProfile") ?? null,
+		ideBrowser: isRecord(entry["ideBrowser"]) ? chromeOf(entry["ideBrowser"]) : null,
 		pageUrl: readString(entry, "pageUrl") ?? null,
 		holdLimit: readNumber(entry, "holdLimit") ?? null,
 		breakpoints: readRecords(entry, "breakpoints").flatMap((breakpoint) => {
@@ -2449,6 +2900,23 @@ function sessionRecord(entry) {
 			}];
 		}),
 		pause: isRecord(pause) ? pauseRecord(pause) : null
+	};
+}
+/**
+* A Chrome as a session's record names it (its process, its debugging port, its profile), or `null`
+* for an entry that is not one; `readStoredSession` reads `ideBrowser` through it.
+*
+* @example
+* chromeOf({ pid: 4301, port: 41234, profile: '/caches/p' }) // => { pid: 4301, port: 41234, profile: '/caches/p' }
+*/
+function chromeOf(entry) {
+	const pid = readNumber(entry, "pid");
+	const port = readNumber(entry, "port");
+	const profile = readString(entry, "profile");
+	return pid === void 0 || port === void 0 || profile === void 0 ? null : {
+		pid,
+		port,
+		profile
 	};
 }
 function pauseRecord(entry) {
@@ -2791,12 +3259,11 @@ function numberOption(command, values, name, range) {
 	if (!(number >= range.least && number <= range.most)) throw new UsageError(`debug ${command}: --${name} takes a whole number from ${range.least} to ${range.most}`);
 	return number;
 }
+/** The session a command works on, with its debugger session; refused with `DEBUG_STATE` for an unknown name or a record without one. */
 function requireSession(context, name) {
-	const session = name === void 0 ? void 0 : context.state.sessions()[name];
-	if (name === void 0 || session === void 0) throw new DebugError("DEBUG_STATE", `no session named "${name ?? ""}": dw debug status lists them, dw debug attach starts one`);
 	return {
-		name,
-		session
+		name: name ?? "",
+		session: context.state.attachedSession(name ?? "")
 	};
 }
 /** The backend of a session's IDE, connected and checked. */
@@ -2877,11 +3344,11 @@ async function browserRecord(context, args) {
 		pid: { type: "string" },
 		port: { type: "string" },
 		url: { type: "string" },
-		app: { type: "string" },
 		owner: { type: "string" },
-		profile: { type: "string" }
+		profile: { type: "string" },
+		session: { type: "string" }
 	});
-	context.state.saveBrowser({
+	const browser = {
 		pid: numberOption("browser", values, "pid", {
 			least: 1,
 			most: Number.MAX_SAFE_INTEGER
@@ -2892,8 +3359,57 @@ async function browserRecord(context, args) {
 		}),
 		profile: textOption(values, "profile") ?? context.state.profileDir,
 		url: requiredOption("browser", values, "url"),
-		app: textOption(values, "app") ?? "",
 		owner: textOption(values, "owner") === "ide" ? "ide" : "dw"
+	};
+	const session = textOption(values, "session");
+	if (browser.owner === "ide" && session === void 0) throw new UsageError("debug browser-record: --owner ide needs --session <name>");
+	context.state.locked(() => {
+		if (session !== void 0) {
+			const stored = context.state.storedSession(session);
+			const { pid, port, profile } = browser;
+			context.state.updateSession(session, () => ({
+				...stored,
+				ideBrowser: {
+					pid,
+					port,
+					profile
+				}
+			}));
+		}
+		context.state.saveBrowser(browser);
+	});
+	return EXIT_DONE;
+}
+/**
+* `browser-go --port <port> --url <url>`: takes the Debug browser dw opened, which `dw debug browser`
+* uses again for another page of its origin, to that page, and records the page's address. `scripts/dw`
+* (`debug_browser`) runs it after it checked that the recorded process still owns that port. A browser
+* already on that page is left as it is (going there again would reload it).
+*
+* @example
+* ```sh
+* node debug.mjs browser-go --port 9222 --url http://localhost:3457/cart
+* ```
+*/
+async function browserGo(context, args) {
+	const { values } = parsed("browser", args, {
+		port: { type: "string" },
+		url: { type: "string" }
+	});
+	const port = numberOption("browser", values, "port", {
+		least: 1,
+		most: 65535
+	});
+	const url = requiredOption("browser", values, "url");
+	const recorded = context.state.browser();
+	if (recorded?.port === port && URL.canParse(recorded.url) && new URL(recorded.url).href === new URL(url).href) return EXIT_DONE;
+	await goToPage(port, url);
+	context.state.locked(() => {
+		const current = context.state.browser();
+		if (current?.port === port) context.state.saveBrowser({
+			...current,
+			url
+		});
 	});
 	return EXIT_DONE;
 }
@@ -2905,23 +3421,127 @@ async function browserWait(_context, args) {
 	}), BROWSER_START_WAIT_MS);
 	return EXIT_DONE;
 }
-async function cookie(context, args) {
-	const { values, positionals } = parsed("cookie", args, { url: { type: "string" } });
-	const pair = positionals[0] ?? "";
-	const separator = pair.indexOf("=");
-	if (separator < 1) throw new UsageError("usage: dw debug cookie <name>=<value> --url <url>");
-	const url = requiredOption("cookie", values, "url");
-	const browser = runningBrowser(context);
-	if (browser === null) throw new DebugError("DEBUG_BROWSER", "no Debug browser runs: dw debug browser <url> first");
-	const name = pair.slice(0, separator);
-	await setCookie(browser.port, {
+/**
+* `cookie-target --url <url> [--session <name>]`: prints, once, the browser a cookie for `url` goes to
+* (`{"pid":…,"port":…,"profile":"…"}`). `scripts/dw` (`debug_cookie`) checks that this process still
+* listens on that port as a Chrome on that profile, then has {@link cookie} send to that port alone.
+*
+* @example
+* ```sh
+* node debug.mjs cookie-target --url http://localhost:3457/login   # {"pid":4301,"port":41234,"profile":"…"}
+* ```
+*/
+async function cookieTarget(context, args) {
+	const { values } = parsed("cookie", args, {
+		url: { type: "string" },
+		session: { type: "string" }
+	});
+	const { pid, port, profile } = cookieBrowser(context, requiredOption("cookie", values, "url"), textOption(values, "session"));
+	context.print(JSON.stringify({
+		pid,
+		port,
+		profile
+	}));
+	return EXIT_DONE;
+}
+/**
+* The browser of the app a cookie is for. With page sessions in two projects there are two such
+* Chromes, and `browser.json` names only the one recorded last: a cookie (it may be a credential)
+* must not go to the other app's.
+*
+* @param url - The cookie's address: its origin picks the session whose page has that origin.
+* @param sessionName - `--session`: that session's browser, whatever the address.
+* @returns The chosen browser: the named session's; else the one candidate whose page has the
+*   origin of `url`; else the only candidate.
+* @throws {@link DebugError} `DEBUG_BROWSER` when no browser is known, when the named session has
+*   none, or when several are and none or more than one has the origin of `url` (the message lists
+*   each with its origin and asks for `--session <name>`); `DEBUG_STATE` for an unknown session.
+* @example
+* ```ts
+* cookieBrowser(context, 'http://localhost:3457/login', undefined) // the Chrome of the session on http://localhost:3457
+* ```
+*/
+function cookieBrowser(context, url, sessionName) {
+	const recorded = context.state.browser();
+	const dwBrowser = recorded?.owner === "dw" ? recorded : null;
+	if (sessionName !== void 0) {
+		const session = context.state.attachedSession(sessionName);
+		if (session.ideBrowser !== null) return session.ideBrowser;
+		if (session.backend === "vscode-bridge" && session.pageUrl !== null && dwBrowser !== null) return dwBrowser;
+		throw new DebugError("DEBUG_BROWSER", `session "${sessionName}" has no browser dw knows of: name the session of the page the cookie is for`);
+	}
+	const candidates = [...Object.entries(context.state.sessions()).flatMap(([name, session]) => session.ideBrowser === null ? [] : [{
 		name,
-		value: pair.slice(separator + 1),
+		origin: webOrigin(session.pageUrl),
+		browser: session.ideBrowser
+	}]), ...dwBrowser === null ? [] : [{
+		name: null,
+		origin: webOrigin(dwBrowser.url),
+		browser: dwBrowser
+	}]];
+	const asked = webOrigin(url);
+	const matching = candidates.filter((candidate) => candidate.origin !== null && candidate.origin === asked);
+	const chosen = matching.length === 1 ? matching[0] : candidates.length === 1 ? candidates[0] : void 0;
+	if (chosen !== void 0) return chosen.browser;
+	if (candidates.length === 0) throw new DebugError("DEBUG_BROWSER", "no Debug browser runs: dw debug browser <url> first (for PhpStorm, dw debug attach a page session: the Chrome it opens is one)");
+	const listed = candidates.map((candidate) => `${candidate.name ?? "the Debug browser dw opened"} (${candidate.origin ?? "no web address"})`).join(", ");
+	throw new DebugError("DEBUG_BROWSER", `${asked ?? "that address"} is the page of ${matching.length === 0 ? "none" : "more than one"} of the ${candidates.length} Debug browsers: ${listed}: name the session the cookie is for with --session <name>`);
+}
+/**
+* The origin of a web address, for {@link cookieBrowser}: the origins it compares and the only part of
+* an address it prints.
+*
+* @returns The origin; `null` for no address or one that is no http(s) address.
+* @example
+* webOrigin('http://localhost:3457/login?next=/cart') // => 'http://localhost:3457'
+* webOrigin('about:blank')                            // => null
+*/
+function webOrigin(address) {
+	return address !== null && isWebAddress(address) ? new URL(address).origin : null;
+}
+/**
+* `cookie <name>[=<value>] --url <url> --port <port>`: sets one cookie in the Chrome on `port`, the one
+* `scripts/dw` checked after {@link cookieTarget} named it. No record is read again here. Without
+* `=<value>` the value is read from standard input, so a credential is no argument of this process.
+*/
+async function cookie(context, args) {
+	const { values, positionals } = parsed("cookie", args, {
+		url: { type: "string" },
+		port: { type: "string" }
+	});
+	const typed = positionals[0] ?? "";
+	const separator = typed.indexOf("=");
+	const name = separator === -1 ? typed : typed.slice(0, separator);
+	if (name === "") throw new UsageError("usage: dw debug cookie <name>[=<value>] --url <url> [--session <name>]");
+	const url = requiredOption("cookie", values, "url");
+	const port = numberOption("cookie", values, "port", {
+		least: 1,
+		most: 65535
+	});
+	const value = separator === -1 ? fs.readFileSync(0, "utf8") : typed.slice(separator + 1);
+	if (separator === -1 && value === "") throw new UsageError("debug cookie: no value came on standard input");
+	await setCookie(port, {
+		name,
+		value,
 		url
 	});
 	context.print(`debug cookie: ${name} set for ${URL.canParse(url) ? new URL(url).origin : "that address"}`);
 	return EXIT_DONE;
 }
+/**
+* Plans the frames of `dw debug layout`, or records them once the windows took them.
+*
+* `scripts/dw` (`debug_layout`) runs it twice with the same screen: first without `--record`, for the
+* frames it places the windows at; then with `--record` once every window took its frame, which keeps
+* them in `layout.json` (the Note's anchor). A layout that was not applied (the gate ended the
+* command, or a window kept its own size) never reaches `layout.json`: the one before stays.
+*
+* @example
+* ```sh
+* node debug.mjs layout --width 1728 --height 1117 --top 33 --dock 0           # prints the frames as JSON
+* node debug.mjs layout --width 1728 --height 1117 --top 33 --dock 0 --record  # keeps them in layout.json
+* ```
+*/
 async function layout(context, args) {
 	const { values } = parsed("layout", args, {
 		width: { type: "string" },
@@ -2929,7 +3549,8 @@ async function layout(context, args) {
 		top: { type: "string" },
 		dock: { type: "string" },
 		browser: { type: "string" },
-		note: { type: "string" }
+		note: { type: "string" },
+		record: { type: "boolean" }
 	});
 	const pixels = {
 		least: 0,
@@ -2954,7 +3575,10 @@ async function layout(context, args) {
 			fallback: 36
 		})
 	});
-	context.state.saveLayout(frames);
+	if (values["record"] === true) {
+		context.state.saveLayout(frames);
+		return EXIT_DONE;
+	}
 	const [, , browserWidth, browserHeight] = frames.browser;
 	const [, , ideWidth, ideHeight] = frames.ide;
 	context.print(JSON.stringify({
@@ -2986,63 +3610,102 @@ async function attach(context, args) {
 		least: 1,
 		most: 86400
 	});
-	const sessions = context.state.sessions();
-	if (sessions[name] !== void 0) throw new DebugError("DEBUG_STATE", `a session named "${name}" exists: dw debug end ${name} first`);
 	const isJetBrains = IDE_BACKENDS[ide] === "jetbrains";
-	if (!isJetBrains) refuseSecondBridgeSession(sessions);
 	const page = config === "@chrome" ? pageOf(context, textOption(values, "url"), isJetBrains) : null;
 	const asked = values["break"];
 	const points = (Array.isArray(asked) ? asked : []).map((typed) => pointOf(project, String(typed)));
-	if (isJetBrains) {
-		const runs = page === null ? config : pageConfigName(new URL(page.url).origin);
-		const sharing = Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && (page === null ? other.ide === ide && other.project === project && other.config === runs : other.ideBrowserProfile === ideBrowserProfileName(runs)));
-		if (sharing !== void 0) throw new DebugError("DEBUG_STATE", `session "${sharing[0]}" already runs "${runs}": use it, or dw debug end ${sharing[0]} first`);
-		const onProjectPage = page === null ? void 0 : Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && other.pageUrl !== null && isSameFile(other.project, project));
-		if (onProjectPage !== void 0) throw new DebugError("DEBUG_STATE", `session "${onProjectPage[0]}" already debugs a page of this project, and dw keeps one page run configuration per project: dw debug end ${onProjectPage[0]} first`);
-	}
 	const target = {
 		ide,
 		project,
 		endpoint: endpointOf(ide, context.env)
 	};
-	const backend = await connectedBackend(target, context.env);
-	if (isJetBrains && page !== null) {
-		const runs = pageConfigName(new URL(page.url).origin);
-		if (await backend.isRunning(runs)) throw new DebugError("DEBUG_STATE", `"${runs}" runs in the IDE already: stop it there, then run this command again (dw ends what it started, so it starts its own)`);
-		if (await closeLeftoverIdeBrowser(ideBrowserProfileName(pageConfigName(new URL(page.url).origin)), { host: ideBrowserHost(context.env) }) === "closed") context.warn("debug attach: a Chrome of an earlier debug session was still open on this configuration: closed");
-	}
-	const placed = await placeBreakpoints(backend, [], points);
-	if (isJetBrains) context.warn("debug attach: the IDE may ask in a dialog (\"Confirm Command Execution\") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)");
-	const started = await (page === null ? backend.start(config).then((answer) => ({
-		...answer,
-		config,
-		wroteConfig: null,
-		ideBrowserProfile: null
-	})) : backend.startBrowserDebug(page, project)).catch(async (error) => {
-		await takeBack(context, backend, placed.set, project);
-		throw error;
-	});
-	if (started.state === "failed_to_start") {
-		await takeBack(context, backend, placed.set, project);
-		if (started.wroteConfig !== null) await backend.removeConfig(started.wroteConfig, started.config).catch(() => void 0);
-		const output = (started.output ?? "").trim().split(/\r?\n/).slice(0, 20).join("\n");
-		throw new DebugError("DEBUG_CONFIG", `"${started.config}" failed to start${output === "" ? "" : `:\n${maskSecrets(output)}`}`);
-	}
-	context.state.updateSession(name, () => ({
+	const pageRuns = isJetBrains && page !== null ? pageConfigName(new URL(page.url).origin) : null;
+	const claimed = {
 		...target,
 		backend: IDE_BACKENDS[ide],
-		sessionId: started.sessionId,
-		config: started.config,
-		wroteConfig: started.wroteConfig,
-		ideBrowserProfile: started.ideBrowserProfile,
+		sessionId: null,
+		config: pageRuns ?? config,
+		wroteConfig: pageRuns === null ? null : pageRunConfigFile(project),
+		ideBrowserProfile: pageRuns === null ? null : ideBrowserProfileName(pageRuns),
+		ideBrowser: null,
 		pageUrl: page?.url ?? null,
 		holdLimit,
-		breakpoints: placed.set.map(asOwnBreakpoint),
+		breakpoints: [],
 		pause: null
-	}));
-	context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`);
-	printPlaced(context, points, placed.users);
-	return EXIT_DONE;
+	};
+	claimSession(context, name, claimed);
+	try {
+		const backend = await connectedBackend(target, context.env);
+		if (pageRuns !== null) {
+			if (await backend.isRunning(pageRuns)) throw new DebugError("DEBUG_STATE", `"${pageRuns}" runs in the IDE already: stop it there, then run this command again (dw ends what it started, so it starts its own)`);
+			if (await closeLeftoverIdeBrowser({
+				name: ideBrowserProfileName(pageRuns),
+				ide
+			}, { host: ideBrowserHost(context.env) }) === "closed") context.warn("debug attach: a Chrome of an earlier debug session was still open on this configuration: closed");
+		}
+		const placed = await placeBreakpoints(backend, [], points);
+		context.state.updateSession(name, (stored) => ({
+			...stored ?? claimed,
+			breakpoints: placed.set.map(asOwnBreakpoint)
+		}));
+		if (isJetBrains) context.warn("debug attach: the IDE may ask in a dialog (\"Confirm Command Execution\") to allow this run configuration: press Allow there (brave mode in Settings | Tools | MCP Server stops the question)");
+		const started = await (page === null ? backend.start(config).then((answer) => ({
+			...answer,
+			config,
+			wroteConfig: null,
+			ideBrowserProfile: null
+		})) : backend.startBrowserDebug(page, project)).catch(async (error) => {
+			await takeBack(context, backend, placed.set, project);
+			throw error;
+		});
+		if (started.state === "failed_to_start") {
+			await takeBack(context, backend, placed.set, project);
+			if (started.wroteConfig !== null) context.warn(`debug attach: ${shownFile(project, started.wroteConfig)} stays (it was changed since dw wrote it)`);
+			const output = (started.output ?? "").trim().split(/\r?\n/).slice(0, 20).join("\n");
+			throw new DebugError("DEBUG_CONFIG", `"${started.config}" failed to start${output === "" ? "" : `:\n${maskSecrets(output)}`}`);
+		}
+		context.state.updateSession(name, (stored) => ({
+			...stored ?? claimed,
+			sessionId: started.sessionId,
+			config: started.config,
+			wroteConfig: started.wroteConfig,
+			ideBrowserProfile: started.ideBrowserProfile
+		}));
+		context.print(`debug attach: ${name} ${started.state} (${ide}, ${started.config})`);
+		printPlaced(context, points, placed.users);
+		return EXIT_DONE;
+	} catch (error) {
+		context.state.updateSession(name, () => null);
+		throw error;
+	}
+}
+/**
+* Takes a session's name for an attach before the IDE hears of anything, in one locked step: every
+* refusal that reads the other sessions runs, then the record is written without a debugger session.
+* Two attaches at once can then never both pass a refusal, and one that is killed while it waits at
+* the IDE leaves a record that `dw debug end <name>` cleans up after.
+*
+* @param claimed - The record as it is written: `sessionId` is `null`.
+* @throws {@link DebugError} `DEBUG_STATE` when the name is taken, the bridge's one session is in use,
+*   a session runs the same run configuration or the same page origin, or a page session of the
+*   project exists (dw keeps one page run configuration file per project).
+*/
+function claimSession(context, name, claimed) {
+	const { ide, project } = claimed;
+	const isPage = claimed.pageUrl !== null;
+	context.state.locked(() => {
+		const sessions = context.state.records();
+		if (sessions[name] !== void 0) throw new DebugError("DEBUG_STATE", `a session named "${name}" exists: dw debug end ${name} first`);
+		if (claimed.backend !== "jetbrains") refuseSecondBridgeSession(sessions);
+		else {
+			const runs = claimed.config;
+			const sharing = Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && (isPage ? other.ideBrowserProfile === claimed.ideBrowserProfile : other.ide === ide && other.project === project && other.config === runs));
+			if (sharing !== void 0) throw new DebugError("DEBUG_STATE", `session "${sharing[0]}" already runs "${runs}": use it, or dw debug end ${sharing[0]} first`);
+			const onProjectPage = isPage ? Object.entries(sessions).find(([, other]) => other.backend === "jetbrains" && other.pageUrl !== null && isSameFile(other.project, project)) : void 0;
+			if (onProjectPage !== void 0) throw new DebugError("DEBUG_STATE", `session "${onProjectPage[0]}" already debugs a page of this project, and dw keeps one page run configuration per project: dw debug end ${onProjectPage[0]} first`);
+		}
+		context.state.updateSession(name, () => claimed);
+	});
 }
 /**
 * Removes the breakpoints an attach had set for a session that did not start. When the IDE cannot be
@@ -3123,6 +3786,7 @@ async function breakpoints(context, args) {
 		breakpoints: [...stored.breakpoints.filter((ownOne) => !placed.stale.some((gone) => gone.file === ownOne.file && gone.line === ownOne.line)), ...placed.set.map(asOwnBreakpoint)]
 	});
 	printPlaced(context, points, placed.users);
+	if (session.backend === "jetbrains" && session.pageUrl !== null && placed.set.length > 0) context.warn(`debug break: ${name} debugs a page, and a breakpoint added while it runs may not pause in code the page has loaded already: dw debug end ${name}, then dw debug attach ${name} … --break <file>:<line>, is the sure way`);
 	return EXIT_DONE;
 }
 /**
@@ -3137,7 +3801,8 @@ async function breakpoints(context, args) {
 * @returns `set`: the breakpoints this call set; `users`: the points left to the user's own breakpoints;
 *   `stale`: dw's records of breakpoints that are gone from the IDE, for the caller to drop.
 * @throws {@link DebugError} `DEBUG_BREAKPOINT` when the IDE set none at one of the points it was
-*   sent: what this call did set is removed again.
+*   sent: what this call did set is removed again. A request that failed midway passes on its failure,
+*   naming the points whose breakpoints the backend could not take back.
 */
 async function placeBreakpoints(backend, own, points) {
 	if (points.length === 0) return {
@@ -3158,7 +3823,11 @@ async function placeBreakpoints(backend, own, points) {
 	});
 	const users = points.filter((point) => recordedAt(point) === void 0 && isInIde(point));
 	const toSend = points.filter((point) => !isInIde(point));
-	const set = await backend.setBreakpoints(toSend.map((point) => point.position));
+	const set = await backend.setBreakpoints(toSend.map((point) => point.position)).catch((error) => {
+		if (!(error instanceof LeftBreakpointsError)) throw error;
+		const left = toSend.filter((point) => error.left.some((breakpoint) => isSamePlace(breakpoint.position, point.position)));
+		throw new DebugError(error.code, `${error.failure.message}: the breakpoints this call set before it could not be taken back and may remain in the IDE, remove them there: ${left.map((point) => point.shown).join(", ")}`);
+	});
 	const refused = toSend.filter((point) => !set.some((breakpoint) => isSamePlace(breakpoint.position, point.position)));
 	if (refused.length > 0) {
 		const isTakenBack = await backend.removeBreakpoints(set).then(() => true, () => false);
@@ -3226,6 +3895,7 @@ async function wait(context, args) {
 	});
 	if (asked > 90) context.warn(`debug wait: --timeout is 90 s at most: waiting 90 s`);
 	const timeoutMs = Math.min(asked, 90) * 1e3;
+	const deadline = Date.now() + timeoutMs;
 	const named = positionals.length > 0;
 	const targets = named ? positionals.map((name) => requireSession(context, name)) : Object.entries(context.state.sessions()).map(([name, session]) => ({
 		name,
@@ -3235,13 +3905,15 @@ async function wait(context, args) {
 	const outcome = await firstOutcome(targets.map(async ({ name, session }) => {
 		let watched;
 		try {
-			const backend = await connectedBackend(session, context.env);
-			watched = {
-				name,
-				session,
-				backend,
-				status: await backend.status(session.sessionId)
-			};
+			watched = await withinWait((async () => {
+				const backend = await connectedBackend(session, context.env);
+				return {
+					name,
+					session,
+					backend,
+					status: await backend.status(session.sessionId)
+				};
+			})(), deadline, name);
 		} catch (error) {
 			if (named || !(error instanceof DebugError) || error.code !== "DEBUG_IDE") throw error;
 			context.warn(`debug wait: ${name} is not waited on: its IDE does not answer`);
@@ -3266,13 +3938,14 @@ async function wait(context, args) {
 				pause: null
 			}
 		};
-		if (timeoutMs === 0) return {
+		const left = deadline - Date.now();
+		if (left <= 0) return {
 			kind: "running",
 			watched
 		};
 		let status;
 		try {
-			status = await watched.backend.waitForPause(session.sessionId, timeoutMs);
+			status = await watched.backend.waitForPause(session.sessionId, left);
 		} catch (error) {
 			if (named) throw error;
 			return {
@@ -3303,6 +3976,24 @@ async function wait(context, args) {
 	const stillRunning = targets.map((target) => target.name).filter((name) => outcome.stillRunning.includes(name));
 	context.print(`running ${stillRunning.join(" ")}`);
 	return EXIT_NOT_YET;
+}
+/**
+* Settles as `promise` does, or fails with `DEBUG_IDE` once the wait's time and a margin are over:
+* `wait` gives it a session's connect and first look, so it keeps its budget when an IDE stops
+* answering (the backends' `waitForPause` keep it on their own). The request is left open: the
+* command ends the process when it is done.
+*
+* @param deadline - When the wait's time is over, in milliseconds since 1970.
+* @param name - The session's name, for the failure.
+* @example
+* const status = await withinWait(backend.status(session.sessionId), Date.now() + 10_000, 'fe')
+*/
+function withinWait(promise, deadline, name) {
+	let timer;
+	const late = new Promise((_resolve, reject) => {
+		timer = setTimeout(() => reject(new DebugError("DEBUG_IDE", `the IDE of ${name} gave no answer within the time of this wait: is it still running?`)), waitRequestTimeout(deadline, Date.now()));
+	});
+	return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 /**
 * The outcome of a wait on several sessions. The first Pause wins. A named session that ended is
@@ -3385,15 +4076,19 @@ async function show(context, args) {
 		valueLines: chosen.map(valueLine),
 		holdUntil: session.holdLimit === null ? null : pause.since + session.holdLimit
 	};
-	fs.writeFileSync(path.join(scratch, "pause.json"), JSON.stringify(shown));
+	const kept = {
+		...shown,
+		source
+	};
+	fs.writeFileSync(path.join(scratch, "pause.json"), JSON.stringify(kept));
 	context.print(JSON.stringify(shown));
 	return EXIT_DONE;
 }
 /**
 * The text of the file a session is paused in, for the code on its page and the names on its line;
-* `show` and `show-markdown` both read it here. The path is the debugger's word (a source map can
-* name any file), so only a file of the session's project is read: `null` for one elsewhere, and
-* the Pause then lists its values under its position.
+* `show` reads it here once and keeps it for `show-markdown`. The path is the debugger's word (a
+* source map can name any file), so only a file of the session's project is read: `null` for one
+* elsewhere, and the Pause then lists its values under its position.
 */
 function codeOf(context, paused) {
 	const project = context.state.sessions()[paused.session]?.project;
@@ -3419,7 +4114,7 @@ function sourceOf(file) {
 		return null;
 	}
 }
-/** The Pause `show` left in the scratch folder. */
+/** The Pause `show` left in the scratch folder, with the file's text as it read it. */
 function shownPause(scratch) {
 	let stored;
 	try {
@@ -3442,7 +4137,8 @@ function shownPause(scratch) {
 		shownFile: shown,
 		line,
 		label: readString(record, "label") ?? "",
-		valueLines: Array.isArray(valueLines) ? valueLines.filter((entry) => typeof entry === "string") : []
+		valueLines: Array.isArray(valueLines) ? valueLines.filter((entry) => typeof entry === "string") : [],
+		source: readString(record, "source") ?? null
 	};
 }
 async function showMarkdown(context, args) {
@@ -3454,7 +4150,7 @@ async function showMarkdown(context, args) {
 	});
 	const scratch = requiredOption("show", values, "scratch");
 	const meaningFile = requiredOption("show", values, "meaning");
-	const snapshot = shownPause(scratch);
+	const { source, ...snapshot } = shownPause(scratch);
 	const meaning = fs.readFileSync(meaningFile, "utf8");
 	const page = path.join(scratch, "page.md");
 	const note = path.join(scratch, "note.md");
@@ -3462,7 +4158,7 @@ async function showMarkdown(context, args) {
 		meaning,
 		title: requiredOption("show", values, "title"),
 		snapshot,
-		source: codeOf(context, snapshot),
+		source,
 		picture: textOption(values, "picture") ?? null
 	}));
 	fs.writeFileSync(note, noteMarkdown({
@@ -3499,12 +4195,17 @@ async function resume(context, args) {
 }
 async function listSessions(context, args) {
 	parsed("status", args, {});
-	const sessions = Object.entries(context.state.sessions());
-	if (sessions.length === 0) {
+	const records = Object.entries(context.state.records());
+	if (records.length === 0) {
 		context.print("debug: no sessions");
 		return EXIT_DONE;
 	}
-	for (const [name, session] of sessions) {
+	for (const [name, stored] of records) {
+		const session = withDebuggerSession(stored);
+		if (session === null) {
+			context.print(`${name} without a debugger session ${stored.ide} "${stored.config}" breakpoints ${stored.breakpoints.length} (its attach did not finish, or its end left something behind: dw debug end ${name} removes it)`);
+			continue;
+		}
 		let state = "unreachable";
 		let position;
 		try {
@@ -3522,55 +4223,180 @@ async function end(context, args) {
 	const { values, positionals } = parsed("end", args, { forget: { type: "boolean" } });
 	const forgets = values["forget"] === true;
 	const endsAll = positionals[0] === void 0;
-	const targets = endsAll ? Object.entries(context.state.sessions()).map(([name, session]) => ({
+	const targets = endsAll ? Object.entries(context.state.records()).map(([name, session]) => ({
 		name,
 		session
-	})) : [requireSession(context, positionals[0])];
-	const failures = [];
-	for (const { name, session } of targets) {
-		const failuresBefore = failures.length;
-		const noteFailure = (error) => {
-			failures.push(error instanceof DebugError ? `${error.code} ${name}: ${error.message}` : `DEBUG_IDE ${name}: ${String(error)}`);
-			return null;
-		};
-		const backend = await connectedBackend(session, context.env).catch(noteFailure);
-		if (backend !== null) {
-			await backend.removeBreakpoints(ownBreakpoints(session)).catch(noteFailure);
-			await backend.stop(session.sessionId).catch(noteFailure);
-		}
-		const isEnded = failures.length === failuresBefore;
-		if (!isEnded && !forgets) {
-			failures.push(`DEBUG_STATE ${name}: not ended, and its record is kept: run dw debug end ${name} again once the IDE answers (it may still sit paused there), or dw debug end ${name} --forget to drop the record as it is`);
-			continue;
-		}
-		if (!isEnded && session.breakpoints.length > 0) failures.push(`DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints.map((own) => `${shownFile(session.project, own.file)}:${own.line}`).join(", ")}`);
-		if (session.ideBrowserProfile !== null) {
-			if (await closeLeftoverIdeBrowser(session.ideBrowserProfile, {
-				graceMs: 3e3,
-				host: ideBrowserHost(context.env)
-			}).catch(noteFailure) === "closed") context.print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`);
-		}
-		if (session.wroteConfig !== null) {
-			const { wroteConfig } = session;
-			if (await removePageConfig(backend, wroteConfig, session.config).catch((error) => {
-				if (fs.existsSync(wroteConfig)) {
-					noteFailure(error);
-					failures.push(`DEBUG_CONFIG ${name}: ${wroteConfig} could not be deleted: delete it by hand`);
-				} else context.warn(`debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`);
-				return "removed";
-			}) === "kept") context.print(`debug end: ${name}: ${shownFile(session.project, session.wroteConfig)} stays (it was changed in the IDE since dw wrote it)`);
-		}
-		const browser = context.state.browser();
-		if (session.ideBrowserProfile !== null && browser?.owner === "ide" && path.basename(browser.profile) === session.ideBrowserProfile) context.state.forgetBrowser();
-		context.state.updateSession(name, () => null);
-		context.print(isEnded ? `debug end: ${name} ended` : `debug end: ${name} forgotten (it was not ended)`);
-	}
+	})) : [{
+		name: positionals[0] ?? "",
+		session: context.state.storedSession(positionals[0] ?? "")
+	}];
+	const budget = endBudget(context.env);
+	const ended = await Promise.all(targets.map(({ name, session }) => endSession(context, name, session, forgets, budget)));
+	for (const { lines } of ended) for (const line of lines) if (line.isWarning) context.warn(line.text);
+	else context.print(line.text);
 	if (endsAll) {
-		if (Object.keys(context.state.sessions()).length === 0) context.state.clear();
+		context.state.locked(() => {
+			if (Object.keys(context.state.records()).length === 0) context.state.clear();
+		});
 		if (targets.length === 0) context.print("debug end: no sessions");
 	}
+	const failures = ended.flatMap((one) => one.failures);
 	for (const failure of failures) context.warn(`dw: ${failure}`);
 	return failures.length === 0 ? EXIT_DONE : EXIT_FAILED;
+}
+/**
+* The budget of one `dw debug end`: {@link END_BUDGET_MS}, or the whole seconds in `DW_DEBUG_END_BUDGET`
+* (the checks give it a few). `end` takes it once, before it ends any session.
+*
+* @example
+* ```ts
+* endBudget({ DW_DEBUG_END_BUDGET: '2' }).seconds // => 2
+* ```
+*/
+function endBudget(env) {
+	const asked = env["DW_DEBUG_END_BUDGET"];
+	const seconds = asked !== void 0 && /^[1-9]\d*$/.test(asked) ? Number(asked) : END_BUDGET_MS / 1e3;
+	return {
+		deadline: Date.now() + seconds * 1e3,
+		seconds
+	};
+}
+/**
+* Runs one step of `dw debug end` in the time its budget has left.
+*
+* @param step - Started here, unless no time is left.
+* @param what - What the step does, as the failure names it (`the IDE answered`).
+* @throws {@link DebugError} `DEBUG_IDE` when the budget runs out first. The step may still be out:
+*   `main` exits the process all the same.
+*/
+function withinBudget(step, budget, what) {
+	const ranOut = new DebugError("DEBUG_IDE", `the ${budget.seconds} s dw debug end has for all its sessions ran out before ${what}`);
+	const left = budget.deadline - Date.now();
+	if (left <= 0) return Promise.reject(ranOut);
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(ranOut), left);
+		step().then((value) => {
+			clearTimeout(timer);
+			resolve(value);
+		}, (error) => {
+			clearTimeout(timer);
+			reject(error);
+		});
+	});
+}
+/**
+* Ends one session for `dw debug end`: its breakpoints removed and its debugger session stopped, then
+* the IDE's Chrome and the page run configuration file cleaned up. Each step is tried whatever the one
+* before it did, in the time the budget has left. A session that could not be ended keeps its record
+* as it is (unless `forgets`); one that stopped but left its Chrome or its file keeps a record of
+* those alone. `end` runs one per session, all at the same time.
+*/
+async function endSession(context, name, session, forgets, budget) {
+	const lines = [];
+	const failures = [];
+	const print = (text) => {
+		lines.push({
+			isWarning: false,
+			text
+		});
+	};
+	const warn = (text) => {
+		lines.push({
+			isWarning: true,
+			text
+		});
+	};
+	const noteFailure = (error) => {
+		const failure = error instanceof DebugError ? `${error.code} ${name}: ${error.message}` : `DEBUG_IDE ${name}: ${String(error)}`;
+		if (!failures.includes(failure)) failures.push(failure);
+		return null;
+	};
+	const { sessionId } = session;
+	let runsInIde = false;
+	const backend = await withinBudget(() => connectedBackend(session, context.env), budget, "the IDE answered").catch(noteFailure);
+	if (backend !== null) {
+		await withinBudget(() => backend.removeBreakpoints(ownBreakpoints(session)), budget, "the IDE answered").catch(noteFailure);
+		if (sessionId !== null) await withinBudget(() => backend.stop(sessionId), budget, "the IDE answered").catch(noteFailure);
+		else {
+			runsInIde = await withinBudget(() => backend.isRunning(session.config), budget, "the IDE answered").catch(noteFailure) === true;
+			if (runsInIde) warn(`debug end: ${name}: "${session.config}" runs in the IDE, and dw knows no debugger session of it: stop it there`);
+		}
+	}
+	const isEnded = failures.length === 0;
+	if (!isEnded && !forgets) {
+		failures.push(`DEBUG_STATE ${name}: not ended, and its record is kept: run dw debug end ${name} again once the IDE answers (it may still sit paused there), or dw debug end ${name} --forget to drop the record as it is`);
+		return {
+			lines,
+			failures
+		};
+	}
+	if (!isEnded && session.breakpoints.length > 0) failures.push(`DEBUG_BREAKPOINT ${name}: the breakpoints dw set may still be in the IDE, remove them there: ${session.breakpoints.map((own) => `${shownFile(session.project, own.file)}:${own.line}`).join(", ")}`);
+	let isChromeLeft = false;
+	const ideProfile = session.ideBrowser !== null ? { dir: session.ideBrowser.profile } : session.ideBrowserProfile !== null ? {
+		name: session.ideBrowserProfile,
+		ide: session.ide
+	} : null;
+	if (ideProfile !== null && !runsInIde) {
+		const leftover = await withinBudget(() => closeLeftoverIdeBrowser(ideProfile, {
+			graceMs: IDE_BROWSER_OWN_CLOSE_WAIT_MS,
+			host: ideBrowserHost(context.env)
+		}), budget, "the IDE's Chrome was closed").catch((error) => {
+			noteFailure(error);
+			return "left";
+		});
+		isChromeLeft = leftover === "left";
+		if (leftover === "closed") print(`debug end: ${name}: the Chrome the IDE had opened was still running: closed`);
+	}
+	let isConfigLeft = false;
+	if (session.wroteConfig !== null) {
+		const { wroteConfig } = session;
+		const kept = await withinBudget(() => removePageConfig(backend, wroteConfig, session.config), budget, "the run configuration file was removed").catch((error) => {
+			if (fs.existsSync(wroteConfig)) {
+				noteFailure(error);
+				return "left";
+			}
+			warn(`debug end: ${name}: the IDE may still list "${session.config}" until it reloads from disk (its file is deleted)`);
+			return "removed";
+		});
+		isConfigLeft = kept === "left";
+		if (kept === "kept") print(`debug end: ${name}: ${shownFile(session.project, wroteConfig)} stays (it was changed in the IDE since dw wrote it)`);
+	}
+	if ((isChromeLeft || isConfigLeft) && !forgets) {
+		context.state.updateSession(name, (stored) => stored === void 0 ? null : {
+			...stored,
+			sessionId: null,
+			breakpoints: [],
+			pause: null,
+			ideBrowserProfile: isChromeLeft ? stored.ideBrowserProfile : null,
+			ideBrowser: isChromeLeft ? stored.ideBrowser : null,
+			wroteConfig: isConfigLeft ? stored.wroteConfig : null
+		});
+		const left = [...isChromeLeft ? ["the Chrome the IDE opened"] : [], ...isConfigLeft && session.wroteConfig !== null ? [shownFile(session.project, session.wroteConfig)] : []];
+		failures.push(`DEBUG_STATE ${name}: its debugger session is over, but ${left.join(" and ")} could not be removed, and its record keeps them: run dw debug end ${name} again`);
+		return {
+			lines,
+			failures
+		};
+	}
+	if (isConfigLeft) failures.push(`DEBUG_CONFIG ${name}: ${session.wroteConfig} could not be deleted: delete it by hand`);
+	context.state.locked(() => {
+		const browser = context.state.browser();
+		if (browser?.owner === "ide" && isIdeBrowserOf(session, browser)) {
+			const next = Object.entries(context.state.sessions()).flatMap(([other, record]) => other !== name && record.ideBrowser !== null && isProcessAlive(record.ideBrowser.pid) ? [{
+				...record.ideBrowser,
+				url: record.pageUrl ?? "about:blank",
+				owner: "ide"
+			}] : [])[0];
+			if (next === void 0) context.state.forgetBrowser();
+			else context.state.saveBrowser(next);
+		}
+		context.state.updateSession(name, () => null);
+	});
+	print(!isEnded ? `debug end: ${name} forgotten (it was not ended)` : sessionId === null ? `debug end: ${name} cleaned up (it had no debugger session to stop)` : `debug end: ${name} ended`);
+	return {
+		lines,
+		failures
+	};
 }
 /**
 * Removes the run configuration file dw had an IDE write, unless the user changed it since: through
@@ -3582,6 +4408,18 @@ async function removePageConfig(backend, file, config) {
 	if (written !== null && !isPageRunConfigOf(written, config)) return "kept";
 	fs.rmSync(file, { force: true });
 	return "removed";
+}
+/**
+* Whether the Debug browser `browser.json` names is the Chrome this session's IDE opened: the one
+* recorded with the session, or, for a record that names none, a Chrome on its profile's folder.
+* `endSession` asks it before it drops the session's record.
+*
+* @example
+* isIdeBrowserOf(session, context.state.browser()) // => true when browser.json names session.ideBrowser
+*/
+function isIdeBrowserOf(session, browser) {
+	if (session.ideBrowser !== null) return session.ideBrowser.pid === browser.pid && session.ideBrowser.profile === browser.profile;
+	return session.ideBrowserProfile !== null && path.basename(browser.profile) === session.ideBrowserProfile;
 }
 async function doctor(context, args) {
 	parsed("doctor", args, {});
@@ -3637,8 +4475,10 @@ async function listIdeTools(context, args) {
 }
 var COMMANDS = {
 	"browser-plan": browserPlan,
+	"browser-go": browserGo,
 	"browser-wait": browserWait,
 	"browser-record": browserRecord,
+	"cookie-target": cookieTarget,
 	cookie,
 	layout,
 	attach,
