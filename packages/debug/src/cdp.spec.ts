@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest'
 
 import { startStandInChrome } from '../../../fixtures/debug/stand-in-chrome.mjs'
 import type { StandIn } from '../../../fixtures/debug/stand-in-ide.mjs'
-import { browserSocket, closeBrowser, firstFreePort, isPortFree, setCookie } from './cdp'
+import { browserSocket, closeBrowser, firstFreePort, goToPage, isPortFree, setCookie } from './cdp'
 import { makeScratch, type Scratch } from './testing/standInFiles'
 
 let scratch: Scratch
@@ -179,4 +179,68 @@ test('a browser that closes the socket before it answers fails the cookie at onc
   // Assert
   expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
   expect(String(failure)).toContain('closed the connection')
+})
+
+/** What the stand-in answers to list and attach to tabs: a worker, a tab of another site and the app's tab. */
+const TABS = {
+  'Target.getTargets': {
+    targetInfos: [
+      { targetId: 'worker-1', type: 'service_worker', url: 'http://localhost:3457/sw.js' },
+      { targetId: 'tab-docs', type: 'page', url: 'https://example.com/docs' },
+      { targetId: 'tab-app', type: 'page', url: 'http://localhost:3457/' },
+    ],
+  },
+  'Target.attachToTarget': { sessionId: 'S-app' },
+}
+
+// Value: protects=#55 row 20: the Debug browser goes to another page of its origin in its tab of that origin: the tab is attached through the browser's own socket and navigated there, and no tab is added;
+//   fails_when=another tab goes there (the user's tab of another site), a new tab opens beside the page, or the page is not asked for;
+//   no_claim=that Chrome loads the page (the stand-in only answers)
+test("the Debug browser goes to another page of its origin in that origin's tab", async () => {
+  // Arrange
+  scratch.arrange({ answers: TABS })
+
+  // Act
+  await goToPage(chrome.port, 'http://localhost:3457/cart')
+
+  // Assert
+  expect(scratch.requests()).toEqual([
+    { id: 1, method: 'Target.getTargets' },
+    { id: 2, method: 'Target.attachToTarget', params: { targetId: 'tab-app', flatten: true } },
+    { id: 3, method: 'Page.navigate', params: { url: 'http://localhost:3457/cart' }, sessionId: 'S-app' },
+  ])
+})
+
+// Value: protects=a Debug browser with no tab open (Chrome on macOS runs on without a window) opens one on the page;
+//   fails_when=the command fails, or goes nowhere, when the browser lists no tab;
+//   no_claim=that Chrome opens a window for Target.createTarget
+test('a Debug browser with no tab open opens one on the page', async () => {
+  // Arrange: the stand-in lists no tab
+
+  // Act
+  await goToPage(chrome.port, 'http://localhost:3457/cart')
+
+  // Assert
+  expect(scratch.requests()).toEqual([
+    { id: 1, method: 'Target.getTargets' },
+    { id: 2, method: 'Target.createTarget', params: { url: 'http://localhost:3457/cart' } },
+  ])
+})
+
+// Value: protects=a page the Debug browser refuses to go to ends the command with DEBUG_BROWSER, and the failure names the page's origin, never its address (it may carry a token in its query);
+//   fails_when=a refused navigation is reported as done, or the address with its query is printed;
+//   no_claim=Chrome's own wording
+test('a refused page fails with DEBUG_BROWSER and names its origin alone', async () => {
+  // Arrange
+  scratch.arrange({ answers: TABS, refuses: { 'Page.navigate': 'Cannot navigate to invalid URL' } })
+
+  // Act
+  const failure: unknown = await goToPage(chrome.port, 'http://localhost:3457/cart?token=s3cr3t').catch(
+    (error: unknown) => error,
+  )
+
+  // Assert
+  expect(failure).toMatchObject({ code: 'DEBUG_BROWSER' })
+  expect(String(failure)).toContain('refused to go to http://localhost:3457: Cannot navigate to invalid URL')
+  expect(String(failure)).not.toContain('s3cr3t')
 })

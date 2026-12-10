@@ -15,6 +15,7 @@ import path from 'node:path'
 
 import { closeBrowser } from './cdp'
 import { DebugError } from './backend'
+import { JETBRAINS_PRODUCT_FOLDERS, type IdeName } from './configs'
 import {
   DW_IDE_PROFILE_PREFIX,
   IDE_BROWSER_CLOSE_WAIT_MS,
@@ -99,11 +100,19 @@ export function realHost(
 export type LeftoverOutcome = 'nothing' | 'closed' | 'cleaned'
 
 /**
+ * The profile of the Chrome an IDE opens for a debug configuration: its folder, as recorded with the
+ * session, or its name (`JavascriptDebugType_dw_debug__http___localhost_3000`) among the caches of the
+ * IDE that opens it. One origin gives the same name under PhpStorm's and WebStorm's caches, so a name
+ * is never looked for among another IDE's.
+ */
+export type IdeBrowserProfile = { dir: string } | { name: string; ide: IdeName }
+
+/**
  * Closes the Chrome an IDE left open on a debug configuration's profile and removes the lock files a
  * dead one left there.
  *
- * @param profileName - The profile folder's name (`JavascriptDebugType_dw_debug__http___localhost_3000`).
- *   A profile of a configuration dw did not make is never touched.
+ * @param profile - The profile's folder, or its name and the IDE among whose caches it lies. A profile
+ *   of a configuration dw did not make is never touched.
  * @param options - `graceMs`: how long the IDE gets to close its Chrome itself first (`dw debug end`
  *   gives it a moment after `STOP`); `host`: the machine.
  * @returns
@@ -112,16 +121,19 @@ export type LeftoverOutcome = 'nothing' | 'closed' | 'cleaned'
  * - `cleaned` when no Chrome ran but lock files of a dead one were removed
  * - `nothing` otherwise (also when the IDE closed its Chrome itself within the grace time)
  * @example
- * await closeLeftoverIdeBrowser('JavascriptDebugType_dw_debug__http___localhost_3000') // => 'nothing'
+ * await closeLeftoverIdeBrowser({ name: 'JavascriptDebugType_dw_debug__http___localhost_3000', ide: 'phpstorm' }) // => 'nothing'
  */
 export async function closeLeftoverIdeBrowser(
-  profileName: string,
+  profile: IdeBrowserProfile,
   options: { graceMs?: number; host?: IdeBrowserHost } = {},
 ): Promise<LeftoverOutcome> {
+  const profileName = 'dir' in profile ? path.basename(profile.dir) : profile.name
   if (!profileName.startsWith(DW_IDE_PROFILE_PREFIX)) return 'nothing'
   const host = options.host ?? realHost()
+  // The recorded folder itself; else every folder of that name among the caches of that IDE
+  const folders = 'dir' in profile ? [profile.dir].filter(isFolder) : profileDirs(profile, host.cachesRoot)
   let outcome: LeftoverOutcome = 'nothing'
-  for (const profileDir of profileDirs(profileName, host.cachesRoot)) {
+  for (const profileDir of folders) {
     const pid = lockOwner(profileDir)
     const runs = (): boolean => pid !== null && host.isAlive(pid) && host.usesProfile(pid, profileDir)
     // The IDE closes its Chrome itself most of the time: it gets the grace time to do so
@@ -146,14 +158,35 @@ export async function closeLeftoverIdeBrowser(
   return outcome
 }
 
-/** Every folder named `profileName` among the IDEs' debug profiles (`<IDE>/JavaScriptDebugger/chrome-profiles/<id>/`). */
-function profileDirs(profileName: string, cachesRoot: string): string[] {
-  return entriesOf(cachesRoot).flatMap((ide) => {
-    const profiles = path.join(cachesRoot, ide, 'JavaScriptDebugger', 'chrome-profiles')
-    return entriesOf(profiles)
-      .map((id) => path.join(profiles, id, profileName))
-      .filter((profileDir) => fs.statSync(profileDir, { throwIfNoEntry: false })?.isDirectory() === true)
-  })
+/**
+ * Every folder named `name` among the debug profiles of one IDE (`<IDE><version>/JavaScriptDebugger/chrome-profiles/<id>/`,
+ * of every version of that IDE): never another IDE's, whose Chrome of the same name may be one the user debugs in.
+ */
+function profileDirs({ name, ide }: { name: string; ide: IdeName }, cachesRoot: string): string[] {
+  const product = Object.entries(JETBRAINS_PRODUCT_FOLDERS).find(
+    ([jetbrainsIde]) => jetbrainsIde === ide,
+  )?.[1]
+  // An IDE with no JetBrains caches (Cursor, VS Code) opens no Chrome of its own
+  if (product === undefined) return []
+  return entriesOf(cachesRoot)
+    .filter((folder) => folder.startsWith(product))
+    .flatMap((folder) => {
+      const profiles = path.join(cachesRoot, folder, 'JavaScriptDebugger', 'chrome-profiles')
+      return entriesOf(profiles)
+        .map((id) => path.join(profiles, id, name))
+        .filter(isFolder)
+    })
+}
+
+/**
+ * Whether a profile folder is there, for {@link closeLeftoverIdeBrowser}: a recorded one the IDE
+ * removed since, or a name not found under an id, is passed over.
+ *
+ * @example
+ * isFolder('/caches/PhpStorm2026.3/JavaScriptDebugger/chrome-profiles/1/JavascriptDebugType_dw_debug__http___localhost_3000') // => true
+ */
+function isFolder(candidate: string): boolean {
+  return fs.statSync(candidate, { throwIfNoEntry: false })?.isDirectory() === true
 }
 
 function entriesOf(dir: string): string[] {

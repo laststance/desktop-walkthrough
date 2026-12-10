@@ -8,6 +8,8 @@ import { closeLeftoverIdeBrowser, namesProfile, type IdeBrowserHost } from './id
 
 const PROFILE_NAME = 'JavascriptDebugType_dw_debug__http___localhost_3000'
 const RUN_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort']
+/** The profile `dw debug attach` looks for among PhpStorm's caches before a page session of http://localhost:3000 starts. */
+const PHPSTORM_PROFILE = { name: PROFILE_NAME, ide: 'phpstorm' } as const
 
 let cachesRoot: string
 
@@ -19,11 +21,14 @@ afterEach(() => {
   fs.rmSync(cachesRoot, { recursive: true, force: true })
 })
 
-/** A debug profile as a Chrome of process `pid` leaves it while it runs: its lock, its cookie, its socket, its port. */
-function makeProfile(name: string, pid: number): string {
+/**
+ * A debug profile as a Chrome of process `pid` leaves it while it runs: its lock, its cookie, its
+ * socket, its port. It lies among the caches of the IDE whose folder is `ideFolder`.
+ */
+function makeProfile(name: string, pid: number, ideFolder = 'PhpStorm2026.3'): string {
   const profileDir = path.join(
     cachesRoot,
-    'PhpStorm2026.3',
+    ideFolder,
     'JavaScriptDebugger',
     'chrome-profiles',
     '17301dde',
@@ -74,7 +79,7 @@ test('a Chrome the IDE left open is asked to close through its debugging port', 
   })
 
   // Act
-  const outcome = await closeLeftoverIdeBrowser(PROFILE_NAME, { host })
+  const outcome = await closeLeftoverIdeBrowser(PHPSTORM_PROFILE, { host })
 
   // Assert
   expect(outcome).toBe('closed')
@@ -93,7 +98,7 @@ test('a Chrome that stays after it was asked is sent SIGTERM', async () => {
   host.terminate = vi.fn(() => stop())
 
   // Act
-  const outcome = await closeLeftoverIdeBrowser(PROFILE_NAME, { host })
+  const outcome = await closeLeftoverIdeBrowser(PHPSTORM_PROFILE, { host })
 
   // Assert
   expect(outcome).toBe('closed')
@@ -110,7 +115,7 @@ test('a Chrome the IDE closes itself within the grace time is left to it', async
   host.sleep = vi.fn(async () => stop())
 
   // Act
-  const outcome = await closeLeftoverIdeBrowser(PROFILE_NAME, { graceMs: 3000, host })
+  const outcome = await closeLeftoverIdeBrowser(PHPSTORM_PROFILE, { graceMs: 3000, host })
 
   // Assert
   expect(host.closeThroughPort).not.toHaveBeenCalled()
@@ -128,7 +133,7 @@ test('the lock files of a Chrome that is gone are removed', async () => {
   stop()
 
   // Act
-  const outcome = await closeLeftoverIdeBrowser(PROFILE_NAME, { host })
+  const outcome = await closeLeftoverIdeBrowser(PHPSTORM_PROFILE, { host })
 
   // Assert
   expect(outcome).toBe('cleaned')
@@ -145,7 +150,7 @@ test('a process that only has the old pid of the Chrome is not touched', async (
   host.usesProfile = () => false
 
   // Act
-  const outcome = await closeLeftoverIdeBrowser(PROFILE_NAME, { host })
+  const outcome = await closeLeftoverIdeBrowser(PHPSTORM_PROFILE, { host })
 
   // Assert
   expect(host.closeThroughPort).not.toHaveBeenCalled()
@@ -154,7 +159,7 @@ test('a process that only has the old pid of the Chrome is not touched', async (
   expect(runFilesLeft(profileDir)).toEqual([])
 })
 
-// Value: protects=a debug profile of a configuration the user made is theirs: its Chrome and its lock files are never touched;
+// Value: protects=a debug profile of a configuration the user made is theirs: its Chrome and its lock files are never touched, looked up by its name or named by its folder;
 //   fails_when=a profile whose name does not start with dw's prefix is closed or cleaned;
 //   no_claim=none beyond protects
 test('a profile of a configuration dw did not make is never touched', async () => {
@@ -164,10 +169,11 @@ test('a profile of a configuration dw did not make is never touched', async () =
   const { host } = hostWithChrome()
 
   // Act
-  const outcome = await closeLeftoverIdeBrowser(usersProfile, { host })
+  const byName = await closeLeftoverIdeBrowser({ name: usersProfile, ide: 'phpstorm' }, { host })
+  const byFolder = await closeLeftoverIdeBrowser({ dir: profileDir }, { host })
 
   // Assert
-  expect(outcome).toBe('nothing')
+  expect([byName, byFolder]).toEqual(['nothing', 'nothing'])
   expect(host.closeThroughPort).not.toHaveBeenCalled()
   expect(runFilesLeft(profileDir)).toEqual([
     'SingletonLock',
@@ -175,6 +181,50 @@ test('a profile of a configuration dw did not make is never touched', async () =
     'SingletonSocket',
     'DevToolsActivePort',
   ])
+})
+
+// Value: protects=#55 row 6: one origin gives the same profile name under PhpStorm's and WebStorm's caches, and an attach
+//   of one IDE looks for a leftover Chrome among that IDE's caches alone: the Chrome of a page the user debugs in the other
+//   IDE runs on;
+//   fails_when=a WebStorm attach closes the Chrome on that profile name under PhpStorm's caches, or removes its lock files;
+//   no_claim=that the two IDEs name the profile alike (they derive it from the configuration's name, PhpStorm 2026.3.1)
+test("an attach of WebStorm leaves the Chrome on that profile name under PhpStorm's caches running", async () => {
+  // Arrange
+  const phpStormProfile = makeProfile(PROFILE_NAME, 4242, 'PhpStorm2026.3')
+  const { host } = hostWithChrome()
+
+  // Act
+  const outcome = await closeLeftoverIdeBrowser({ name: PROFILE_NAME, ide: 'webstorm' }, { host })
+
+  // Assert
+  expect(outcome).toBe('nothing')
+  expect(host.closeThroughPort).not.toHaveBeenCalled()
+  expect(host.terminate).not.toHaveBeenCalled()
+  expect(runFilesLeft(phpStormProfile)).toEqual(RUN_FILES)
+})
+
+// Value: protects=#55 row 6: dw debug end closes the Chrome on the profile folder recorded with the session, and no
+//   other Chrome on a profile of the same name;
+//   fails_when=the end looks the Chrome up by its folder's name again and also closes the one under another IDE's caches;
+//   no_claim=none beyond protects
+test('the Chrome on the recorded profile folder is closed, and not one on a folder of the same name', async () => {
+  // Arrange
+  const recorded = makeProfile(PROFILE_NAME, 4242, 'PhpStorm2026.3')
+  const sameName = makeProfile(PROFILE_NAME, 4242, 'WebStorm2026.3')
+  const { host, stop } = hostWithChrome()
+  host.closeThroughPort = vi.fn(async () => {
+    stop()
+    return true
+  })
+
+  // Act
+  const outcome = await closeLeftoverIdeBrowser({ dir: recorded }, { host })
+
+  // Assert
+  expect(outcome).toBe('closed')
+  expect(host.closeThroughPort).toHaveBeenCalledTimes(1)
+  expect(runFilesLeft(recorded)).toEqual([])
+  expect(runFilesLeft(sameName)).toEqual(RUN_FILES)
 })
 
 // Value: protects=a Chrome that survives the close request and the signal is said, with its pid: the next start would otherwise run into the IDE's own dialog and fail 75 s later with the wrong advice;
@@ -186,7 +236,7 @@ test('a Chrome that does not quit is reported, not called closed', async () => {
   const { host } = hostWithChrome()
 
   // Act
-  const failure: unknown = await closeLeftoverIdeBrowser(PROFILE_NAME, { host }).catch(
+  const failure: unknown = await closeLeftoverIdeBrowser(PHPSTORM_PROFILE, { host }).catch(
     (error: unknown) => error,
   )
 

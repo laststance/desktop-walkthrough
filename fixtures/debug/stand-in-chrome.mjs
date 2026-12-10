@@ -10,8 +10,10 @@
  * It is driven by one JSON file, the scene, read again for every request:
  *
  *   refuses   { "<method>": "<message>" }: answer that method with an error instead of a result
+ *   answers   { "<method>": <result> }: answer that method with this result instead of {} (the tabs of
+ *             Target.getTargets, the sessionId of Target.attachToTarget)
  *
- * Every protocol request it receives is one line of the requests file: { id, method, params }
+ * Every protocol request it receives is one line of the requests file: { id, method, params, sessionId }
  *
  * Usage: node stand-in-chrome.mjs --scene <scene.json> --requests <requests.jsonl> --port-file <file> [--port N]
  *        (the port it listens on is written to <file>; it runs until it is killed)
@@ -68,10 +70,11 @@ export async function startStandInChrome({ sceneFile, requestsFile, port = 0 }) 
         if (frame.opcode !== 1) continue
         const message = JSON.parse(frame.text)
         fs.appendFileSync(requestsFile, `${JSON.stringify(message)}\n`)
-        const refusal = (JSON.parse(fs.readFileSync(sceneFile, 'utf8')).refuses ?? {})[message.method]
+        const scene = JSON.parse(fs.readFileSync(sceneFile, 'utf8'))
+        const refusal = (scene.refuses ?? {})[message.method]
         const answer =
           refusal === undefined
-            ? { id: message.id, result: {} }
+            ? { id: message.id, result: (scene.answers ?? {})[message.method] ?? {} }
             : { id: message.id, error: { code: -32000, message: refusal } }
         socket.write(textFrame(JSON.stringify(answer)))
       }
